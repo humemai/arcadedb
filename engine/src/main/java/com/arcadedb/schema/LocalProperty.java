@@ -394,23 +394,28 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
   }
 
   /**
-   * A declaration is refused over stored values that rounding would change. A schema loaded from file states one already accepted,
-   * on this node or on the leader: there only the label is due, so an older build does not open the database.
+   * A declaration is refused over stored values that rounding would change, and while a server of the cluster does not know the
+   * encoding. A schema loaded from file states one already accepted, on this node or on the leader: there only the label is due.
    */
   private void prepareForHalfFloats() {
     final LocalSchema localSchema = owner.getSchema().getEmbedded();
     final DatabaseInternal database = (DatabaseInternal) localSchema.getDatabase();
-    if (!localSchema.isReadingFromFile()) {
-      if (encoding == null)
-        ExistingRecordsCheck.requireValues(database.getWrappedDatabaseInstance(), owner, this,
-            DocumentValidator.StoredValueConstraints.float16Only(), "the FLOAT16 encoding of property '" + owner.getName() + "." + name + "'");
-    } else if (database.getMode() == ComponentFile.MODE.READ_WRITE)
+    final String what = "the FLOAT16 encoding of property '" + owner.getName() + "." + name + "'";
+    final boolean loading = localSchema.isReadingFromFile();
+    if (!loading && encoding == null) {
+      if (!database.getWrappedDatabaseInstance().canWriteHalfFloatArrays())
+        throw new SchemaException("Cannot set " + what + ": a server of the cluster does not know it yet. Upgrade every server first");
+      ExistingRecordsCheck.requireValues(database.getWrappedDatabaseInstance(), owner, this,
+          DocumentValidator.StoredValueConstraints.float16Only(), what);
+    }
+    if (database.getMode() == ComponentFile.MODE.READ_WRITE)
       try {
         localSchema.getDictionary().fenceHalfFloatArrays();
       } catch (final IOException e) {
-        LogManager.instance().log(this, Level.SEVERE,
-            "Database '%s': cannot relabel the dictionary for the FLOAT16 encoding of property '%s.%s', an older build could still open it",
-            e, database.getName(), owner.getName(), name);
+        if (!loading)
+          throw new SchemaException("Cannot set " + what + ": the dictionary cannot be relabelled", e);
+        LogManager.instance().log(this, Level.SEVERE, "Database '%s': cannot relabel the dictionary for %s, an older build could still open it",
+            e, database.getName(), what);
       }
   }
 

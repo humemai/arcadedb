@@ -493,18 +493,13 @@ public class DocumentValidator {
     }
   }
 
-  /** Whether every number of the value, an array or a collection, is one a 16-bit float holds. Anything else is another check's. */
+  /** Whether the stored value is an array of floats that 16 bits hold as they are. */
   private static boolean isExactInFloat16(final Object value) {
-    if (value instanceof Number number) {
-      final double d = number.doubleValue();
-      return Double.compare(Float.float16ToFloat(Float.floatToFloat16((float) d)), d) == 0;
-    }
-    if (value instanceof Collection<?> items)
-      return items.stream().allMatch(DocumentValidator::isExactInFloat16);
-    if (value != null && value.getClass().isArray())
-      for (int i = 0; i < Array.getLength(value); i++)
-        if (!isExactInFloat16(Array.get(value, i)))
-          return false;
+    if (!(value instanceof float[] floats))
+      return false;
+    for (final float f : floats)
+      if (Float.compare(Float.float16ToFloat(Float.floatToFloat16(f)), f) != 0)
+        return false;
     return true;
   }
 
@@ -530,8 +525,8 @@ public class DocumentValidator {
     final Type type = p.getType();
     if (constraints.float16() && !isExactInFloat16(stored))
       throwValidationException(document.getType(), p, ValidationException.Kind.TYPE,
-          "cannot have the FLOAT16 encoding over a stored value that rounding would change (create a new property with the encoding "
-              + "and copy the values into it): " + truncatedValue(stored));
+          "cannot have the FLOAT16 encoding over a stored value that is not an array of floats 16 bits hold exactly (create a new property with the "
+              + "encoding and copy the values into it): " + truncatedValue(stored));
     // Every value has a string form, so converting cannot be what accepts it: an index on the property compares its keys as
     // text, while a scan compares the stored number, date or boolean natively, and the two disagree on ranges and order
     // (issue #10204)

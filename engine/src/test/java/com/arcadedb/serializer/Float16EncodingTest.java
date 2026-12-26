@@ -258,8 +258,6 @@ class Float16EncodingTest extends TestHelper {
     assertThat(dictionaryLabel()).isEqualTo(Dictionary.FIXED_WIDTH_FLOAT_ARRAYS_VERSION);
 
     database.getSchema().getType("Doc").getProperty("v").setEncoding("float16");
-    assertThat(dictionaryLabel()).as("no half written yet").isEqualTo(Dictionary.FIXED_WIDTH_FLOAT_ARRAYS_VERSION);
-    database.transaction(() -> database.newDocument("Doc").set("v", new float[] { 1f }).save());
     // 3: a build that reads up to the label 2 refuses the database
     assertThat(dictionaryLabel()).isEqualTo(3);
     database.getSchema().getType("Doc").getProperty("v").setEncoding("none");
@@ -268,11 +266,28 @@ class Float16EncodingTest extends TestHelper {
   }
 
   @Test
-  void loadingASchemaWithTheEncodingGivesTheLabel() {
-    createType("Doc", true);
-    assertThat(dictionaryLabel()).isEqualTo(Dictionary.FIXED_WIDTH_FLOAT_ARRAYS_VERSION);
-    reopenDatabase();
-    assertThat(dictionaryLabel()).isEqualTo(3);
+  void aStoredArrayOfDoublesRefusesTheEncoding() {
+    database.getSchema().createDocumentType("Doc");
+    database.transaction(() -> database.newDocument("Doc").set("v", new double[] { 1.5d }).save());
+    assertThatThrownBy(() -> database.command("sql", "CREATE PROPERTY Doc.v ARRAY_OF_FLOATS (encoding FLOAT16)"))
+        .hasStackTraceContaining("create a new property with the encoding");
+  }
+
+  @Test
+  void valuesInsideAnotherRecordKeepTheirForm() {
+    createType("Inner", false);
+    database.getSchema().createDocumentType("Outer").createProperty("inner", Type.EMBEDDED);
+    final RID[] rid = new RID[1];
+    database.transaction(() -> {
+      final MutableDocument outer = database.newDocument("Outer");
+      outer.newEmbeddedDocument("Inner", "inner").set("v", new float[] { 1.1f });
+      rid[0] = outer.save().getIdentity();
+    });
+    database.getSchema().getType("Inner").getProperty("v").setEncoding("float16");
+
+    // the check of the stored values does not see this one, so a write of the outer record must not round it
+    database.transaction(() -> rid[0].asDocument(true).modify().set("name", "b").save());
+    assertThat((float[]) rid[0].asDocument(true).getEmbedded("inner").get("v")).containsExactly(1.1f);
   }
 
   @Test

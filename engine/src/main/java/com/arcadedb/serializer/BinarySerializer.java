@@ -1619,7 +1619,9 @@ public class BinarySerializer {
       Object value = validValues[i];
       // INLINE AND EXTERNAL ALIKE: THE EXTERNAL BLOB CARRIES THE SAME TYPE BYTE (issue #10856)
       byte type = validTypes[i];
-      if (type == BinaryTypes.TYPE_ARRAY_OF_FLOATS && validDefs[i] != null && validDefs[i].getEncoding() != null) {
+      // NOT INSIDE ANOTHER RECORD: THE CHECK OF THE STORED VALUES THAT ACCEPTED THE ENCODING DOES NOT SEE THOSE
+      if (type == BinaryTypes.TYPE_ARRAY_OF_FLOATS && validDefs[i] != null && validDefs[i].getEncoding() != null
+          && !(record instanceof EmbeddedDocument)) {
         // A VALUE SET THROUGH THE RECORD IS ROUNDED ALREADY: THIS REFUSES ONE THAT WAS NOT AND DOES NOT FIT
         value = Type.roundToFloat16(value instanceof float[] floats ? floats : unbox((Float[]) value), validDefs[i]);
         // A READ WRITES NOTHING TO DISK, SO IT NEITHER NEEDS THE FORM NOR MAY LABEL THE DATABASE
