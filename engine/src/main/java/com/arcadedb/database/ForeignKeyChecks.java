@@ -63,9 +63,9 @@ final class ForeignKeyChecks {
 
   /**
    * @param value   the key, in the types of the index that changed
-   * @param removed for the referenced side, the records that lost the key
+   * @param records for the referenced side, the records that lost the key, else the last record that took it
    */
-  private record Note(ForeignKeys.Resolved key, boolean referencedSide, Object[] value, Set<RID> removed) {
+  private record Note(ForeignKeys.Resolved key, boolean referencedSide, Object[] value, Set<RID> records) {
   }
 
   /** The records that the changes of this transaction add to a key of an index, and take from it. */
@@ -98,11 +98,13 @@ final class ForeignKeyChecks {
     Note note = all.get(id);
     if (note == null || !note.key().equals(key)) {
       // ALTER CONSTRAINT changed the key since the note was made
-      note = new Note(key, referencedSide, value.clone(), note == null ? new LinkedHashSet<>(1) : note.removed());
+      note = new Note(key, referencedSide, value.clone(), note == null ? new LinkedHashSet<>(1) : note.records());
       all.put(id, note);
     }
-    if (referencedSide && rid != null)
-      note.removed().add(rid);
+    if (!referencedSide)
+      note.records().clear();
+    if (rid != null)
+      note.records().add(rid);
     pending.put(id, note);
   }
 
@@ -119,7 +121,7 @@ final class ForeignKeyChecks {
   void restore(final Mark mark) {
     while (acted.size() > (mark == null ? 0 : mark.acted())) {
       final Map.Entry<Note, List<RID>> last = acted.removeLast();
-      last.getKey().removed().addAll(last.getValue());
+      last.getKey().records().addAll(last.getValue());
     }
     postponed = mark == null ? new LinkedHashMap<>() : truncate(mark.postponed(), mark.postponedSize());
     pending = mark == null ? new LinkedHashMap<>() : truncate(mark.pending(), mark.pendingSize());
@@ -202,10 +204,10 @@ final class ForeignKeyChecks {
       final ForeignKey key = note.key().key();
       final TypeIndex referenced = note.key().referencedIndex();
       // each loss of a key is acted on once: a later one finds other records under the key
-      final List<RID> removed = List.copyOf(note.removed());
+      final List<RID> removed = List.copyOf(note.records());
       if (!removed.isEmpty())
         acted.add(Map.entry(note, removed));
-      note.removed().clear();
+      note.records().clear();
       for (final RID rid : removed) {
         final Document row = load(rid);
         final Object[] now = row == null ? null : valueOf(row, referenced.getPropertyNames());
@@ -255,7 +257,7 @@ final class ForeignKeyChecks {
 
   private void verify(final Note note) {
     final ForeignKey key = note.key().key();
-    if (find(note.key().referringIndex(), note.value(), 1).isEmpty())
+    if (!isTaken(note) && find(note.key().referringIndex(), note.value(), 1).isEmpty())
       return;
     if (!note.referencedSide())
       // asked before the lookup, whose answer says whether the referenced table holds the value (fork issue #359)
@@ -270,6 +272,22 @@ final class ForeignKeyChecks {
     throw new ForeignKeyException("23503", "insert or update on table \"" + note.key().type()
         + "\" violates foreign key constraint \"" + key.name() + "\": Key " + text(note.key().referringIndex().getPropertyNames(),
         note.value()) + " is not present in table \"" + key.referencedType() + "\".");
+  }
+
+  /**
+   * Whether the record that took the key last still has it. Asked before the index of the referring columns, which reads all entries of
+   * the key to answer, one for each row that refers to the same record (fork issue #975).
+   */
+  private boolean isTaken(final Note note) {
+    if (note.referencedSide())
+      return false;
+    final TypeIndex referring = note.key().referringIndex();
+    for (final RID rid : note.records()) {
+      final Document row = load(rid);
+      if (row != null && holds(referring, valueOf(row, referring.getPropertyNames()), note.value()))
+        return true;
+    }
+    return false;
   }
 
   /**
