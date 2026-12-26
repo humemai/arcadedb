@@ -522,7 +522,7 @@ final class AstBuilder {
         actions.add(new AlterTableStatement.AddColumn(add.EXISTS() != null, new CreateTableStatement.Column(position(add.column.getStart()),
             name(add.column), type, columnConstraints(add.constraints, type))));
       } else if (action instanceof AddConstraintActionContext add)
-        actions.add(new AlterTableStatement.AddConstraint(tableConstraint(add.tableConstraint())));
+        actions.add(new AlterTableStatement.AddConstraint(tableConstraint(add.tableConstraint()), add.tableConstraint().notValid != null));
       else if (action instanceof SetColumnDefaultActionContext set)
         actions.add(new AlterTableStatement.SetDefault(name(set.column), bExpression(set.bExpr())));
       else if (action instanceof DropColumnDefaultActionContext drop)
@@ -535,6 +535,8 @@ final class AstBuilder {
         actions.add(storage(set.reloptions(), false));
       else if (action instanceof ResetStorageActionContext reset)
         actions.add(storage(reset.reloptions(), true));
+      else if (action instanceof ValidateConstraintActionContext validate)
+        actions.add(new AlterTableStatement.ValidateConstraint(name(validate.constraint)));
       else if (action instanceof SetStatisticsActionContext set)
         actions.add(statistics(set));
       else
@@ -905,6 +907,11 @@ final class AstBuilder {
   }
 
   private CreateTableStatement.Constraint tableConstraint(final TableConstraintContext context) {
+    // as PostgreSQL: CREATE TABLE takes NOT VALID of a CHECK and a foreign key and ignores it, and no key takes it
+    if (context.notValid != null && (context.tableConstraintElem() instanceof UniqueTableConstraintContext
+        || context.tableConstraintElem() instanceof PrimaryKeyTableConstraintContext))
+      throw new PostgreSQLFeatureNotSupportedException((context.tableConstraintElem() instanceof PrimaryKeyTableConstraintContext
+          ? "PRIMARY KEY" : "UNIQUE") + " constraints cannot be marked NOT VALID");
     final Name name = context.constraintName == null ? null : name(context.constraintName);
     final TableConstraintElemContext element = context.tableConstraintElem();
     final SourcePosition position = position(context.getStart());

@@ -19,7 +19,10 @@
 package com.arcadedb.schema;
 
 import com.arcadedb.database.Document;
+import com.arcadedb.database.MutableDocument;
+import com.arcadedb.database.Record;
 import com.arcadedb.exception.CheckConstraintException;
+import com.arcadedb.query.postgresql.catalog.NotValidConstraints;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.plan.CheckExpression;
 
@@ -39,8 +42,11 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class CheckConstraints {
   /** A constraint of a type, compiled, or the reason why it cannot be. */
-  private record Compiled(String name, CheckExpression expression, String broken) {
+  private record Compiled(String name, CheckExpression expression, String broken, boolean notValidated) {
   }
+
+  /** The record that this thread is writing again for a change of its table. */
+  private static final ThreadLocal<Record> REWRITTEN = new ThreadLocal<>();
 
   private final long                        serial;
   private final Schema                      schema;
@@ -56,6 +62,21 @@ public final class CheckConstraints {
   static CheckConstraints of(final long serial, final Schema schema, final Collection<? extends DocumentType> types) {
     return new CheckConstraints(serial, schema,
         types.stream().noneMatch(type -> type.getCustomValue(CheckConstraint.CUSTOM_KEY) != null));
+  }
+
+  /**
+   * Saves a row that a change of its table writes again (fork issue #971). This write is not checked against the constraints that
+   * were added {@code NOT VALID}: the values are the ones that were there, and PostgreSQL does not check them there either. Every
+   * other write, one that a trigger makes meanwhile too, is checked against them.
+   */
+  public static void saveRewritten(final MutableDocument record) {
+    final Record before = REWRITTEN.get();
+    REWRITTEN.set(record);
+    try {
+      record.save();
+    } finally {
+      REWRITTEN.set(before);
+    }
   }
 
   long serial() {
@@ -79,6 +100,8 @@ public final class CheckConstraints {
     for (final Compiled each : byType.computeIfAbsent(typeName, name -> compile(schema.getType(name)))) {
       if (each.broken() != null)
         throw new CheckConstraintException("55000", each.broken());
+      if (each.notValidated() && REWRITTEN.get() == record)
+        continue;
       final boolean violated;
       try {
         violated = each.expression().isViolatedBy(record);
@@ -106,16 +129,17 @@ public final class CheckConstraints {
       } catch (final RuntimeException e) {
         compiled.add(new Compiled("", null, "The custom value " + CheckConstraint.CUSTOM_KEY + " of type '" + each.getName()
             + "' is not a list of check constraints: remove it with ALTER TYPE `" + each.getName() + "` CUSTOM "
-            + CheckConstraint.CUSTOM_KEY + " = null"));
+            + CheckConstraint.CUSTOM_KEY + " = null", false));
         continue;
       }
       for (final CheckConstraint constraint : constraints)
         try {
-          compiled.add(new Compiled(constraint.name(), CheckExpression.of(each, type, constraint.expression()), null));
+          compiled.add(new Compiled(constraint.name(), CheckExpression.of(each, type, constraint.expression()), null,
+              NotValidConstraints.names(each).contains(constraint.name())));
         } catch (final RuntimeException e) {
           compiled.add(new Compiled(constraint.name(), null, "The check constraint '" + constraint.name() + "' of type '"
               + each.getName() + "' cannot be checked: " + e.getMessage() + ". Restore what it reads, or remove the constraints"
-              + " of the type with ALTER TYPE `" + each.getName() + "` CUSTOM " + CheckConstraint.CUSTOM_KEY + " = null"));
+              + " of the type with ALTER TYPE `" + each.getName() + "` CUSTOM " + CheckConstraint.CUSTOM_KEY + " = null", false));
         }
     }
     compiled.sort(Comparator.comparing(Compiled::name));

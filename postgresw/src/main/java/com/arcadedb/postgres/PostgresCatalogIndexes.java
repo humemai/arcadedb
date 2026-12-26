@@ -18,6 +18,7 @@
  */
 package com.arcadedb.postgres;
 
+import com.arcadedb.query.postgresql.catalog.NotValidConstraints;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.postgresql.catalog.DeclaredIndexes;
@@ -339,7 +340,8 @@ final class PostgresCatalogIndexes {
   static Object[] checkValues(final Check check, final int schemaOid) {
     final boolean local = check.constraint().declaring().getName().equals(check.type().getName());
     return new Object[] { "oid", check.oid(), "conname", check.constraint().name(), "connamespace", schemaOid, "contype", "c",
-        "condeferrable", Boolean.FALSE, "condeferred", Boolean.FALSE, "conenforced", Boolean.TRUE, "conperiod", Boolean.FALSE, "convalidated", Boolean.TRUE,
+        "condeferrable", Boolean.FALSE, "condeferred", Boolean.FALSE, "conenforced", Boolean.TRUE, "conperiod", Boolean.FALSE, "convalidated",
+        validated(check.type(), check.constraint().name()),
         "conrelid", check.tableOid(), "contypid", 0, "conindid", 0, "conparentid", 0, "confrelid", 0, "confupdtype", " ",
         "confdeltype", " ", "confmatchtype", " ", "conislocal", local, "coninhcount", local ? 0 : 1, "connoinherit", Boolean.FALSE,
         "conkey", check.attnums().length == 0 ? null : numbers(check.attnums()), "conbin", new CheckBin(check) };
@@ -806,13 +808,18 @@ final class PostgresCatalogIndexes {
   static Object[] referenceValues(final Reference key, final int schemaOid) {
     return new Object[] { "oid", key.oid(), "conname", key.name(), "connamespace", schemaOid, "contype", "f", "condeferrable",
         key.deferral() != ForeignKey.Deferral.NOT_DEFERRABLE, "condeferred",
-        key.deferral() == ForeignKey.Deferral.INITIALLY_DEFERRED, "conenforced", key.enforced(), "conperiod", Boolean.FALSE, "convalidated", key.enforced(),
-            "conrelid",
+        key.deferral() == ForeignKey.Deferral.INITIALLY_DEFERRED, "conenforced", key.enforced(), "conperiod", Boolean.FALSE, "convalidated",
+        key.enforced() && validated(key.type(), key.name()), "conrelid",
         key.tableOid(), "contypid", 0, "conindid", key.referencedIndex(), "conparentid", 0, "confrelid", key.referencedTableOid(),
         "confupdtype", actionCode(key.updateRule()), "confdeltype", actionCode(key.deleteRule()), "confmatchtype", "s",
         "conislocal", Boolean.TRUE,
         "coninhcount", 0, "connoinherit", Boolean.TRUE, "conkey", numbers(key.attnums()), "confkey",
         numbers(key.referencedAttnums()) };
+  }
+
+  /** Whether the rows that were there when the constraint was added have been read against it (fork issue #971). */
+  static boolean validated(final DocumentType type, final String name) {
+    return NotValidConstraints.holder(type, name) == null;
   }
 
   private static List<Integer> numbers(final int[] attnums) {
@@ -851,6 +858,8 @@ final class PostgresCatalogIndexes {
       definition.append(" INITIALLY DEFERRED");
     if (!key.enforced())
       definition.append(" NOT ENFORCED");
+    else if (!validated(key.type(), key.name()))
+      definition.append(" NOT VALID");
     return definition.toString();
   }
 

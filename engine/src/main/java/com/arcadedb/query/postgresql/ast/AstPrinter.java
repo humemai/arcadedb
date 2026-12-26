@@ -135,9 +135,10 @@ public final class AstPrinter {
           text.append(' ').append(print(constraint));
         yield text.toString();
       }
-      case AlterTableStatement.AddConstraint add -> "ADD " + print(add.constraint());
+      case AlterTableStatement.AddConstraint add -> "ADD " + print(add.constraint()) + (add.notValid() ? " NOT VALID" : "");
       case AlterTableStatement.AlterConstraint alter -> "ALTER CONSTRAINT " + print(alter.name())
           + (alter.deferral() == ForeignKey.Deferral.NOT_DEFERRABLE ? " NOT DEFERRABLE" : print(alter.deferral()));
+      case AlterTableStatement.ValidateConstraint validate -> "VALIDATE CONSTRAINT " + print(validate.name());
       case AlterTableStatement.DropColumn drop -> "DROP COLUMN " + (drop.ifExists() ? "IF EXISTS " : "") + print(drop.column())
           + (drop.cascade() ? " CASCADE" : "");
       // the tree keeps no option and no target, so the print names one of each

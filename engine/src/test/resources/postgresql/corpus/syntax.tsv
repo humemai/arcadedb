@@ -1676,3 +1676,5 @@ table-storage-options	ok	inside	-	CREATE TABLE p2 (a int) WITH (fillfactor = 70)
 alter-table-set-options	ok	inside	-	ALTER TABLE person SET (autovacuum_vacuum_scale_factor = 0.05)	s3	-
 alter-table-reset-options	ok	inside	-	ALTER TABLE person RESET (fillfactor)	s3	-
 alter-table-set-statistics	ok	inside	-	ALTER TABLE person ALTER COLUMN name SET STATISTICS 500	s3	-
+alter-table-check-not-valid	ok	inside	-	ALTER TABLE person ADD CONSTRAINT k CHECK (age > 0) NOT VALID	s3	-
+alter-table-validate-constraint	ok	inside	-	ALTER TABLE person VALIDATE CONSTRAINT k	s3	-

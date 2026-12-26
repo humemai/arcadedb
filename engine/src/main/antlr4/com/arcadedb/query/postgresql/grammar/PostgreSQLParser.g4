@@ -361,7 +361,7 @@ referenceAction
   ;
 
 tableConstraint
-  : (CONSTRAINT constraintName=colId)? tableConstraintElem constraintAttribute* (unsupportedConstraintOption skipRest)?
+  : (CONSTRAINT constraintName=colId)? tableConstraintElem (constraintAttribute | NOT notValid=VALID)* (unsupportedConstraintOption skipRest)?
   ;
 
 tableConstraintElem
@@ -381,7 +381,7 @@ unsupportedWithoutOverlaps
   ;
 
 unsupportedConstraintOption
-  : INCLUDE | WITH | USING | NOT ~DEFERRABLE | NO | ENFORCED
+  : INCLUDE | WITH | USING | NOT ~(DEFERRABLE | VALID) | NO | ENFORCED
   ;
 
 // ============================================================================
@@ -429,6 +429,7 @@ alterTableAction
   | ALTER COLUMN? column=colId DROP NOT NULL                                        # dropColumnNotNullAction
   // as pg_dump writes an identity column (fork issue #848)
   | ALTER COLUMN? column=colId ADD GENERATED generatedWhen AS IDENTITY (LPAREN identityOptions+=identityOption+ RPAREN)?  # addIdentityAction
+  | VALIDATE CONSTRAINT constraint=colId                                            # validateConstraintAction
   // what changes no answer in PostgreSQL, and nothing here (fork issue #966)
   | SET reloptions                                                                  # setStorageAction
   | RESET reloptions                                                                # resetStorageAction

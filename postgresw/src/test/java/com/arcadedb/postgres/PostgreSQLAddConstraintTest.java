@@ -140,9 +140,6 @@ class PostgreSQLAddConstraintTest extends PostgreSQLSideBySideTestBase {
         postgres.setAutoCommit(true);
         arcade.setAutoCommit(true);
 
-        // what PostgreSQL runs and the language does not says what to write
-        refused(arcade, "ALTER TABLE child ADD CHECK (price > 0) NOT VALID", "NOT");
-        refused(arcade, "ALTER TABLE child ADD FOREIGN KEY (parent_id) REFERENCES parent DEFERRABLE", "DEFERRABLE");
         // sql writes meet the constraints too
         compare("a row of sql that breaks a check", "error", "00000".equals(state(arcade,
             "{sql} UPDATE child SET price = -5 WHERE id = 1")) ? "runs" : "error");
