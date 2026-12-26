@@ -242,6 +242,7 @@ class MissingObjectRefusalCensusTest {
       Map.entry("query/postgresql/Savepoints#existing", SQLSTATE),
       Map.entry("query/postgresql/eval/ExpressionCompiler#noObjectOperator", SQLSTATE),
       Map.entry("query/postgresql/eval/ExpressionCompiler#regtypeName", SQLSTATE),
+      Map.entry("query/postgresql/eval/ExpressionCompiler#unary", SQLSTATE),
       Map.entry("query/postgresql/eval/ObjectNumbers#namespaceName", SQLSTATE),
       Map.entry("query/postgresql/eval/PostgreSQLEvaluationException#doesNotExist", SQLSTATE),
       Map.entry("query/postgresql/eval/PostgreSQLEvaluationException#noNamedParameter", SQLSTATE),

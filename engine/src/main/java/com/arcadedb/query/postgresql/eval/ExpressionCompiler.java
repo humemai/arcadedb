@@ -5124,9 +5124,11 @@ public final class ExpressionCompiler {
       final PgType type = unified.type();
       final Evaluable a = unified.left();
       final Evaluable b = unified.right();
-      // a comparison with an object type is one of OIDs, and the answer is still the first argument
-      final Evaluable first = objectKind(args[0]) != null ? args[0] : a;
-      return new Evaluable.Node(first.type(), first == a ? branchTypeName(type, List.of(a)) : first.typeName(), row -> {
+      // a comparison with an object type is one of OIDs, and the answer is still the first argument. Of any other two it is of the
+      // type that "=" reads them as
+      final boolean object = objectKind(args[0]) != null;
+      final Evaluable first = object ? args[0] : a;
+      return new Evaluable.Node(object ? first.type() : type, object ? first.typeName() : branchTypeName(type, List.of(a)), row -> {
         final Object x = a.eval(row);
         if (x == null)
           return null;
