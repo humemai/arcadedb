@@ -71,8 +71,8 @@ class DateTimeTextTest {
   @ParameterizedTest
   @ValueSource(strings = { "1/8/1999", "18/1/1999", "January 8, 99 BC", "08-Jan-99", "Jan-08-99", "08 Jan 99", "99-Jan-08",
       "08-01-1999", "08 01 99", "99 01 08", "19990108", "990108", "J2451187",
-      "10000-01-01", "2202020-10-05", "2020-01-08 BC", "4714-11-24 BC", "5874897-12-31", "2020-01-08 04:05:06",
-      "2020-01-08 +02" })
+      "10000-01-01", "2202020-10-05", "2020-01-08 BC", "4714-11-24 BC", "5874897-12-31",
+      "2020-01-08 +02", "2020-01-08 04:05 AM", "2020-01-08 04:05 Europe/Amsterdam", "2020-01-08 04" })
   void aDateInAFormThatPostgreSQLMayReadIsRefused(final String text) {
     assertThat(date(text)).as(text).isEqualTo("0A000");
   }
@@ -98,6 +98,44 @@ class DateTimeTextTest {
     // the same fields without the zone
     final LocalDateTime written = (LocalDateTime) value(cast(s(text), "timestamp"));
     assertThat(written.toLocalDate()).isEqualTo(LocalDate.parse(text.substring(0, 10)));
+  }
+
+  /** PostgreSQL reads a time and a zone after the day of a date, and drops both: no zone moves the day (fork issue #987). */
+  @ParameterizedTest
+  @ValueSource(strings = { "2026-01-05 10:00", "2026-01-05T10:00", "2026-01-05 10:00:00.999999999", " 2026-01-05 10:00:00 ", "2026-01-05 24:00:00",
+      "2026-01-05 23:59:60", "2026-01-05 23:30:00+02", "2026-01-05 23:30:00Z", "2026-01-05 23:30-05:00", "2026-01-05 00:00:00+14" })
+  void theTimeAfterADateIsDropped(final String text) {
+    try {
+      for (final String zone : List.of("UTC", "Asia/Seoul", "America/New_York")) {
+        SessionTimeZone.set(zone);
+        assertThat(value(cast(s(text), "date"))).as(text).isEqualTo(LocalDate.of(2026, 1, 5));
+      }
+    } finally {
+      SessionTimeZone.clear();
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({ "2026-01-05 24:00:01,22008", "2026-01-05 25:00,22008", "2026-01-05 10:60,22008", "2026-01-05 10:00:61,22008",
+      "2026-02-30 10:00,22008", "2026-13-01 10:00,22008", "2026-01-05 10:00+25,22009" })
+  void aTimeAfterADateIsStillATime(final String text, final String sqlState) {
+    assertThat(date(text)).as(text).isEqualTo(sqlState);
+    assertThat(timestamp(text)).as(text).isEqualTo(sqlState);
+  }
+
+  /** The last midnight of a day and a leap second belong to the next day and minute, and take no fraction. */
+  @Test
+  void theHour24AndTheSecond60AreRead() {
+    assertThat(value(cast(s("2026-01-05 24:00:00"), "timestamp"))).isEqualTo(LocalDateTime.of(2026, 1, 6, 0, 0));
+    assertThat(value(cast(s("2026-01-05 24:00"), "timestamp"))).isEqualTo(LocalDateTime.of(2026, 1, 6, 0, 0));
+    assertThat(value(cast(s("2026-01-05 23:59:60"), "timestamp"))).isEqualTo(LocalDateTime.of(2026, 1, 6, 0, 0));
+    assertThat(value(cast(s("2026-01-05 10:20:60"), "timestamp"))).isEqualTo(LocalDateTime.of(2026, 1, 5, 10, 21));
+    for (final String text : List.of("2026-01-05 24:00:00.000001", "2026-01-05 23:59:60.5", "2026-01-05 24:00:60"))
+      assertThat(timestamp(text)).as(text).isEqualTo("22008");
+    // PostgreSQL has the year 10000
+    for (final String text : List.of("9999-12-31 24:00:00", "9999-12-31 23:59:60", "9999-12-31 23:59:59.9999999"))
+      assertThat(timestamp(text)).as(text).isEqualTo("0A000");
+    assertThat(value(cast(s("9999-12-31 24:00:00"), "date"))).isEqualTo(LocalDate.of(9999, 12, 31));
   }
 
   @ParameterizedTest

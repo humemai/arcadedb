@@ -3623,7 +3623,7 @@ public class SelectPlanner {
   private static boolean fitsKey(final PgType columnType, final Evaluable keySide) {
     final PgType keyType = keySide.type();
     final boolean unknownText = keyType == PgType.UNKNOWN && keySide.eval(new Object[0]) instanceof String;
-    return (columnType.isInteger() && keyType.isInteger()) || (columnType.isString() && (keyType.isString() || unknownText))
+    return (columnType.isInteger() && (keyType.isInteger() || unknownText)) || (columnType.isString() && (keyType.isString() || unknownText))
         || columnType == PgType.ENUM && (keyType == PgType.ENUM || unknownText)
         || columnType.hasOwnKeys() && (keyType == columnType || unknownText || isWidened(keyType, columnType))
         || columnType == PgType.BPCHAR && (keyType.isText() || unknownText) || keyType == PgType.BPCHAR && PgType.sameTextKeys(columnType, keyType);
@@ -3636,10 +3636,11 @@ public class SelectPlanner {
 
   /**
    * The constant as the index holds the values of the column: beside a {@code character(n)} a constant is one too, without the
-   * spaces at its end, unless it is a {@code text}, which is compared as it is (fork issue #872).
+   * spaces at its end, unless it is a {@code text}, which is compared as it is (fork issue #872). A number in quotes is a number.
    */
   private static Evaluable asKey(final PgType columnType, final Evaluable constant) {
     return columnType == PgType.BPCHAR && constant.type() != PgType.TEXT || columnType.hasOwnKeys()
+        || columnType.isInteger() && constant.type() == PgType.UNKNOWN
         ? ExpressionCompiler.constantAs(constant, columnType) : constant;
   }
 
