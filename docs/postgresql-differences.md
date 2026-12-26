@@ -561,7 +561,7 @@ The record holds the label as a `STRING` property, with a regular expression of 
 
 | topic | PostgreSQL 18 | `postgresql` |
 | --- | --- | --- |
-| A label that the type has not, in `INSERT`, `UPDATE`, a `DEFAULT`, or a cast `'x'::mood` (`COPY` is refused by the language for every column) | `22P02` | the same |
+| A label that the type has not, in `INSERT`, `UPDATE`, a `DEFAULT`, or a cast `'x'::mood` | `22P02` | the same |
 | A value of another type in a column of the type (an integer, `text`, another enum type) | `42804` | the same |
 | `1::mood`, a cast from another enum type | `42846` | the same |
 | `'x'::text::mood`, a parameter | reads the label | the same |
@@ -600,7 +600,24 @@ The value that a scan returns is read with its position in the type as the type 
 | An array of the type (`ARRAY[...]::mood[]`, `array_agg(m)`, `= ANY (...)`) | allowed | `0A000` with a hint: use `jsonb_agg` or a column of `text[]` |
 | `UNIQUE` and `PRIMARY KEY` over an enum column | allowed | the same |
 | `FOREIGN KEY` over an enum column | allowed | `0A000` with a hint: use a text column |
-| `COPY` | allowed | refused for every column of the language |
+| [`COPY`](#copy) | allowed | `TO STDOUT` only |
+
+## `COPY`
+
+```sql
+COPY person (id, name) TO STDOUT;
+COPY (SELECT id, name FROM person ORDER BY id) TO STDOUT WITH (FORMAT csv, HEADER);
+```
+
+`COPY ... TO STDOUT` runs in the text and the CSV format, with the older spelling without parentheses too, over both protocols (`PostgreSQLCopyTest`, against PostgreSQL 18). A value is written in the text that an answer has, and the rows are streamed.
+
+| topic | PostgreSQL 18 | `postgresql` |
+| --- | --- | --- |
+| The `binary` format | allowed | `0A000` with a hint |
+| A file of the server, `PROGRAM` | for a superuser and some roles | `0A000` |
+| `COPY ... FROM STDIN` | allowed | `0A000` |
+| The order of the rows of `COPY table TO` | not defined; a new table gives them as written | not defined; a table has several buckets, so they are often not in the order of writing |
+| `COPY view TO STDOUT` | `42809` | reads the view |
 
 ## `CREATE EXTENSION`
 
@@ -724,7 +741,7 @@ Limits:
 | 6 | An unquoted name is folded to lower case, and then one name that differs only in case is accepted (`person` finds `Person`) | lower case only, as PostgreSQL does, with quotes for `Person` |
 | 7 | Only declared properties are columns | one more `jsonb` column for the rest |
 | 8 | Maps are `jsonb`, lists are arrays | keep ArcadeDB's own type names |
-| 9 | A `jsonb` object is stored in the order its keys were written, and a decimal of a `jsonb` value, a scalar too, as a double when a double holds it, so `sql` and openCypher read what was written. In an answer over the PostgreSQL protocol (`COPY` aside) and in a text made from it (`->>`, `::text`), the keys are in PostgreSQL's order. A value that holds a part that is no JSON value, such as a date in a map that `sql` wrote, is sent in the stored order and without spaces. A stored `1.50` reads as `1.5` | sort keys and store decimals, as PostgreSQL does |
+| 9 | A `jsonb` object is stored in the order its keys were written, and a decimal of a `jsonb` value, a scalar too, as a double when a double holds it, so `sql` and openCypher read what was written. In an answer over the PostgreSQL protocol and in a text made from it (`->>`, `::text`), the keys are in PostgreSQL's order. A value that holds a part that is no JSON value, such as a date in a map that `sql` wrote, is sent in the stored order and without spaces. A stored `1.50` reads as `1.5` | sort keys and store decimals, as PostgreSQL does |
 | 10 | A record id column is reported as an identity column in `information_schema` and `pg_attribute`, so clients leave it out of an `INSERT`. Unlike an identity column in PostgreSQL, it also has a default in `pg_attrdef`, `arcadedb_record_id()` (`atthasdef` true, a label and not a function a statement can call), so that the SQLAlchemy ORM reads a new key back with `RETURNING`; `column_default` stays `NULL` (fork issue [#137](https://github.com/humemai/arcadedb/issues/137)) | report a plain column, and declare the key in each ORM class |
 | 11 | A separate language with its own grammar and evaluator; `sql` is unchanged | extend `sql` |
 
@@ -742,7 +759,7 @@ Limits:
 | area | state |
 | --- | --- |
 | Options of `EXPLAIN` | `COSTS`, `VERBOSE`, and `SETTINGS` are taken and change nothing: the plan is this language's own text, without costs. `ANALYZE`, `BUFFERS`, `TIMING`, `WAL`, `SUMMARY`, `MEMORY`, `GENERIC_PLAN`, `SERIALIZE`, and `FORMAT` other than `TEXT` are `0A000`, as `JSON`, `XML`, and `YAML` would need PostgreSQL's plan nodes (fork issue [#964](https://github.com/humemai/arcadedb/issues/964)) |
-| `ALTER` other than [`ALTER TABLE` of columns](#alter-table), [`ALTER TYPE` of an enum](#create-type--as-enum), and `ALTER SEQUENCE`, `DROP` other than [`DROP TABLE`, `DROP INDEX`](#drop-table-and-drop-index), [`DROP VIEW`](#create-view), [`DROP TYPE`](#create-type--as-enum), and `DROP SEQUENCE`, and every `CREATE` but `CREATE TABLE`, `CREATE INDEX`, [`CREATE VIEW`](#create-view), [`CREATE TYPE ... AS ENUM`](#create-type--as-enum), `CREATE SEQUENCE`, and `CREATE EXTENSION IF NOT EXISTS` of [what is built in](#create-extension) | refused; use ArcadeDB `sql`. `COPY` and `GRANT` are refused too ([`TRUNCATE`, `VACUUM`, and `ANALYZE`](#truncate-vacuum-and-analyze) run) |
+| `ALTER` other than [`ALTER TABLE` of columns](#alter-table), [`ALTER TYPE` of an enum](#create-type--as-enum), and `ALTER SEQUENCE`, `DROP` other than [`DROP TABLE`, `DROP INDEX`](#drop-table-and-drop-index), [`DROP VIEW`](#create-view), [`DROP TYPE`](#create-type--as-enum), and `DROP SEQUENCE`, and every `CREATE` but `CREATE TABLE`, `CREATE INDEX`, [`CREATE VIEW`](#create-view), [`CREATE TYPE ... AS ENUM`](#create-type--as-enum), `CREATE SEQUENCE`, and `CREATE EXTENSION IF NOT EXISTS` of [what is built in](#create-extension) | refused; use ArcadeDB `sql`. `GRANT` is refused too, and [`COPY`](#copy) runs ([`TRUNCATE`, `VACUUM`, and `ANALYZE`](#truncate-vacuum-and-analyze) run) |
 | Types | no `timetz`, `uuid[]`, `timestamptz[]`, `time[]`, `interval[]`, `varchar[]`, `smallint[]`, `json[]`, or `jsonb[]` columns |
 | Syntax | a whole-row value such as `(t.*)`, `WITHOUT OVERLAPS`, `COALESCE`, `GREATEST`, `LEAST`, and `NULLIF` as functions in `FROM`, and an index parameter with a namespace are read and refused (`0A000`; fork issue [#202](https://github.com/humemai/arcadedb/issues/202)) |
 | Queries | refused: `array_agg` of `jsonb`, arrays of three or more dimensions, and an array of two dimensions in a column, a function, or an operator of arrays: such an array is a value that a query answers or builds JSON of, from `ARRAY[ARRAY[...], ...]`, `array_agg` of an array, or `ARRAY(SELECT ...)` of an array (fork issue [#389](https://github.com/humemai/arcadedb/issues/389)), the operators of `json`, `ANY` and `ALL` with an operator that is not a comparison, `LIKE`, or `ILIKE`, sorting by an array (`ORDER BY`), the order of `jsonb` values, a `RANGE` frame with an offset over keys that are not numbers, such as `date` or `timestamp` keys (not built, `0A000`), functions that return rows outside `FROM` (write them there; as a whole item of a select list, `unnest`, `generate_series`, `jsonb_array_elements`, `jsonb_array_elements_text`, `jsonb_object_keys`, and `jsonb_path_query` also work, without window functions or a bare `*`, and without grouping or aggregates unless the query groups by the item, by its alias or its place in the select list as in `SELECT unnest(tags) AS tag, count(*) FROM t GROUP BY tag` (fork issue [#242](https://github.com/humemai/arcadedb/issues/242), `PostgreSQLGroupedUnnestTest`); of these functions, only several `unnest` calls may stand together in one select list), `ROWS FROM`, `substring(a SIMILAR b ESCAPE c)`, the forms of a regular expression of `~`, `~*`, `!~`, and `!~*` that Java reads otherwise and that are not translated (collating elements and equivalence classes in brackets, embedded options, named groups, possessive quantifiers, the `***` directors, and escapes of a letter or a digit other than `\d`, `\s`, `\w`, their capitals, `\A`, `\Z`, `\m`, `\M`, `\y`, `\Y`, `\n`, `\t`, `\r`, `\f`, `\v`, `\e`, and back references; fork issue [#385](https://github.com/humemai/arcadedb/issues/385)), a reference to a whole row, as in `SELECT p FROM person AS p` or `count(p)`, where `p` is not a function in `FROM` with one column (fork issue [#205](https://github.com/humemai/arcadedb/issues/205)), except as the one argument of `to_jsonb`, `to_json`, `row_to_json`, `json_agg`, and `jsonb_agg` with a relation of the query itself, where a row whose columns are all `NULL` is refused because the language cannot tell it from the `NULL` row of an outer join (fork issue [#387](https://github.com/humemai/arcadedb/issues/387)), and an aggregate in a subquery that reads only columns of the outer query, which PostgreSQL computes over the outer rows (fork issue [#194](https://github.com/humemai/arcadedb/issues/194)), also when the subquery has a `FROM` clause and a query inside the aggregate reads the outer columns, and in an operand of `UNION`, `INTERSECT`, or `EXCEPT` (fork issue [#372](https://github.com/humemai/arcadedb/issues/372), `PostgreSQLOuterAggregateTest`) |

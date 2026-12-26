@@ -352,6 +352,7 @@ public class PostgresNetworkExecutor extends Thread {
   private       int                         pendingErrorPosition  = 0;
   // The hint of the next error (the H field), null for none (fork issue #241)
   private       String                      pendingErrorHint      = null;
+  // the CONTEXT of the next error: the line of a COPY ... FROM STDIN it arose in (fork issue #959)
   /** The routine of PostgreSQL that the next error names, for a driver that reads it. */
   private       String                      pendingErrorRoutine   = null;
   // What this connection's SET commands and startup packet established, and what SHOW answers (issue #8217). Per
@@ -1529,7 +1530,8 @@ public class PostgresNetworkExecutor extends Thread {
           writeError(ERROR_SEVERITY.ERROR, "portal already executed: a COPY cannot be run twice", "34000");
         else {
           portal.executed = true;
-          final int rows = copyOut(portal.copyStatement, portal.language, getParams(portal), portal.sqlStatement, profile);
+          final int rows = portal.copyStatement.isFrom() ? refuseCopyFrom()
+              : copyOut(portal.copyStatement, portal.language, getParams(portal), portal.sqlStatement, profile);
           writeCommandComplete("COPY", rows);
         }
       } else {
@@ -2002,11 +2004,10 @@ public class PostgresNetworkExecutor extends Thread {
       // DataRow, so it shares nothing below but the query inside it. Recognised ahead of everything else because
       // "COPY" is no SQL production of this server, exactly like SET/SHOW.
       if (PostgresCopyStatement.isCopy(query.query)) {
-        refuseCopyInLanguage(query.language);
-        final PostgresCopyStatement copy = PostgresCopyStatement.parse(query.query);
+        final PostgresCopyStatement copy = parseCopy(query.language, query.query);
         final Statement inner = "sql".equalsIgnoreCase(query.language) ? parseStatement(copy.getQuery()) : null;
         beginSimpleQueryBlock(query, false);
-        final int rows = copyOut(copy, query.language, NO_PARAMETERS, inner, profile);
+        final int rows = copy.isFrom() ? refuseCopyFrom() : copyOut(copy, query.language, NO_PARAMETERS, inner, profile);
         // Unlike the ordinary path below, the CopyData/CopyDone are already sent when this commits, so a failed
         // commit is reported after them - the same order as PostgreSQL, whose finish_xact_command() follows DoCopy()
         commitSimpleQueryTransaction();
@@ -4311,6 +4312,11 @@ public class PostgresNetworkExecutor extends Thread {
     return list;
   }
 
+  private static int refuseCopyFrom() {
+    throw new PostgresCopyStatement.CopyException("COPY ... FROM STDIN is not supported by the postgresql language",
+        PostgresCopyStatement.SQLSTATE_FEATURE_NOT_SUPPORTED);
+  }
+
   // ---- COPY ... TO STDOUT (issue #7188) ----
 
   /**
@@ -4362,6 +4368,20 @@ public class PostgresNetworkExecutor extends Thread {
 
     Map<String, PostgresType> columns = "sql".equalsIgnoreCase(language) ? getColumnsFromQuerySchema(queryText, parsed) : null;
 
+    if (PostgresQueryLanguages.POSTGRESQL.equals(language)) {
+      applySessionToLanguage(language);
+      checkReadOnlyBlock(language, queryText);
+      final PostgresLanguageAnswer answer = PostgresLanguageAnswer.of(
+          database.command(language, toEngineText(language, queryText), server.getConfiguration(), parameters), database);
+      // its rows are kept by the answer and read as they are sent (fork issue #698)
+      try (final ResultSet rows = answer.rows()) {
+        if (answer.rowless())
+          throw new PostgresCopyStatement.CopyException("COPY query must have a RETURNING clause", "0A000");
+        profile.addEngineNanos(System.nanoTime() - engineStart);
+        return copyOut(copy, answer.wireColumns(), answer.languageColumns(), rows, profile);
+      }
+    }
+
     final ResultSet resultSet;
     if (parsed != null) {
       final long metricsStart = QueryMetricsRecorder.Holder.startNanos();
@@ -4390,7 +4410,7 @@ public class PostgresNetworkExecutor extends Thread {
         }
       }
       profile.addEngineNanos(System.nanoTime() - engineStart);
-      return copyOut(copy, columns, buffered != null ? takingRows(buffered) : resultSet, profile);
+      return copyOut(copy, columns, null, buffered != null ? takingRows(buffered) : resultSet, profile);
     } finally {
       if (resultSetOpen)
         resultSet.close();
@@ -4401,8 +4421,11 @@ public class PostgresNetworkExecutor extends Thread {
    * The wire half of {@link #copyOut(PostgresCopyStatement, String, Object[], Statement, QueryProfile)}: frames the
    * rows {@code rows} yields, under the columns already fixed for them.
    */
-  private int copyOut(final PostgresCopyStatement copy, final Map<String, PostgresType> columns, final Iterator<Result> rows,
-      final QueryProfile profile) throws IOException {
+  private int copyOut(final PostgresCopyStatement copy, final Map<String, PostgresType> columns,
+      final List<PostgreSQLResultSet.Column> languageColumns, final Iterator<Result> rows, final QueryProfile profile)
+      throws IOException {
+    // an answer of the postgresql language names its columns itself, and hands over its values as the DataRow writer takes them
+    final boolean recordValues = languageColumns == null;
 
     final long serStart = System.nanoTime();
     final String[] names = columns.keySet().toArray(new String[0]);
@@ -4437,7 +4460,8 @@ public class PostgresNetworkExecutor extends Thread {
       payload.putInt(0); // flags: no OIDs
       payload.putInt(0); // header extension length
     } else if (copy.isHeader()) {
-      copy.appendHeader(line, columns.keySet());
+      copy.appendHeader(line, recordValues ? columns.keySet()
+          : languageColumns.stream().map(PostgreSQLResultSet.Column::name).toList());
       encoded = appendCopyData(out, line, encoder, encoded);
     }
 
@@ -4448,10 +4472,11 @@ public class PostgresNetworkExecutor extends Thread {
         if (row == null)
           continue;
 
-        checkRowFitsAnnouncedColumns(row, columns);
+        if (recordValues)
+          checkRowFitsAnnouncedColumns(row, columns);
 
         final Map<String, Object> properties = ResultInternal.propertiesOf(row);
-        // COPY is refused for the postgresql language: every row here holds the values of the records
+        // the postgresql language has no binary format: every row here holds the values of the records
         if (binary) {
           payload.putShort((short) names.length);
           for (int i = 0; i < names.length; i++)
@@ -4460,7 +4485,9 @@ public class PostgresNetworkExecutor extends Thread {
         } else {
           // Each value is counted before it is appended, so a row that does not fit is refused before all of it is built
           for (int i = 0; i < names.length; i++) {
-            final String text = types[i].toText(types[i], types[i].ofRecordValue(columnValue(row, names[i], properties), rowHeap), rowHeap);
+            final Object stored = columnValue(row, names[i], properties);
+            final String text = types[i].toText(types[i], recordValues ? types[i].ofRecordValue(stored, rowHeap)
+                : PostgresLanguageAnswer.textValue(types[i], stored), rowHeap);
             final int length = text != null ? text.length() : 0;
             final int start = line.length();
             rowHeap.written(length);
@@ -5359,8 +5386,7 @@ public class PostgresNetworkExecutor extends Thread {
         // (PQexecParams), so it is a portal like any other, except that Describe answers NoData and Execute
         // streams CopyData. The query INSIDE the COPY is what the SQL engine parses, so a syntax error in it is
         // reported here, at Parse, the way it is for a plain statement.
-        refuseCopyInLanguage(portal.language);
-        portal.copyStatement = PostgresCopyStatement.parse(portal.query);
+        portal.copyStatement = parseCopy(portal.language, portal.query);
         if ("sql".equalsIgnoreCase(portal.language)) {
           final SQLQueryEngine sqlEngine = (SQLQueryEngine) database.getQueryEngine("sql");
           portal.sqlStatement = sqlEngine.parse(toEngineText("sql", portal.copyStatement.getQuery()), (DatabaseInternal) database);
@@ -6507,7 +6533,7 @@ public class PostgresNetworkExecutor extends Thread {
     if (language == null || statement == null)
       return null;
     try {
-      return toEngineText(language, PostgresCopyStatement.isCopy(statement) ? PostgresCopyStatement.parse(statement).getQuery() : statement);
+      return toEngineText(language, PostgresCopyStatement.isCopy(statement) ? parseCopy(language, statement).getQuery() : statement);
     } catch (final RuntimeException e) {
       // A COPY this server declines: no engine compiled anything of it
       return null;
@@ -7347,15 +7373,19 @@ public class PostgresNetworkExecutor extends Thread {
   }
 
   /**
-   * {@code COPY} is the wire's own statement, which hands the query inside it to an engine and streams the rows: the postgresql language
-   * has no such query to hand over (fork issue #12, out of the first step: {@code COPY} is a later one).
+   * {@code COPY} is the wire's own statement. The {@code postgresql} language has its own reading of it (fork issue #959): the
+   * query of a table form is in its syntax, it runs {@code COPY ... FROM STDIN} too, and it has no binary format.
    *
-   * @throws PostgresCopyStatement.CopyException for a statement of that language
+   * @throws PostgresCopyStatement.CopyException for a COPY that is not run
    */
-  private static void refuseCopyInLanguage(final String language) {
-    if (PostgresQueryLanguages.POSTGRESQL.equalsIgnoreCase(language))
-      throw new PostgresCopyStatement.CopyException("COPY is not supported by the postgresql language",
+  private static PostgresCopyStatement parseCopy(final String language, final String text) {
+    if (!PostgresQueryLanguages.POSTGRESQL.equalsIgnoreCase(language))
+      return PostgresCopyStatement.parse(text);
+    final PostgresCopyStatement copy = PostgresCopyStatement.parseForLanguage(text);
+    if (copy.getFormat() == PostgresCopyStatement.Format.BINARY)
+      throw new PostgresCopyStatement.CopyException("COPY in the binary format is not supported by the postgresql language: use FORMAT text or csv",
           PostgresCopyStatement.SQLSTATE_FEATURE_NOT_SUPPORTED);
+    return copy;
   }
 
   /** A CommandComplete with this tag. */
