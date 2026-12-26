@@ -108,6 +108,7 @@ import com.arcadedb.query.opencypher.query.CypherStatementCache;
 import com.arcadedb.query.postgresql.ForwardedAnswer;
 import com.arcadedb.query.postgresql.ForwardedSession;
 import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
+import com.arcadedb.query.postgresql.SessionSequences;
 import com.arcadedb.query.postgresql.eval.ForwardedParameters;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.select.Select;
@@ -6804,10 +6805,12 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     // The statement runs on the leader under the settings of this session. The name of the language goes with them, so that a
     // leader that does not read them refuses the statement
     final JSONObject sessionSettings = typedAnswer ? ForwardedSession.ofThisThread() : null;
+    // with the values of currval and lastval, which the statement may read, and may take on the leader (fork issue #928)
+    final JSONObject session = typedAnswer ? ForwardedSession.withSequences(sessionSettings) : null;
 
     final String requestBody = wholeRequest != null ? wholeRequest.clientBody()
         : rebuildForwardBody(typedAnswer && (!withoutRows || sessionSettings != null) ? ForwardedAnswer.LANGUAGE : language, query,
-        mapArgs, positionalArgs, () -> raftHAServer.canForwardPostgresqlObjectParameters(), sessionSettings);
+        mapArgs, positionalArgs, () -> raftHAServer.canForwardPostgresqlObjectParameters(), session);
 
     // Built once and used for both the request and the failure messages below: a TLS handshake error reported
     // against the plain-HTTP address the request was never sent to is the message an operator would take to a
@@ -6988,11 +6991,14 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
           }
         });
 
+      final JSONObject answered = typedAnswer ? new JSONObject(response.body()) : null;
       final ResultSet resultSet = !typedAnswer ? parseResultSetFromJson(response.body())
           // a statement without rows may be answered in JSON, as its answer is one count
-          : withoutRows && !new JSONObject(response.body()).has(ForwardedAnswer.FIELD) ?
-          ForwardedAnswer.command(parseResultSetFromJson(response.body()))
-          : ForwardedAnswer.fromJSON(new JSONObject(response.body()));
+          : withoutRows && !answered.has(ForwardedAnswer.FIELD) ? ForwardedAnswer.command(parseResultSetFromJson(response.body()))
+          : ForwardedAnswer.fromJSON(answered);
+      // a leader of an older build does not answer them
+      if (answered != null && answered.has(ForwardedSession.SEQUENCES))
+        SessionSequences.restore(answered.getJSONObject(ForwardedSession.SEQUENCES).toMap());
       // The answer to the client's own body, in the rendering it asked for (issue #8359): the handler sends it as it is.
       // Parsed as well, for a caller that reads the result set, but only a 'record'-shaped body parses to its rows.
       if (wholeRequest != null)

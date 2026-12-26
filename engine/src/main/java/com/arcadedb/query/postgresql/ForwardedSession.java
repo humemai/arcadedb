@@ -30,12 +30,17 @@ import java.util.Map;
 
 /**
  * The session of a statement that a replica forwards to the leader: what {@code SHOW} answers on the connection of the replica,
- * which the leader evaluates the statement under, and no other one. It goes with the request under {@link #FIELD}, only with a
- * statement of the language {@link ForwardedAnswer#LANGUAGE}, which a leader that does not know it refuses before it runs.
+ * which the leader evaluates the statement under, and no other one. It goes with the request under {@link #FIELD}. A leader that
+ * does not know the language {@link ForwardedAnswer#LANGUAGE}, under which the settings go, refuses the statement before it runs.
+ * <p>
+ * What {@code currval} and {@code lastval} answer in the session goes with them, and comes back with the answer of the leader under
+ * {@link #SEQUENCES}: the statement takes its values there (fork issue #928).
  */
 public final class ForwardedSession {
   /** The member of the request that holds the settings, by their names in lower case. */
   public static final String FIELD = "postgresqlSettings";
+  /** The member of the leader's response, and of the settings sent, that holds {@link SessionSequences#toJSON}. */
+  public static final String SEQUENCES = "currval()";
   // what inet_server_addr() answers is the address of the replica, and not a setting: it goes beside them, as its bytes
   private static final String ADDRESS = "inet_server_addr()";
 
@@ -55,6 +60,11 @@ public final class ForwardedSession {
     return sent;
   }
 
+  /** {@code settings}, what {@link #ofThisThread} answered, with what goes with a statement whether it has settings or not. */
+  public static JSONObject withSequences(final JSONObject settings) {
+    return (settings == null ? new JSONObject() : settings).put(SEQUENCES, SessionSequences.toJSON());
+  }
+
   /**
    * Runs the statements of this thread under the settings that a replica sent, until {@link #clear()}. {@code user} is the one of
    * the request: who a session belongs to is not taken from its settings.
@@ -62,6 +72,11 @@ public final class ForwardedSession {
   public static void set(final Map<?, ?> sent, final String user) {
     final Map<String, String> settings = new LinkedHashMap<>();
     sent.forEach((name, value) -> settings.put(String.valueOf(name), String.valueOf(value)));
+    if (sent.get(SEQUENCES) instanceof Map<?, ?> sequences)
+      SessionSequences.restore(sequences);
+    // a session without settings of its own: the statement runs as one that no settings came with
+    if (settings.remove(SEQUENCES) != null && settings.isEmpty())
+      return;
     final String address = settings.remove(ADDRESS);
     if (user != null)
       settings.put("session_authorization", user);

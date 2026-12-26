@@ -101,6 +101,20 @@ class SequenceTest extends TestHelper {
     assertState("SELECT currval('nosuch')", "42P01");
   }
 
+  /** Fork issue #928: the value that the default of a serial or identity column takes is one of the session, as in PostgreSQL. */
+  @Test
+  void currvalAndLastvalAnswerTheValueThatAnInsertTook() {
+    run("CREATE TABLE u (id serial, v int)");
+    run("CREATE TABLE w (id int GENERATED ALWAYS AS IDENTITY, v int)");
+    SessionSequences.clear();
+    run("INSERT INTO u (v) VALUES (1), (2)");
+    assertThat(longs("SELECT currval('u_id_seq') AS v")).containsExactly(2L);
+    assertThat(longs("SELECT lastval() AS v")).containsExactly(2L);
+    run("INSERT INTO w (v) VALUES (1)");
+    assertThat(longs("SELECT lastval() AS v")).containsExactly(1L);
+    assertThat(longs("SELECT currval('u_id_seq') AS v")).containsExactly(2L);
+  }
+
   @Test
   void discardSequencesForgetsTheValuesOfTheSession() {
     run("CREATE SEQUENCE s");
