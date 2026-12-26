@@ -81,7 +81,12 @@ def wait_for_http_endpoint(container, path, port, expected_status, timeout=60):
             pass
         sleep(1)
 
-    raise TimeoutError(f"HTTP endpoint {url} did not become ready in {timeout}s")
+    stdout, stderr = container.get_logs()
+    raise TimeoutError(
+        f"Container didn't respond with status {expected_status} at {url} within "
+        f"{timeout} seconds\n--- container stdout ---\n{stdout.decode(errors='replace')}\n"
+        f"--- container stderr ---\n{stderr.decode(errors='replace')}"
+    )
 
 
 @pytest.fixture(scope="module", autouse=True)
