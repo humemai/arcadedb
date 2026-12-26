@@ -20,6 +20,7 @@ package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.async.DatabaseAsyncExecutorImpl;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
@@ -763,6 +764,7 @@ public final class AlterTablePlan {
       if (index.type() != Schema.INDEX_TYPE.LSM_TREE && index.type() != Schema.INDEX_TYPE.HASH)
         throw refused("ALTER COLUMN TYPE of a column with a vector or full-text index", statement.position(),
             "Drop the index first, and create it again after the change");
+      requireWaitForIndexBuild("ALTER COLUMN TYPE of an indexed column");
       drop(typeName, index);
     }
 
@@ -1448,8 +1450,10 @@ public final class AlterTablePlan {
     setGenerated(typeName, ownGenerated(type).stream().filter(each -> !each.property().equals(property)).toList());
 
     final Map<String, DeclaredIndexes.Index> declared = DeclaredIndexes.of(type);
-    for (final IndexSnapshot index : indexesOf(type, property))
+    for (final IndexSnapshot index : indexesOf(type, property)) {
+      requireWaitForIndexBuild("DROP COLUMN of an indexed column");
       drop(typeName, index);
+    }
     // as in PostgreSQL, a partial index whose condition reads the column goes with it (fork issue #380)
     if (declared.values().removeIf(index -> index.columns().contains(property)
         || index.predicate() != null && CheckExpression.reads(index.predicate(), property)))
@@ -1532,8 +1536,10 @@ public final class AlterTablePlan {
     setGenerated(typeName, List.of());
     final Map<String, DeclaredIndexes.Index> declared = DeclaredIndexes.of(type);
     final List<IndexSnapshot> indexes = indexesOf(type, from);
-    for (final IndexSnapshot index : indexes)
+    for (final IndexSnapshot index : indexes) {
+      requireWaitForIndexBuild("RENAME COLUMN of an indexed column");
       drop(typeName, index);
+    }
 
     if (definition.identity().containsKey(from))
       keepSequenceName(typeName, table.name(), from);
@@ -1653,6 +1659,17 @@ public final class AlterTablePlan {
     database.getSchema().dropIndex(index.name());
     indexDropped = true;
     undo.push(() -> index.create(database.getSchema(), typeName));
+  }
+
+  /**
+   * Refuses, while the index is still there, a change that drops one on a worker of the asynchronous executor (fork issue
+   * #953). A take-back builds that index again, a build waits for every worker, and a worker cannot wait for itself: the index
+   * would be missing for the writes queued behind, and a {@code UNIQUE} one would let duplicates in.
+   */
+  private void requireWaitForIndexBuild(final String change) {
+    if (Thread.currentThread() instanceof DatabaseAsyncExecutorImpl.AsyncThread)
+      throw refused(change + " in an asynchronous transaction", statement.position(),
+          "Run the statement outside the asynchronous transaction, for example with the command call of the database");
   }
 
   private void declare(final String typeName, final Map<String, DeclaredIndexes.Index> indexes) {
@@ -2018,6 +2035,7 @@ public final class AlterTablePlan {
     if (remaining.contains(key.columns()) || !index.getTypeName().equals(typeName))
       return;
     final String[] properties = index.getPropertyNames().toArray(new String[0]);
+    requireWaitForIndexBuild("DROP CONSTRAINT of a key that drops its index");
     drop(typeName, IndexSnapshot.of(index));
     if (declared.values().stream().anyMatch(each -> each.engine() && each.columns().equals(key.columns()))
         || foreignKeys(database.getSchema().getType(typeName)).stream()
@@ -2200,6 +2218,7 @@ public final class AlterTablePlan {
       if (existing.getType() != Schema.INDEX_TYPE.LSM_TREE)
         throw refused("A key over columns that have an index of another kind", statement.position(),
             "Drop the index first: {sql}DROP INDEX `" + existing.getName() + "`");
+      requireWaitForIndexBuild("A UNIQUE or PRIMARY KEY constraint that replaces an index");
       undo.push(() -> database.getSchema().getType(typeName).createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, columns));
       database.getSchema().dropIndex(existing.getName());
     }
