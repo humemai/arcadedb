@@ -22,6 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DocumentValidator;
 import com.arcadedb.database.DocumentValidator.RegexpUsability;
+import com.arcadedb.database.ExistingRecordsCheck;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.timeseries.ColumnDefinition;
 import com.arcadedb.exception.SchemaException;
@@ -384,29 +385,32 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
     if (normalized != null && type != Type.ARRAY_OF_FLOATS)
       throw new SchemaException("Cannot set the encoding of property '" + owner.getName() + "." + name
           + "': only an ARRAY_OF_FLOATS property has one, this is " + type);
-    if (!Objects.equals(this.encoding, normalized)) {
-      if (normalized != null)
-        prepareForHalfFloats();
+    if (normalized != null)
+      prepareForHalfFloats();
+    if (!Objects.equals(this.encoding, normalized))
       publish(() -> this.encoding = normalized);
-    }
     forgetUnrestoredAttribute("encoding");
     return this;
   }
 
-  /** Before a record can hold halves: every peer must read them, and no older build may open this database. */
+  /**
+   * A declaration is refused over stored values that rounding would change. A schema loaded from file states one already accepted,
+   * on this node or on the leader: there only the label is due, so an older build does not open the database.
+   */
   private void prepareForHalfFloats() {
     final LocalSchema localSchema = owner.getSchema().getEmbedded();
     final DatabaseInternal database = (DatabaseInternal) localSchema.getDatabase();
-    // a schema being loaded states what was already accepted
-    if (!localSchema.isReadingFromFile() && !database.getWrappedDatabaseInstance().canWriteHalfFloatArrays())
-      throw new SchemaException("Cannot set the FLOAT16 encoding of property '" + owner.getName() + "." + name
-          + "': a server of the cluster does not read it yet. Upgrade every server first");
-    if (database.getMode() == ComponentFile.MODE.READ_WRITE)
+    if (!localSchema.isReadingFromFile()) {
+      if (encoding == null)
+        ExistingRecordsCheck.requireValues(database.getWrappedDatabaseInstance(), owner, this,
+            DocumentValidator.StoredValueConstraints.float16Only(), "the FLOAT16 encoding of property '" + owner.getName() + "." + name + "'");
+    } else if (database.getMode() == ComponentFile.MODE.READ_WRITE)
       try {
         localSchema.getDictionary().fenceHalfFloatArrays();
       } catch (final IOException e) {
-        throw new SchemaException("Cannot set the FLOAT16 encoding of property '" + owner.getName() + "." + name
-            + "': the dictionary cannot be relabelled", e);
+        LogManager.instance().log(this, Level.SEVERE,
+            "Database '%s': cannot relabel the dictionary for the FLOAT16 encoding of property '%s.%s', an older build could still open it",
+            e, database.getName(), owner.getName(), name);
       }
   }
 

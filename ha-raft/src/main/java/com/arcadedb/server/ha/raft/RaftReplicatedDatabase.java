@@ -776,7 +776,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     return raft != null && raft.canWriteFixedWidthFloatArrays();
   }
 
-  /** Only once every peer has advertised that it reads an array of 16-bit floats. */
+  /** Only once every peer has advertised that it reads an array of 16-bit floats. Asked on every write of one. */
   @Override
   public boolean canWriteHalfFloatArrays() {
     final RaftHAServer raft = raftHAServer;

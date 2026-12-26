@@ -4891,6 +4891,10 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
   final TxPreparedAtCapabilityCache fixedWidthFloatArraysCapability = new TxPreparedAtCapabilityCache(
       () -> capabilityMonitor.allPeersSupportOnceAsked(PeerCapabilities.FIXED_WIDTH_FLOAT_ARRAYS, false), System::currentTimeMillis, 1_000L);
 
+  // Asked on every write of an array of a FLOAT16 property
+  final TxPreparedAtCapabilityCache halfFloatArraysCapability = new TxPreparedAtCapabilityCache(
+      () -> capabilityMonitor.allPeersSupportOnceAsked(PeerCapabilities.HALF_FLOAT_ARRAYS, false), System::currentTimeMillis, 1_000L);
+
   /** Whether this node states the index a transaction was prepared at on the entries it replicates (issue #8686). */
   public boolean isTxSchemaCheckEnabled() {
     return configuration.getValueAsBoolean(GlobalConfiguration.HA_TX_SCHEMA_CHECK);

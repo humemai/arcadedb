@@ -927,8 +927,8 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
   public Object convertCollectionElement(final String name, final Object element) {
     final Property property = type != null ? type.getPolymorphicPropertyIfExists(name) : null;
     // SET v[0] = x writes into the array of an encoded property: round it, as a whole-value write does
-    if (element instanceof Float value && property != null && property.getEncoding() != null)
-      return Type.roundToFloat16(new float[] { value }, property)[0];
+    if (element instanceof Number && property != null && property.getEncoding() != null)
+      return Type.roundToFloat16(new float[] { (Float) Type.convert(database, element, Float.class, property) }, property)[0];
     if (element == null || property == null || property.getOfType() == null)
       return element;
 

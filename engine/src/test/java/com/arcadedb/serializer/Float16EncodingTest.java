@@ -89,6 +89,11 @@ class Float16EncodingTest extends TestHelper {
       final RID rid = database.newDocument("Doc").set("v", new float[] { 1f, 2f }).save().getIdentity();
       database.command("sql", "UPDATE Doc SET v[0] = ?", 1.1f);
       assertThat(vector(rid)).containsExactly(rounded(1.1f, 2f));
+      // an integer and a double are rounded in the record before it is written, as a float is
+      for (final Number value : new Number[] { 2049, 2049L, 2049d })
+        try (final ResultSet rs = database.command("sql", "UPDATE Doc SET v[0] = ? RETURN AFTER", value)) {
+          assertThat((float[]) rs.next().getProperty("v")).containsExactly(2048f, 2f);
+        }
     });
   }
 
@@ -123,39 +128,60 @@ class Float16EncodingTest extends TestHelper {
   @Test
   void existingRecordsKeepTheirFormUntilUpdated() {
     createType("Doc", false);
-    final float[] vector = randomVector(new Random(2), 64);
+    final float[] vector = rounded(randomVector(new Random(2), 64));
     final RID[] rid = new RID[1];
     database.transaction(() -> rid[0] = database.newDocument("Doc").set("v", vector, "name", "a").save().getIdentity());
     final int full = storedSize(rid[0]);
 
     final Property property = database.getSchema().getType("Doc").getProperty("v");
     property.setEncoding("float16");
-    assertThat(vector(rid[0])).containsExactly(vector);
     assertThat(storedSize(rid[0])).isEqualTo(full);
 
-    // an update rewrites the record in the current form, and rounds a value that was loaded unrounded
     database.transaction(() -> rid[0].asDocument(true).modify().set("name", "b").save());
-    assertThat(vector(rid[0])).containsExactly(rounded(vector));
+    assertThat(vector(rid[0])).containsExactly(vector);
     assertThat(storedSize(rid[0])).isLessThan(full - 100);
 
     property.setEncoding(null);
     assertThat(property.getEncoding()).isNull();
-    assertThat(vector(rid[0])).containsExactly(rounded(vector));
     database.transaction(() -> rid[0].asDocument(true).modify().set("name", "c").save());
     assertThat(storedSize(rid[0])).isEqualTo(full);
-    assertThat(vector(rid[0])).containsExactly(rounded(vector));
+    assertThat(vector(rid[0])).containsExactly(vector);
   }
 
   @Test
-  void anOldValueThatDoesNotFitRefusesTheUpdate() {
+  void aStoredValueThatRoundingWouldChangeRefusesTheEncoding() {
     createType("Doc", false);
-    final RID[] rid = new RID[1];
-    database.transaction(() -> rid[0] = database.newDocument("Doc").set("v", new float[] { 1.0e6f }).save().getIdentity());
-    database.getSchema().getType("Doc").getProperty("v").setEncoding("float16");
+    for (final float value : new float[] { 1.1f, 1.0e6f }) {
+      database.transaction(() -> database.newDocument("Doc").set("v", new float[] { 1f, value }).save());
+      assertThatThrownBy(() -> database.command("sql", "ALTER PROPERTY Doc.v encoding FLOAT16"))
+          .hasStackTraceContaining("property 'Doc.v'").hasStackTraceContaining("create a new property with the encoding");
+      assertThat(property().getEncoding()).isNull();
+      database.transaction(() -> database.command("sql", "DELETE FROM Doc"));
+    }
+    assertThat(dictionaryLabel()).isEqualTo(Dictionary.FIXED_WIDTH_FLOAT_ARRAYS_VERSION);
+    database.transaction(() -> database.newDocument("Doc").set("v", new float[] { 1.5f, Float.NaN, -0.0f }).save());
+    property().setEncoding("float16");
+  }
 
-    assertThatThrownBy(() -> database.transaction(() -> rid[0].asDocument(true).modify().set("name", "b").save()))
-        .hasStackTraceContaining("FLOAT16");
-    assertThat(vector(rid[0])).containsExactly(1.0e6f);
+  @Test
+  void creatingThePropertyOverUndeclaredValuesIsHeldToTheSameRule() {
+    database.getSchema().createDocumentType("Doc");
+    database.transaction(() -> database.newDocument("Doc").set("v", List.of(1.5d, 1.1d)).save());
+    assertThatThrownBy(() -> database.command("sql", "CREATE PROPERTY Doc.v ARRAY_OF_FLOATS (encoding FLOAT16)"))
+        .hasStackTraceContaining("create a new property with the encoding");
+    assertThat(database.getSchema().getType("Doc").existsProperty("v")).isFalse();
+    assertThat(dictionaryLabel()).isEqualTo(Dictionary.FIXED_WIDTH_FLOAT_ARRAYS_VERSION);
+  }
+
+  @Test
+  void aSuperTypeWithTheEncodingIsHeldToTheSameRule() {
+    createType("Half", true);
+    createType("Doc", false);
+    database.getSchema().getType("Doc").dropProperty("v");
+    database.transaction(() -> database.newDocument("Doc").set("v", new float[] { 1.1f }).save());
+    assertThatThrownBy(() -> database.command("sql", "ALTER TYPE Doc SUPERTYPE +Half"))
+        .hasStackTraceContaining("create a new property with the encoding");
+    assertThat(database.getSchema().getType("Doc").getSuperTypes()).isEmpty();
   }
 
   @Test
@@ -232,9 +258,19 @@ class Float16EncodingTest extends TestHelper {
     assertThat(dictionaryLabel()).isEqualTo(Dictionary.FIXED_WIDTH_FLOAT_ARRAYS_VERSION);
 
     database.getSchema().getType("Doc").getProperty("v").setEncoding("float16");
+    assertThat(dictionaryLabel()).as("no half written yet").isEqualTo(Dictionary.FIXED_WIDTH_FLOAT_ARRAYS_VERSION);
+    database.transaction(() -> database.newDocument("Doc").set("v", new float[] { 1f }).save());
     // 3: a build that reads up to the label 2 refuses the database
     assertThat(dictionaryLabel()).isEqualTo(3);
     database.getSchema().getType("Doc").getProperty("v").setEncoding("none");
+    reopenDatabase();
+    assertThat(dictionaryLabel()).isEqualTo(3);
+  }
+
+  @Test
+  void loadingASchemaWithTheEncodingGivesTheLabel() {
+    createType("Doc", true);
+    assertThat(dictionaryLabel()).isEqualTo(Dictionary.FIXED_WIDTH_FLOAT_ARRAYS_VERSION);
     reopenDatabase();
     assertThat(dictionaryLabel()).isEqualTo(3);
   }

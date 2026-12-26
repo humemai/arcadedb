@@ -168,7 +168,7 @@ public final class PeerCapabilities {
 
   /**
    * This node reads an array of 16-bit floats in a record ({@code BinaryTypes.TYPE_ARRAY_OF_FLOATS_HALF}). The form lives in the
-   * record bytes of replicated pages, so no property takes the FLOAT16 encoding while a peer has not advertised this token.
+   * record bytes of replicated pages, so the 32-bit form is written while a peer has not advertised this token.
    */
   public static final String HALF_FLOAT_ARRAYS = "half-float-arrays";
 

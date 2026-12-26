@@ -208,11 +208,16 @@ class PropertyDefinitionTest {
       // every listed attribute is accepted by CREATE with a value of its own kind
       int index = 0;
       for (final String attribute : CreatePropertyAttributeStatement.ATTRIBUTES) {
-        final String propertyType = attribute.equals("min") || attribute.equals("max") ? "LONG" : "STRING";
+        final String propertyType = switch (attribute) {
+          case "min", "max" -> "LONG";
+          case "encoding" -> "ARRAY_OF_FLOATS";
+          default -> "STRING";
+        };
         final String value = switch (attribute) {
           case "compression" -> "'fast'";
           case "min", "max" -> "5";
           case "default", "regexp" -> "'x'";
+          case "encoding" -> "FLOAT16";
           default -> "true";
         };
         final String name = "p" + index++;
@@ -230,7 +235,7 @@ class PropertyDefinitionTest {
       }
       final Property p = database.getSchema().getType(typeName).getProperty("p");
       return "readonly=" + p.isReadonly() + " mandatory=" + p.isMandatory() + " notnull=" + p.isNotNull() + " hidden=" + p.isHidden()
-          + " external=" + p.isExternal() + " compression=" + bracket(p.getCompression()) + " max=" + bracket(p.getMax()) + " min="
+          + " external=" + p.isExternal() + " compression=" + bracket(p.getCompression()) + " encoding=" + bracket(p.getEncoding()) + " max=" + bracket(p.getMax()) + " min="
           + bracket(p.getMin()) + " default=" + bracket(p.getDefaultValueDefinition()) + " regexp=" + bracket(p.getRegexp());
     }
 

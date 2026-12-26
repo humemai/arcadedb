@@ -38,6 +38,7 @@ import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.Dictionary;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.engine.PageManager;
@@ -80,6 +81,7 @@ import org.locationtech.spatial4j.shape.Point;
 import org.locationtech.spatial4j.shape.Rectangle;
 import org.locationtech.spatial4j.shape.Shape;
 
+import java.io.IOException;
 import java.lang.reflect.Array;
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -1618,9 +1620,20 @@ public class BinarySerializer {
       // INLINE AND EXTERNAL ALIKE: THE EXTERNAL BLOB CARRIES THE SAME TYPE BYTE (issue #10856)
       byte type = validTypes[i];
       if (type == BinaryTypes.TYPE_ARRAY_OF_FLOATS && validDefs[i] != null && validDefs[i].getEncoding() != null) {
-        type = BinaryTypes.TYPE_ARRAY_OF_FLOATS_HALF;
         // A VALUE SET THROUGH THE RECORD IS ROUNDED ALREADY: THIS REFUSES ONE THAT WAS NOT AND DOES NOT FIT
         value = Type.roundToFloat16(value instanceof float[] floats ? floats : unbox((Float[]) value), validDefs[i]);
+        // A READ WRITES NOTHING TO DISK, SO IT NEITHER NEEDS THE FORM NOR MAY LABEL THE DATABASE
+        final DatabaseInternal internal = (DatabaseInternal) database;
+        if (!readOnly && internal.getMode() == ComponentFile.MODE.READ_WRITE && internal.getWrappedDatabaseInstance().canWriteHalfFloatArrays()) {
+          try {
+            dictionary.fenceHalfFloatArrays();
+          } catch (final IOException e) {
+            throw new SerializationException("Cannot write property '" + propertyName + "' in the FLOAT16 form: the dictionary cannot be "
+                + "relabelled", e);
+          }
+          type = BinaryTypes.TYPE_ARRAY_OF_FLOATS_HALF;
+        } else
+          type = storageTypeOf(type);
       } else
         type = storageTypeOf(type);
 

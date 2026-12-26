@@ -614,8 +614,8 @@ public interface DatabaseInternal extends Database {
   }
 
   /**
-   * Whether a property may take the FLOAT16 encoding. A replicated database ships its record pages to its peers, so it answers
-   * {@code true} only once every one of them reads an array of halves.
+   * Whether a record may hold an array of 16-bit floats. A replicated database ships its record pages to its peers, so it answers
+   * {@code true} only once every one of them reads the form; until then the 32-bit form of the same values is written.
    */
   default boolean canWriteHalfFloatArrays() {
     return true;

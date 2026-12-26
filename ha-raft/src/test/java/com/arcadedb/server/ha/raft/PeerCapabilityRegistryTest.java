@@ -20,11 +20,10 @@ package com.arcadedb.server.ha.raft;
 
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.MutableDocument;
-import com.arcadedb.exception.SchemaException;
-import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
@@ -693,18 +692,20 @@ class PeerCapabilityRegistryTest {
       assertThat(serializedSize()).isGreaterThanOrEqualTo(5 * DIM);
     }
 
-    // A property takes the FLOAT16 encoding only when every peer reads an array of halves
+    // A FLOAT16 property is stored as halves only once every peer reads them, and as the same values in 32 bits until then
     @Test
-    void theFloat16EncodingIsRefusedWhileAPeerHasNotAdvertisedIt() {
-      final Property property = database.getSchema().getType("Doc").getProperty("embedding");
+    void theHalfFormIsWrittenOnceEveryPeerAdvertisesIt() {
       raft.returns("peersMissingCapability", List.of("old-peer"));
-      assertThatThrownBy(() -> property.setEncoding("float16")).isInstanceOf(SchemaException.class)
-          .hasMessageContaining("does not read it yet");
-      assertThat(property.getEncoding()).isNull();
+      // the schema change itself needs a leader, which this detached server is not: it is made without the replication layer
+      final DatabaseInternal replicated = database.getWrappedDatabaseInstance();
+      database.setWrappedDatabaseInstance(database);
+      database.getSchema().getType("Doc").getProperty("embedding").setEncoding("float16");
+      database.setWrappedDatabaseInstance(replicated);
+      assertThat(serializedSize()).isGreaterThanOrEqualTo(4 * DIM);
 
       raft.returns("peersMissingCapability", List.of());
-      // the schema change itself needs a leader, which this detached server is not: the answer it asks for is what is checked
-      assertThat(database.getWrappedDatabaseInstance().canWriteHalfFloatArrays()).isTrue();
+      raft.invalidateFixedWidthFloatArraysCapability();
+      assertThat(serializedSize()).isBetween(2 * DIM, 2 * DIM + 32);
       assertThat(raft.calls("peersMissingCapability")).extracting(call -> call.getFirst())
           .contains(PeerCapabilities.HALF_FLOAT_ARRAYS);
     }

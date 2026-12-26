@@ -106,7 +106,8 @@ public class Dictionary extends PaginatedComponent {
   public static final  int    FIXED_WIDTH_FLOAT_ARRAYS_VERSION = 2;
   /**
    * Byte for byte the same file too. The label marks a database with a property of the FLOAT16 encoding, whose records may hold
-   * binary type 39: a build that does not decode it must refuse the database. Given when a property first takes the encoding.
+   * binary type 39: a build that does not decode it must refuse the database. Given before the first such record is written, and when a
+   * schema with an encoded property is loaded.
    */
   public static final  int    HALF_FLOAT_ARRAYS_VERSION        = 3;
   /**
@@ -138,6 +139,9 @@ public class Dictionary extends PaginatedComponent {
   private volatile Entries entries = new Entries(new String[64], 0, new ConcurrentHashMap<>(1024));
   /** Serializes {@link #fenceFixedWidthFloatArrays()}, so concurrent first writers rename the file once. */
   private final    Object  fenceLock = new Object();
+
+  /** Set once {@link #HALF_FLOAT_ARRAYS_VERSION} is durable, so later writes of a half only read it. */
+  private volatile boolean halfFloatArraysFenced;
 
   /**
    * Set when the load found no committed page and wrote a fresh empty one (issue #11258). A power loss that kept the file name
@@ -225,17 +229,22 @@ public class Dictionary extends PaginatedComponent {
   }
 
   /**
-   * Relabels the file {@link #HALF_FLOAT_ARRAYS_VERSION} if it is not already, durably, before a property takes the FLOAT16
-   * encoding. Idempotent.
+   * Relabels the file {@link #HALF_FLOAT_ARRAYS_VERSION} if it is not already, durably, before the database writes an array of
+   * halves. Idempotent.
    *
    * @throws IOException when the rename fails; the file then keeps its previous label and name
    */
   public void fenceHalfFloatArrays() throws IOException {
+    if (halfFloatArraysFenced)
+      return;
     synchronized (fenceLock) {
-      if (file.getVersion() >= HALF_FLOAT_ARRAYS_VERSION)
+      if (file.getVersion() >= HALF_FLOAT_ARRAYS_VERSION) {
+        halfFloatArraysFenced = true;
         return;
+      }
       final String previous = file.getFilePath();
       relabel(HALF_FLOAT_ARRAYS_VERSION);
+      halfFloatArraysFenced = true;
       LogManager.instance().log(this, Level.INFO,
           "Database '%s' uses the FLOAT16 encoding: its dictionary '%s' is relabelled format version %d, so a build before this "
               + "one refuses to open the database", null, database.getName(), previous, HALF_FLOAT_ARRAYS_VERSION);
