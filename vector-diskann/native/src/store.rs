@@ -28,8 +28,8 @@ const LOCK_GROUP: usize = 16;
 /// 4,096 slots (3.9 MB at 768 dimensions and degree 32); small in the tests, so that they grow many times.
 const CHUNK_BITS: u32 = if cfg!(test) { 6 } else { 12 };
 pub const CHUNK: usize = 1 << CHUNK_BITS;
-/// At most 67 million slots. The table is 8 bytes per chunk, zeroed and touched only as far as it is used.
-const CHUNKS: usize = 1 << 14;
+/// At most 134 million slots. The table is 8 bytes per chunk, zeroed and touched only as far as it is used.
+const CHUNKS: usize = 1 << 15;
 
 /// A type for which all zero bytes are a valid value.
 ///

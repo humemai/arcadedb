@@ -135,6 +135,7 @@ public final class Bench {
         }
         final double insertSeconds = seconds(start);
         memory.record(emit("load", "insert").put("n", n).put("seconds", insertSeconds));
+        memory.reset();
         start = System.nanoTime();
         db.command("sql", "CREATE INDEX ON Doc (vector) LSM_VECTOR METADATA {\"dimensions\": " + base.dimensions + ", \"similarity\": \"COSINE\""
             + (nativeWanted() ? ", \"graphImplementation\": \"" + args.get("graph") + "\"" : "") + "}");
@@ -144,6 +145,7 @@ public final class Bench {
       }
       if (!args.containsKey("truth"))
         return;
+      memory.reset();
       final int[] live = new int[n];
       Arrays.setAll(live, i -> i);
       final int[][] truth = truth(base, live, n, queries, 0, TUNE + EVAL, threads);
@@ -152,6 +154,7 @@ public final class Bench {
           for (final int row : rows)
             file.writeInt(row);
       }
+      memory.record(emit("load", "truth").put("n", n));
     }
   }
 
@@ -213,7 +216,10 @@ public final class Bench {
         final DatabaseFactory factory = new DatabaseFactory(required("db"));
         final Database db = factory.open()) {
       final int n = (int) db.countType("Doc", false);
-      final int maxOps = number("ops", 6 * n);
+      // adds and updates take rows of the file beyond the loaded ones: no more operations than there are of those
+      final int maxOps = number("ops", (int) Math.min(6L * n, base.rows - n));
+      if (maxOps <= 0)
+        throw new IllegalArgumentException("The base file has no rows beyond the " + n + " loaded ones for the stream to write");
       // with a list of points the stream stops after ops operations; without one, after the wanted rebuilds
       final Set<Integer> at = new HashSet<>();
       if (args.containsKey("at"))
@@ -326,8 +332,10 @@ public final class Bench {
                   .put("ops", ops);
               // memory first: what the measuring below allocates is not the database's
               memory.record(line.put("search", searches.drain()).put("write", writes.drain()), false);
+              final long checking = System.nanoTime();
               final int[][] truth = truth(base, rowOf, nextId, queries, TUNE, checked, threads);
               check(line, index, base, queries, rowOf, ridOf, nextId, truth, effort, threads);
+              line.put("check_seconds", seconds(checking));
               nativeStats(line, index);
               line.put("unreachable", unreachable(index)).put("delta_rows", stat(index, "deltaVectorsCount")).write();
               memory.reset();
@@ -612,6 +620,7 @@ public final class Bench {
   private static final class Memory {
     private volatile long peakAnonKiB;
     private volatile long peakHeapBytes;
+    private          long since = System.nanoTime();
 
     Memory() {
       final Thread sampler = new Thread(() -> {
@@ -632,6 +641,7 @@ public final class Bench {
     synchronized void reset() {
       peakAnonKiB = 0;
       peakHeapBytes = 0;
+      since = System.nanoTime();
       sample();
     }
 
@@ -644,12 +654,14 @@ public final class Bench {
     synchronized void record(final JSONLine line, final boolean liveHeap) {
       sample();
       final long heap = Runtime.getRuntime().maxMemory();
-      line.put("heap_max_bytes", heap).put("peak_heap_used_bytes", peakHeapBytes).put("peak_anon_bytes", peakAnonKiB * 1024)
+      // since the last reset or record
+      line.put("phase_seconds", (System.nanoTime() - since) / 1e9).put("heap_max_bytes", heap).put("peak_heap_used_bytes", peakHeapBytes).put("peak_anon_bytes", peakAnonKiB * 1024)
           .put("peak_outside_heap_bytes", Math.max(0, peakAnonKiB * 1024 - heap)).put("cgroup_peak_bytes", cgroupPeak());
       if (liveHeap) {
         System.gc();
         line.put("live_heap_after_gc_bytes", ManagementFactory.getMemoryMXBean().getHeapMemoryUsage().getUsed());
       }
+      since = System.nanoTime();
     }
 
     private static long statusKiB(final String key) {
