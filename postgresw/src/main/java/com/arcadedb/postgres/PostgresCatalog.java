@@ -326,7 +326,7 @@ public class PostgresCatalog {
    * language has built in, and not PostgreSQL's {@code plpgsql}, a language that it does not have (fork issue #247, decided). A
    * statement of another language keeps the refusal.
    */
-  private static final Map<String, List<String>> LANGUAGE_RELATIONS = Map.of("pg_opclass",
+  private static final Map<String, List<String>> LANGUAGE_RELATIONS = withStatistics(Map.of("pg_opclass",
       List.of("oid", "opcmethod", "opcname", "opcnamespace", "opcowner", "opcfamily", "opcintype", "opcdefault", "opckeytype"),
       "pg_extension",
       List.of("oid", "extname", "extowner", "extnamespace", "extrelocatable", "extversion", "extconfig", "extcondition"),
@@ -334,7 +334,48 @@ public class PostgresCatalog {
       // pg_extension) and the extensions that can be installed (vector alone), fork issue #141
       "pg_language", List.of("oid", "lanname", "lanowner", "lanispl", "lanpltrusted", "lanplcallfoid", "laninline", "lanvalidator",
           "lanacl"),
-      "pg_available_extensions", List.of("name", "default_version", "installed_version", "comment"));
+      "pg_available_extensions", List.of("name", "default_version", "installed_version", "comment")));
+
+  /**
+   * The statistics views of PostgreSQL 18 that benchmark and monitoring programs read (fork issue #946), with their columns, which a
+   * statement of the {@code postgresql} language reads. A counter that the server does not keep is NULL: see {@link #statisticsRows}.
+   */
+  private static Map<String, List<String>> statisticsViews() {
+    final List<String> tableKeys = List.of("relid", "schemaname", "relname");
+    final List<String> indexKeys = List.of("relid", "indexrelid", "schemaname", "relname", "indexrelname");
+    return Map.of(
+        "pg_stat_archiver", List.of("archived_count", "last_archived_wal", "last_archived_time", "failed_count", "last_failed_wal",
+            "last_failed_time", "stats_reset"),
+        "pg_stat_bgwriter", List.of("buffers_clean", "maxwritten_clean", "buffers_alloc", "stats_reset"),
+        "pg_stat_database", List.of("datid", "datname", "numbackends", "xact_commit", "xact_rollback", "blks_read", "blks_hit",
+            "tup_returned", "tup_fetched", "tup_inserted", "tup_updated", "tup_deleted", "conflicts", "temp_files", "temp_bytes",
+            "deadlocks", "checksum_failures", "checksum_last_failure", "blk_read_time", "blk_write_time", "session_time",
+            "active_time", "idle_in_transaction_time", "sessions", "sessions_abandoned", "sessions_fatal", "sessions_killed",
+            "parallel_workers_to_launch", "parallel_workers_launched", "stats_reset"),
+        "pg_stat_database_conflicts", List.of("datid", "datname", "confl_tablespace", "confl_lock", "confl_snapshot",
+            "confl_bufferpin", "confl_deadlock", "confl_active_logicalslot"),
+        "pg_stat_user_tables", joined(tableKeys, "seq_scan", "last_seq_scan", "seq_tup_read", "idx_scan", "last_idx_scan",
+            "idx_tup_fetch", "n_tup_ins", "n_tup_upd", "n_tup_del", "n_tup_hot_upd", "n_tup_newpage_upd", "n_live_tup",
+            "n_dead_tup", "n_mod_since_analyze", "n_ins_since_vacuum", "last_vacuum", "last_autovacuum", "last_analyze",
+            "last_autoanalyze", "vacuum_count", "autovacuum_count", "analyze_count", "autoanalyze_count", "total_vacuum_time",
+            "total_autovacuum_time", "total_analyze_time", "total_autoanalyze_time"),
+        "pg_statio_user_tables", joined(tableKeys, "heap_blks_read", "heap_blks_hit", "idx_blks_read", "idx_blks_hit",
+            "toast_blks_read", "toast_blks_hit", "tidx_blks_read", "tidx_blks_hit"),
+        "pg_stat_user_indexes", joined(indexKeys, "idx_scan", "last_idx_scan", "idx_tup_read", "idx_tup_fetch"),
+        "pg_statio_user_indexes", joined(indexKeys, "idx_blks_read", "idx_blks_hit"));
+  }
+
+  private static List<String> joined(final List<String> first, final String... rest) {
+    final List<String> columns = new ArrayList<>(first);
+    Collections.addAll(columns, rest);
+    return Collections.unmodifiableList(columns);
+  }
+
+  private static Map<String, List<String>> withStatistics(final Map<String, List<String>> relations) {
+    final Map<String, List<String>> all = new HashMap<>(relations);
+    all.putAll(statisticsViews());
+    return Collections.unmodifiableMap(all);
+  }
 
   /** The rows of pg_opclass, generated on PostgreSQL 18.7: see {@link #operatorClassRows}. */
   private static final String OPERATOR_CLASSES_RESOURCE = "postgresql-operator-classes.txt";
@@ -812,6 +853,11 @@ public class PostgresCatalog {
     for (final String column : List.of("oid", "opcmethod", "opcnamespace", "opcowner", "opcfamily", "opcintype", "opckeytype"))
       operatorClassTypes.put(column, PostgresType.INTEGER);
     operatorClassTypes.put("opcdefault", PostgresType.BOOLEAN);
+    for (final Map.Entry<String, List<String>> view : statisticsViews().entrySet()) {
+      final Map<String, PostgresType> types = COLUMN_TYPES.computeIfAbsent(view.getKey(), r -> new HashMap<>());
+      for (final String column : view.getValue())
+        types.put(column, statisticType(column));
+    }
     final Map<String, PostgresType> languageTypes = COLUMN_TYPES.computeIfAbsent("pg_language", r -> new HashMap<>());
     for (final String column : List.of("oid", "lanowner", "lanplcallfoid", "laninline", "lanvalidator"))
       languageTypes.put(column, PostgresType.INTEGER);
@@ -879,6 +925,17 @@ public class PostgresCatalog {
         throw new IllegalStateException("Catalog relation '" + relation + "' has no column '" + column + "' to type");
       types.put(column, type);
     }
+  }
+
+  /** The type that PostgreSQL 18 gives a column of a statistics view, {@code name} aside, which is announced as a varchar here. */
+  private static PostgresType statisticType(final String column) {
+    if (column.endsWith("name") || column.endsWith("_wal"))
+      return PostgresType.VARCHAR;
+    if (column.endsWith("relid") || "datid".equals(column) || "numbackends".equals(column))
+      return PostgresType.INTEGER;
+    if (column.startsWith("last_") || "stats_reset".equals(column) || "checksum_last_failure".equals(column))
+      return PostgresType.TIMESTAMPTZ;
+    return column.endsWith("_time") ? PostgresType.DOUBLE : PostgresType.LONG;
   }
 
   private PostgresCatalog() {
@@ -1888,7 +1945,8 @@ public class PostgresCatalog {
       return derivedTable(entry, context, outer);
     if (context.relational && LANGUAGE_RELATIONS.containsKey(entry.relation)) {
       final List<String> columns = LANGUAGE_RELATIONS.get(entry.relation);
-      return new JoinedEntry(columns, LANGUAGE_ROWS.get(entry.relation), nullColumns(columns));
+      final List<Map<String, Object>> fixed = LANGUAGE_ROWS.get(entry.relation);
+      return new JoinedEntry(columns, fixed != null ? fixed : context.statisticsViewRows(entry.relation), nullColumns(columns));
     }
     if (context.relational && isInformationSchemaView(entry.relation))
       return languageView(entry.relation, context);
@@ -2701,6 +2759,16 @@ public class PostgresCatalog {
       return rows;
     }
 
+    /** The rows of a statistics view, made once for a statement, as {@link #joinRows} are. */
+    List<Map<String, Object>> statisticsViewRows(final String view) {
+      List<Map<String, Object>> rows = joinRows.get(view);
+      if (rows == null) {
+        rows = statisticsRows(view, this);
+        joinRows.put(view, rows);
+      }
+      return rows;
+    }
+
     /** @return false when one more level of nesting would pass {@link #MAX_NESTING} */
     boolean enter() {
       if (nesting >= MAX_NESTING)
@@ -3442,6 +3510,43 @@ public class PostgresCatalog {
       case "pg_settings" -> settingRows(context);
       default -> familyRows(relation, context);
     };
+  }
+
+  /**
+   * The rows of a statistics view (fork issue #946): the one of the server or of this database, or one for each table or index. The
+   * server keeps none of the counters, so they are NULL, except for {@code n_live_tup}, which is the number of records of the table.
+   */
+  private static List<Map<String, Object>> statisticsRows(final String view, final Context context) {
+    final List<Map<String, Object>> rows = new ArrayList<>();
+    switch (view) {
+      case "pg_stat_archiver", "pg_stat_bgwriter" -> rows.add(statisticsRow(view));
+      case "pg_stat_database", "pg_stat_database_conflicts" ->
+          rows.add(statisticsRow(view, "datid", FIRST_USER_OID, "datname", context.catalog()));
+      case "pg_stat_user_tables", "pg_statio_user_tables" -> {
+        for (final DocumentType type : sortedTypes(context)) {
+          final Map<String, Object> row = statisticsRow(view, "relid", oidOf(type.getName()), "schemaname", context.schema(),
+              "relname", type.getName());
+          if (row.containsKey("n_live_tup"))
+            row.put("n_live_tup", context.database().countType(type.getName(), false));
+          rows.add(row);
+        }
+      }
+      default -> {
+        for (final PostgresCatalogIndexes.Info index : context.indexes())
+          rows.add(statisticsRow(view, "relid", index.tableOid(), "indexrelid", index.oid(), "schemaname", context.schema(),
+              "relname", index.type().getName(), "indexrelname", index.name()));
+      }
+    }
+    return rows;
+  }
+
+  private static Map<String, Object> statisticsRow(final String view, final Object... namesAndValues) {
+    final Map<String, Object> row = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+    for (final String column : LANGUAGE_RELATIONS.get(view))
+      row.put(column, null);
+    for (int i = 0; i < namesAndValues.length; i += 2)
+      row.put((String) namesAndValues[i], namesAndValues[i + 1]);
+    return row;
   }
 
   /** {@code pg_description}: the comments on the tables, their columns and indexes, and the views (fork issue #852). */
@@ -4704,9 +4809,10 @@ public class PostgresCatalog {
 
     if (owner == null || owner.derived != null || owner.function != null)
       return null;
-    final Set<String> declared = RELATIONS.get(owner.relation);
-    return declared != null && columnsByRelation.get(owner.relation) == declared && declared.contains(reference.name) ?
-        owner.relation : null;
+    final Collection<String> declared = columnsByRelation.get(owner.relation);
+    // a relation of this catalog, or one that only a statement of the language reads
+    return declared != null && (declared == RELATIONS.get(owner.relation) || declared == LANGUAGE_RELATIONS.get(owner.relation))
+        && declared.contains(reference.name) ? owner.relation : null;
   }
 
   /** The type of a column from its first value that is not null; a varchar when every row is NULL in it, or there is no row. */
