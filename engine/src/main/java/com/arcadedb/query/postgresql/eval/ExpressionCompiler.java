@@ -1648,7 +1648,8 @@ public final class ExpressionCompiler {
     // as texts the labels would compare by their spelling, and an unknown one would be taken (fork issue #999)
     if (ValueInput.isEnumArray(left.typeName()) || ValueInput.isEnumArray(right.typeName()))
       throw PostgreSQLEvaluationException.unsupported(
-          "A comparison of arrays of an enum type is not supported by the postgresql language: compare a value with = ANY");
+          "A comparison of arrays of an enum type is not supported by the postgresql"
+              + " language. Hint: Compare one value with the array, as in value = ANY (array)");
     final ArrayPair pair = arrayPair(operator.symbol(), left, right);
     return new Evaluable.Node(PgType.BOOL, row -> {
       final List<Object> x = elements(pair.left().eval(row), pair.element());
