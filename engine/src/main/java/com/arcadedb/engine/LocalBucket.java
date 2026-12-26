@@ -5079,15 +5079,16 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    *
    * @return false when the slot cannot take the head of a chain: nothing was written, and the transaction has to run again
    */
-  public boolean spillRebasedRecord(final MutablePage page, final int positionInPage, final byte[] body) throws IOException {
+  public boolean spillRebasedRecord(final MutablePage page, final int positionInPage, final byte[] body, final byte[] baseBody, final byte kind)
+      throws IOException {
+    if (rebaseRecordOnPage(page, positionInPage, body, baseBody, kind))
+      // the compression that ended the rebase gave the room back
+      return true;
+
     final short recordCountInPage = page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET);
     final int recordPositionInPage = getRecordPositionInPage(page, positionInPage);
     final long[] recordSize = page.readNumberAndSize(recordPositionInPage);
     final int lastRecordPositionInPage = getLastRecordPositionInPage(page, recordCountInPage);
-    if (growRecordInPage(page, recordCountInPage, recordPositionInPage, lastRecordPositionInPage, recordSize, false, body, 0, body.length))
-      // the compression that ended the rebase gave the room back
-      return true;
-
     final boolean isLast = lastRecordPositionInPage == recordPositionInPage;
     final int slotFootprint = (int) (recordSize[0] + recordSize[1]);
     final int pageOccupiedInBytes = getPageOccupiedInBytes(page, lastRecordPositionInPage, recordPositionInPage, recordSize);
@@ -5100,8 +5101,12 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       shiftFollowingRecordsRight(page, recordCountInPage, recordPositionInPage + slotFootprint, pageOccupiedInBytes, enlargement);
       updatePageStatistics(page, freeTailInPage, -enlargement);
     }
-    writeMultiPageRecord(new RID(fileId, recordPosition(page.pageId.getPageNumber(), maxRecordsInPage, positionInPage)), new Binary(body), page,
-        recordPositionInPage, available + enlargement, 0, slotFootprint + enlargement, false);
+    // a record that was written in parts already: its first part is split, and the last of the new ones points to the rest of the chain
+    final boolean inParts = kind == TransactionContext.SLOT_KIND_RECORD_SPILLED_TO_CHUNK;
+    final int header = inParts ? INT_SERIALIZED_SIZE + LONG_SERIALIZED_SIZE : 0;
+    writeMultiPageRecord(new RID(fileId, recordPosition(page.pageId.getPageNumber(), maxRecordsInPage, positionInPage)),
+        new Binary(Arrays.copyOfRange(body, header, body.length)), page, recordPositionInPage, available + enlargement, 0,
+        slotFootprint + enlargement, false, inParts ? new Binary(body).getLong(INT_SERIALIZED_SIZE) : 0L);
     return true;
   }
 
@@ -8271,6 +8276,14 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
   private void writeMultiPageRecord(final RID originalRID, final Binary buffer, MutablePage currentPage, int newPosition,
                                     final int availableSpaceForFirstChunk, final int firstChunkCoverage,
                                     final int slotBytesAlreadyOwned, final boolean isPlaceHolderContent) throws IOException {
+    writeMultiPageRecord(originalRID, buffer, currentPage, newPosition, availableSpaceForFirstChunk, firstChunkCoverage, slotBytesAlreadyOwned,
+        isPlaceHolderContent, 0L);
+  }
+
+  /** @param chainTail what the last chunk points to, see {@link #writeContinuationChunks}: 0 for the end of the chain. */
+  private void writeMultiPageRecord(final RID originalRID, final Binary buffer, MutablePage currentPage, int newPosition,
+                                    final int availableSpaceForFirstChunk, final int firstChunkCoverage,
+                                    final int slotBytesAlreadyOwned, final boolean isPlaceHolderContent, final long chainTail) throws IOException {
     // The page hosting the HEAD chunk is the caller's business (#6129): it either tracked the slot or poisoned the
     // page. The pages the continuation chunks land on are poisoned by writeContinuationChunks.
     final MutablePage firstPage = currentPage;
@@ -8314,7 +8327,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
 
     bufferSize -= chunkSize;
     writeContinuationChunks(originalRID, currentPage, nextChunkPointerOffset, firstChunkCoverage, buffer.getContent(),
-            buffer.getContentBeginOffset() + chunkSize, bufferSize, headChunkPageToAvoid, 0L);
+            buffer.getContentBeginOffset() + chunkSize, bufferSize, headChunkPageToAvoid, chainTail);
   }
 
   /**

@@ -289,6 +289,73 @@ class SlotMergeReplicationIT extends BaseRaftHATest {
     }
   }
 
+  /**
+   * Fork issue #944: the leader puts a part of a record on another page while it commits, because another commit took the room on the page
+   * the record is on. The followers get the pages as they are after that, also the one that only the commit itself brought in.
+   */
+  @Test
+  void recordsThatFindNoRoomAtTheCommitReplicateIntact() throws Exception {
+    final Database leader = getServerDatabase(findLeaderIndex(), getDatabaseName());
+    leader.command("sql", "CREATE DOCUMENT TYPE Doc BUCKETS 1").close();
+    leader.command("sql", "CREATE VERTEX TYPE Node BUCKETS 1").close();
+    leader.command("sql", "CREATE EDGE TYPE Link BUCKETS 1").close();
+    leader.transaction(() -> {
+      for (final String type : new String[] { "Doc", "Node" })
+        for (int i = 0; i < 100; i++)
+          leader.command("sql", "INSERT INTO " + type + " SET id = ?, d = ?", i, "x".repeat(300)).close();
+      leader.command("opencypher", "MATCH (a:Node {id: 0}), (b:Node {id: 50}) CREATE (a)-[:Link]->(b)").close();
+    });
+
+    final AtomicInteger gaps = new AtomicInteger();
+    ArcadeStateMachine.TEST_WAL_GAP_COUNTER = gaps;
+    try {
+      // the last one is in two parts before the commit already
+      for (final int[] own : new int[][] { { 0, 20_000 }, { 99, 40_000 } }) {
+        leader.begin();
+        for (final String type : new String[] { "Doc", "Node" })
+          leader.command("sql", "UPDATE " + type + " SET d = ? WHERE id = ?", "a".repeat(own[1]), own[0]).close();
+        final ExecutorService other = Executors.newSingleThreadExecutor();
+        try {
+          other.submit(() -> leader.transaction(() -> {
+            for (final String type : new String[] { "Doc", "Node" })
+              leader.command("sql", "UPDATE " + type + " SET d = ? WHERE id = ?", "b".repeat(20_000), own[0] == 0 ? 1 : 2).close();
+          })).get(60, TimeUnit.SECONDS);
+        } finally {
+          other.shutdown();
+        }
+        leader.commit();
+      }
+      // later changes of the records that were moved, on the pages as the followers have them
+      commitFromAnotherThread(leader, "sql", "UPDATE Doc SET d = 'short' WHERE id = 0");
+      commitFromAnotherThread(leader, "sql", "DELETE FROM Doc WHERE id = 99");
+
+      assertClusterConsistency();
+      assertThat(gaps.get()).as("WAL version gaps met by the followers").isZero();
+    } finally {
+      ArcadeStateMachine.TEST_WAL_GAP_COUNTER = null;
+    }
+
+    for (int s = 0; s < getServerCount(); s++) {
+      final Database replica = getServerDatabase(s, getDatabaseName());
+      for (final String type : new String[] { "Doc", "Node" }) {
+        final StringBuilder found = new StringBuilder();
+        try (final ResultSet rs = replica.query("sql", "SELECT id, d FROM " + type + " WHERE d.length() <> 300 ORDER BY id")) {
+          rs.forEachRemaining(row -> {
+            final String d = row.getProperty("d");
+            final boolean one = d.chars().allMatch(c -> c == d.charAt(0));
+            found.append(row.<Integer>getProperty("id")).append(':').append(one ? d.charAt(0) + "" + d.length() : d.length() > 9 ? "torn" : d).append(' ');
+          });
+        }
+        assertThat(found.toString()).as("server %d, %s", s, type)
+            .isEqualTo(type.equals("Doc") ? "0:short 1:b20000 2:b20000 " : "0:a20000 1:b20000 2:b20000 99:a40000 ");
+        assertThat(replica.countType(type, false)).as("server %d, %s", s, type).isEqualTo(type.equals("Doc") ? 99 : 100);
+      }
+      try (final ResultSet rs = replica.query("opencypher", "MATCH (:Node {id: 0})-[e:Link]->(:Node {id: 50}) RETURN count(e) AS c")) {
+        assertThat(rs.next().<Long>getProperty("c")).as("server %d", s).isEqualTo(1L);
+      }
+    }
+  }
+
   private static void commitFromAnotherThread(final Database database, final String language, final String command) throws Exception {
     final ExecutorService executor = Executors.newSingleThreadExecutor();
     try {

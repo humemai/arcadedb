@@ -71,6 +71,20 @@ class GrowingRecordsOfOnePageTest extends TestHelper {
     assertRows("x300", "b20000");
   }
 
+  /** The row does not fit its page when it is written, so it is in two parts before the other transaction takes the room of the first. */
+  @Test
+  void theLastRowThatIsInPartsAlreadyStays() {
+    begin();
+    write(ROWS - 1, 'a', 40_000);
+    inAnotherTransaction(() -> write(1, 'b', 20_000));
+    database.commit();
+    assertThat(value(ROWS - 1)).isEqualTo("a40000");
+    assertRows("x300", "b20000");
+    database.transaction(() -> write(ROWS - 1, 'c', 10));
+    assertThat(value(ROWS - 1)).isEqualTo("c10");
+    assertRows("x300", "b20000");
+  }
+
   @Test
   void manyRowsOfOneCommitStay() {
     begin();
