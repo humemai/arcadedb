@@ -385,7 +385,7 @@ final class KitSummary {
   private void churn() {
     say("\n## 6. After many changes\n");
     say("Inserts, updates, and deletes in equal shares, 100 to a commit, as fast as they go. *not returned*: live rows (of those searched for) that a search for their own vector does not return at the effort in use; *never*: nor with a beam of 1,000. Rows whose place ten others share are not counted. *outside the graph*: rows JVector still scans one by one.\n");
-    table("walk scored on", "arm", "changes", "effort", "recall", "outside the graph", "searched for", "not returned", "never", "deleted returned", "rebuilds, s so far", "rows/s", "commit p50 ms", "p99 ms");
+    table("walk scored on", "arm", "changes", "effort", "recall", "outside the graph", "searched for", "not returned", "never", "deleted returned", "rebuilds, s so far", "rows/s", "commit p50 ms", "p99 ms", "live heap MB", "outside heap MB", "peak heap MB", "peak outside heap MB");
     for (final String arm : writers) {
       int points = 0;
       for (final JSONObject c : lines) {
@@ -400,7 +400,8 @@ final class KitSummary {
         row(width(arm), marked(arm), c.getInt("changes") + (c.getString("at").equals("settled") ? c.getBoolean("settled") ? ", caught up after " + num(c, "settle_seconds") + " s" : ", not caught up" : ""),
             c.getInt("effort"), r4(c.getDouble("recall")), c.getLong("not_in_graph"), c.getInt("rows_searched_for"), c.getInt("not_returned"),
             c.getInt("never_returned"), c.getInt("deleted_returned"), c.has("rebuilds") ? rebuilds(c, "") : "0", changes ? num(c, "rows_per_second") : "",
-            changes ? ms(c.getJSONObject("commit"), "p50_us") : "", changes ? ms(c.getJSONObject("commit"), "p99_us") : "");
+            changes ? ms(c.getJSONObject("commit"), "p50_us") : "", changes ? ms(c.getJSONObject("commit"), "p99_us") : "",
+            mb(c, "live_heap_after_gc_bytes"), mb(c, "outside_heap_bytes"), mb(c, "peak_heap_used_bytes"), mb(c, "peak_outside_heap_bytes"));
       }
       if (points < Integer.parseInt(args.get("points")) + 2)
         problems.add("churn: " + points + " of the measurements of " + arm + " are there");
@@ -410,7 +411,7 @@ final class KitSummary {
   private void open() {
     say("\n## 7. Opening\n");
     say("*right answer*: from the call that opens the database to the first search that returns the row written last. The files were out of the file cache. *written since*: rows inserted after the graph was last built and saved with the database; JVector may have rebuilt and saved its graph meanwhile (*rebuilds before*). A kill is `kill -9`: the operating system goes on, so nothing given to it is lost.\n");
-    table("ended by", "written since", "walk scored on", "arm", "rebuilds before", "outside the graph at the end", "close s", "open s", "first answer s", "right answer s", "CPU s", "next 200 searches p50 us", "p99 us", "recall", "graph complete after s");
+    table("ended by", "written since", "walk scored on", "arm", "rebuilds before", "outside the graph at the end", "close s", "open s", "first answer s", "right answer s", "CPU s", "next 200 searches p50 us", "p99 us", "recall", "graph complete after s", "of it reading the graph file s", "live heap MB", "outside heap MB", "peak heap MB", "peak outside heap MB");
     for (final String one : args.get("opens").split(",")) {
       final String end = one.split("-")[0];
       final int rows = Integer.parseInt(one.split("-")[1]);
@@ -429,14 +430,33 @@ final class KitSummary {
         row(end.equals("kill") ? "kill" : "close", rows, width(arm), marked(arm), p.getLong("rebuilds") + (p.getBoolean("rebuild_running") ? " and one running" : ""),
             p.getLong("not_in_graph"), p.has("close_seconds") ? num(p, "close_seconds") : "-", num(o, "open_seconds"), num(o, "first_answer_seconds"),
             num(o, "first_right_answer_seconds"), num(o, "cpu_seconds"), num(l, "p50_us"), num(l, "p99_us"), r4(o.getDouble("recall")),
-            o.getBoolean("caught_up") ? num(o, "caught_up_seconds") : "not within the limit");
+            o.getBoolean("caught_up") ? num(o, "caught_up_seconds") : "not within the limit",
+            o.has("graph_load_ms") ? String.format(Locale.ROOT, "%.3f", o.getLong("graph_load_ms") / 1000.0) : "-", mb(o, "live_heap_after_gc_bytes"),
+            mb(o, "outside_heap_bytes"), mb(o, "peak_heap_used_bytes"), mb(o, "peak_outside_heap_bytes"));
       }
     }
+    say("\nThe memory is that after the 200 searches, and the peak since before the open. The peak heap holds garbage not collected yet.\n");
+    say("The same database opened and never searched: first without a write, then with single-row commits.\n");
+    table("commits", "walk scored on", "arm", "open s", "first commit ms", "next commits p50 ms", "p99 ms", "close s", "graph loaded", "live heap MB", "outside heap MB", "peak heap MB", "peak outside heap MB");
+    for (final int rows : new int[] { 0, 100 })
+      for (final String arm : writers) {
+        JSONObject s = null;
+        for (final JSONObject line : lines)
+          if (phase(line, "still") && arm.equals(line.getString("arm")) && line.getInt("rows") == rows)
+            s = line;
+        if (s == null) {
+          problems.add("open: no row for " + arm + " without a search, " + rows + " commits");
+          continue;
+        }
+        row(rows, width(arm), arm, num(s, "open_seconds"), rows == 0 ? "-" : ms(s.getJSONObject("first_commit"), "p50_us"), rows == 0 ? "-" : ms(s.getJSONObject("next_commits"), "p50_us"),
+            rows == 0 ? "-" : ms(s.getJSONObject("next_commits"), "p99_us"), num(s, "close_seconds"), s.getLong("graph_loaded") < 0 ? "-" : s.getLong("graph_loaded") > 0 ? "yes" : "no",
+            mb(s, "live_heap_after_gc_bytes"), mb(s, "outside_heap_bytes"), mb(s, "peak_heap_used_bytes"), mb(s, "peak_outside_heap_bytes"));
+      }
   }
 
   private void filter() {
     say("\n## 9. Search with a filter\n");
-    say("DiskANN3 compares the codes of the allowed rows in memory up to 40,000 of them and reads only the best of them, and above that walks the graph with a wider beam. JVector scores every allowed row up to 20% of the rows (`vectorIndex.prefilterMaxSelectivity`) and walks the graph above that, skipping the others. The recall is not equal where one scans and the other walks: the walk is measured from the effort of the plain searches upwards until its recall is within .005 of an exact answer. The passing rows are spread at random over the vectors.\n");
+    say("DiskANN3 compares the codes of the allowed rows in memory up to 40,000 of them and reads only the best of them, and above that walks the graph with a wider beam; a list no longer than what it ranks it scores whole. JVector scores every allowed row up to 20% of the rows (`vectorIndex.prefilterMaxSelectivity`) and walks the graph above that, skipping the others. The recall is not equal where one scans and the other walks: the walk is measured from the effort of the plain searches upwards until its recall is within .005 of an exact answer. The passing rows are spread at random over the vectors.\n");
     table("rows that pass", "walk scored on", "arm", "how", "effort", "recall", "p50 us", "p99 us", "mean us", "CPU us per search", "searches");
     for (final int percent : new int[] { 1, 10, 50 })
       for (final String arm : arms) {

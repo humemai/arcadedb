@@ -111,6 +111,7 @@ final class NativeGraphPath {
   private volatile long                       inserted;
   private volatile long                       deleted;
   private final    LongAdder                  compared = new LongAdder();
+  private final    LongAdder                  walked   = new LongAdder();
   /** Live ids the graph does not hold: unreadable or unscorable. */
   private final    Set<Integer>               absent  = ConcurrentHashMap.newKeySet();
   private volatile boolean stale;// a saved graph that a read-only handle must not take
@@ -873,8 +874,12 @@ final class NativeGraphPath {
           // the walk goes through rows the filter refuses, so it is wider the fewer it lets pass; one it proves too narrow for is given up
           final boolean predicate = allowList instanceof PredicateRidSet;
           final double share = predicate ? 1 : Math.min(1.0, (double) allowList.size() / Math.max(1, rows));
-          gathered = gather((g, wanted, effort) -> g.search(query, wanted, effort), best, best, beam, share, rows,
-              predicate ? rows / 4 : allowList.size() / WALKED_PER_COMPARED, ranking);
+          final int limit = predicate ? rows / 4 : allowList.size() / WALKED_PER_COMPARED;
+          // a list can be compared instead of a walk with less than its beam; a predicate has only the scan of every row left
+          if (predicate || beam / share <= limit)
+            gathered = gather((g, wanted, effort) -> g.search(query, wanted, effort), best, best, beam, share, rows, limit, ranking);
+          if (gathered == Gathered.ENOUGH)
+            walked.increment();
         }
         if (gathered != Gathered.ENOUGH && listed == null)
           listed = listed(allowList, locations, Integer.MAX_VALUE, guard);
@@ -943,17 +948,17 @@ final class NativeGraphPath {
    * @param best  the rows to rank for a good answer, when every one counts
    * @param share the part of the rows that is expected to count
    * @param rows  there are not more
-   * @param limit a wider search than this is not worth it. It bounds the beam, which is what a walk and its memory grow with
+   * @param limit asking for more rows than this is not worth it, nor is a wider beam, which is what a walk and its memory grow with
    */
   private Gathered gather(final Question question, final int enough, final int best, final int beam, final double share, final int rows,
       final int limit, final Ranking ranking) {
     double part = share;
     while (true) {
       final int wanted = (int) Math.min(rows, Math.ceil(best / part));
-      // one more than asked: the start point takes a place in the beam and is never returned
-      final int effort = (int) Math.min(Integer.MAX_VALUE, Math.max(Math.ceil(beam / part), wanted + 1.0));
-      if (wanted < 1 || effort > limit)
+      if (wanted < 1 || wanted > limit)
         return Gathered.GIVEN_UP;
+      // one more than asked: the start point takes a place in the beam and is never returned
+      final int effort = (int) Math.min(Integer.MAX_VALUE, Math.max(Math.min(limit, Math.ceil(beam / part)), wanted + 1.0));
       ranking.guard.check();
       final long[] found = ask(question, wanted, effort);
       if (found == null)
@@ -1063,6 +1068,7 @@ final class NativeGraphPath {
     stats.put("nativeGraphLoadInserted", inserted);
     stats.put("nativeGraphLoadDeleted", deleted);
     stats.put("nativeGraphFiltersCompared", compared.sum());
+    stats.put("nativeGraphFiltersWalked", walked.sum());
     stats.put("nativeGraphBytes", onGraph(NativeVectorGraph::nativeBytes, 0L));
   }
 

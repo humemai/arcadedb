@@ -10,7 +10,7 @@
 #           insert, update, delete   that kind of write with 1, 100, and 10,000 rows per commit, alone and beside a writer and a searcher;
 #                    write is all three
 #           churn    recall and lost rows after many changes
-#           open     time to the first right answer after a close and after a kill
+#           open     time to the first right answer after a close and after a kill, and the same database opened and never searched
 #           filter   searches that 1, 10, and 50 percent of the rows pass
 #           all      all of them, not at 10m
 #           clean    deletes what build and buildw of this size and repetition keep in store/
@@ -207,6 +207,9 @@ run() {
                         get_arm "$a" "" && fresh "$DB" && kit "prepare-$a-$one" prepare arm="$a" db="$W/db" rids="$ROWS/rids" added="$W/added" end="$end" rows="${one#*-}" &&
                             cold "$W/db" && kit "open-$a-$one" open arm="$a" db="$W/db" rids="$ROWS/rids" added="$W/added" end="$end" rows="${one#*-}" settle=$settle right=$((LIMIT / 2))
                     done
+                done
+                for one in 0 100; do
+                    for a in "${writers[@]}"; do get_arm "$a" "" && fresh "$DB" && kit "still-$one-$a" still arm="$a" db="$W/db" rids="$ROWS/rids" rows=$one; done
                 done ;;
         esac
     done

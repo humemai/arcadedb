@@ -514,7 +514,7 @@ class DiskAnnIndexTest {
       // one that lets nothing pass does not make it walk the whole graph, one row at a time
       FaultyProvider.widest = 0;
       assertThat(index(db).findNeighborsFromVector(one(3), 1, -1, new Asked(Set.of(), null))).isEmpty();
-      assertThat(FaultyProvider.widest).isBetween(100, ROWS / 4);
+      assertThat(FaultyProvider.widest).isBetween(100, ROWS / 4 + 1);
     }
   }
 

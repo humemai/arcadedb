@@ -110,6 +110,7 @@ public final class KitE {
       case "churn" -> kit.churn();
       case "prepare" -> kit.prepare();
       case "open" -> kit.open();
+      case "still" -> kit.still();
       case "filter" -> kit.filter();
       case "summary" -> KitSummary.write(args);
       default -> throw new IllegalArgumentException("Unknown mode " + mode);
@@ -850,6 +851,7 @@ public final class KitE {
         check(first.put("at", "start").put("changes", 0), db, index, base, queries, live, effort);
         for (int p = 1; p <= points; p++) {
           final Latencies latencies = new Latencies();
+          memory.reset();
           final Usage start = Usage.now();
           for (int done = 0; done < part; done += 100) {
             final int[] targets = pick(live, random, 66, 0);
@@ -878,6 +880,8 @@ public final class KitE {
           final JSONObject line = line("churn").put("at", "changes").put("changes", p * part).put("effort", effort).put("commit", latencies.drain())
               .put("rows_per_second", Math.round(10 * part / used.wall()) / 10.0);
           watch.record(line);
+          memory.peaks(line);
+          Memory.held(line);
           check(line, db, index, base, queries, live, effort);
         }
         final long start = System.nanoTime();
@@ -976,6 +980,8 @@ public final class KitE {
       live.loadAdded(Path.of(text("added")));
       final int last = live.ids - 1;
       final float[] query = base.row(live.rowOf[last]);
+      System.gc();
+      memory.reset();
       final Usage start = Usage.now();
       try (final Database db = factory.open()) {
         final Usage opened = Usage.now();
@@ -1003,8 +1009,10 @@ public final class KitE {
         line.put("open_seconds", opened.since(start).wall()).put("first_answer_seconds", answered.since(start).wall())
             .put("first_right_answer_seconds", correct.since(start).wall()).put("right", right).put("searches_until_right", tries)
             .put("cpu_seconds", correct.since(start).cpu()).put("next_200_searches", after.drain());
+        memory.peaks(line);
+        Memory.held(line);
         if (diskann())
-          line.put("graph_loaded", stat(index, "nativeGraphLoads")).put("graph_built", stat(index, "nativeGraphBuilds"))
+          line.put("graph_loaded", stat(index, "nativeGraphLoads")).put("graph_load_ms", stat(index, "nativeGraphLoadMillis")).put("graph_built", stat(index, "nativeGraphBuilds"))
               .put("rows_inserted_at_load", stat(index, "nativeGraphLoadInserted"));
         final int[][] truth = KitData.truth(base, live.rowOf, live.ids, null, queries, 0, 500, number("threads"));
         line.put("recall", recall(index, queries, live, 0, truth, effort, null)).put("rows_expected", live.live)
@@ -1014,6 +1022,40 @@ public final class KitE {
             .put("rebuilds", diskann() ? 0 : new VectorIndexSizes(index).rebuilds());
         emit(line);
       }
+    }
+  }
+
+  /**
+   * A database that is opened and never searched: what it holds, and what its first writes cost, one row to a commit. {@code rows}: how
+   * many are written, 0 for none.
+   */
+  private void still() throws Exception {
+    final int rows = number("rows");
+    final JSONObject line = line("still").put("rows", rows);
+    try (final Vectors base = new Vectors(Path.of(text("base"))); final DatabaseFactory factory = new DatabaseFactory(text("db"))) {
+      final Live live = new Live(Path.of(text("rids")), rows);
+      System.gc();
+      memory.reset();
+      final Usage start = Usage.now();
+      final long closing;
+      try (final Database db = factory.open()) {
+        line.put("open_seconds", Usage.now().since(start).wall());
+        final LSMVectorIndex index = checkedIndex(db);
+        final Fresh fresh = new Fresh(base, number("n"));
+        final Latencies rest = new Latencies();
+        for (int i = 0; i < rows; i++) {
+          final Latencies one = i == 0 ? new Latencies() : rest;
+          writeRows(db, live, fresh, "insert", 1, null, one, new AtomicInteger());
+          if (i == 0)
+            line.put("first_commit", one.drain());
+        }
+        line.put("next_commits", rest.drain());
+        memory.peaks(line);
+        Memory.held(line);
+        line.put("graph_loaded", diskann() ? stat(index, "nativeGraphLoads") : -1);
+        closing = System.nanoTime();
+      }
+      emit(line.put("close_seconds", KitMeasure.seconds(System.nanoTime() - closing)));
     }
   }
 
@@ -1039,7 +1081,8 @@ public final class KitE {
           for (int i = 0; i < 5; i++)
             index.findNeighborsFromVector(queries.row(number("q") + i), K, effort, allowed);
           final Latencies latencies = new Latencies();
-          final long scansBefore = diskann() ? stat(index, "nativeGraphFiltersCompared") : sizes.preFilterSearches();
+          final long comparedBefore = diskann() ? stat(index, "nativeGraphFiltersCompared") : 0;
+          final long walkedBefore = diskann() ? stat(index, "nativeGraphFiltersWalked") : -sizes.preFilterSearches();
           final Usage start = Usage.now();
           final long until = start.nanos() + (long) (30 * real("seconds") * 1e9);
           int hits = 0;
@@ -1053,10 +1096,19 @@ public final class KitE {
           }
           final Usage used = Usage.now().since(start);
           final double recall = hits / (double) (K * asked);
-          final long scans = (diskann() ? stat(index, "nativeGraphFiltersCompared") : sizes.preFilterSearches()) - scansBefore;
-          final boolean scan = scans >= asked;
+          final long compared = diskann() ? stat(index, "nativeGraphFiltersCompared") - comparedBefore : 0;
+          final long walked = diskann() ? stat(index, "nativeGraphFiltersWalked") - walkedBefore : asked - sizes.preFilterSearches() - walkedBefore;
+          final List<String> ways = new ArrayList<>();
+          if (walked > 0)
+            ways.add("graph walk that skips the others");
+          if (compared > 0)
+            ways.add("compares the code of every allowed row");
+          if (walked + compared < asked)
+            ways.add("scores every allowed row");
+          final String way = ways.size() == 1 ? ways.getFirst() : ways + " (" + walked + ", " + compared + ", " + (asked - walked - compared) + " of the searches walk, compare, score)";
+          final boolean scan = walked == 0;
           emit(line("filter").put("percent", percent).put("allowed_rows", allowed.size()).put("effort", effort)
-              .put("way", !scan ? "graph walk that skips the others" : diskann() ? "compares the code of every allowed row" : "scores every allowed row").put("recall", recall).put("search", latencies.drain())
+              .put("way", way).put("recall", recall).put("search", latencies.drain())
               .put("cpu_us_per_search", Math.round(used.cpuNanos() / 100.0 / asked) / 10.0));
           // or until a wider beam gives no more: the codes set the limit then
           if (scan || recall >= 0.995 || recall < before + 0.001 || effort * 2 > MAX_EFFORT)
