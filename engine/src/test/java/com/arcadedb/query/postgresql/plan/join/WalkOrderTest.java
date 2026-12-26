@@ -19,10 +19,15 @@
 package com.arcadedb.query.postgresql.plan.join;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.query.postgresql.eval.Parameters;
+import com.arcadedb.query.postgresql.parser.StatementParser;
+import com.arcadedb.query.postgresql.plan.SelectPlanner;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -187,12 +192,12 @@ class WalkOrderTest extends TestHelper {
           + "AND v.num = 55 GROUP BY n.name", "1n5", 20);
   }
 
-  /** From the city, 10 edges to people are walked. From the person, the city is looked up and all 200 rows of near are read. */
+  /** From the city, 10 edges to people are walked. From the person, the city is looked up and all 200 rows of near are read: 205 records. */
   @Test
   void theNamedVertexFromWhichLessIsReadStarts() {
     graph("", 200);
     for (final String from : orders("people v", "knows e", "cities c", "near f"))
-      assertReads("SELECT count(*) FROM " + from + JOINED + "f.source_id = c.rid AND v.num = 55 AND c.num = 55", "1", 30);
+      assertReads("SELECT count(*) FROM " + from + JOINED + "f.source_id = c.rid AND v.num = 55 AND c.num = 55", "1", 20);
   }
 
   /** The person has 3,000 edges, and one edge is named too: all edges have one end for a person on the average, so only a count is sure. */
@@ -207,6 +212,62 @@ class WalkOrderTest extends TestHelper {
       assertReads("SELECT count(*) FROM " + from + " WHERE e.source_id = v.rid AND v.num = 55 AND e.uid = 7", "1", 4);
     for (final String from : orders("people v", "knows e", "cities c", "near f"))
       assertReads("SELECT sum(c.num) FROM " + from + JOINED + "f.source_id = c.rid AND v.num = 55 AND e.uid = 7", "7", 10);
+  }
+
+  /**
+   * The person has 3,000 edges to 50 cities, and the join goes on from the cities (fork issue #878). The edges are read once each, and
+   * each city and its edges once, not once for each edge that leads to it.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = { "", " LIGHTWEIGHT" })
+  void aVertexWithManyEdgesToFewOthersReadsEachOfThemOnce(final String storage) {
+    graph(storage);
+    final long most = storage.isEmpty() ? 3_250 : 170;
+    database.transaction(() -> rows("INSERT INTO knows (source_id, target_id) SELECT v.rid, c.rid FROM generate_series(0, 2999) g "
+        + "JOIN people v ON v.num = 55 JOIN cities c ON c.num = g % 50"));
+    for (final String from : orders("people v", "knows e", "cities c", "near f")) {
+      assertReads("SELECT count(*) FROM " + from + JOINED + "f.source_id = c.rid AND v.num = 55", "3001", most);
+      assertReads("SELECT count(*) FROM " + from + JOINED + "f.source_id = c.rid AND v.num = 55 AND c.num % 2 = 0", "1500", most);
+    }
+    assertReads("SELECT count(*) || '|' || count(f.source_id) FROM people v JOIN knows e ON e.source_id = v.rid JOIN cities c ON "
+        + "c.rid = e.target_id LEFT JOIN near f ON f.source_id = c.rid AND c.num < 25 WHERE v.num = 55", "3001|1501", most);
+  }
+
+  /** What a step of a walk remembers has a limit. The rows of a vertex that do not fit are read each time, the others are remembered. */
+  @Test
+  void aWalkGoesOnWhenItCannotRememberARow() {
+    graph("");
+    database.transaction(() -> {
+      rows("INSERT INTO knows (source_id, target_id) SELECT v.rid, c.rid FROM generate_series(0, 299) g "
+          + "JOIN people v ON v.num = 55 JOIN cities c ON c.num = CASE WHEN g > 290 THEN 0 ELSE g % 50 END");
+      rows("INSERT INTO near (source_id, target_id) SELECT a.rid, b.rid FROM generate_series(1, 500) g JOIN cities a ON a.num = 0 "
+          + "JOIN cities b ON b.num = 1");
+    });
+    final List<Long> read = new ArrayList<>();
+    for (final long cap : new long[] { 800, 160_000, 16_000_000 }) {
+      final long before = (Long) database.getStats().get("readRecord");
+      try (final ResultSet result = new SelectPlanner(database, Parameters.NONE, cap).planQuery(StatementParser.parse(
+          "SELECT count(*) AS n FROM people v, knows e, cities c, near f" + JOINED + "f.source_id = c.rid AND v.num = 55")).execute(database)) {
+        assertThat((Object) result.next().getProperty("n")).as("cap " + cap).isEqualTo(301L + 15 * 500);
+      }
+      read.add((Long) database.getStats().get("readRecord") - before);
+    }
+    // 15 edges lead to the city with 501 edges, which does not fit the second limit
+    assertThat(read.get(0)).as("with nothing remembered").isGreaterThan(9_000);
+    assertThat(read.get(1)).as("with the 49 other cities remembered").isBetween(7_500L, 8_200L);
+    assertThat(read.get(2)).as("with all cities remembered").isLessThan(1_100);
+  }
+
+  /** A condition with a side effect is evaluated for each edge that leads to the city, not once for the city. */
+  @Test
+  void aVolatileConditionIsEvaluatedForEachRow() {
+    graph("");
+    rows("CREATE SEQUENCE calls");
+    database.transaction(() -> rows("INSERT INTO knows (source_id, target_id) SELECT v.rid, c.rid FROM generate_series(0, 299) g "
+        + "JOIN people v ON v.num = 55 JOIN cities c ON c.num = g % 50"));
+    assertThat(rows("SELECT count(*) FROM people v JOIN knows e ON e.source_id = v.rid JOIN cities c ON c.rid = e.target_id "
+        + "AND c.num + 0 * nextval('calls') >= 0 WHERE v.num = 55")).containsExactly("301");
+    assertThat(rows("SELECT nextval('calls')")).containsExactly("302");
   }
 
   /** The index on the kind is not unique and finds 3 edges, while the person has 3,000: the average would be 3 as well. */
@@ -255,7 +316,7 @@ class WalkOrderTest extends TestHelper {
     for (final String from : orders("people v", "knows e", "cities c", "near f")) {
       final String sql = "SELECT count(*) FROM " + from + JOINED + "f.source_id = c.rid AND v.num IN (";
       assertReads(sql + numbers(3000) + ")", "3000", 13_000);
-      assertReads(sql + numbers(400) + ")", "400", 2_900);
+      assertReads(sql + numbers(400) + ")", "400", 1_900);
     }
   }
 

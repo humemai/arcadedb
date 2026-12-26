@@ -19,6 +19,7 @@
 package com.arcadedb.query.postgresql.plan.join;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
@@ -714,6 +715,7 @@ public final class JoinSource implements RelationSource {
         : probe.column().kind() == Column.Kind.IDENTITY ? probe.table().withIdLookup(probe.column(), value)
             : probe.table().withIndexLookup(probe.column(), value);
     final Iterator<Object[]> outer = left.open(wantedOf(wanted, true));
+    final RowsRead read = prefix == null && (recordSlot >= 0 || probe.column().kind() == Column.Kind.IDENTITY) ? rowsRead() : null;
     return new Expanding() {
       /** The values of {@link IndexProbe#fixed}, computed for the first left row that looks one up, as a scan would. */
       private Object[] constants;
@@ -741,18 +743,24 @@ public final class JoinSource implements RelationSource {
         }
         if (lookupValue != null) {
           holder[0] = lookupValue;
-          final Iterator<Object[]> candidates = recordSlot >= 0 ? lookup.openRecord(l[recordSlot]) : lookup.open();
-          while (candidates.hasNext()) {
-            final Object[] r = candidates.next();
-            if (probe.filter() != null && !Boolean.TRUE.equals(probe.filter().eval(r)))
-              continue;
-            if (!Objects.equals(key, keyOf(r, false)))
-              continue;
-            final Object[] row = concat(l, r);
-            if (accepts(row)) {
-              out.add(row);
-              matched = true;
+          final Object record = read == null ? null : read.keyOf(recordSlot >= 0 ? l[recordSlot] : key, key);
+          final Boolean known = read == null ? null : read.join(record, l, out);
+          if (known != null)
+            matched = known;
+          else {
+            final Iterator<Object[]> candidates = recordSlot >= 0 ? lookup.openRecord(l[recordSlot]) : lookup.open();
+            while (candidates.hasNext()) {
+              final Object[] r = candidates.next();
+              if (probe.filter() != null && !Boolean.TRUE.equals(probe.filter().eval(r)))
+                continue;
+              if (!Objects.equals(key, keyOf(r, false)))
+                continue;
+              matched |= join(l, r, out);
+              if (read != null)
+                read.add(r);
             }
+            if (read != null)
+              read.end(record);
           }
         }
         if (!matched && type == TableReference.JoinType.LEFT)
@@ -773,6 +781,7 @@ public final class JoinSource implements RelationSource {
     final StatementGuard guard = StatementGuard.current();
     final Key lookupKey = keys.get(walk.key());
     final Iterator<Object[]> outer = left.open(wantedOf(wanted, true));
+    final RowsRead read = rowsRead();
     return new Expanding() {
       @Override
       boolean produce(final ArrayDeque<Object[]> out) {
@@ -783,8 +792,12 @@ public final class JoinSource implements RelationSource {
         final Object key = keyOf(l, true);
         // the start vertex is named by the key itself when it is a record id, else by the record id its row keeps
         final Object id = key == null ? null : walk.startSlot() < 0 ? lookupKey.left().eval(l) : l[walk.startSlot()];
-        final Vertex vertex = id == null ? null : vertexOf(walk, id);
-        if (vertex != null) {
+        final Object start = read == null || id == null ? null : read.keyOf(id, key);
+        final Boolean known = start == null ? null : read.join(start, l, out);
+        final Vertex vertex = id == null || known != null ? null : vertexOf(walk, id);
+        if (known != null)
+          matched = known;
+        else if (vertex != null) {
           final Iterator<Edge> edges = vertex.getEdges(walk.direction(), walk.edgeTypes()).iterator();
           while (edges.hasNext()) {
             guard.tick();
@@ -793,18 +806,82 @@ public final class JoinSource implements RelationSource {
             final Object[] r = edgeRow(walk, edge, vertex);
             if (r == null || !Objects.equals(key, keyOf(r, false)))
               continue;
-            final Object[] row = concat(l, r);
-            if (accepts(row)) {
-              out.add(row);
-              matched = true;
-            }
+            matched |= join(l, r, out);
+            if (read != null)
+              read.add(r);
           }
+          if (read != null)
+            read.end(start);
         }
         if (!matched && type == TableReference.JoinType.LEFT)
           out.add(pad(l));
         return true;
       }
     };
+  }
+
+  /** Adds the pair of the two rows when the residual accepts it; gives whether it does. */
+  private boolean join(final Object[] l, final Object[] r, final ArrayDeque<Object[]> out) {
+    final Object[] row = concat(l, r);
+    return accepts(row) && out.add(row);
+  }
+
+  /**
+   * For a later step of a walk, where many edges can lead to one vertex. {@code null} for the first, whose left rows are the starts, and
+   * for a condition with a side effect, which is evaluated each time.
+   */
+  private RowsRead rowsRead() {
+    return left instanceof JoinSource && !isVolatile ? new RowsRead() : null;
+  }
+
+  /**
+   * The right rows of the vertices that a step of a walk was at (fork issue #878). A vertex with very many edges leads to the same few
+   * vertices again and again, and without this each time reads the record, or its edges, once more. It keeps a part of the cap of a join.
+   * The rows of a vertex that do not fit are read each time: this saves reads, and the join does not need it.
+   */
+  private final class RowsRead {
+    private final StatementGuard              guard  = StatementGuard.current();
+    private final Map<Object, List<Object[]>> rows   = new HashMap<>();
+    private final BuildMemory                 memory = new BuildMemory(capBytes / 8);
+    private final RowSize                     size   = sizeOfSide(false);
+    /** The rows of the vertex that is read now, {@code null} when they do not fit. */
+    private List<Object[]>                    reading = new ArrayList<>();
+    private long                              usedBefore;
+
+    /** What the rows are kept under: the record they are read from, with the key when that is another value. */
+    private Object keyOf(final Object record, final Object key) {
+      return record == null || record == key ? key : List.of(record instanceof Identifiable found ? found.getIdentity() : record, key);
+    }
+
+    /** Joins the rows of a vertex that was read before; {@code null} when it was not, or its rows are not kept. */
+    private Boolean join(final Object key, final Object[] l, final ArrayDeque<Object[]> out) {
+      final List<Object[]> found = rows.get(key);
+      if (found == null)
+        return null;
+      boolean matched = false;
+      for (final Object[] r : found) {
+        guard.tick();
+        matched |= JoinSource.this.join(l, r, out);
+      }
+      return matched;
+    }
+
+    private void add(final Object[] row) {
+      if (reading != null && memory.tryChargeBytes(size.of(row)))
+        reading.add(row);
+      else
+        reading = null;
+    }
+
+    /** The rows since the last call are all of this vertex. */
+    private void end(final Object key) {
+      if (reading != null && memory.tryChargeBytes(BuildMemory.sizeOf(new Object[] { key })))
+        rows.put(key, reading);
+      else
+        memory.releaseTo(usedBefore);
+      reading = new ArrayList<>();
+      usedBefore = memory.used();
+    }
   }
 
   /** The vertex a record id names, {@code null} when it is not a record id, not a record, or not a vertex. */

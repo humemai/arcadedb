@@ -211,7 +211,7 @@ final class JoinOrder {
         weight = WALKED_EDGE;
       } else
         read = next.read();
-      // a walk reads the record at its end once for each row, although the rows may share it
+      // the record at the end of a walk counts once for each row: how many rows share one, and are read once then, is not known here
       records = plus(records, walking && keys.unique(best, joined) ? rows : read);
       cost = plus(cost, matches(read, weight, 1));
       order[step] = best;
