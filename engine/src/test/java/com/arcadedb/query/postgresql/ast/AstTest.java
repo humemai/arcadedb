@@ -151,7 +151,6 @@ class AstTest {
       case Expression.ArrayConstructor e -> "array";
       case Expression.SpecialFunction e -> "special";
       case Expression.Quantified e -> "quantified";
-      case Expression.BooleanTest e -> "boolean-test";
     };
     assertThat(kind).isEqualTo("integer");
 
