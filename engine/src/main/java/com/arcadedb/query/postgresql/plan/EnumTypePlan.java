@@ -161,19 +161,26 @@ public final class EnumTypePlan {
   /** A check or a generated column keeps its expression as written, so the label it names cannot take another name. */
   private void requireNoExpressionNames(final String type, final String label, final SourcePosition position) {
     final String written = "'" + label.replace("'", "''") + "'";
-    for (final EnumTypes.Use use : EnumTypes.columnsOf(database, type)) {
-      final DocumentType table = database.getSchema().getType(use.table());
-      final Object checks = table.getCustomValue(CheckConstraint.CUSTOM_KEY);
-      final List<String> expressions = new ArrayList<>();
-      if (checks != null)
-        CheckConstraint.fromJson(checks.toString()).forEach(check -> expressions.add(check.expression()));
-      GeneratedColumn.of(table).forEach(column -> expressions.add(column.expression()));
-      for (final String expression : expressions)
-        if (expression.contains(written) && CheckExpression.reads(expression, use.property().getName()))
+    final Set<String> columns = new HashSet<>();
+    EnumTypes.columnsOf(database, type).forEach(use -> columns.add(use.table() + " " + use.property().getName()));
+    for (final DocumentType table : database.getSchema().getTypes())
+      for (final String expression : expressionsOf(table))
+        if (expression.contains(written) && (CheckExpression.castsTo(expression, type)
+            || table.getPolymorphicPropertyNames().stream()
+            .anyMatch(column -> columns.contains(table.getName() + " " + column) && CheckExpression.reads(expression, column))))
           throw new PostgreSQLFeatureNotSupportedException("ALTER TYPE RENAME VALUE of a label that a check constraint or a"
               + " generated column names is not supported by the postgresql language (" + position + "). Hint: Drop the constraint or"
-              + " the expression of " + use.table() + " first, rename the label, and add it again");
-    }
+              + " the expression of " + table.getName() + " first, rename the label, and add it again");
+  }
+
+  /** The expressions that the type keeps as written: of its check constraints and of its generated columns. */
+  static List<String> expressionsOf(final DocumentType table) {
+    final List<String> expressions = new ArrayList<>();
+    final Object checks = table.getCustomValue(CheckConstraint.CUSTOM_KEY);
+    if (checks != null)
+      CheckConstraint.fromJson(checks.toString()).forEach(check -> expressions.add(check.expression()));
+    GeneratedColumn.of(table).forEach(column -> expressions.add(column.expression()));
+    return expressions;
   }
 
   /**

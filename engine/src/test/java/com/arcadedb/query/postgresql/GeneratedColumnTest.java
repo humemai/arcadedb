@@ -19,6 +19,8 @@
 package com.arcadedb.query.postgresql;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
@@ -212,6 +214,67 @@ class GeneratedColumnTest extends TestHelper {
     assertThat(refused("ALTER TYPE mood RENAME VALUE 'sad' TO 'blue'")).startsWith("0A000 ");
     run("ALTER TYPE mood RENAME VALUE 'ok' TO 'fine'", "INSERT INTO t (m) VALUES ('sad')");
     assertThat(rows("SELECT n FROM t")).containsExactly("[1]");
+  }
+
+  @Test
+  void aCastToAnEnumThatNoColumnReads() {
+    run("CREATE TYPE mood AS ENUM ('sad', 'happy')",
+        "CREATE TABLE t (a int CHECK ('happy'::mood > 'sad'), m mood GENERATED ALWAYS AS (CASE WHEN a > 0 THEN 'happy'::mood"
+            + " ELSE 'sad'::mood END) STORED)",
+        "INSERT INTO t (a) VALUES (1), (-1)");
+    assertThat(rows("SELECT m = 'happy' FROM t ORDER BY a")).containsExactly("[false]", "[true]");
+
+    // the type and the label it names stay, also where no column of the type is read
+    run("CREATE TYPE hue AS ENUM ('red', 'blue')", "CREATE TABLE u (a int CHECK ('blue'::hue > 'red'))");
+    assertThat(refused("DROP TYPE hue")).startsWith("2BP01 ");
+    assertThat(refused("ALTER TYPE hue RENAME VALUE 'blue' TO 'teal'")).startsWith("0A000 ");
+    run("INSERT INTO u VALUES (1)", "DROP TABLE u", "DROP TYPE hue");
+  }
+
+  @Test
+  void aCheckNotValidOverAGeneratedColumn() {
+    run("CREATE TABLE t (id int PRIMARY KEY, a int, g int GENERATED ALWAYS AS (a * 2) STORED)",
+        "INSERT INTO t (id, a) VALUES (1, 10)", "ALTER TABLE t ADD CONSTRAINT small CHECK (g < 10) NOT VALID");
+    assertThat(refused("INSERT INTO t (id, a) VALUES (2, 20)")).startsWith("23514 ");
+    assertThat(refused("ALTER TABLE t VALIDATE CONSTRAINT small")).startsWith("23514 ");
+    // a change of the table writes the old row again without the check that it was never held to
+    run("ALTER TABLE t ADD COLUMN h int GENERATED ALWAYS AS (a + 1) STORED", "ALTER TABLE t RENAME COLUMN a TO b");
+    assertThat(rows("SELECT g, h FROM t")).containsExactly("[20, 11]");
+    run("UPDATE t SET b = 1");
+    run("ALTER TABLE t VALIDATE CONSTRAINT small");
+  }
+
+  @Test
+  void lookupsAndTheLastRowsByAGeneratedKey() {
+    run("CREATE TABLE t (id int PRIMARY KEY, raw text, day date, u uuid GENERATED ALWAYS AS (raw::uuid) STORED,"
+        + " at timestamp GENERATED ALWAYS AS (day::timestamp) STORED)",
+        "CREATE INDEX ON t (u)", "CREATE INDEX ON t (at)");
+    for (int i = 1; i <= 5; i++)
+      run("INSERT INTO t (id, raw, day) VALUES (" + i + ", '00000000-0000-0000-0000-00000000000" + i + "', '2020-01-0" + i + "')");
+    assertThat(rows("SELECT id FROM t WHERE u = '00000000-0000-0000-0000-000000000003'")).containsExactly("[3]");
+    assertThat(rows("SELECT id FROM t WHERE at = '2020-01-02'")).containsExactly("[2]");
+    assertThat(rows("SELECT id FROM t ORDER BY at DESC LIMIT 2")).containsExactly("[5]", "[4]");
+    assertThat(rows("SELECT id FROM t ORDER BY u LIMIT 2")).containsExactly("[1]", "[2]");
+  }
+
+  @Test
+  void aDeferredKeyOnAGeneratedColumnAndARollbackToASavepoint() {
+    run("CREATE TABLE p (id int PRIMARY KEY)",
+        "CREATE TABLE c (id int PRIMARY KEY, a int, g int GENERATED ALWAYS AS (a * 2) STORED REFERENCES p DEFERRABLE INITIALLY DEFERRED)",
+        "BEGIN", "INSERT INTO c (id, a) VALUES (1, 1)", "INSERT INTO p VALUES (2)", "COMMIT",
+        "BEGIN", "INSERT INTO c (id, a) VALUES (2, 5)");
+    assertThat(refused("COMMIT")).startsWith("23503 ");
+
+    // the savepoints of the engine, which the language has no statement for yet
+    database.begin();
+    final TransactionContext transaction = ((DatabaseInternal) database).getTransaction();
+    transaction.setSavepoint("s");
+    database.command("sql", "UPDATE c SET a = 9").close();
+    assertThat(rows("SELECT a, g FROM c")).containsExactly("[9, 18]");
+    transaction.rollbackToSavepoint("s");
+    assertThat(rows("SELECT a, g FROM c")).containsExactly("[1, 2]");
+    database.commit();
+    assertThat(rows("SELECT a, g FROM c")).containsExactly("[1, 2]");
   }
 
   @Test

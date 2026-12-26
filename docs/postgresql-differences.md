@@ -374,7 +374,7 @@ The engine evaluates each `CHECK` for every record that any language creates or 
 
 ### Generated columns
 
-`GENERATED ALWAYS AS (expression) STORED` computes a column from the other columns of the row, in `CREATE TABLE` and `ADD COLUMN`, as PostgreSQL 18 does: the same errors (`428C9`, `42P17`), `DROP EXPRESSION`, and the answers of `information_schema.columns`, `pg_attribute`, and `pg_attrdef`.
+`GENERATED ALWAYS AS (expression) STORED` computes a column from the other columns of the row, in `CREATE TABLE` and `ADD COLUMN`, as PostgreSQL 18 does: the same errors (`428C9`, `42P17`), `DROP EXPRESSION`, and the answers of `information_schema.columns`, `pg_attribute`, and `pg_attrdef`. `COPY` without a column list leaves such a column out, one that names it is `42P10`, and a row that `COPY ... FROM` loads gets its value.
 
 | | PostgreSQL 18 | ArcadeDB |
 |---|---|---|
@@ -383,6 +383,7 @@ The engine evaluates each `CHECK` for every record that any language creates or 
 | A value for the column from the `sql` or openCypher language | | replaced by the computed one, not refused: the engine computes the column in every record it writes |
 | The expression | any immutable one | what a [check constraint](#check-constraints) can hold |
 | A generated column of a link table | | `0A000` |
+| `ALTER TYPE ... RENAME VALUE` of a label that the expression or a check names | renamed in the expression too | `0A000` |
 
 ## Foreign keys
 

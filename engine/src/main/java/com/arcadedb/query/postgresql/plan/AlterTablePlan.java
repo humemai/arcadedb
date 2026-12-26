@@ -498,7 +498,7 @@ public final class AlterTablePlan {
       CheckExpression.generation(table.name(), spec.generated.value(), column -> {
         final CreateTablePlan.Spec read = added.get(column);
         return read != null ? CreateTablePlan.declared(column, read) : declared.apply(column);
-      }, CreateTablePlan.declared(spec.name, spec), generated);
+      }, CreateTablePlan.declared(spec.name, spec), generated, database.getSchema());
     }
   }
 
@@ -2227,7 +2227,7 @@ public final class AlterTablePlan {
       if (type instanceof EdgeType && (Column.SOURCE_ID.equals(column) || Column.TARGET_ID.equals(column)))
         throw refused("A CHECK that reads an end of a link table", constraint.position(), "Check a column of the table");
       return declared.apply(column);
-    });
+    }, database.getSchema());
     final Object value = type.getCustomValue(CheckConstraint.CUSTOM_KEY);
     final List<CheckConstraint> checks = new ArrayList<>(value == null ? List.of() : CheckConstraint.fromJson(value.toString()));
     // as PostgreSQL, a check with the name and the expression of an inherited one is merged with it: the table gets its own copy

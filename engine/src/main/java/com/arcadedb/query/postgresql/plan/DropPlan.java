@@ -402,6 +402,12 @@ public final class DropPlan {
     if (dropped.isEmpty())
       return answer("DROP TYPE: no such type, nothing to do");
     for (final EnumTypes type : dropped.values()) {
+      // an expression can cast to the type without any column of it
+      for (final DocumentType table : database.getSchema().getTypes())
+        if (EnumTypePlan.expressionsOf(table).stream().anyMatch(expression -> CheckExpression.castsTo(expression, type.name())))
+          throw new PostgreSQLEvaluationException("2BP01", "cannot drop type " + type.name() + " because other objects depend on it."
+              + " Detail: an expression of table " + table.getName() + " depends on type " + type.name()
+              + ". Hint: Drop the constraint or the column that casts to it first.");
       final List<EnumTypes.Use> using = EnumTypes.columnsOf(database, type.name());
       if (!using.isEmpty()) {
         if (statement.cascade())

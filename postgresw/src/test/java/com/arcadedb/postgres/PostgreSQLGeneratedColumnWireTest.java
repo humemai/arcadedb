@@ -18,6 +18,12 @@
  */
 package com.arcadedb.postgres;
 
+import org.postgresql.PGConnection;
+import org.testcontainers.Testcontainers;
+import org.testcontainers.containers.Container;
+import java.io.StringReader;
+import java.io.StringWriter;
+import java.sql.SQLException;
 import org.junit.jupiter.api.Test;
 import org.testcontainers.containers.GenericContainer;
 
@@ -75,6 +81,83 @@ class PostgreSQLGeneratedColumnWireTest extends PostgreSQLSideBySideTestBase {
         both(postgres, arcade, statement);
       same(postgres, arcade, "SELECT * FROM t ORDER BY id");
       assertThat(failures).as(String.join("\n", failures)).isEmpty();
+    }
+  }
+
+  /** A COPY without a column list leaves the generated columns out, one that names one is refused, and a query shows them. */
+  @Test
+  void copyLeavesItOut() throws Exception {
+    try (final GenericContainer<?> server = startPostgres(); final Connection postgres = postgres(server, "");
+        final Connection arcade = arcade("")) {
+      both(postgres, arcade, "CREATE TABLE t (a integer, g integer GENERATED ALWAYS AS (a * 2) STORED, b text)");
+      both(postgres, arcade, "INSERT INTO t (a, b) VALUES (1, 'x')");
+      for (final String copy : List.of("COPY t TO STDOUT", "COPY t TO STDOUT (FORMAT csv, HEADER)", "COPY t (b, a) TO STDOUT",
+          "COPY (SELECT * FROM t) TO STDOUT", "COPY t (a, g) TO STDOUT", "COPY t (g) TO STDOUT", "COPY t (nosuch, g) TO STDOUT"))
+        compare(copy, out(postgres, copy), out(arcade, copy));
+      for (final String copy : List.of("COPY t FROM STDIN", "COPY t (a, b) FROM STDIN", "COPY t (a, g) FROM STDIN",
+          "COPY t (g) FROM STDIN"))
+        compare(copy, in(postgres, copy, "2\ty\n"), in(arcade, copy, "2\ty\n"));
+      compare("a third field", in(postgres, "COPY t FROM STDIN", "3\t6\tz\n"), in(arcade, "COPY t FROM STDIN", "3\t6\tz\n"));
+      same(postgres, arcade, "SELECT * FROM t ORDER BY a, b");
+      // a mixed-case name written without quotes, as the language finds it
+      run(arcade, "CREATE TABLE \"Person\" (age integer, twice integer GENERATED ALWAYS AS (age * 2) STORED)");
+      compare("load", "loaded 1", in(arcade, "COPY person FROM STDIN", "4\n"));
+      compare("unload", "4\n", out(arcade, "COPY person TO STDOUT"));
+      compare("named", "42P10", out(arcade, "COPY person (age, twice) TO STDOUT").substring(0, 5));
+      assertThat(failures).as(String.join("\n", failures)).isEmpty();
+    }
+  }
+
+  /** The file that pg_dump writes: psql loads it, and the table and the rows it makes read as those it came from. */
+  @Test
+  void aPgDumpFileLoads() throws Exception {
+    requireDocker();
+    Testcontainers.exposeHostPorts(getServerPostgresPort());
+    try (final GenericContainer<?> container = startPostgres(); final Connection postgres = postgres(container, "");
+        final Connection arcade = arcade("")) {
+      run(postgres, "CREATE TABLE t (id integer PRIMARY KEY, a integer, g integer GENERATED ALWAYS AS (a * 2) STORED, b text,"
+          + " l text GENERATED ALWAYS AS (lower(b)) STORED NOT NULL)");
+      run(postgres, "INSERT INTO t (id, a, b) VALUES (1, 5, 'Ab'), (2, NULL, 'C')");
+      shell(container, "PGPASSWORD=sidebyside pg_dump -h localhost -U postgres --no-owner -t t -f /tmp/dump.sql sidebyside");
+      final String server = "PGPASSWORD=" + DEFAULT_PASSWORD_FOR_TESTS + " PGSSLMODE=disable PGOPTIONS='-c arcadedb.language=postgresql' ";
+      final String target = " -h host.testcontainers.internal -p " + getServerPostgresPort() + " -U root -d " + getDatabaseName();
+      shell(container, server + "psql -X -q -v ON_ERROR_STOP=1" + target + " -f /tmp/dump.sql");
+      same(postgres, arcade, "SELECT * FROM t ORDER BY id");
+      same(postgres, arcade, "SELECT column_name, is_generated, generation_expression FROM information_schema.columns"
+          + " WHERE table_name = 't' ORDER BY column_name");
+      // the rows as pg_dump reads them, which leaves the generated columns out
+      compare("COPY t TO STDOUT", out(postgres, "COPY t TO STDOUT"), out(arcade, "COPY t TO STDOUT"));
+      assertThat(failures).as(String.join("\n", failures)).isEmpty();
+    }
+  }
+
+  private static String shell(final GenericContainer<?> container, final String command) throws Exception {
+    final Container.ExecResult result = container.execInContainer("sh", "-c", command);
+    assertThat(result.getStderr()).isEmpty();
+    return result.getStdout();
+  }
+
+  /** The data of a COPY TO, or the SQLSTATE and the message of its refusal. */
+  private static String out(final Connection connection, final String copy) throws Exception {
+    try {
+      final StringWriter data = new StringWriter();
+      connection.unwrap(PGConnection.class).getCopyAPI().copyOut(copy, data);
+      return data.toString();
+    } catch (final SQLException e) {
+      return refusal(e);
+    }
+  }
+
+  /** The SQLSTATE and the message; the language writes the detail into the message, and names no table for a column not there. */
+  private static String refusal(final SQLException e) {
+    return e.getSQLState() + " " + e.getMessage().split("\n")[0].split("\\. Detail: ")[0].replace(" of relation \"t\"", "");
+  }
+
+  private static String in(final Connection connection, final String copy, final String data) throws Exception {
+    try {
+      return "loaded " + connection.unwrap(PGConnection.class).getCopyAPI().copyIn(copy, new StringReader(data));
+    } catch (final SQLException e) {
+      return refusal(e);
     }
   }
 

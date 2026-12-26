@@ -539,7 +539,7 @@ public final class CreateTablePlan {
   }
 
   /** The generated columns of the table, each compiled over its columns. */
-  private static List<GeneratedColumn> generated(final String table, final Map<String, Spec> columns, final Set<String> ends) {
+  private List<GeneratedColumn> generated(final String table, final Map<String, Spec> columns, final Set<String> ends) {
     final Set<String> names = columns.values().stream().filter(spec -> spec.generated != null).map(spec -> spec.name)
         .collect(Collectors.toSet());
     final List<GeneratedColumn> generated = new ArrayList<>(names.size());
@@ -554,7 +554,7 @@ public final class CreateTablePlan {
       CheckExpression.generation(table, spec.generated.value(), column -> {
         final Spec read = columns.get(column);
         return read == null ? null : declared(column, read);
-      }, declared(spec.name, spec), names);
+      }, declared(spec.name, spec), names, database.getSchema());
       generated.add(new GeneratedColumn(spec.name, spec.generated.text()));
     }
     return generated;
@@ -585,7 +585,7 @@ public final class CreateTablePlan {
    * the one the statement gives, else the one PostgreSQL would give: {@code table_column_check} for an expression that reads one
    * column, else {@code table_check}, with a number when it is taken.
    */
-  private static List<CheckConstraint> checks(final String table, final Map<String, Spec> columns, final Set<String> ends,
+  private List<CheckConstraint> checks(final String table, final Map<String, Spec> columns, final Set<String> ends,
       final List<CreateTableStatement.Constraint> written, final Set<String> foreignKeyNames) {
     final List<CreateTableStatement.Constraint> inOrder = new ArrayList<>(written);
     inOrder.sort(Comparator.<CreateTableStatement.Constraint>comparingInt(each -> each.position().line())
@@ -598,7 +598,7 @@ public final class CreateTablePlan {
           throw unsupported("A CHECK that reads an end of a link table", constraint.position());
         final Spec spec = columns.get(column);
         return spec == null ? null : declared(column, spec);
-      });
+      }, database.getSchema());
       String name = constraint.name() == null ? null : constraint.name().value();
       if (name != null) {
         if (!taken.add(name))

@@ -58,6 +58,7 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.network.binary.ChannelBinaryServer;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
+import com.arcadedb.query.postgresql.catalog.Table;
 import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.postgresql.SearchPath;
@@ -4348,6 +4349,7 @@ public class PostgresNetworkExecutor extends Thread {
     try (final RunningStatement statement = startStatement(language, copy.getQuery())) {
       List<String> columns = copy.getColumns();
       List<String> names = copy.getColumnNames();
+      requireNoGeneratedColumn(copy);
       final String insert;
       try (final QueryAdmissionGate.Ticket ignored = QueryAdmissionGate.getInstance().admit()) {
         if (columns.isEmpty()) {
@@ -4413,16 +4415,52 @@ public class PostgresNetworkExecutor extends Thread {
 
   /**
    * The columns of a COPY that lists none. {@code SELECT *} of a type made in {@code sql} has its record id, {@code rid}, too,
-   * which no {@code INSERT} can write: it is left out, unless the type declares a property of that name.
+   * which no {@code INSERT} can write: it is left out, unless the type declares a property of that name. So is a generated column
+   * (fork issue #972), as in PostgreSQL: it has no data of its own.
    */
   private List<String> copyColumnsOfTable(final PostgreSQLQueryEngine engine, final PostgresCopyStatement copy) {
     final List<String> names = engine.describe("SELECT * FROM ONLY " + copy.getTable()).stream().map(PostgreSQLResultSet.Column::name)
         .toList();
     final Schema schema = database.getSchema();
-    if (names.contains("rid") && schema.existsType(copy.getTableName()) && !schema.getType(copy.getTableName())
-        .existsPolymorphicProperty("rid"))
-      return names.stream().filter(name -> !name.equals("rid")).toList();
-    return names;
+    final Table table = copyTable(copy);
+    if (table == null)
+      return names;
+    final Set<String> left = new HashSet<>();
+    for (final com.arcadedb.query.postgresql.catalog.Column column : table.columns())
+      if (column.isGenerated())
+        left.add(column.name());
+    if (!table.documentType().existsPolymorphicProperty("rid"))
+      left.add("rid");
+    final List<String> kept = names.stream().filter(name -> !left.contains(name)).toList();
+    if (kept.isEmpty())
+      throw new PostgresCopyStatement.CopyException("COPY of a table whose columns are all generated is not supported: use COPY"
+          + " (SELECT ...) TO", PostgresCopyStatement.SQLSTATE_FEATURE_NOT_SUPPORTED);
+    return kept;
+  }
+
+  /** The table a COPY names, found as the language finds it, or {@code null}. */
+  private Table copyTable(final PostgresCopyStatement copy) {
+    return copy.getTable() == null ? null
+        : RelationalCatalog.of(database).findTable(
+            new com.arcadedb.query.postgresql.catalog.Identifier(copy.getTableName(), copy.getTable().endsWith("\"")));
+  }
+
+  /** As PostgreSQL: a COPY that names a generated column is refused, in both directions. */
+  private void requireNoGeneratedColumn(final PostgresCopyStatement copy) {
+    final Table table = copy.getColumnNames().isEmpty() ? null : copyTable(copy);
+    if (table == null)
+      return;
+    for (int i = 0; i < copy.getColumnNames().size(); i++) {
+      final String name = copy.getColumnNames().get(i);
+      final com.arcadedb.query.postgresql.catalog.Column column = table.findColumn(
+          new com.arcadedb.query.postgresql.catalog.Identifier(name, copy.getColumns().get(i).startsWith("\"")));
+      // a column that is not there, before it in the list, is what gets reported
+      if (column == null)
+        return;
+      if (column.isGenerated())
+        throw new PostgresCopyStatement.CopyException(
+            "column \"" + name + "\" is a generated column. Detail: Generated columns cannot be used in COPY.", "42P10");
+    }
   }
 
   private static String quoteColumn(final String name) {
@@ -4551,6 +4589,7 @@ public class PostgresNetworkExecutor extends Thread {
       applySessionToLanguage(language);
       errorQueryText = null;
       final PostgreSQLQueryEngine engine = (PostgreSQLQueryEngine) database.getQueryEngine(language);
+      requireNoGeneratedColumn(copy);
       if (copy.getTable() != null && copy.getColumns().isEmpty())
         queryText = "SELECT " + String.join(", ", copyColumnsOfTable(engine, copy).stream().map(PostgresNetworkExecutor::quoteColumn).toList())
             + " FROM ONLY " + copy.getTable();

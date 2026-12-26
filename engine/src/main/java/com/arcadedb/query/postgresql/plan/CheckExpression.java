@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.plan;
 
+import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import com.arcadedb.query.postgresql.eval.EnumValue;
 import com.arcadedb.query.postgresql.catalog.EnumTypes;
@@ -163,7 +164,7 @@ public final class CheckExpression {
       throw new IllegalArgumentException("no column " + column.property());
     // the expression may name its table, which for an inherited column is the one that declares it
     return generation(declaring.getName(), projection.expression(), declared(declaring, type), target,
-        GeneratedColumn.of(type).stream().map(GeneratedColumn::property).collect(Collectors.toSet()));
+        GeneratedColumn.of(type).stream().map(GeneratedColumn::property).collect(Collectors.toSet()), type.getSchema());
   }
 
   /**
@@ -172,13 +173,13 @@ public final class CheckExpression {
    * @param generated the generated columns of the table, none of which an expression reads
    */
   static CheckExpression generation(final String table, final Expression expression, final Function<String, Column> declared,
-      final Column target, final Set<String> generated) {
+      final Column target, final Set<String> generated, final Schema schema) {
     final CheckExpression compiled = compile(table, expression, name -> {
       if (generated.contains(name))
         throw new PostgreSQLEvaluationException("42P17",
             "cannot use generated column \"" + name + "\" in column generation expression");
       return declared.apply(name);
-    }, Purpose.GENERATED);
+    }, Purpose.GENERATED, schema);
     final Evaluable value = compiled.condition;
     // a cast from or to timestamp with time zone follows the TimeZone of the session, so the expression is not immutable
     if (value.type() != PgType.UNKNOWN && (value.type() == PgType.TIMESTAMPTZ) != (target.type() == ColumnType.TIMESTAMPTZ))
@@ -203,11 +204,11 @@ public final class CheckExpression {
       throw new IllegalArgumentException("not an expression: " + text);
     final Function<String, Column> declared = declared(declaring, type);
     try {
-      return compile(declaring.getName(), projection.expression(), declared);
+      return compile(declaring.getName(), projection.expression(), declared, type.getSchema());
     } catch (final PostgreSQLEvaluationException asEnum) {
       // a check added when an enum column was read as its text, such as length(mood) > 0, still holds as it did
       return compile(declaring.getName(), projection.expression(), declared.andThen(
-          column -> column == null || column.enumType() == null ? column : Column.declaration(column.name(), ColumnType.VARCHAR)));
+          column -> column == null || column.enumType() == null ? column : Column.declaration(column.name(), ColumnType.VARCHAR)), type.getSchema());
     }
   }
 
@@ -306,8 +307,9 @@ public final class CheckExpression {
    *
    * @param declared the column of a name, {@code null} when the table has none that a check can read
    */
-  static CheckExpression compile(final String table, final Expression expression, final Function<String, Column> declared) {
-    return compile(table, expression, declared, Purpose.CHECK);
+  static CheckExpression compile(final String table, final Expression expression, final Function<String, Column> declared,
+      final Schema schema) {
+    return compile(table, expression, declared, Purpose.CHECK, schema);
   }
 
   /**
@@ -316,12 +318,13 @@ public final class CheckExpression {
    *
    * @param declared the column of a name, {@code null} when the table has none
    */
-  static void checkIndexCondition(final String table, final Expression expression, final Function<String, Column> declared) {
-    compile(table, expression, declared, Purpose.INDEX);
+  static void checkIndexCondition(final String table, final Expression expression, final Function<String, Column> declared,
+      final Schema schema) {
+    compile(table, expression, declared, Purpose.INDEX, schema);
   }
 
   private static CheckExpression compile(final String table, final Expression expression,
-      final Function<String, Column> declared, final Purpose purpose) {
+      final Function<String, Column> declared, final Purpose purpose, final Schema schema) {
     walk(expression, node -> requireAllowed(node, purpose));
 
     final Map<String, Integer> slots = new LinkedHashMap<>();
@@ -363,8 +366,8 @@ public final class CheckExpression {
 
       @Override
       public EnumTypes enumType(final String name) {
-        return columns.stream().map(Column::enumType).filter(each -> each != null && each.name().equals(name)).findFirst()
-            .orElse(null);
+        // of a column, or of a cast such as 'x'::mood where no column of that type is read
+        return EnumTypes.find(schema, name);
       }
     };
     final ExpressionCompiler compiler = new ExpressionCompiler(scope, Parameters.NONE);
@@ -480,6 +483,18 @@ public final class CheckExpression {
 
   private static String functionName(final Expression.FunctionCall call) {
     return call.name().get(call.name().size() - 1).value().toLowerCase(Locale.ROOT);
+  }
+
+  /** Whether a stored expression casts to the type of this name, as {@code 'x'::mood} does without reading a column of it. */
+  static boolean castsTo(final String text, final String typeName) {
+    final boolean[] found = { false };
+    if (StatementParser.parse("SELECT " + text) instanceof SelectStatement select
+        && select.items().get(0) instanceof SelectItem.Projection projection)
+      walk(projection.expression(), node -> {
+        if (node instanceof Expression.Cast cast && cast.type().name().get(cast.type().name().size() - 1).equals(typeName))
+          found[0] = true;
+      });
+    return found[0];
   }
 
   static void walk(final Expression node, final Consumer<Expression> visit) {

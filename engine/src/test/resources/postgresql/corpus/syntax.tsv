@@ -1682,3 +1682,6 @@ sp-release-savepoint	ok	inside	-	RELEASE SAVEPOINT a	fork issue #968	-
 sp-release	ok	inside	-	RELEASE a	fork issue #968	-
 sp-quoted-name	ok	inside	-	SAVEPOINT "My ""a"""	fork issue #968	-
 sp-rollback-work-to	ok	inside	-	ROLLBACK WORK TO "My a"	fork issue #968	-
+create-table-generated-stored	ok	inside	-	CREATE TABLE gen (a integer, g integer GENERATED ALWAYS AS (a * 2) STORED)	s3	-
+alter-table-add-generated-stored	ok	inside	-	ALTER TABLE person ADD COLUMN twice integer GENERATED ALWAYS AS (age * 2) STORED	s3	-
+alter-table-drop-expression	ok	inside	-	ALTER TABLE person ALTER COLUMN twice DROP EXPRESSION IF EXISTS	s3	-

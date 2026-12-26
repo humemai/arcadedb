@@ -209,7 +209,7 @@ public final class CreateIndexPlan {
       if (vector)
         throw unsupported("A WHERE clause of an hnsw index", statement.predicate().position());
       CheckExpression.checkIndexCondition(table.name(), statement.predicate(),
-          column -> table.findColumn(new Identifier(column, true)));
+          column -> table.findColumn(new Identifier(column, true)), database.getSchema());
       if (statement.unique())
         throw new PostgreSQLFeatureNotSupportedException("A unique index with a WHERE clause is not supported by the postgresql"
             + " language, because the engine would hold the key unique over every row (" + statement.position() + ")",
