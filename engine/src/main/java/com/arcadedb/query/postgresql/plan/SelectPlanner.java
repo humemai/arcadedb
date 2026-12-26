@@ -3151,7 +3151,7 @@ public class SelectPlanner {
    */
   private TableSource pathOfConstants(final TableSource table, final List<Expression> terms, final ExpressionCompiler compiler,
       final boolean joined, final boolean oneIsEqual) {
-    TableSource best = table;
+    final List<TableSource> byOneColumn = new ArrayList<>();
     final Map<String, Column> columnOf = new HashMap<>();
     final Map<String, Evaluable> valueOf = new HashMap<>();
     // the equality on each property, for a sample
@@ -3186,16 +3186,22 @@ public class SelectPlanner {
         return candidate;
       if (candidate != null) {
         termOf.putIfAbsent(candidate.keyColumns().get(0).property(), conjunct);
-        if (best.access() == TableSource.Access.SCAN || findsFewer(candidate, best, termOf, compiler))
-          best = candidate;
+        byOneColumn.add(candidate);
       }
       final Column kept = keepKey(table, left, right, columnOf, valueOf);
       final Column keyed = kept != null ? kept : keepKey(table, right, left, columnOf, valueOf);
       if (keyed != null)
         termOf.putIfAbsent(keyed.property(), conjunct);
     }
-    final TableSource lookup = ranged(table, bestLookup(table, best, columnOf, valueOf, termOf, compiler), terms, columnOf, valueOf,
-        termOf, compiler);
+    TableSource best = uniqueLookup(table, byOneColumn, columnOf, valueOf);
+    if (best == null) {
+      best = table;
+      for (final TableSource candidate : byOneColumn)
+        if (best.access() == TableSource.Access.SCAN || findsFewer(candidate, best, termOf, compiler))
+          best = candidate;
+      best = bestLookup(table, best, columnOf, valueOf, termOf, compiler);
+    }
+    final TableSource lookup = ranged(table, best, terms, columnOf, valueOf, termOf, compiler);
     final TableSource chosen = lookup.access() == TableSource.Access.SCAN ? narrowed(table, terms, compiler) : lookup;
     if (listOf.isEmpty())
       return chosen;
@@ -3402,6 +3408,8 @@ public class SelectPlanner {
       return chosen;
     final Set<String> keyed = chosen.keyColumns().stream().map(Column::property).collect(Collectors.toSet());
     TableSource best = chosen;
+    // of two indexes that start with the same columns only one lookup is counted
+    final Set<List<String>> starts = new HashSet<>();
     for (final TableSource.IndexedProperties index : table.indexedProperties()) {
       final List<String> properties = index.properties();
       int leading = 0;
@@ -3411,7 +3419,7 @@ public class SelectPlanner {
         continue;
       final String next = properties.get(leading);
       final IndexRange range = rangeOf.values().stream().filter(of -> of.column().property().equals(next)).findFirst().orElse(null);
-      if (range == null)
+      if (range == null || !starts.add(properties.subList(0, leading + 1)))
         continue;
       final TableSource candidate = lookupBy(table, properties.subList(0, leading), columnOf, valueOf).withKeyRange(range);
       if (best == chosen || findsFewer(candidate, best, termOf, compiler))
@@ -3482,14 +3490,30 @@ public class SelectPlanner {
   }
 
   /**
+   * The lookup by all columns of a unique index, {@code null} when the equalities give none. It finds one row at most, so it is taken
+   * before the entries of any other index are counted (fork issue #976).
+   */
+  private static TableSource uniqueLookup(final TableSource table, final List<TableSource> byOneColumn, final Map<String, Column> columnOf,
+      final Map<String, Evaluable> valueOf) {
+    for (final TableSource candidate : byOneColumn)
+      if (candidate.isUniqueLookup())
+        return candidate;
+    if (!columnOf.isEmpty())
+      for (final TableSource.IndexedProperties index : table.indexedProperties())
+        if (index.unique() && columnOf.keySet().containsAll(index.properties()))
+          return lookupBy(table, index.properties(), columnOf, valueOf);
+    return null;
+  }
+
+  /**
    * The best lookup by an index that starts with columns of the equalities (fork issue #683): {@code a = 1 AND b = 2} reads an index on
    * {@code (a, b)} by both, and {@code a = 1} reads it by the first when no index on {@code a} alone is there. {@code best} is the
    * lookup by one column, or the scan. A lookup by more columns is taken unless the other one finds fewer rows, and a lookup by as many
-   * or less when it finds fewer (fork issue #782). A lookup of all columns of a unique index is taken at once.
+   * or less when it finds fewer (fork issue #782). Of a unique index some columns are missing here, see {@link #uniqueLookup}.
    */
   private TableSource bestLookup(final TableSource table, final TableSource best, final Map<String, Column> columnOf,
       final Map<String, Evaluable> valueOf, final Map<String, Expression> termOf, final ExpressionCompiler compiler) {
-    if (columnOf.isEmpty() || best.isUniqueLookup())
+    if (columnOf.isEmpty())
       return best;
     // the lists of columns that a lookup can use, each one the start of an index
     final Set<List<String>> starts = new HashSet<>();
@@ -3497,9 +3521,6 @@ public class SelectPlanner {
       int leading = 0;
       while (leading < index.properties().size() && columnOf.containsKey(index.properties().get(leading)))
         leading++;
-      if (index.unique() && leading == index.properties().size())
-        // one row at most
-        return lookupBy(table, index.properties(), columnOf, valueOf);
       if (leading > 0)
         starts.add(index.properties().subList(0, leading));
     }
