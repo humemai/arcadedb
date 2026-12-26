@@ -83,6 +83,8 @@ public final class AstPrinter {
       case AlterSequenceStatement alter -> "ALTER SEQUENCE " + (alter.ifExists() ? "IF EXISTS " : "") + dotted(alter.name())
           + (alter.rename() != null ? " RENAME TO " + print(alter.rename())
           : alter.ownedBy() != null ? " OWNED BY " + dotted(alter.ownedBy()) : options(alter.options()));
+      case AlterRenameStatement rename -> "ALTER " + (rename.index() ? "INDEX " : "VIEW ") + (rename.ifExists() ? "IF EXISTS " : "")
+          + dotted(rename.name()) + " RENAME TO " + print(rename.to());
       case AlterOwnerStatement alter -> "ALTER " + alter.kind().name() + (alter.ifExists() ? " IF EXISTS " : " ") + dotted(alter.name())
           + " OWNER TO " + print(alter.owner());
       case AlterTypeStatement alter -> "ALTER TYPE " + dotted(alter.name()) + (alter.kind() == AlterTypeStatement.Kind.ADD_VALUE

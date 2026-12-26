@@ -28,5 +28,5 @@ package com.arcadedb.query.postgresql.ast;
  */
 public sealed interface Statement extends Node permits SelectStatement, LockingSelectStatement, SetOperationStatement, WithStatement, ExplainStatement, ExplainWriteStatement, EmptyStatement, WriteStatement,
     TransactionStatement, CreateTableStatement, CreateIndexStatement, CreateExtensionStatement, AlterTableStatement, DropStatement,
-    TruncateStatement, CommentStatement, MaintenanceStatement, DeclareStatement, FetchStatement, CloseStatement, DiscardSequencesStatement, CreateViewStatement, CreateTypeStatement, AlterTypeStatement, CreateTableAsStatement, CreateSequenceStatement, AlterSequenceStatement, AlterOwnerStatement {
+    TruncateStatement, CommentStatement, MaintenanceStatement, DeclareStatement, FetchStatement, CloseStatement, DiscardSequencesStatement, CreateViewStatement, CreateTypeStatement, AlterTypeStatement, CreateTableAsStatement, CreateSequenceStatement, AlterSequenceStatement, AlterOwnerStatement, AlterRenameStatement {
 }

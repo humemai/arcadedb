@@ -482,6 +482,9 @@ A view is a plain view: a stored query that reads like a table, and no copy of i
 | A write to a view | runs for a simple view (one table, no `GROUP BY`, no `DISTINCT`, no aggregate) | `55000` for every view, with the hint to write to the table that the view reads |
 | `TEMPORARY`, `RECURSIVE`, `WITH (options)`, `WITH CHECK OPTION` | allowed | `0A000` with a hint |
 | `MATERIALIZED` | `CREATE MATERIALIZED VIEW` | `0A000`; the `sql` language has `CREATE MATERIALIZED VIEW` |
+| `ALTER VIEW ... RENAME TO` | the views that read it follow | runs, `0A000` when another view reads it: a view is kept as the text of its query (fork issue [#960](https://github.com/humemai/arcadedb/issues/960)) |
+| `ALTER TABLE ... RENAME TO` of a table that a view reads | the view follows | `0A000` (fork issue [#961](https://github.com/humemai/arcadedb/issues/961)) |
+| `ALTER INDEX ... RENAME TO` | any index | an index that `CREATE INDEX` named, the index of a key (its constraint is renamed too), a table, or a view; another relation is `0A000` |
 | Columns of `SELECT *` | fixed when the view is made | the names and types are kept, and a column that the table gains later is not shown. A column that the table loses is an error at the read (`42703`, or `55000` with the hint to drop the view and make it again); PostgreSQL refuses the `DROP COLUMN` (`2BP01`) |
 | `DROP TABLE` of a table that a view reads | `2BP01` without `CASCADE`, which drops the view | the same. Inside a transaction block `DROP TABLE` of a table that a view reads is refused, as for a table with a foreign key |
 | `DROP VIEW` of a view that another view reads | `2BP01` without `CASCADE`, which drops the reader | the same |

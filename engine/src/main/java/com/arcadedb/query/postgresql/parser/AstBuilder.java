@@ -35,6 +35,7 @@ import com.arcadedb.query.postgresql.ast.AlterTypeStatement;
 import com.arcadedb.query.postgresql.ast.CreateTypeStatement;
 import com.arcadedb.query.postgresql.ast.CreateSequenceStatement;
 import com.arcadedb.query.postgresql.ast.AlterOwnerStatement;
+import com.arcadedb.query.postgresql.ast.AlterRenameStatement;
 import com.arcadedb.query.postgresql.ast.AlterSequenceStatement;
 import com.arcadedb.query.postgresql.ast.SequenceOptions;
 import com.arcadedb.query.postgresql.ast.CreateViewStatement;
@@ -170,6 +171,8 @@ final class AstBuilder {
       return createSequence(command.createSequenceStmt());
     if (stmt instanceof AlterOwnerCommandContext command)
       return alterOwner(command.alterOwnerStmt());
+    if (stmt instanceof AlterRenameCommandContext command)
+      return alterRename(command.alterRenameStmt());
     if (stmt instanceof AlterSequenceCommandContext command)
       return alterSequence(command.alterSequenceStmt());
     if (stmt instanceof AlterTypeCommandContext command)
@@ -528,6 +531,11 @@ final class AstBuilder {
   private CreateSequenceStatement createSequence(final CreateSequenceStmtContext context) {
     return new CreateSequenceStatement(position(context.getStart()), context.NOT() != null,
         qualifiedName(context.name, context.name.getStart()), sequenceOptions(context.options));
+  }
+
+  private AlterRenameStatement alterRename(final AlterRenameStmtContext context) {
+    return new AlterRenameStatement(position(context.getStart()), context.kind.getType() == PostgreSQLParser.INDEX,
+        qualifiedName(context.name, context.name.getStart()), has(context, PostgreSQLParser.IF), name(context.newName));
   }
 
   private AlterSequenceStatement alterSequence(final AlterSequenceStmtContext context) {

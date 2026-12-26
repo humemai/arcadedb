@@ -72,6 +72,7 @@ stmt
   | createSequenceStmt SEMI?   # createSequenceCommand
   | alterOwnerStmt SEMI?   # alterOwnerCommand
   | alterSequenceStmt SEMI?    # alterSequenceCommand
+  | alterRenameStmt SEMI?     # alterRenameCommand
   | alterTypeStmt SEMI?    # alterTypeCommand
   | alterTableStmt SEMI?   # alterTableCommand
   | dropStmt SEMI?         # dropCommand
@@ -391,6 +392,11 @@ alterOwnerStmt
 
 roleSpec
   : colId | CURRENT_ROLE | CURRENT_USER | SESSION_USER
+  ;
+
+// ALTER INDEX and ALTER VIEW of a name (RenameStmt of gram.y)
+alterRenameStmt
+  : ALTER kind=(INDEX | VIEW) (IF EXISTS)? name=qualifiedName RENAME TO newName=colId
   ;
 
 // every table of a tablespace
