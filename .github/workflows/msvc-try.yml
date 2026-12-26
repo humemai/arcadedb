@@ -1,0 +1,25 @@
+name: msvc try
+on:
+  push:
+    branches: [ "scratch/native-msvc" ]
+permissions:
+  contents: read
+jobs:
+  c:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - shell: cmd
+        run: |
+          for /f "delims=" %%i in ('"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath') do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          cd native\try
+          for %%f in ("/fp:contract" "/fp:fast") do for %%s in (k.c plain.c) do for %%l in (8 16 32) do (
+            echo == %%s %%~f lanes %%l
+            cl /nologo /O2 /Qvec-report:2 /arch:AVX2 %%~f /DLANES=%%l /c %%s /Fok.obj
+            cl /nologo /O2 t.c k.obj /Fet.exe >nul
+            t.exe
+          )
+          where clang-cl
