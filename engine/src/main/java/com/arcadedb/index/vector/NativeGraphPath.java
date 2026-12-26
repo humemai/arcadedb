@@ -25,6 +25,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.utility.IntHashSet;
@@ -63,10 +64,10 @@ import java.util.logging.Level;
 /**
  * Everything an {@link LSMVectorIndex} does with a {@link NativeVectorGraph} instead of its JVector graph (prototype).
  * <p>
- * The graph is built from the index's pages on first use. A committed put is inserted after the index write lock is released and
- * before the put returns; a delete is applied only once the commit can no longer be undone; a rollback deletes what its commit
- * had inserted. The delta buffer stays empty and nothing is rebuilt. Commits are kept out by the data file lock while the graph
- * is built.
+ * The graph is loaded or built from the index's pages by {@code CREATE INDEX}, or else on first use. A committed put is inserted
+ * before the index write lock is taken and before its id is published; a delete is applied only once the commit can no longer be
+ * undone; a rollback deletes what its commit had inserted. The delta buffer stays empty and nothing is rebuilt. Commits are kept
+ * out by the data file lock while the first graph is built.
  */
 final class NativeGraphPath {
   /**
@@ -93,7 +94,6 @@ final class NativeGraphPath {
   private final    LSMVectorIndex             index;
   private final    NativeVectorGraph.Provider implementation;
   private volatile NativeVectorGraph          graph;
-  /** Ids a commit has published in the locations and not yet inserted in the graph: searches score them beside the walk. */
   private volatile boolean                    closed;
   private volatile long                       buildMillis;
   private volatile int                        builds;
@@ -109,6 +109,10 @@ final class NativeGraphPath {
   /** Vectors apart from each other, at most {@link #MIN_DISTINCT}; their number is read without the lock. */
   private final List<float[]> apart = new CopyOnWriteArrayList<>();
   private volatile boolean    rowsRead;
+  /** One thread at a time reads the rows for them; writers offer theirs meanwhile. */
+  private final Object        rowReading = new Object();
+  /** A query's timeout stopped a build once: the next one is not bound to a deadline, or there would never be a graph. */
+  private volatile boolean    stoppedByDeadline;
   /** The live rows when there was no memory for the graph: no build until there are fewer, or a REBUILD. */
   private volatile long       noRoomRows = Long.MAX_VALUE;
   private int                 noRoom;
@@ -203,21 +207,29 @@ final class NativeGraphPath {
    * True once {@link #MIN_DISTINCT} vectors apart from each other were seen. The rows that are there are read once, until there are
    * enough; after that, writes show theirs ({@link #offerTrainingVector}), before they publish them, so none is missed.
    */
-  private boolean enoughToTrain() {
+  private boolean enoughToTrain(final WorkGuard guard) {
     if (apart.size() >= MIN_DISTINCT)
       return true;
-    if (!rowsRead) {
-      try (final CommittedReadScope ignored = CommittedReadScope.open(index.getDatabase())) {
-        for (final int id : index.vectorIndex().getAllVectorIds().toArray()) {
-          final float[] v = index.readPersistedVectorArray(id);
-          if (v != null)
-            offerTrainingVector(v);
-          if (apart.size() >= MIN_DISTINCT)
-            break;
+    if (!rowsRead)
+      synchronized (rowReading) {
+        if (!rowsRead) {
+          boolean all = true;
+          try (final CommittedReadScope ignored = CommittedReadScope.open(index.getDatabase())) {
+            for (final int id : index.vectorIndex().getAllVectorIds().toArray()) {
+              guard.check();
+              final float[] v = index.readPersistedVectorArray(id);
+              if (v != null)
+                offerTrainingVector(v);
+              else
+                all = false;
+              if (apart.size() >= MIN_DISTINCT)
+                break;
+            }
+          }
+          // a row not read, under a compaction for one, is read again next time
+          rowsRead = all;
         }
       }
-      rowsRead = true;
-    }
     return apart.size() >= MIN_DISTINCT;
   }
 
@@ -289,7 +301,9 @@ final class NativeGraphPath {
   }
 
   private synchronized void noRoom(final NativeVectorGraph.NoRoomException cause) {
-    noRoomRows = Math.max(1, index.vectorIndex().size());
+    // a real drop, not one delete, before the whole graph is tried again
+    final long rows = index.vectorIndex().size();
+    noRoomRows = Math.max(1, rows - rows / 10);
     noRoom++;
     LogManager.instance().log(this, Level.SEVERE,
         "There is no memory for the native graph of index '%s' (%s): searches score every row until it has fewer than %d rows or is rebuilt",
@@ -304,7 +318,10 @@ final class NativeGraphPath {
       graph = null;
       failed.close();
       // whatever was wrong with it must not come back from the file
-      deleteSnapshot(index.getDatabase(), index.getName());
+      if (index.getDatabase().getMode() == ComponentFile.MODE.READ_WRITE)
+        deleteSnapshot(index.getDatabase(), index.getName());
+      else
+        stale = true;
     }
   }
 
@@ -320,13 +337,20 @@ final class NativeGraphPath {
     index.deriveDimensionsFromData();
     if (index.getMetadata().dimensions < 1 || index.vectorIndex().size() >= noRoomRows)
       return;
-    // a saved graph was trained when it was built
-    if ((stale || !Files.exists(snapshotFile())) && !enoughToTrain())
-      return;
-    index.underNativeBuildLocks(guard, () -> {
-      if (graph == null && !closed && index.vectorIndex().size() < noRoomRows)
-        build(true, guard);
-    });
+    // still stopped by a cancel of the statement
+    final WorkGuard bound = stoppedByDeadline ? WorkGuard.forDeadline("the build of the native graph", Long.MAX_VALUE) : guard;
+    try {
+      // a saved graph was trained when it was built
+      if ((stale || !Files.exists(snapshotFile())) && !enoughToTrain(bound))
+        return;
+      index.underNativeBuildLocks(bound, () -> {
+        if (graph == null && !closed && index.vectorIndex().size() < noRoomRows)
+          build(true, bound);
+      });
+    } catch (final TimeoutException e) {
+      stoppedByDeadline = true;
+      throw e;
+    }
   }
 
   /**
@@ -338,7 +362,7 @@ final class NativeGraphPath {
       return;
     index.vectorIndex();
     index.deriveDimensionsFromData();
-    if (index.getMetadata().dimensions < 1 || !enoughToTrain())
+    if (index.getMetadata().dimensions < 1 || !enoughToTrain(guard))
       return;
     // asked for: try again
     noRoomRows = Long.MAX_VALUE;
@@ -347,10 +371,23 @@ final class NativeGraphPath {
         return;
       try (final CommittedReadScope ignored = CommittedReadScope.open(index.getDatabase())) {
         final long start = System.currentTimeMillis();
-        // no compaction renames ids while the graph build lock is held
-        final int[] ids = index.vectorIndex().getAllVectorIds().toArray();
-        final ByteBuffer rows = rowTable(ids, Set.of());
-        final Made made = make(ids, guard);
+        // Taken with commits kept out: an id that is published and not committed yet would be read with its row's old vector, and
+        // then counted as held. No compaction renames ids while the graph build lock is held
+        final int[][] taken = new int[1][];
+        final ByteBuffer[] table = new ByteBuffer[1];
+        index.withCommitsKeptOut(() -> {
+          taken[0] = index.vectorIndex().getAllVectorIds().toArray();
+          table[0] = rowTable(taken[0], Set.of());
+        });
+        final int[] ids = taken[0];
+        final ByteBuffer rows = table[0];
+        final Made made;
+        try {
+          made = make(ids, guard);
+        } catch (final NativeVectorGraph.NoRoomException e) {
+          noRoom(e);
+          throw e;
+        }
         if (made == null)
           return;
         boolean done = false;
@@ -381,7 +418,7 @@ final class NativeGraphPath {
       if (mayLoad && load(ids, start, guard))
         return;
       // a file that could not be used was not counted on above
-      if (!enoughToTrain())
+      if (!enoughToTrain(guard))
         return;
       try {
         final Made made = make(ids, guard);
