@@ -867,6 +867,8 @@ public final class AlterTablePlan {
         spec.notNull = true;
         spec.counted = constraint.kind() == CreateTableStatement.Kind.IDENTITY_ALWAYS ? CreateTablePlan.Counted.ALWAYS
             : CreateTablePlan.Counted.BY_DEFAULT;
+        if (constraint.value() instanceof Expression.IntegerLiteral start)
+          spec.start = CreateTablePlan.startValue(start.value().longValueExact(), CreateTablePlan.COUNTED_TYPES.get(spec.mapped.type()));
       }
       }
     if (spec.literal != null)
