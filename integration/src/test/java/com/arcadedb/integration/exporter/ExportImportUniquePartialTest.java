@@ -46,6 +46,23 @@ class ExportImportUniquePartialTest {
   }
 
   @Test
+  void aConditionThatNeedsTheTypeOfItsColumnIsImported() {
+    try (final Database database = new DatabaseFactory(SOURCE).create()) {
+      database.command("postgresql", "CREATE TABLE t (a int, tenant uuid)");
+      database.command("postgresql",
+          "CREATE UNIQUE INDEX t_tenant ON t (a) WHERE tenant <> '00000000-0000-0000-0000-000000000000'::uuid");
+      database.command("postgresql", "INSERT INTO t VALUES (1, '00000000-0000-0000-0000-000000000001')");
+      database.command("sql", "export database file://" + FILE + " with `overwrite` = true");
+    }
+    try (final Database database = new DatabaseFactory(TARGET).create()) {
+      database.command("sql", "import database file://" + new File("./exports/" + FILE).getAbsolutePath());
+      assertThat(database.countType("t", true)).isEqualTo(1);
+      assertThatThrownBy(() -> database.command("postgresql", "INSERT INTO t VALUES (1, '00000000-0000-0000-0000-000000000002')"))
+          .rootCause().isInstanceOf(DuplicatedKeyException.class);
+    }
+  }
+
+  @Test
   void theConditionOfTheIndexIsImported() {
     try (final Database database = new DatabaseFactory(SOURCE).create()) {
       database.command("postgresql", "CREATE TABLE t (a int, gone int)");

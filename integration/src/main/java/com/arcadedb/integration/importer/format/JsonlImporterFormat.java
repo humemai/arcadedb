@@ -555,6 +555,9 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
               .forEach(parent -> linkExportedSuperType(database, docType, parent));
         });
 
+    // fork issue #978: built once the types have their custom values, which say what type a column of a condition is
+    final List<Runnable> partialIndexes = new ArrayList<>();
+
     // Add indexes
     types.keySet()
         .forEach(typeName -> {
@@ -596,7 +599,7 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
 
                 // fork issue #978: a partial index is known by its name, and its condition is part of its definition
                 if (idx.has("where")) {
-                  loadPartialIndex(database, databaseSchema, typeName, idxFields, idx);
+                  partialIndexes.add(() -> loadPartialIndex(database, databaseSchema, typeName, idxFields, idx));
                   return;
                 }
 
@@ -665,6 +668,8 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
                 docType.setCustomValue(key, custom.get(key));
           }
         });
+
+    partialIndexes.forEach(Runnable::run);
 
     // The bucket-selection strategy goes LAST, for the reason LocalSchema's own loader puts it last: a
     // PARTITIONED strategy binds to an index, so it can only be restored once the indexes above exist. Losing it

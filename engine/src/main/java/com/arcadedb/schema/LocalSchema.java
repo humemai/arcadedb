@@ -4748,7 +4748,7 @@ public class LocalSchema implements Schema {
 
       final Set<String> before = sub.getPolymorphicPropertyNames();
       for (final TypeIndex index : sub.getMaintainedIndexes(false))
-        for (final String indexProperty : index.getPropertyNames()) {
+        for (final String indexProperty : LocalDocumentType.namesReadBy(sub, index)) {
           final String property = Index.basePropertyName(indexProperty);
           if (before.contains(property) && !propertyNamesWithout(sub, type, memo).contains(property))
             throw new SchemaException(

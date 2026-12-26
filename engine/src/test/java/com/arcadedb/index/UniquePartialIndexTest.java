@@ -229,6 +229,19 @@ class UniquePartialIndexTest extends TestHelper {
   }
 
   @Test
+  void aSupertypeThatDeclaresWhatTheConditionReadsStays() {
+    database.command("sql", "CREATE DOCUMENT TYPE marked").close();
+    database.command("sql", "CREATE PROPERTY marked.gone BOOLEAN").close();
+    database.command("sql", "CREATE DOCUMENT TYPE note EXTENDS marked").close();
+    database.command("sql", "CREATE PROPERTY note.code STRING").close();
+    database.transaction(() -> database.getSchema().buildTypeIndex("note", new String[] { "code" }).withCondition("gone IS NULL")
+        .withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(true).withIndexName("note_live").create());
+    assertThatThrownBy(() -> database.command("sql", "ALTER TYPE note SUPERTYPE -marked")).hasMessageContaining("note_live");
+    assertThatThrownBy(() -> database.command("sql", "DROP TYPE marked UNSAFE")).hasMessageContaining("note_live");
+    database.transaction(() -> database.newDocument("note").set("code", "a").save());
+  }
+
+  @Test
   void theSubtypesAreHeldToIt() {
     database.command("sql", "CREATE DOCUMENT TYPE early EXTENDS account").close();
     insert(1, "a", false);

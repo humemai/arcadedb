@@ -777,7 +777,7 @@ public class LocalDocumentType implements DocumentType {
       toVisit.addAll(type.subTypes);
 
       for (final TypeIndex index : type.getMaintainedIndexes(false))
-        for (final String indexProperty : index.getPropertyNames()) {
+        for (final String indexProperty : namesReadBy(type, index)) {
           final String property = Index.basePropertyName(indexProperty);
           final Property before = type.getPolymorphicPropertyIfExists(property);
           if (before == null)
@@ -2149,6 +2149,18 @@ public class LocalDocumentType implements DocumentType {
    * #renameProperty} both need the full picture: an index a subtype declared on a property this type owns would
    * otherwise survive a rename or a drop, left pointing at a name the type no longer has under that meaning.
    */
+  /** The names that an index of {@code type} reads: those of its key, and those that the condition of a partial one names. */
+  static Collection<String> namesReadBy(final DocumentType type, final TypeIndex index) {
+    final String condition = index.getCondition();
+    if (condition == null)
+      return index.getPropertyNames();
+    final Set<String> names = new LinkedHashSet<>(index.getPropertyNames());
+    for (final String property : type.getPolymorphicPropertyNames())
+      if (CheckExpression.reads(condition, property))
+        names.add(property);
+    return names;
+  }
+
   private static boolean readsProperty(final TypeIndex index, final String propertyName) {
     final String condition = index.getCondition();
     return index.getPropertyNames().contains(propertyName) || condition != null && CheckExpression.reads(condition, propertyName);
