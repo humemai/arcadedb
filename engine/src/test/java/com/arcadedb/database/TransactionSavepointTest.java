@@ -543,6 +543,98 @@ class TransactionSavepointTest extends TestHelper {
     database.rollback();
   }
 
+  private void postgresql(final String statement) {
+    database.command("postgresql", statement).close();
+  }
+
+  private void deferrableKey() {
+    postgresql("CREATE TABLE p (id int PRIMARY KEY)");
+    postgresql("CREATE TABLE c (id int PRIMARY KEY, pid int CONSTRAINT cfk REFERENCES p DEFERRABLE INITIALLY DEFERRED)");
+  }
+
+  private void assertCommitRefused() {
+    assertThatThrownBy(database::commit).hasMessageContaining("violates foreign key constraint \"cfk\"");
+  }
+
+  /** A check that waits for the commit is taken back with the write that asked for it, and waits again when its answer goes. */
+  @Test
+  void aDeferredCheckThatWaitsFollowsTheSavepoint() {
+    deferrableKey();
+    database.begin();
+    tx().setSavepoint("s");
+    postgresql("INSERT INTO c VALUES (1, 1)");
+    tx().rollbackToSavepoint("s");
+    database.commit();
+
+    database.begin();
+    postgresql("INSERT INTO c VALUES (1, 1)");
+    tx().setSavepoint("s");
+    for (int i = 0; i < 2; i++) {
+      postgresql("INSERT INTO p VALUES (1)");
+      tx().rollbackToSavepoint("s");
+    }
+    assertCommitRefused();
+  }
+
+  @Test
+  void setConstraintsAfterASavepointIsTakenBackEveryTime() {
+    deferrableKey();
+    database.begin();
+    tx().setSavepoint("s");
+    for (int i = 0; i < 2; i++) {
+      postgresql("SET CONSTRAINTS ALL IMMEDIATE");
+      assertThatThrownBy(() -> postgresql("INSERT INTO c VALUES (1, 1)")).hasMessageContaining("violates foreign key");
+      tx().rollbackToSavepoint("s");
+    }
+    // deferred again: the orphan is accepted and waits
+    postgresql("INSERT INTO c VALUES (1, 1)");
+    assertCommitRefused();
+  }
+
+  /** SET CONSTRAINTS IMMEDIATE runs the checks that wait: rolled back, they wait again. */
+  @Test
+  void aCheckRunBySetConstraintsWaitsAgain() {
+    deferrableKey();
+    database.begin();
+    postgresql("INSERT INTO c VALUES (1, 1)");
+    tx().setSavepoint("s");
+    for (int i = 0; i < 2; i++) {
+      postgresql("INSERT INTO p VALUES (1)");
+      postgresql("SET CONSTRAINTS ALL IMMEDIATE");
+      tx().rollbackToSavepoint("s");
+    }
+    assertCommitRefused();
+  }
+
+  @Test
+  void aReleasedSavepointLeavesItsChecksToTheOneBelow() {
+    deferrableKey();
+    database.begin();
+    tx().setSavepoint("a");
+    tx().setSavepoint("b");
+    postgresql("INSERT INTO c VALUES (1, 1)");
+    tx().releaseSavepoint("b");
+    tx().rollbackToSavepoint("a");
+    database.commit();
+
+    database.begin();
+    postgresql("INSERT INTO c VALUES (1, 1)");
+    tx().setSavepoint("a");
+    tx().setSavepoint("b");
+    postgresql("INSERT INTO p VALUES (1)");
+    postgresql("SET CONSTRAINTS ALL IMMEDIATE");
+    tx().releaseSavepoint("b");
+    tx().rollbackToSavepoint("a");
+    assertCommitRefused();
+
+    database.begin();
+    postgresql("INSERT INTO c VALUES (1, 1)");
+    tx().setSavepoint("a");
+    postgresql("INSERT INTO p VALUES (1)");
+    tx().releaseSavepoint("a");
+    database.commit();
+  }
+
   private List<Integer> keys(final String query) {
     try (final ResultSet result = database.query("sql", query)) {
       return result.stream().map(TransactionSavepointTest::key).toList();
