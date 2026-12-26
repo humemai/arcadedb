@@ -390,6 +390,9 @@ public final class CreateIndexPlan {
           + " not supported by the postgresql language (" + statement.predicate().position() + ")",
           "Write the condition over the columns of the table alone");
     }
+    if (CheckExpression.readsAMovingDay(type, condition))
+      throw new PostgreSQLFeatureNotSupportedException("'now', 'today', 'tomorrow' and 'yesterday' in the WHERE clause of a unique index are"
+          + " not supported by the postgresql language (" + statement.predicate().position() + ")", "Write the date itself");
     // the condition is kept with the index as it is written, and would not follow a rename of the table
     if (CheckExpression.qualifies(condition))
       throw new PostgreSQLFeatureNotSupportedException("A table written before a column in the WHERE clause of a unique index is"

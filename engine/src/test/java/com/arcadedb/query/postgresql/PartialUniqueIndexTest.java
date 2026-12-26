@@ -117,6 +117,16 @@ class PartialUniqueIndexTest extends TestHelper {
     refused("INSERT INTO account VALUES (2, 'a', NULL)", "23505", "third");
   }
 
+  @Test
+  void aWordForTheDayOfTodayIsRefused() {
+    run("CREATE TABLE task (id int PRIMARY KEY, a int, d date, at timestamp, state text)");
+    for (final String condition : new String[] { "d >= 'today'", "d >= 'Today'::date", "d > date 'tomorrow'", "at > 'now'",
+        "d >= CAST('yesterday' AS date)", "d IN ('2026-01-01', 'today')", "d BETWEEN 'yesterday' AND '2027-01-01'" })
+      refused("CREATE UNIQUE INDEX task_open ON task (a) WHERE " + condition, "0A000", "Write the date itself");
+    // a text is a text
+    run("CREATE UNIQUE INDEX task_open ON task (a) WHERE state = 'today' AND d IS NOT NULL");
+  }
+
   private void run(final String statement) {
     database.command("postgresql", statement).close();
   }

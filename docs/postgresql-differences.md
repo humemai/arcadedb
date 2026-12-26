@@ -495,6 +495,7 @@ A unique index with a `WHERE` (fork issue [#978](https://github.com/humemai/arca
 - `ON CONFLICT` takes it only when the `WHERE` of the statement repeats every part of the condition that is joined with `AND` (else `42P10`). PostgreSQL also proves other implications, such as `x > 5` for `x > 0`.
 - `ALTER TABLE ... RENAME COLUMN` of a column that the condition reads is `0A000`: drop the index, rename, and create it again.
 - A condition that writes a column with the table name is `0A000`: write the column alone.
+- `'now'`, `'today'`, `'tomorrow'`, and `'yesterday'` as a date or a time in the condition are refused (`0A000`). PostgreSQL fixes such a word when it makes the index; the condition is kept here as it is written.
 - In a cluster with a node that does not know such an index, `CREATE UNIQUE INDEX ... WHERE` is refused until every node is upgraded. A build without this rule that opens the database ignores the condition: do not open a database that has such an index with an older build.
 
 ## Options that have no effect
