@@ -93,6 +93,11 @@ final class LockRowsPlan implements QueryPlan {
   }
 
   @Override
+  public long mostRows() {
+    return query.mostRows();
+  }
+
+  @Override
   public List<String> warnings() {
     return query.warnings();
   }

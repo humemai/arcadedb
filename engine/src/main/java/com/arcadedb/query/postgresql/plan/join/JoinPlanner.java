@@ -801,6 +801,8 @@ public final class JoinPlanner {
         order = chooseOrder(top, inputs, reaches, terms, starts);
       leftDeep = starts.isEmpty() || isLeftDeep(top);
     }
+    if (order == null && inputs.size() == 2 && namesFewRows(top, inputs, terms) && movable(inputs, on) && bindAsWritten(on, scope(top)))
+      order = new int[] { 1, 0 };
     if (order == null || leftDeep && JoinOrder.identity(order)) {
       if (same)
         return top;
@@ -808,6 +810,23 @@ public final class JoinPlanner {
       return replaceInputs(top, next);
     }
     return leftDeep(changed, order, on);
+  }
+
+  /**
+   * Whether the second of two inputs has few rows by its {@code LIMIT}, and each of them can look up its rows of the first one, a table
+   * that would be read to its end (fork issue #947): {@code UPDATE job ... FROM next WHERE job.id = next.id}. An index lookup reads the
+   * right input, so {@code next} goes to the left.
+   */
+  private boolean namesFewRows(final JoinNode top, final List<Node> inputs, final List<Conjunct> terms) {
+    if (!(inputs.get(0) instanceof Leaf large) || large.table == null || !(inputs.get(1) instanceof Leaf few))
+      return false;
+    final long most = few.source.mostRows();
+    if (most < 0 || most > tableRows(large.table) / 8 || reach(large, ownTerms(large, terms)).lookup())
+      return false;
+    final Set<String> tied = keyColumns(top, scope(top), large, few.relations(), terms);
+    return large.table.indexedProperties().stream()
+        .anyMatch(index -> large.table.table().columns().stream().anyMatch(column -> index.properties().get(0).equals(column.property())
+            && tied.contains(column.name())));
   }
 
   private static boolean isLeftDeep(final Node node) {
@@ -1064,7 +1083,7 @@ public final class JoinPlanner {
   /** The estimated rows of an input before its conditions: the type count of a table, a constant for anything else. */
   private long rowsOf(final Node input) {
     if (input instanceof Leaf leaf)
-      return leaf.table != null ? Math.max(1L, tableRows(leaf.table)) : 1000L;
+      return leaf.table != null ? Math.max(1L, tableRows(leaf.table)) : guessed(leaf.source);
     final JoinNode join = (JoinNode) input;
     return Math.max(rowsOf(join.left), rowsOf(join.right));
   }
@@ -2122,6 +2141,12 @@ public final class JoinPlanner {
         default -> count;
       };
     }
-    return 1000L;
+    return guessed(source);
+  }
+
+  /** The rows of what is no table: a constant, or fewer when a {@code LIMIT} says so. */
+  private static long guessed(final RelationSource source) {
+    final long most = source.mostRows();
+    return most < 0 ? 1000L : Math.clamp(most, 1L, 1000L);
   }
 }
