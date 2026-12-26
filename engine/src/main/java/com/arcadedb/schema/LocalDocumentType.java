@@ -2143,7 +2143,7 @@ public class LocalDocumentType implements DocumentType {
   }
 
   /** The names that an index of {@code type} reads: those of its key, and those that the condition of a partial one names. */
-  static Collection<String> namesReadBy(final DocumentType type, final TypeIndex index) {
+  public static Collection<String> namesReadBy(final DocumentType type, final TypeIndex index) {
     final String condition = index.getCondition();
     if (condition == null)
       return index.getPropertyNames();
