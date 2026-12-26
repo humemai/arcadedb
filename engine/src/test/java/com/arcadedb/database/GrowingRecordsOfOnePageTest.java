@@ -155,6 +155,28 @@ class GrowingRecordsOfOnePageTest extends TestHelper {
     }
   }
 
+  /** The transaction keeps the second page as it read it. The rest of its row must not be put on that old image. */
+  @Test
+  void theRestKeepsOffAnOldImageOfAPageUnderRepeatableRead() {
+    final List<RID> second = rowsUntilTheSecondPageIsHalfFull();
+    database.transaction(() -> {
+      for (int i = 80; i < ROWS - 1; i++)
+        database.lookupByRID(rows.get(i), true).delete();
+    });
+    database.begin(Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ);
+    assertThat(database.lookupByRID(second.get(0), true).asDocument().getString("d")).hasSize(300);
+    write(0, 'a', 5_000);
+    inAnotherTransaction(() -> {
+      write(1, 'b', 5_000);
+      writeTo(second.get(1), "z");
+    });
+    database.commit();
+    assertThat(value(0)).isEqualTo("a5000");
+    assertThat(value(1)).isEqualTo("b5000");
+    assertThat(database.lookupByRID(second.get(1), true).asDocument().getString("d")).isEqualTo("z");
+    assertSound();
+  }
+
   @Test
   void aRestThatFindsItsPlaceTakenIsAConflictThatSaysSo() {
     final List<RID> second = rowsUntilTheSecondPageIsHalfFull();

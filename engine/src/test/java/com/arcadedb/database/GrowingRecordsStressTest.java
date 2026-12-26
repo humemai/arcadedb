@@ -31,6 +31,7 @@ import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -65,6 +66,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * A run in turns hands each step to a transaction picked by the seed, on one thread at a time, so a seed gives the same run again. The
  * other runs let the threads go. {@code -Darcadedb.test.growingRecordsSeconds=N} goes on with new seeds for N seconds per test.
  */
+@Tag("slow")
 class GrowingRecordsStressTest extends TestHelper {
   private static final int      WORKERS          = 4;
   private static final int      LIVE_RECORDS     = 120;
@@ -167,18 +169,14 @@ class GrowingRecordsStressTest extends TestHelper {
 
   private void forSeeds(final long first, final int count, final Run run) throws Exception {
     final long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(Integer.getInteger("arcadedb.test.growingRecordsSeconds", 0));
-    int transactions = 0;
     seed = first;
     try {
       for (; seed < first + count || System.nanoTime() < until; seed++) {
         freshDatabase();
         run.run();
-        transactions += committed.size();
       }
     } catch (final Throwable e) {
       throw new AssertionError("seed " + seed + ": " + e, e);
-    } finally {
-      System.out.println("GrowingRecordsStressTest: seeds " + first + " to " + (seed - 1) + ", " + transactions + " commits, " + new TreeMap<>(seen));
     }
   }
 

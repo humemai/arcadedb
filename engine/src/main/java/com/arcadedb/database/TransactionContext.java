@@ -4993,6 +4993,9 @@ public class TransactionContext implements Transaction {
         newPages.keySet().forEach(p -> pagesBefore.put(p, "created"));
     }
 
+    // REPEATABLE_READ keeps the pages it only read as they were then. Nothing reads them any more, and a chunk must not land on an old one
+    immutablePages.keySet().removeIf(pageId -> growths.stream().anyMatch(growth -> growth.bucket.getFileId() == pageId.getFileId()));
+
     final Map<Integer, LocalBucket> buckets = new HashMap<>();
     for (final RebasedGrowth growth : growths) {
       if (!growth.bucket.spillRebasedRecord(growth.page, growth.slot, growth.body, growth.baseBody, growth.kind))

@@ -4650,9 +4650,9 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    * Takes an EXISTING page for the continuation chunks of the calling transaction, which owns it from then on like a page
    * it created (issue #11788), or answers false when the page is not the transaction's to take.
    * <p>
-   * A continuation chunk is written into a free slot through record-table writes no merge replays, so the page that
-   * receives one is poisoned for its writer: any other transaction committing to it first refuses the writer's commit.
-   * And the slot it takes is one the insert reservations know nothing about: on a page other transactions were inserting
+   * A continuation chunk of a record that was in one piece is replayed at the commit like an insert (fork issue #956). One that a chain
+   * adds in {@link #updateMultiPageRecord} is not, so its page is poisoned for its writer: any other transaction committing to it first
+   * refuses the writer's commit. In both cases the slot it takes is one the insert reservations know nothing about: on a page other transactions were inserting
    * into, the chunk took the very slot one of them had been promised, whose replay then found it taken. Transactions that
    * insert records and grow them past a page in the same transaction did both to each other, on every page with room.
    * So a chunk lands on an existing page only when no OTHER transaction holds an insert reservation on it, and the page
@@ -8412,32 +8412,36 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       // base every other accounting in this class uses (#6358).
       final int freeSpaceBeforeChunk = nextPage.getMaxContentSize() - newPosition;
 
+      final int chunkMarkerSize;
       final int previousCoverage = nextPage.beginCoveredWrite(chunkCoverage);
-      final int chunkMarkerSize = nextPage.writeNumber(newPosition, NEXT_CHUNK);
-      final int spaceAvailableInCurrentPage = freeSpaceBeforeChunk - chunkMarkerSize;
+      try {
+        chunkMarkerSize = nextPage.writeNumber(newPosition, NEXT_CHUNK);
+        final int spaceAvailableInCurrentPage = freeSpaceBeforeChunk - chunkMarkerSize;
 
-      // WRITE CHUNK SIZE
-      chunkSize = spaceAvailableInCurrentPage - INT_SERIALIZED_SIZE - LONG_SERIALIZED_SIZE;
-      final boolean lastChunk = bufferSize <= chunkSize;
-      if (bufferSize < chunkSize)
-        // LAST CHUNK, OVERWRITE THE SIZE WITH THE REMAINING CONTENT SIZE
-        chunkSize = bufferSize;
+        // WRITE CHUNK SIZE
+        chunkSize = spaceAvailableInCurrentPage - INT_SERIALIZED_SIZE - LONG_SERIALIZED_SIZE;
+        final boolean lastChunk = bufferSize <= chunkSize;
+        if (bufferSize < chunkSize)
+          // LAST CHUNK, OVERWRITE THE SIZE WITH THE REMAINING CONTENT SIZE
+          chunkSize = bufferSize;
 
-      if (chunkSize < 1)
-        throw new IllegalArgumentException("Chunk size invalid (" + chunkSize + ")");
+        if (chunkSize < 1)
+          throw new IllegalArgumentException("Chunk size invalid (" + chunkSize + ")");
 
-      newPosition += chunkMarkerSize;
-      nextPage.writeInt(newPosition, chunkSize);
+        newPosition += chunkMarkerSize;
+        nextPage.writeInt(newPosition, chunkSize);
 
-      // SAVE THE POSITION OF THE POINTER TO THE NEXT CHUNK
-      nextChunkPointerOffset = newPosition + INT_SERIALIZED_SIZE;
-      if (lastChunk)
-        nextPage.writeLong(nextChunkPointerOffset, chainTail);
+        // SAVE THE POSITION OF THE POINTER TO THE NEXT CHUNK
+        nextChunkPointerOffset = newPosition + INT_SERIALIZED_SIZE;
+        if (lastChunk)
+          nextPage.writeLong(nextChunkPointerOffset, chainTail);
 
-      newPosition += INT_SERIALIZED_SIZE + LONG_SERIALIZED_SIZE;
+        newPosition += INT_SERIALIZED_SIZE + LONG_SERIALIZED_SIZE;
 
-      nextPage.writeByteArray(newPosition, content, contentOffset, chunkSize);
-      nextPage.endCoveredWrite(previousCoverage);
+        nextPage.writeByteArray(newPosition, content, contentOffset, chunkSize);
+      } finally {
+        nextPage.endCoveredWrite(previousCoverage);
+      }
 
       updatePageStatistics(nextPage, freeSpaceBeforeChunk, -chunkFootprint(chunkMarkerSize, chunkSize));
 
@@ -8472,10 +8476,13 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
 
   private static void writeSlotOfNewChunk(final MutablePage page, final int slot, final int position, final int recordsInPage, final int coverage) {
     final int previousCoverage = page.beginCoveredWrite(coverage);
-    page.writeUnsignedInt(PAGE_RECORD_TABLE_OFFSET + slot * INT_SERIALIZED_SIZE, position);
-    if (slot >= recordsInPage)
-      page.writeShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET, (short) (slot + 1));
-    page.endCoveredWrite(previousCoverage);
+    try {
+      page.writeUnsignedInt(PAGE_RECORD_TABLE_OFFSET + slot * INT_SERIALIZED_SIZE, position);
+      if (slot >= recordsInPage)
+        page.writeShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET, (short) (slot + 1));
+    } finally {
+      page.endCoveredWrite(previousCoverage);
+    }
   }
 
   /**
