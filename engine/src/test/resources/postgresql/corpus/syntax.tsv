@@ -1539,8 +1539,8 @@ w1-out-delete-current-of	ok	outside	-	DELETE FROM person WHERE CURRENT OF c	w1 (
 w1-out-begin-isolation	ok	outside	-	BEGIN ISOLATION LEVEL SERIALIZABLE	w1 (fork issue #29)	-
 w1-out-start-read-only	ok	inside	-	START TRANSACTION READ ONLY	w1 (fork issue #29)	-
 w1-out-commit-chain	ok	outside	-	COMMIT AND CHAIN	w1 (fork issue #29)	-
-w1-out-rollback-to	ok	outside	-	ROLLBACK TO SAVEPOINT a	w1 (fork issue #29)	-
-w1-out-savepoint	ok	outside	-	SAVEPOINT a	w1 (fork issue #29)	-
+w1-out-rollback-to	ok	inside	-	ROLLBACK TO SAVEPOINT a	w1 (fork issue #29)	-
+w1-out-savepoint	ok	inside	-	SAVEPOINT a	w1 (fork issue #29)	-
 w1-out-commit-prepared	ok	outside	-	COMMIT PREPARED 'x'	w1 (fork issue #29)	-
 w1-bad-values-length	syntax-error	error	-	INSERT INTO company VALUES (1), (2, 3)	w1 (fork issue #29)	42601
 w1-bad-insert-only	syntax-error	error	-	INSERT INTO ONLY company VALUES (1)	w1 (fork issue #29)	42601
@@ -1678,3 +1678,7 @@ alter-table-reset-options	ok	inside	-	ALTER TABLE person RESET (fillfactor)	s3	-
 alter-table-set-statistics	ok	inside	-	ALTER TABLE person ALTER COLUMN name SET STATISTICS 500	s3	-
 alter-table-check-not-valid	ok	inside	-	ALTER TABLE person ADD CONSTRAINT k CHECK (age > 0) NOT VALID	s3	-
 alter-table-validate-constraint	ok	inside	-	ALTER TABLE person VALIDATE CONSTRAINT k	s3	-
+sp-release-savepoint	ok	inside	-	RELEASE SAVEPOINT a	fork issue #968	-
+sp-release	ok	inside	-	RELEASE a	fork issue #968	-
+sp-quoted-name	ok	inside	-	SAVEPOINT "My ""a"""	fork issue #968	-
+sp-rollback-work-to	ok	inside	-	ROLLBACK WORK TO "My a"	fork issue #968	-
