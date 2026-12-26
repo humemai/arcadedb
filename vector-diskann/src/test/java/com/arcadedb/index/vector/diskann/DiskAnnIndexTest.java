@@ -17,6 +17,7 @@ package com.arcadedb.index.vector.diskann;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.index.IndexInternal;
@@ -34,9 +35,14 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -48,6 +54,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -263,6 +270,7 @@ class DiskAnnIndexTest {
           update(db, rids.get(2), one(41));
         });
       }
+      deleteSnapshots();
       try (final Database db = factory.open()) {
         assertThat(reader(db).usesNativeGraph()).isTrue();
         assertThat(reader(db).nativeWalk()).isNull();
@@ -293,6 +301,215 @@ class DiskAnnIndexTest {
         assertThat(index(db).findNeighborsFromVector(data[9], 3, -1, Set.of(rids.get(100), rids.get(1)))).extracting(Pair::getFirst)
             .containsExactly(rids.get(100));
       }
+    }
+  }
+
+  private List<Path> snapshots() throws IOException {
+    try (final Stream<Path> files = Files.list(directory.resolve("db"))) {
+      return files.filter(f -> f.getFileName().toString().contains(".diskann")).toList();
+    }
+  }
+
+  private Path snapshot() throws IOException {
+    final List<Path> files = snapshots();
+    assertThat(files).hasSize(1);
+    return files.getFirst();
+  }
+
+  private void deleteSnapshots() {
+    try {
+      for (final Path file : snapshots())
+        Files.delete(file);
+    } catch (final IOException e) {
+      throw new UncheckedIOException(e);
+    }
+  }
+
+  private static long stat(final Database db, final String name) {
+    return index(db).getStats().get(name);
+  }
+
+  /** Every expected row is the first answer to its own vector, at distance zero, and no other row is in the graph. */
+  private static void assertHolds(final Database db, final Map<RID, float[]> expected, final List<RID> sample) {
+    for (final RID rid : sample)
+      if (expected.containsKey(rid)) {
+        assertThat(search(db, expected.get(rid))).first().isEqualTo(rid);
+        assertThat((double) distance(db, expected.get(rid), rid)).isLessThan(1e-5);
+      } else
+        assertThat(search(db, one(77))).doesNotContain(rid);
+    assertThat(reader(db).nativeWalk().live()).isEqualTo(expected.size());
+  }
+
+  private static Map<RID, float[]> expected(final List<RID> rids, final float[][] data) {
+    final Map<RID, float[]> result = new HashMap<>();
+    for (int i = 0; i < data.length; i++)
+      result.put(rids.get(i), data[i]);
+    return result;
+  }
+
+  /** Adds, updates, and deletes a handful of rows. */
+  private static void change(final Database db, final List<RID> rids, final Map<RID, float[]> expected, final List<RID> touched) {
+    db.transaction(() -> {
+      for (int i = 0; i < 20; i++) {
+        final float[] added = one(60_000 + i);
+        final RID rid = db.newDocument("Doc").set("vector", added).save().getIdentity();
+        expected.put(rid, added);
+        touched.add(rid);
+        final float[] changed = one(61_000 + i);
+        update(db, rids.get(100 + i), changed);
+        expected.put(rids.get(100 + i), changed);
+        touched.add(rids.get(100 + i));
+        delete(db, rids.get(200 + i));
+        expected.remove(rids.get(200 + i));
+        touched.add(rids.get(200 + i));
+      }
+    });
+  }
+
+  @Test
+  void aCleanRestartLoadsTheSavedGraph() throws Exception {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    final List<RID> touched = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString())) {
+      final Map<RID, float[]> expected;
+      try (final Database db = create(factory, data, rids, NATIVE)) {
+        assertThat(stat(db, "nativeGraphReaderThreads")).isEqualTo(1);
+        expected = expected(rids, data);
+        change(db, rids, expected, touched);
+      }
+      snapshot();
+      try (final Database db = factory.open()) {
+        assertHolds(db, expected, touched);
+        assertThat(stat(db, "nativeGraphLoads")).isEqualTo(1);
+        assertThat(stat(db, "nativeGraphBuilds")).isZero();
+        assertThat(stat(db, "nativeGraphLoadInserted")).isZero();
+        assertThat(stat(db, "nativeGraphLoadDeleted")).isZero();
+      }
+    }
+  }
+
+  @Test
+  void writesAfterTheSnapshotAreAppliedToIt() throws Exception {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    final List<RID> touched = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString())) {
+      create(factory, data, rids, NATIVE).close();
+      final Path file = snapshot();
+      final byte[] older = Files.readAllBytes(file);
+      final Map<RID, float[]> expected = expected(rids, data);
+      try (final Database db = factory.open()) {
+        change(db, rids, expected, touched);
+      }
+      // as a process that died before it saved again would leave it
+      Files.write(file, older);
+      try (final Database db = factory.open()) {
+        assertHolds(db, expected, touched);
+        assertThat(stat(db, "nativeGraphLoads")).isEqualTo(1);
+        assertThat(stat(db, "nativeGraphLoadInserted")).isEqualTo(40);
+        assertThat(stat(db, "nativeGraphLoadDeleted")).isEqualTo(40);
+      }
+    }
+  }
+
+  @Test
+  void aKilledProcessLeavesAGraphThatIsBroughtUpToDate() throws Exception {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    final List<RID> touched = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString())) {
+      final Database first = create(factory, data, rids, NATIVE);
+      final Map<RID, float[]> expected = expected(rids, data);
+      change(first, rids, expected, touched);
+      ((DatabaseInternal) first).kill();
+      // lets go of the instance; after a kill it writes nothing
+      first.close();
+      try (final Database db = factory.open()) {
+        assertHolds(db, expected, touched);
+        assertThat(stat(db, "nativeGraphLoads")).isEqualTo(1);
+        assertThat(stat(db, "nativeGraphLoadInserted")).isEqualTo(40);
+      }
+    }
+  }
+
+  @Test
+  void aDamagedOrHalfWrittenFileMeansABuild() throws Exception {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    final List<RID> sample = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString())) {
+      create(factory, data, rids, NATIVE).close();
+      sample.addAll(rids.subList(0, 20));
+      final Path file = snapshot();
+      final byte[] good = Files.readAllBytes(file);
+      final byte[] changed = good.clone();
+      changed[changed.length / 2] ^= 1;
+      final byte[] half = Arrays.copyOf(good, good.length / 2);
+      for (final byte[] bad : List.of(changed, half, new byte[0])) {
+        Files.write(file, bad);
+        try (final Database db = factory.open()) {
+          assertHolds(db, expected(rids, data), sample);
+          assertThat(stat(db, "nativeGraphLoads")).isZero();
+          assertThat(stat(db, "nativeGraphBuilds")).isEqualTo(1);
+          // read on several threads: nothing holds the database lock here
+          if (Runtime.getRuntime().availableProcessors() > 1)
+            assertThat(stat(db, "nativeGraphReaderThreads")).isGreaterThan(1);
+        }
+      }
+      // killed while writing the first one: only the temporary is there
+      Files.delete(file);
+      Files.write(file.resolveSibling(file.getFileName() + ".tmp.1.0"), half);
+      try (final Database db = factory.open()) {
+        assertHolds(db, expected(rids, data), sample);
+        assertThat(stat(db, "nativeGraphBuilds")).isEqualTo(1);
+      }
+      assertThat(snapshot()).isEqualTo(file);
+    }
+  }
+
+  @Test
+  void aFileFromBeforeACompactionIsNotTaken() throws Exception {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    final Map<RID, float[]> expected;
+    final List<RID> touched = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString())) {
+      final byte[] older;
+      final Path before;
+      try (final Database db = create(factory, data, rids, NATIVE)) {
+        before = snapshot();
+        older = Files.readAllBytes(before);
+        expected = expected(rids, data);
+        change(db, rids, expected, touched);
+        assertThat(index(db).scheduleCompaction()).isTrue();
+        assertThat(index(db).compact()).isTrue();
+      }
+      final Path after = snapshot();
+      assertThat(after).isNotEqualTo(before);
+      Files.write(after, older);
+      try (final Database db = factory.open()) {
+        assertHolds(db, expected, touched);
+        assertThat(stat(db, "nativeGraphLoads")).isZero();
+        assertThat(stat(db, "nativeGraphBuilds")).isEqualTo(1);
+      }
+    }
+  }
+
+  @Test
+  void aRebuildInPlaceMakesTheGraphAnew() throws Exception {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    final List<RID> touched = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
+        final Database db = create(factory, data, rids, NATIVE)) {
+      final Map<RID, float[]> expected = expected(rids, data);
+      change(db, rids, expected, touched);
+      final long builds = stat(db, "nativeGraphBuilds");
+      db.command("sql", "REBUILD INDEX `Doc[vector]`");
+      assertThat(stat(db, "nativeGraphBuilds")).isEqualTo(builds + 1);
+      assertHolds(db, expected, touched);
+      snapshot();
     }
   }
 
@@ -470,10 +687,12 @@ class DiskAnnIndexTest {
       graph.remap(new long[] { 2 }, new long[] { 1 });
       assertThat(graph.search(data[2], 1, 64)).containsExactly(1L);
       assertThat(graph.nativeBytes()).isPositive();
-      graph.save(file, "data-file-1");
+      graph.save(file, "data-file-1", new byte[] { 1, 2, 3 });
     }
     try (final DiskAnnGraph graph = DiskAnnGraph.load(library, file, DIMENSIONS, DiskAnnGraph.Metric.COSINE, "data-file-1")) {
       assertThat(graph.search(data[2], 1, 64)).containsExactly(1L);
+      assertThat(graph.payload()).containsExactly(1, 2, 3);
+      assertThat(graph.size()).isEqualTo(499);
       assertThat(graph.walk()).isEqualTo(new DiskAnnGraph.Walk(499, 0));
     }
     assertThatThrownBy(() -> DiskAnnGraph.load(library, file, DIMENSIONS, DiskAnnGraph.Metric.COSINE, "data-file-2")).hasMessageContaining(

@@ -96,7 +96,16 @@ impl G {
     fn save(&self, path: &Path, tag: &[u8]) -> c_int {
         let p = CString::new(path.to_str().unwrap()).unwrap();
         // SAFETY: a live handle, a C string, a tag with its length
-        unsafe { dg_save(self.0, p.as_ptr(), tag.as_ptr(), tag.len() as u32) }
+        unsafe {
+            dg_save(
+                self.0,
+                p.as_ptr(),
+                tag.as_ptr(),
+                tag.len() as u32,
+                b"beside".as_ptr(),
+                6,
+            )
+        }
     }
 }
 

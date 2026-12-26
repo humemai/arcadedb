@@ -2,7 +2,7 @@
 //! file also carries the caller's `tag` (which data file the ids belong to). See ../NOTICE.
 //!
 //! `magic, version, tag, dim, metric, R, max_degree, L_build, alpha, code_bytes, scale, mean_norm, shift[dim], slots, then per slot: state,
-//! id, code (only a live or the start slot), neighbor count, neighbors; the free list; CRC-32 of every byte before it.`
+//! id, code (only a live or the start slot), neighbor count, neighbors; the free list; the length and bytes of the caller's `payload`; CRC-32 of every byte before it.`
 //!
 //! The file is written under a temporary name, synced, and renamed; the folder is synced after. A load checks the CRC of the whole file before it
 //! reads anything into the index, and then every number against its bounds: a damaged file is an error, never an index with wrong answers.
@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAGIC: &[u8; 8] = b"ADBDANN\0";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 pub const MAX_TAG: usize = 4096;
 
@@ -61,7 +61,13 @@ fn bad(what: impl std::fmt::Display) -> io::Error {
     )
 }
 
-fn write(graph: &Graph, s: Settings, tag: &[u8], file: &File) -> io::Result<()> {
+fn write(
+    graph: &Graph,
+    s: Settings,
+    tag: &[u8],
+    payload: &[u8],
+    file: &File,
+) -> io::Result<()> {
     let store = &graph.store;
     let mut o = Out {
         w: BufWriter::with_capacity(1 << 20, file),
@@ -115,13 +121,21 @@ fn write(graph: &Graph, s: Settings, tag: &[u8], file: &File) -> io::Result<()> 
     for &x in waiting {
         o.u32(x)?;
     }
+    o.u64(payload.len() as u64)?;
+    o.bytes(payload)?;
     let crc = o.crc.clone().finalize();
     o.w.write_all(&crc.to_le_bytes())?;
     o.w.flush()
 }
 
 /// Holds the writes lock: nothing changes while the file is written; searches go on.
-pub fn save(graph: &Graph, settings: Settings, tag: &[u8], path: &Path) -> io::Result<()> {
+pub fn save(
+    graph: &Graph,
+    settings: Settings,
+    tag: &[u8],
+    payload: &[u8],
+    path: &Path,
+) -> io::Result<()> {
     let _w = graph.writes.write();
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut name = path.as_os_str().to_owned();
@@ -132,7 +146,7 @@ pub fn save(graph: &Graph, settings: Settings, tag: &[u8], path: &Path) -> io::R
     ));
     let tmp = PathBuf::from(name);
     let file = File::options().write(true).create_new(true).open(&tmp)?;
-    let done = write(graph, settings, tag, &file)
+    let done = write(graph, settings, tag, payload, &file)
         .and_then(|()| file.sync_all())
         .and_then(|()| std::fs::rename(&tmp, path));
     if done.is_err() {
@@ -196,6 +210,7 @@ pub struct Loaded {
     pub settings: Settings,
     pub ids: HashMap<u64, u32>,
     pub tag: Vec<u8>,
+    pub payload: Vec<u8>,
 }
 
 pub enum LoadError {
@@ -213,6 +228,7 @@ impl From<io::Error> for LoadError {
 pub fn load(path: &Path, dim: usize, cosine: bool) -> Result<Loaded, LoadError> {
     let mut file = File::open(path)?;
     check_crc(&mut file)?;
+    let file_len = file.metadata()?.len();
     let mut i = In(BufReader::with_capacity(1 << 20, file));
     if &i.array::<8>()? != MAGIC {
         return Err(bad("not an index file").into());
@@ -312,6 +328,12 @@ pub fn load(path: &Path, dim: usize, cosine: bool) -> Result<Loaded, LoadError> 
             free.queue.push_back(x);
         }
     }
+    let payload_len = i.u64()?;
+    if payload_len > file_len {
+        return Err(bad("a payload longer than the file").into());
+    }
+    let mut payload = vec![0; payload_len as usize];
+    i.0.read_exact(&mut payload)?;
     // the four bytes of the checksum, and no more
     let mut rest = Vec::new();
     i.0.read_to_end(&mut rest)?;
@@ -324,5 +346,6 @@ pub fn load(path: &Path, dim: usize, cosine: bool) -> Result<Loaded, LoadError> 
         settings,
         ids,
         tag,
+        payload,
     })
 }

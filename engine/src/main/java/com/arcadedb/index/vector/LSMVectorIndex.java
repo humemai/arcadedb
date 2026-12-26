@@ -1469,7 +1469,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   void underNativeBuildLocks(final WorkGuard guard, final Runnable build) {
     lockGraphBuild(guard);
     try {
-      final int locked = lockDataFileForCompaction();
+      final int locked = lockDataFileForNativeGraph();
       try {
         build.run();
       } finally {
@@ -2731,6 +2731,19 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         database.getConfiguration().getValueAsLong(GlobalConfiguration.COMMIT_LOCK_TIMEOUT), Thread.currentThread());
     if (locked == LockManager.LOCK_STATUS.NO)
       throw new TimeoutException("Cannot compact vector index '" + indexName + "': timeout locking file " + fileId);
+    return locked == LockManager.LOCK_STATUS.YES ? fileId : -1;
+  }
+
+  /** As {@link #lockDataFileForCompaction}, for building or saving the native graph: its message says what to do. */
+  private int lockDataFileForNativeGraph() {
+    final DatabaseInternal database = getDatabase();
+    final int fileId = getFileId();
+    final long timeout = database.getConfiguration().getValueAsLong(GlobalConfiguration.COMMIT_LOCK_TIMEOUT);
+    final LockManager.LOCK_STATUS locked = database.getTransactionManager().tryLockFile(fileId, timeout, Thread.currentThread());
+    if (locked == LockManager.LOCK_STATUS.NO)
+      throw new TimeoutException("Cannot build or save the native graph of vector index '" + indexName + "': its commits did not "
+          + "leave file " + fileId + " free within " + timeout + " ms. Run it again when the writes pause, or raise "
+          + GlobalConfiguration.COMMIT_LOCK_TIMEOUT.getKey());
     return locked == LockManager.LOCK_STATUS.YES ? fileId : -1;
   }
 
@@ -7314,6 +7327,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         return false;
       }
       compactionStarted = true;
+      final String dataFileBefore = getName();
 
       try {
           // Compaction IS a rebuild that also rewrites the data file: the rebuild already reads every page, resolves
@@ -7342,6 +7356,11 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         if (success) {
           // Track successful compaction
           metrics.incrementCompactionCount();
+          final NativeGraphPath other = nativeGraph;
+          if (other != null) {
+            NativeGraphPath.deleteSnapshot(getDatabase(), dataFileBefore);
+            other.save();
+          }
         }
         return success;
       } catch (final TimeoutException e) {
@@ -7475,6 +7494,9 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   @Override
   public void flush() {
     if (status.compareAndSet(INDEX_STATUS.AVAILABLE, INDEX_STATUS.UNAVAILABLE)) {
+      // a close saves the native graph; a drop and a crash do not come here
+      if (nativeGraph != null)
+        nativeGraph.save();
 
       // Build and persist graph if it hasn't been built yet. This ensures the graph is available on next
       // database open (fast restart). See needsGraphBuild() for exactly which states count as "needs one".
@@ -7792,6 +7814,11 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         }
       }
 
+      if (nativeGraph != null && db != null) {
+        nativeGraph.close();
+        NativeGraphPath.deleteSnapshot(db, indexName);
+      }
+
       // Drop the mutable component (this properly deletes the physical file)
       if (mutable != null) {
         try {
@@ -8099,6 +8126,10 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       productQuantization.discardProductQuantization();
     if (scheduleCompaction())
       compact();
+    // a compaction only renames the rows of a native graph: a rebuild makes it anew
+    final NativeGraphPath other = nativeGraph;
+    if (other != null)
+      other.rebuild(WorkGuard.forCommandDeadline(null));
   }
 
   /** The vector a write of {@code keys} stores, or null when it stores none (no value, or one this index refuses). */

@@ -20,7 +20,11 @@ package com.arcadedb.index.vector;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.CommittedReadScope;
+import com.arcadedb.database.DatabaseContext;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
+import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.utility.IntHashSet;
@@ -30,16 +34,25 @@ import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.file.DirectoryStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
 import java.util.ServiceLoader;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 
@@ -57,6 +70,9 @@ final class NativeGraphPath {
   private static final int SAMPLE = 25_000;
   /** Rows asked of the graph per row wanted, ranked again on the stored vectors. */
   private static final int OVERFETCH = 3;
+  static final String SNAPSHOT_EXTENSION = ".diskann";
+  /** Id, bucket, and position. */
+  private static final int SNAPSHOT_ROW_BYTES = Integer.BYTES + Integer.BYTES + Long.BYTES;
 
   private static final VectorTypeSupport vts = VectorApiSupport.jvectorProvider().getVectorTypeSupport();
 
@@ -71,6 +87,14 @@ final class NativeGraphPath {
   private volatile boolean                    closed;
   private volatile long                       buildMillis;
   private volatile int                        builds;
+  private volatile int                        loads;
+  private volatile int                        saves;
+  private volatile long                       loadMillis;
+  private volatile int                        readers;
+  private volatile long                       inserted;
+  private volatile long                       deleted;
+  /** Changed since it was last saved. */
+  private volatile boolean                    dirty;
 
   NativeGraphPath(final LSMVectorIndex index, final NativeVectorGraph.Provider implementation) {
     this.index = index;
@@ -136,6 +160,7 @@ final class NativeGraphPath {
         discard(current, "insert", e);
         return;
       }
+      dirty = true;
       // after the insert: a search that no longer finds the id here finds it in the graph
       pending.remove(row.getKey());
     }
@@ -149,6 +174,7 @@ final class NativeGraphPath {
       for (int i = 0; i < count; i++) {
         pending.remove(ids[i]);
         current.delete(ids[i]);
+        dirty = true;
       }
     } catch (final RuntimeException e) {
       discard(current, "delete", e);
@@ -168,6 +194,7 @@ final class NativeGraphPath {
     }
     try {
       current.remap(from, to);
+      dirty = true;
     } catch (final RuntimeException e) {
       discard(current, "remap", e);
     }
@@ -181,6 +208,8 @@ final class NativeGraphPath {
       graph = null;
       pending.clear();
       failed.close();
+      // whatever was wrong with it must not come back from the file
+      deleteSnapshot(index.getDatabase(), index.getName());
     }
   }
 
@@ -198,20 +227,34 @@ final class NativeGraphPath {
       return;
     index.underNativeBuildLocks(guard, () -> {
       if (graph == null && !closed)
-        build();
+        build(true);
+    });
+  }
+
+  /** Builds a new graph from the pages beside the one that answers, and takes its place ({@code REBUILD INDEX}). */
+  void rebuild(final WorkGuard guard) {
+    if (closed || index.isReplicated())
+      return;
+    index.vectorIndex();
+    index.deriveDimensionsFromData();
+    if (index.vectorIndex().size() < MIN_TRAINING_ROWS)
+      return;
+    index.underNativeBuildLocks(guard, () -> {
+      if (!closed)
+        build(false);
     });
   }
 
   /**
-   * The calling thread reads every vector and the workers only insert, as the JVector build preloads: a build inside
-   * {@code CREATE INDEX} holds the database write lock, which a worker asking for the read lock would wait on for ever. What is
-   * read is the committed state, not what a caller's transaction has written.
+   * The saved graph brought up to date, or a new one from the pages. Runs with the commits of the index kept out. What is read is
+   * the committed state, not what a caller's transaction has written.
    */
-  private void build() {
+  private void build(final boolean mayLoad) {
     final long start = System.currentTimeMillis();
-    final var metadata = index.getMetadata();
     try (final CommittedReadScope ignored = CommittedReadScope.open(index.getDatabase())) {
       final int[] ids = index.vectorIndex().getAllVectorIds().toArray();
+      if (mayLoad && load(ids, start))
+        return;
 
       // training rows spread over the whole index, not its first rows
       final int wanted = Math.min(SAMPLE, ids.length);
@@ -224,66 +267,274 @@ final class NativeGraphPath {
       if (sample.isEmpty())
         return;
 
-      final NativeVectorGraph built = implementation.create(metadata.similarityFunction != VectorSimilarityFunction.EUCLIDEAN,
-          Math.max(1, metadata.maxConnections * 7 / 8), metadata.maxConnections, metadata.beamWidth, metadata.alphaDiversityRelaxation,
-          sample.toArray(float[][]::new));
+      final var metadata = index.getMetadata();
+      final NativeVectorGraph built = implementation.create(cosine(), degree(), metadata.maxConnections, metadata.beamWidth,
+          metadata.alphaDiversityRelaxation, sample.toArray(float[][]::new));
       sample.clear();
       boolean done = false;
-      int unreadable = 0;
+      final Filled filled;
       try {
-        unreadable = fill(built, ids);
+        filled = fill(built, ids);
         done = true;
       } finally {
         if (!done)
           built.close();
       }
-      synchronized (this) {
-        // a close or a drop that came during the build
-        if (closed) {
-          built.close();
-          return;
-        }
-        graph = built;
-      }
+      if (!publish(built, true))
+        return;
       buildMillis = System.currentTimeMillis() - start;
+      readers = filled.readers();
       builds++;
-      LogManager.instance().log(this, Level.INFO, "Built the native graph of index '%s' from its pages: %d rows (%d unreadable) in %d ms",
-          index.getName(), ids.length, unreadable, buildMillis);
+      LogManager.instance().log(this, Level.INFO,
+          "Built the native graph of index '%s' from its pages: %d rows (%d unreadable) in %d ms, reading on %d thread(s)",
+          index.getName(), ids.length, filled.unreadable(), buildMillis, filled.readers());
+      write();
     }
   }
 
-  /** Inserts the rows of {@code ids}; returns how many could not be read. */
-  private int fill(final NativeVectorGraph built, final int[] ids) {
+  private boolean cosine() {
+    return index.getMetadata().similarityFunction != VectorSimilarityFunction.EUCLIDEAN;
+  }
+
+  private int degree() {
+    return Math.max(1, index.getMetadata().maxConnections * 7 / 8);
+  }
+
+  /** Puts {@code next} in place; false when a close or a drop came meanwhile. */
+  private boolean publish(final NativeVectorGraph next, final boolean changed) {
+    final NativeVectorGraph old;
+    synchronized (this) {
+      if (closed) {
+        next.close();
+        return false;
+      }
+      old = graph;
+      graph = next;
+      dirty = changed;
+    }
+    // close waits for the searches that run on it; one that comes later finds it closed and reads the new one's absence as a scan
+    if (old != null)
+      old.close();
+    return true;
+  }
+
+  private record Filled(int unreadable, int readers) {
+  }
+
+  /**
+   * Inserts the rows of {@code ids}. The workers read their own vectors unless the calling thread holds the database lock (a build
+   * inside {@code CREATE INDEX}): a worker would then wait for it for ever, so the caller reads and the workers only insert.
+   */
+  private Filled fill(final NativeVectorGraph built, final int[] ids) {
     int threads = index.getDatabase().getConfiguration().getValueAsInteger(GlobalConfiguration.VECTOR_INDEX_GRAPH_BUILD_PARALLELISM);
     if (threads <= 0)
       threads = Runtime.getRuntime().availableProcessors();
-    // the vectors read and not yet inserted
-    final Semaphore room = new Semaphore(threads * 64);
+    final boolean workersRead = index.getDatabase().getEmbedded() instanceof LocalDatabase local && !local.isLockedByCurrentThread();
     final AtomicReference<Throwable> failure = new AtomicReference<>();
+    // ids a worker could not read: the caller tries them once more
+    final Queue<Integer> missed = new ConcurrentLinkedQueue<>();
     int unreadable = 0;
     try (final ExecutorService pool = Executors.newFixedThreadPool(threads)) {
-      for (int i = 0; i < ids.length && failure.get() == null && !closed; i++) {
-        final int id = ids[i];
-        final float[] v = index.readPersistedVectorArray(id);
-        if (v == null) {
-          unreadable++;
-          continue;
-        }
-        room.acquireUninterruptibly();
-        pool.execute(() -> {
-          try {
-            built.insert(id, v);
-          } catch (final Throwable e) {
-            failure.compareAndSet(null, e);
-          } finally {
-            room.release();
+      if (workersRead) {
+        final AtomicInteger next = new AtomicInteger();
+        for (int t = 0; t < threads; t++)
+          pool.execute(() -> {
+            final DatabaseInternal database = index.getDatabase();
+            DatabaseContext.INSTANCE.init(database);
+            try {
+              for (int i = next.getAndIncrement(); i < ids.length && failure.get() == null && !closed; i = next.getAndIncrement()) {
+                final float[] v = index.readPersistedVectorArray(ids[i]);
+                if (v == null)
+                  missed.add(ids[i]);
+                else
+                  built.insert(ids[i], v);
+              }
+            } catch (final Throwable e) {
+              failure.compareAndSet(null, e);
+            } finally {
+              DatabaseContext.INSTANCE.removeCurrentThreadContexts();
+            }
+          });
+      } else {
+        // the vectors read and not yet inserted
+        final Semaphore room = new Semaphore(threads * 64);
+        for (int i = 0; i < ids.length && failure.get() == null && !closed; i++) {
+          final int id = ids[i];
+          final float[] v = index.readPersistedVectorArray(id);
+          if (v == null) {
+            unreadable++;
+            continue;
           }
-        });
+          room.acquireUninterruptibly();
+          pool.execute(() -> {
+            try {
+              built.insert(id, v);
+            } catch (final Throwable e) {
+              failure.compareAndSet(null, e);
+            } finally {
+              room.release();
+            }
+          });
+        }
       }
     }
     if (failure.get() != null)
       throw new IllegalStateException("The build of the native graph of index '" + index.getName() + "' failed", failure.get());
-    return unreadable;
+    for (final int id : missed) {
+      final float[] v = index.readPersistedVectorArray(id);
+      if (v == null)
+        unreadable++;
+      else
+        built.insert(id, v);
+    }
+    return new Filled(unreadable, workersRead ? threads : 1);
+  }
+
+  // ---------------------------------------------------------------- the saved graph
+
+  /** Beside the data file and named after it: a compaction writes a new data file, so an older graph is never found. */
+  private static Path snapshotFile(final DatabaseInternal database, final String dataFile) {
+    return Path.of(database.getDatabasePath(), dataFile + SNAPSHOT_EXTENSION);
+  }
+
+  private Path snapshotFile() {
+    return snapshotFile(index.getDatabase(), index.getName());
+  }
+
+  /** What a saved graph must have been built with to be taken. */
+  private String tag() {
+    final var metadata = index.getMetadata();
+    return index.getName() + '|' + metadata.similarityFunction + '|' + metadata.dimensions + '|' + degree() + '|'
+        + metadata.maxConnections + '|' + metadata.beamWidth + '|' + metadata.alphaDiversityRelaxation;
+  }
+
+  /** Removes the saved graph of a data file that is gone, and what an interrupted save of it left. */
+  static void deleteSnapshot(final DatabaseInternal database, final String dataFile) {
+    final Path file = snapshotFile(database, dataFile);
+    try {
+      Files.deleteIfExists(file);
+    } catch (final IOException e) {
+      LogManager.instance().log(NativeGraphPath.class, Level.WARNING, "Cannot delete '%s': %s", file, e.toString());
+    }
+    deleteTemporaries(file);
+  }
+
+  private static void deleteTemporaries(final Path file) {
+    try (final DirectoryStream<Path> left = Files.newDirectoryStream(file.getParent(), file.getFileName() + ".tmp.*")) {
+      for (final Path temporary : left)
+        Files.deleteIfExists(temporary);
+    } catch (final IOException e) {
+      LogManager.instance().log(NativeGraphPath.class, Level.WARNING, "Cannot clear the temporaries of '%s': %s", file, e.toString());
+    }
+  }
+
+  /** Writes the graph if it changed since it was last written. Commits are kept out meanwhile. A failure is logged, not thrown. */
+  void save() {
+    if (graph == null || !dirty || closed)
+      return;
+    try {
+      index.underNativeBuildLocks(WorkGuard.forCommandDeadline(null), this::write);
+    } catch (final RuntimeException e) {
+      LogManager.instance().log(this, Level.WARNING,
+          "The native graph of index '%s' was not saved (%s): the next open brings an older one up to date, or builds", index.getName(),
+          e.toString());
+    }
+  }
+
+  private void write() {
+    final NativeVectorGraph current = graph;
+    final DatabaseInternal database = index.getDatabase();
+    if (current == null || !dirty || closed || database.getMode() != ComponentFile.MODE.READ_WRITE)
+      return;
+    final long start = System.currentTimeMillis();
+    try {
+      // id and record of every row, in ascending id order: the load compares them with what the pages then hold
+      final VectorLocationIndex locations = index.vectorIndex();
+      final int[] ids = locations.getAllVectorIds().toArray();
+      final ByteBuffer rows = ByteBuffer.allocate(Math.multiplyExact(ids.length, SNAPSHOT_ROW_BYTES));
+      for (final int id : ids) {
+        final RID rid = locations.getRid(id);
+        if (rid != null)
+          rows.putInt(id).putInt(rid.getBucketId()).putLong(rid.getPosition());
+      }
+      current.save(snapshotFile(), tag(), rows.position() == rows.capacity() ? rows.array() : Arrays.copyOf(rows.array(), rows.position()));
+      dirty = false;
+      saves++;
+      LogManager.instance().log(this, Level.INFO, "Saved the native graph of index '%s': %d rows in %d ms", index.getName(), ids.length,
+          System.currentTimeMillis() - start);
+    } catch (final RuntimeException e) {
+      LogManager.instance().log(this, Level.WARNING, "The native graph of index '%s' was not saved: %s", index.getName(), e.toString());
+    }
+  }
+
+  /**
+   * Takes the saved graph, deletes the rows the pages no longer hold, and inserts the ones it lacks. False, and nothing is
+   * published, when there is no file or it cannot be used: the caller then builds.
+   */
+  private boolean load(final int[] ids, final long start) {
+    final Path file = snapshotFile();
+    deleteTemporaries(file);
+    if (!Files.exists(file))
+      return false;
+    NativeVectorGraph loaded = null;
+    boolean taken = false;
+    try {
+      final NativeVectorGraph.Saved saved = implementation.load(file, cosine(), index.getMetadata().dimensions, tag());
+      loaded = saved.graph();
+      if (saved.payload().length % SNAPSHOT_ROW_BYTES != 0)
+        throw new IllegalStateException("its row table is cut short");
+      final ByteBuffer rows = ByteBuffer.wrap(saved.payload());
+      final VectorLocationIndex locations = index.vectorIndex();
+      // the live ids the saved graph lacks: never more than the live ones
+      final int[] missing = new int[ids.length];
+      int missingCount = 0;
+      int removed = 0;
+      int i = 0;
+      // both ascend by id
+      while (rows.hasRemaining() || i < ids.length) {
+        final int savedId = rows.hasRemaining() ? rows.getInt(rows.position()) : Integer.MAX_VALUE;
+        if (i < ids.length && ids[i] < savedId) {
+          missing[missingCount++] = ids[i++];
+          continue;
+        }
+        rows.getInt();
+        final int bucket = rows.getInt();
+        final long position = rows.getLong();
+        final RID rid = i < ids.length && ids[i] == savedId ? locations.getRid(savedId) : null;
+        if (rid == null) {
+          loaded.delete(savedId);
+          removed++;
+        } else if (rid.getBucketId() != bucket || rid.getPosition() != position) {
+          // the id was given out again after a crash: another row has it
+          loaded.delete(savedId);
+          removed++;
+          missing[missingCount++] = savedId;
+        }
+        if (i < ids.length && ids[i] == savedId)
+          i++;
+      }
+      final Filled filled = fill(loaded, Arrays.copyOf(missing, missingCount));
+      if (loaded.size() > ids.length)
+        throw new IllegalStateException("it holds " + loaded.size() + " rows, the pages " + ids.length);
+      taken = true;
+      if (publish(loaded, removed > 0 || missingCount > 0)) {
+        loadMillis = System.currentTimeMillis() - start;
+        loads++;
+        inserted = missingCount;
+        deleted = removed;
+        LogManager.instance().log(this, Level.INFO,
+            "Loaded the native graph of index '%s': %d rows, %d inserted and %d deleted to match the pages, %d unreadable, in %d ms",
+            index.getName(), ids.length, missingCount, removed, filled.unreadable(), loadMillis);
+      }
+      return true;
+    } catch (final RuntimeException e) {
+      LogManager.instance().log(this, Level.WARNING, "The saved graph '%s' cannot be used (%s): building from the pages", file,
+          e.toString());
+      return false;
+    } finally {
+      if (!taken && loaded != null)
+        loaded.close();
+    }
   }
 
   // ---------------------------------------------------------------- search
@@ -400,6 +651,12 @@ final class NativeGraphPath {
     final NativeVectorGraph current = graph;
     stats.put("nativeGraphBuilds", (long) builds);
     stats.put("nativeGraphBuildMillis", buildMillis);
+    stats.put("nativeGraphReaderThreads", (long) readers);
+    stats.put("nativeGraphLoads", (long) loads);
+    stats.put("nativeGraphLoadMillis", loadMillis);
+    stats.put("nativeGraphSaves", (long) saves);
+    stats.put("nativeGraphLoadInserted", inserted);
+    stats.put("nativeGraphLoadDeleted", deleted);
     stats.put("nativeGraphBytes", current == null ? 0L : current.nativeBytes());
   }
 

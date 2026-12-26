@@ -31,7 +31,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use store::Store;
 
-pub const DG_ABI_VERSION: u32 = 1;
+pub const DG_ABI_VERSION: u32 = 2;
 pub const DG_OK: c_int = 0;
 pub const DG_E_ARG: c_int = -1;
 pub const DG_E_NOT_FOUND: c_int = -2;
@@ -97,6 +97,8 @@ pub struct Handle {
     graph: Graph,
     settings: Settings,
     poisoned: AtomicBool,
+    /// what the caller saved beside a loaded graph, until it takes it
+    payload: parking_lot::Mutex<Vec<u8>>,
 }
 
 impl Handle {
@@ -162,6 +164,7 @@ fn assemble(
         },
         settings,
         poisoned: AtomicBool::new(false),
+        payload: parking_lot::Mutex::default(),
     }))
 }
 
@@ -465,16 +468,19 @@ pub unsafe extern "C" fn dg_save(
     file: *const c_char,
     tag: *const u8,
     tag_len: u32,
+    payload: *const u8,
+    payload_len: u64,
 ) -> c_int {
     // SAFETY: by this function's contract
     unsafe {
         with(h, |h| {
             let file = path(file)?;
+            let payload = slice(payload, payload_len as usize)?;
             let tag = slice(tag, tag_len as usize)?;
             if tag.len() > MAX_TAG {
                 return arg("dg_save: the tag is too long");
             }
-            persist::save(&h.graph, h.settings, tag, file)
+            persist::save(&h.graph, h.settings, tag, payload, file)
                 .map_err(|e| (DG_E_IO, format!("{}: {e}", file.display())))
         })
     }
@@ -508,10 +514,39 @@ pub unsafe extern "C" fn dg_load(
             return arg("dg_load: the file belongs to another tag");
         }
         let handle = assemble(loaded.store, loaded.coder, loaded.settings, loaded.ids)?;
+        *handle.payload.lock() = loaded.payload;
         // SAFETY: not null, and a place for a pointer by this function's contract
         unsafe { out.write(Box::into_raw(handle)) };
         Ok(())
     })
+}
+
+/// The length of the payload of a loaded graph into `len`; when `cap` holds it, its bytes into `out`, and the graph lets go of them.
+///
+/// # Safety
+/// `h` is a live handle; `out` has room for `cap` bytes; `len` is a place for one number.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dg_payload(
+    h: *const Handle,
+    out: *mut u8,
+    cap: u64,
+    len: *mut u64,
+) -> c_int {
+    // SAFETY: by this function's contract
+    unsafe {
+        with(h, |h| {
+            if len.is_null() {
+                return arg("dg_payload: an output is missing");
+            }
+            let mut payload = h.payload.lock();
+            len.write(payload.len() as u64);
+            if !out.is_null() && cap >= payload.len() as u64 {
+                std::ptr::copy_nonoverlapping(payload.as_ptr(), out, payload.len());
+                *payload = Vec::new();
+            }
+            Ok(())
+        })
+    }
 }
 
 /// Frees the graph. Null is fine.

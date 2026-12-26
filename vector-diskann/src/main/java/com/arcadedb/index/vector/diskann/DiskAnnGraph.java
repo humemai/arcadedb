@@ -65,14 +65,14 @@ public final class DiskAnnGraph implements AutoCloseable {
     }
   }
 
-  private static final int ABI = 1;
+  private static final int ABI = 2;
   /** Codes of native/src/lib.rs. */
   static final int NOT_FOUND = -2;
   static final int EXISTS    = -3;
 
   /** The library's exports, bound once. */
   public static final class Library {
-    private final MethodHandle lastError, create, insert, delete, search, remap, walk, stats, save, load, close;
+    private final MethodHandle lastError, create, insert, delete, search, remap, walk, stats, save, load, payload, close;
 
     public Library(final Path file) {
       checkPlatform();
@@ -96,7 +96,9 @@ public final class DiskAnnGraph implements AutoCloseable {
       remap = bind(linker, symbols, "dg_remap", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_LONG, ADDRESS, ADDRESS));
       walk = bind(linker, symbols, "dg_walk", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, ADDRESS));
       stats = bind(linker, symbols, "dg_stats", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, ADDRESS));
-      save = bind(linker, symbols, "dg_save", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, ADDRESS, JAVA_INT));
+      save = bind(linker, symbols, "dg_save",
+          FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, ADDRESS, JAVA_INT, ADDRESS, JAVA_LONG));
+      payload = bind(linker, symbols, "dg_payload", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_LONG, ADDRESS));
       load = bind(linker, symbols, "dg_load", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, JAVA_INT, ADDRESS, JAVA_INT, ADDRESS));
       close = bind(linker, symbols, "dg_close", FunctionDescriptor.of(JAVA_INT, ADDRESS));
     }
@@ -230,10 +232,36 @@ public final class DiskAnnGraph implements AutoCloseable {
     return result[0];
   }
 
-  public void save(final Path file, final String tag) {
+  /** Writes the graph, {@code tag}, and {@code payload} to {@code file}: under a temporary name first, then renamed. */
+  public void save(final Path file, final String tag, final byte[] payload) {
     final byte[] bytes = tag.getBytes(StandardCharsets.UTF_8);
     run((arena, graph) -> library.check((int) library.save.invokeExact(graph, arena.allocateFrom(file.toString()),
-        arena.allocateFrom(JAVA_BYTE, bytes), bytes.length)));
+        arena.allocateFrom(JAVA_BYTE, bytes), bytes.length, arena.allocateFrom(JAVA_BYTE, payload), (long) payload.length)));
+  }
+
+  /** The payload of a loaded graph; the graph lets go of it, so a second call answers nothing. */
+  public byte[] payload() {
+    final byte[][] result = new byte[1][];
+    run((arena, graph) -> {
+      final MemorySegment length = arena.allocate(JAVA_LONG);
+      library.check((int) library.payload.invokeExact(graph, MemorySegment.NULL, 0L, length));
+      final long size = length.get(JAVA_LONG, 0);
+      final MemorySegment bytes = arena.allocate(Math.max(1, size));
+      library.check((int) library.payload.invokeExact(graph, bytes, size, length));
+      result[0] = bytes.asSlice(0, size).toArray(JAVA_BYTE);
+    });
+    return result[0];
+  }
+
+  /** The live rows. */
+  public long size() {
+    final long[] result = new long[1];
+    run((arena, graph) -> {
+      final MemorySegment out = arena.allocate(JAVA_LONG, 2);
+      library.check((int) library.stats.invokeExact(graph, out, out.asSlice(Long.BYTES)));
+      result[0] = out.get(JAVA_LONG, 0);
+    });
+    return result[0];
   }
 
   private MemorySegment floats(final Arena arena, final float[] vector) {

@@ -179,6 +179,15 @@ public class RWLockContext {
     return !enableLocking || stripes[0].isWriteLockedByCurrentThread();
   }
 
+  /**
+   * Whether the calling thread holds this lock, shared or exclusive: it must then not wait for another thread that takes it, since a
+   * queued writer would keep that thread out for as long as the caller holds its own.
+   */
+  public boolean isLockedByCurrentThread() {
+    return enableLocking && (stripes[(int) Thread.currentThread().threadId() & stripeMask].getReadHoldCount() > 0
+        || stripes[0].isWriteLockedByCurrentThread());
+  }
+
   protected void setLockingEnabled(final boolean enabled) {
     this.enableLocking = enabled;
   }

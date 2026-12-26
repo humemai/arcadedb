@@ -31,8 +31,8 @@ rm -rf -- "$O/module"; mkdir -p "$O/module"
 cp -r "$M/src/main/resources/." "$O/module/"
 "$J/jar" --create --file "$O/arcadedb-vector-diskann.jar" -C "$O/module" .
 [ "${2:-}" = test ] || exit 0
-rm -rf -- "$O/test"; mkdir -p "$O/test/classes"
+rm -rf -- "$O/test"; mkdir -p "$O/test/classes" "$O/test/tmp"
 "$J/javac" -J-Xmx1g --release 25 -proc:none -nowarn -d "$O/test/classes" -cp "$O/arcadedb-vector-diskann.jar:$O/arcadedb-engine.jar:$CP" $(find "$M/src/test/java" -name '*.java') ${RUNNER:?a main class that runs named JUnit classes}
 # the limit ends a hang that the test's own cannot interrupt, so that it frees its slot
-(cd "$O/test" && timeout -k 10 300 "$J/java" -Xmx1g -ea --enable-native-access=ALL-UNNAMED --add-modules jdk.incubator.vector -Darcadedb.diskann.library="$O/libarcadedb_diskann.so" \
+(cd "$O/test" && timeout -k 10 300 "$J/java" -Xmx1g -ea -Djava.io.tmpdir="$O/test/tmp" --enable-native-access=ALL-UNNAMED --add-modules jdk.incubator.vector -Darcadedb.diskann.library="$O/libarcadedb_diskann.so" \
     -cp "$O/test/classes:$O/arcadedb-vector-diskann.jar:$O/arcadedb-engine.jar:$CP" Run com.arcadedb.index.vector.diskann.DiskAnnIndexTest)

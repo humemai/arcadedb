@@ -42,6 +42,25 @@ public final class DiskAnnProvider implements NativeVectorGraph.Provider {
       final float[][] sample) {
     final DiskAnnGraph graph = DiskAnnGraph.create(library, cosine ? DiskAnnGraph.Metric.COSINE : DiskAnnGraph.Metric.L2,
         new DiskAnnGraph.Settings(degree, maxDegree, buildBeam, alpha), sample);
+    return wrap(graph);
+  }
+
+  @Override
+  public NativeVectorGraph.Saved load(final Path file, final boolean cosine, final int dimensions, final String tag) {
+    final DiskAnnGraph graph = DiskAnnGraph.load(library, file, dimensions,
+        cosine ? DiskAnnGraph.Metric.COSINE : DiskAnnGraph.Metric.L2, tag);
+    boolean done = false;
+    try {
+      final NativeVectorGraph.Saved saved = new NativeVectorGraph.Saved(wrap(graph), graph.payload());
+      done = true;
+      return saved;
+    } finally {
+      if (!done)
+        graph.close();
+    }
+  }
+
+  private static NativeVectorGraph wrap(final DiskAnnGraph graph) {
     return new NativeVectorGraph() {
       @Override
       public void insert(final long id, final float[] vector) {
@@ -77,6 +96,16 @@ public final class DiskAnnProvider implements NativeVectorGraph.Provider {
       public Walk walk() {
         final DiskAnnGraph.Walk walk = graph.walk();
         return new Walk(walk.live(), walk.unreached());
+      }
+
+      @Override
+      public long size() {
+        return graph.size();
+      }
+
+      @Override
+      public void save(final Path file, final String tag, final byte[] payload) {
+        graph.save(file, tag, payload);
       }
 
       @Override

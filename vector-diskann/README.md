@@ -12,10 +12,11 @@ An index whose metadata says `graphImplementation: diskann` keeps its live write
 
 - A committed put is in the graph when put returns. A delete leaves the graph once the commit can no longer be undone. A failed commit takes its inserts back.
 - There is no delta buffer and no rebuild. A search walks the graph, drops ids that are no longer live, and ranks on the stored vectors. A search with an allow list scans.
-- A walk that ends with fewer than k live rows is followed by a scan. `REBUILD INDEX` that compacts in place renames the graph's rows and keeps the graph.
+- A walk that ends with fewer than k live rows is followed by a scan.
 - Below 256 rows there is no graph (nothing to train the codes on) and searches scan.
-- The graph is not saved. It is built from the pages on first use after an open (or at the end of `CREATE INDEX`), and writers wait meanwhile.
-- Not there: grouped search, a vector cache for ranking, ArcadeDB's memory budgets, a snapshot file, replicas.
+- The graph is saved beside the data file (`<data file>.diskann`: codes, links, id and record of every row, CRC) after a build, after a compaction, and at close, under a temporary name first. On first use after an open it is loaded and brought up to date from the pages. A missing, damaged, or older file means a build. A power cut that loses committed pages can give an old id to another vector of the same record, which this check does not see.
+- A build reads vectors on several threads, unless the calling thread holds the database lock (`CREATE INDEX`); writers wait meanwhile. `REBUILD INDEX` builds the graph anew.
+- Not there: grouped search, a vector cache for ranking, ArcadeDB's memory budgets, replicas.
 
 The start point is a copy of one row, the closest to the mean of 1,000 sampled rows. Deleting that row keeps the copy (never returned), so its 8-bit code stays in memory until the graph is built anew. The made-up start points tried before failed on one shape of data each (the mean: rows unreachable; the zero vector: recall for queries unlike the data).
 

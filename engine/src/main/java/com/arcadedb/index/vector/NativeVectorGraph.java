@@ -18,6 +18,8 @@
  */
 package com.arcadedb.index.vector;
 
+import java.nio.file.Path;
+
 /**
  * A vector graph outside JVector that an LSM_VECTOR index writes and searches, selected by the metadata key
  * {@code graphImplementation} (prototype). Rows are the index's own vector ids; the vectors stay in the database. Implementations
@@ -37,6 +39,13 @@ public interface NativeVectorGraph extends AutoCloseable {
      * @param cosine cosine distance, else squared Euclidean
      */
     NativeVectorGraph create(boolean cosine, int degree, int maxDegree, int buildBeam, float alpha, float[][] sample);
+
+    /** The graph {@link NativeVectorGraph#save} wrote. Throws when the file is damaged or was written with another tag. */
+    Saved load(Path file, boolean cosine, int dimensions, String tag);
+  }
+
+  /** A loaded graph and what was saved beside it. */
+  record Saved(NativeVectorGraph graph, byte[] payload) {
   }
 
   /** The live rows, and those of them that no path from the start point reaches. */
@@ -56,6 +65,12 @@ public interface NativeVectorGraph extends AutoCloseable {
   void remap(long[] oldIds, long[] newIds);
 
   Walk walk();
+
+  /** The live rows. */
+  long size();
+
+  /** Writes the graph, {@code tag}, and {@code payload} to {@code file}, which is replaced at once or not at all. */
+  void save(Path file, String tag, byte[] payload);
 
   /** Bytes outside the heap held for the rows. */
   long nativeBytes();
