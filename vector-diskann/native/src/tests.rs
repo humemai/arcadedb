@@ -653,20 +653,22 @@ fn the_nearest_among_some_rows_are_found_without_the_graph() {
         // one row in ten, one of them twice, one that is deleted, and one that never was
         let mut among: Vec<u64> = (0..2_000).step_by(10).collect();
         among.extend([40, 1_000_000]);
+        // as many as a search ranks for 10
+        let asked = if bits == 1 { 100 } else { 30 };
         let (mut hits, mut wanted) = (0, 0);
         for q in rows(20, 12) {
             let mut exact: Vec<u64> = among[..200].iter().copied().filter(|i| *i != 30).collect();
             exact.sort_by(|a, b| {
                 cosine(&data[*a as usize], &q).total_cmp(&cosine(&data[*b as usize], &q))
             });
-            let found = g.nearest_among(&q, &among, 30);
-            assert_eq!(found.iter().collect::<HashSet<_>>().len(), 30);
+            let found = g.nearest_among(&q, &among, asked);
+            assert_eq!(found.iter().collect::<HashSet<_>>().len(), asked);
             assert!(found.iter().all(|i| *i != 30 && among.contains(i)));
             hits += exact[..10].iter().filter(|i| found.contains(i)).count();
             wanted += 10;
         }
-        // at 48 dimensions a narrow code tells little
-        let least = if bits < 4 { 80 } else { 95 };
+        // at 48 dimensions a code of 2 bits tells little
+        let least = if bits == 2 { 90 } else { 95 };
         assert!(
             hits * 100 >= wanted * least,
             "{bits} bits: {hits} of {wanted}"
