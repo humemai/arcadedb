@@ -108,6 +108,61 @@ class UnknownCommitOutcomeTest extends TestHelper {
   }
 
   @Test
+  void aNestedLevelWithoutAnAnswerLeavesItsChangesToTheOutermostRollback() {
+    sql("CREATE TABLE t (id integer)");
+    database.begin();
+    database.begin();
+    sql("ALTER TABLE t ADD COLUMN s text");
+    sql("CREATE TABLE made (id integer)");
+    assertThatThrownBy(() -> commitReplicated(() -> {
+      database.rollback();
+      throw new TransactionOutcomeUnknownException("the reply is lost");
+    })).isInstanceOf(TransactionOutcomeUnknownException.class);
+    database.rollback();
+
+    sql("SELECT 1");
+
+    assertThat(database.getSchema().getType("t").existsProperty("s")).isFalse();
+    assertThat(database.getSchema().existsType("made")).isFalse();
+  }
+
+  @Test
+  void aNestedLevelWithoutAnAnswerLeavesItsChangesToTheOutermostCommit() {
+    sql("CREATE TABLE gone (id integer)");
+    database.begin();
+    database.begin();
+    sql("DROP TABLE gone");
+    assertThatThrownBy(() -> commitReplicated(() -> {
+      database.commit();
+      throw new TransactionOutcomeUnknownException("the reply is lost");
+    })).isInstanceOf(TransactionOutcomeUnknownException.class);
+    database.commit();
+
+    sql("SELECT 1");
+
+    assertThat(database.getSchema().getTypes()).extracting(type -> type.getName()).containsExactly("_postgresql_dropped_marks");
+  }
+
+  @Test
+  void theColumnOfRowsThatANestedLevelMayHaveCommittedStays() {
+    sql("CREATE TABLE t (id integer)");
+    database.begin();
+    database.begin();
+    sql("ALTER TABLE t ADD COLUMN s text");
+    sql("INSERT INTO t VALUES (1, 'x')");
+    assertThatThrownBy(() -> commitReplicated(() -> {
+      database.commit();
+      throw new TransactionOutcomeUnknownException("the reply is lost");
+    })).isInstanceOf(TransactionOutcomeUnknownException.class);
+    database.rollback();
+
+    sql("SELECT 1");
+
+    assertThat(database.getSchema().getType("t").existsProperty("s")).isTrue();
+    assertThat(database.countType("t", false)).isEqualTo(1);
+  }
+
+  @Test
   void aCommitThatNothingHangsOnMakesNoRecord() {
     sql("CREATE TABLE t (id integer)");
     // rows and no schema change
