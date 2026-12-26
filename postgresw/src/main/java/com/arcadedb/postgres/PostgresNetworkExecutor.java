@@ -1060,8 +1060,8 @@ public class PostgresNetworkExecutor extends Thread {
         portal.rowsDescribed = true;
       } else
         // In practice SAVEPOINT/RELEASE/SET and BEGIN/COMMIT/ROLLBACK (issues #6930, #7905): they are the
-        // portals that carry no statement, never produce a result, and never get columns - ROLLBACK TO used to
-        // be one of them too, but fails at Parse instead since issue #7846, so it never reaches here. An
+        // portals that carry no statement, never produce a result, and never get columns - ROLLBACK TO is
+        // one of them. An
         // INSERT/UPDATE/DELETE does NOT land here - it is run by the first arm and announced under whatever
         // columns its rows carried, empty ones included, exactly like the {cypher} write with no RETURN. The arm is kept
         // general rather than written as `ignoreExecution` because it is also the backstop that keeps the
@@ -1521,7 +1521,7 @@ public class PostgresNetworkExecutor extends Thread {
         // CommandComplete, not NoData - NoData ('n') is a Describe-only reply and is never a legal answer to
         // Execute (issue #6930). The tag comes from portal.query, so PostgresCommandTag spells it BEGIN/COMMIT/ROLLBACK
         // exactly as it did when these three carried an empty result set instead (issue #7905). ROLLBACK TO
-        // used to be one of these too, but fails at Parse instead since issue #7846, so it never reaches here.
+        // is one of these.
         writeCommandComplete(portal.query, 0);
       else if (portal.copyStatement != null) {
         // COPY ... TO STDOUT (issue #7188): the rows go out as CopyData, and there is nothing to slice by the
@@ -1962,6 +1962,7 @@ public class PostgresNetworkExecutor extends Thread {
       if (errorInTransaction) {
         profile.addDeserializationNanos(System.nanoTime() - deserStart);
         final String abortedUpperCaseText = queryText.toUpperCase(Locale.ENGLISH);
+        final PostgresTransactionStatement rollbackTo;
         if (isTransactionEndStatement(abortedUpperCaseText) || endsTransactionBlock(parsedTransactionControl(queryText))) {
           // Real Postgres treats a COMMIT of an aborted transaction the same as a ROLLBACK (with a
           // warning): there is nothing left to commit, so both end keywords just discard the transaction.
@@ -1972,8 +1973,7 @@ public class PostgresNetworkExecutor extends Thread {
           writeCommandComplete("ROLLBACK", 0);
         } else if (isEmptyStatement(queryText)) {
           emptyQueryResponse();
-        } else if (isRollbackTo(PostgresTransactionStatement.parseSavepoint(queryText))) {
-          final PostgresTransactionStatement rollbackTo = PostgresTransactionStatement.parseSavepoint(queryText);
+        } else if (isRollbackTo(rollbackTo = parseSavepointWithMarker(queryText))) {
           applySavepoint(rollbackTo.control, rollbackTo.savepoint);
           writeCommandComplete("ROLLBACK", 0);
         } else {
@@ -6098,6 +6098,13 @@ public class PostgresNetworkExecutor extends Thread {
     if (blockRanStatement || !((DatabaseInternal) database).getTransaction().hasChangedNothing())
       throw new PostgresSessionSettings.SettingException("SET TRANSACTION ISOLATION LEVEL must be called before any query",
           PostgresSessionSettings.SQLSTATE_ACTIVE_TRANSACTION);
+    // the block is begun again at the level, which would forget its savepoints
+    if (hasSavepoints()) {
+      if (level == ((DatabaseInternal) database).getTransaction().getIsolationLevel())
+        return;
+      throw new PostgresSessionSettings.SettingException("SET TRANSACTION ISOLATION LEVEL must not be called in a subtransaction",
+          PostgresSessionSettings.SQLSTATE_ACTIVE_TRANSACTION);
+    }
     database.rollback();
     beginBlock(level);
     declareClientsBlock();
@@ -8148,6 +8155,16 @@ public class PostgresNetworkExecutor extends Thread {
     // the command tag is read from the text
     portal.query = statement.commandText();
     portal.ignoreExecution = true;
+  }
+
+  /** The savepoint statement behind the language marker of the text, if it has one; null for every other text. */
+  private PostgresTransactionStatement parseSavepointWithMarker(final String text) {
+    try {
+      return PostgresTransactionStatement.parseSavepoint(getLanguageAndQuery(text).query);
+    } catch (final PostgresQueryLanguages.Refusal refusal) {
+      // a refused marker: the failed block answers it as it answers every other statement
+      return null;
+    }
   }
 
   private static boolean isRollbackTo(final PostgresTransactionStatement statement) {

@@ -130,6 +130,21 @@ class PostgreSQLSavepointStatementTest extends TestHelper {
     assertThat(database.getSchema().existsType("made")).isFalse();
   }
 
+  /** Not only the first schema statement of the transaction. */
+  @Test
+  void aSchemaChangeAfterAnEarlierOneIsNotTakenBackEither() {
+    run("CREATE TABLE kept (id int PRIMARY KEY)");
+    for (final String change : List.of("DROP TABLE kept", "CREATE TABLE later (id int PRIMARY KEY)")) {
+      run("BEGIN");
+      run("CREATE TABLE scratch (id int PRIMARY KEY)");
+      run("SAVEPOINT a");
+      run(change);
+      assertState("0A000", "ROLLBACK TO a");
+      run("ROLLBACK");
+      assertThat(database.getSchema().existsType("kept")).isTrue();
+    }
+  }
+
   @Test
   void aSchemaStatementThatFailedAfterTheSavepointIsTakenBack() {
     run("BEGIN");

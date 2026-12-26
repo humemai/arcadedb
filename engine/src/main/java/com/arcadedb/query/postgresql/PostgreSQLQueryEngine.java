@@ -1048,6 +1048,24 @@ public class PostgreSQLQueryEngine implements QueryEngine {
    *                 {@code command}, which is what {@link #analyze} says by reporting it as not idempotent
    */
   private ResultSet execute(final String query, final Parameters parameters, final boolean readOnly) {
+    final ResultSet answer = executeStatement(query, parameters, readOnly);
+    reportSchemaChangeUnderSavepoint(query);
+    return answer;
+  }
+
+  /**
+   * A savepoint does not take back a schema statement, whose work ends with the transaction: each one is reported, so that
+   * {@code ROLLBACK TO} is refused. {@code TRUNCATE} deletes records, which it does take back.
+   */
+  private void reportSchemaChangeUnderSavepoint(final String query) {
+    if (!database.isTransactionActive() || !database.getTransaction().hasSavepoints())
+      return;
+    final Statement done = parse(query);
+    if (changesSchema(done) && !(done instanceof TruncateStatement))
+      database.getTransaction().reportSchemaChange();
+  }
+
+  private ResultSet executeStatement(final String query, final Parameters parameters, final boolean readOnly) {
     // what current_user and current_database() answer for the statements of this thread from now on (fork issue #242)
     SessionIdentity.set(database.getName(), database.getCurrentUserName());
     // a transaction that the caller ended itself left its schema changes to this statement (fork issues #229 and #230)
@@ -1394,8 +1412,6 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         continue;
       }
       owed = new Owed(transaction, owed);
-      // the reason a ROLLBACK TO gives: what a schema statement leaves to the end of the transaction is not undone by a savepoint
-      transaction.markStatementUnrestorable("the schema changed after it");
       transaction.setAttachment(OWED, owed);
       owed.block.schemaChanges++;
     }

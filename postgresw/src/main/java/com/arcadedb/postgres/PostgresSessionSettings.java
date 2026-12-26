@@ -643,7 +643,6 @@ final class PostgresSessionSettings {
         SQLSTATE_FEATURE_NOT_SUPPORTED);
   }
 
-  /** What else ends with every transaction of the connection: its transaction-level advisory locks (fork issue #382). */
   /** Takes what puts the values back as they are now, when a savepoint is set and they are about to change. */
   private Consumer<Supplier<Runnable>> savepointUndo = undo -> {
   };
@@ -665,6 +664,7 @@ final class PostgresSessionSettings {
     };
   }
 
+  /** What else ends with every transaction of the connection: its transaction-level advisory locks (fork issue #382). */
   private Runnable transactionEnd = () -> {
   };
 

@@ -56,7 +56,7 @@ final class PostgresTransactionStatement {
   private static final Pattern SAVEPOINT      = Pattern.compile(
       "(?:(SAVEPOINT)|(RELEASE)(?:\\s+SAVEPOINT)?|ROLLBACK(?:\\s+(?:WORK|TRANSACTION))?\\s+TO(?:\\s+SAVEPOINT)?)"
           // a quoted name reaches a session of sql between backticks
-          + "(?:\\s+|(?=[\"`]))(\"(?:[^\"]|\"\")+\"|`[^`]+`|[\\p{L}_][\\p{L}\\p{M}\\p{N}_$]*)", Pattern.CASE_INSENSITIVE);
+          + "(?:\\s+|(?=[\"`]))(\"(?:[^\"]++|\"\")++\"|`[^`]+`|[\\p{L}_][\\p{L}\\p{M}\\p{N}_$]*)", Pattern.CASE_INSENSITIVE);
 
   final PostgresPortal.TransactionControl    control;
   /** The level a BEGIN / START TRANSACTION asked for, or null for the database default. */

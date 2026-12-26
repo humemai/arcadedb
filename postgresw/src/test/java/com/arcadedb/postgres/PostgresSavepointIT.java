@@ -186,6 +186,33 @@ class PostgresSavepointIT extends PostgresWireProtocolTestBase {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = { "simple", "extended" })
+  void theIsolationLevelDoesNotForgetTheSavepoints(final String mode) throws Exception {
+    try (final Connection connection = open(mode, ""); final Statement statement = connection.createStatement()) {
+      connection.setAutoCommit(false);
+      final Savepoint savepoint = connection.setSavepoint();
+      assertSqlState("25001", () -> statement.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"));
+      connection.rollback(savepoint);
+      connection.rollback();
+    }
+  }
+
+  @Test
+  void aLanguageMarkerAndALongNameAreRead() throws Exception {
+    try (final Connection connection = open("simple", ""); final Statement statement = connection.createStatement()) {
+      final String name = "\"" + "n".repeat(100_000) + "\"";
+      connection.setAutoCommit(false);
+      statement.execute("SAVEPOINT " + name);
+      assertSqlState("42601", () -> statement.execute("SELEC 1"));
+      statement.execute("{postgresql}ROLLBACK TO " + name);
+      statement.execute("{postgresql}SAVEPOINT a");
+      assertSqlState("42601", () -> statement.execute("SELEC 1"));
+      statement.execute("{postgresql}ROLLBACK TO a");
+      connection.rollback();
+    }
+  }
+
   /** 1,000 rollbacks of random blocks, the rows compared with a model after each. */
   @ParameterizedTest
   @ValueSource(strings = { "simple", "extended" })
