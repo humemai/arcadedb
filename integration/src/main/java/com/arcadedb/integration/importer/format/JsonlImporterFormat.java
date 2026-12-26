@@ -594,9 +594,17 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
                   return;
                 }
 
+                // fork issue #978: a partial index is known by its name, and its condition is part of its definition
+                if (idx.has("where")) {
+                  loadPartialIndex(database, databaseSchema, typeName, idxFields, idx);
+                  return;
+                }
+
                 // fork issue #982: the rule of a unique key over NULLs is part of its definition
                 var typeIndex = idx.getBoolean("nullsDistinct", false) ?
-                    databaseSchema.buildTypeIndex(typeName, idxFields).withNullsDistinct(true).withType(idxType).withUnique(idx.getBoolean("unique"))
+                    databaseSchema.buildTypeIndex(typeName, idxFields)
+                        .withNullsDistinct(database.getWrappedDatabaseInstance().canPublishIndexRules())
+                        .withType(idxType).withUnique(idx.getBoolean("unique"))
                         .withIgnoreIfExists(true).create() :
                     docType.getOrCreateTypeIndex(idxType, idx.getBoolean("unique"), idxFields);
                 typeIndex.setNullStrategy(NULL_STRATEGY.valueOf(idx.getString("nullStrategy")));
@@ -1106,6 +1114,18 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
    * {@code unique}/{@code nullStrategy} (see {@code LSMSparseVectorIndex.toJSON()}), so those are still applied
    * explicitly; everything else (dimensions, modifier, weightQuantization) comes back through the dedicated builder.
    */
+  /** One entry per bucket describes the same partial index: the first makes it, under its own name. */
+  private void loadPartialIndex(final DatabaseInternal database, final Schema databaseSchema, final String typeName, final String[] fields, final JSONObject idx) {
+    final String name = idx.getString("typeIndexName");
+    if (databaseSchema.existsIndex(name))
+      return;
+    database.getWrappedDatabaseInstance().checkPartialIndexCanBePublished();
+    databaseSchema.buildTypeIndex(typeName, fields)
+        .withNullsDistinct(idx.getBoolean("nullsDistinct", false) && database.getWrappedDatabaseInstance().canPublishIndexRules())
+        .withCondition(idx.getString("where")).withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(true).withIndexName(name)
+        .create().setNullStrategy(NULL_STRATEGY.valueOf(idx.getString("nullStrategy")));
+  }
+
   /** Recreates a {@code COLUMNAR} index from its exported definition, with the settings its metadata carries. */
   private void loadColumnarIndex(final Schema databaseSchema, final String typeName, final String[] fields, final JSONObject idx) {
     final TypeColumnarIndexBuilder builder = databaseSchema.buildTypeIndex(typeName, fields)

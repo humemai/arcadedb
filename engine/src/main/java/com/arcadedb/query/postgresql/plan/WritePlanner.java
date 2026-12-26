@@ -18,6 +18,9 @@
  */
 package com.arcadedb.query.postgresql.plan;
 
+import java.util.Deque;
+import com.arcadedb.query.postgresql.parser.StatementParser;
+import com.arcadedb.query.postgresql.ast.AstPrinter;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
@@ -588,6 +591,8 @@ public final class WritePlanner {
    */
   private final class Upsert {
     private final List<Column>     target;
+    /** The {@code WHERE} of the target, which lets a partial index be inferred; {@code null} when there is none. */
+    private final Expression       predicate;
     /** How {@code DO UPDATE} locks its row, {@code null} before the first. */
     private RowMode                mode;
     private final TableSource      existing;
@@ -606,6 +611,10 @@ public final class WritePlanner {
         throw new PostgreSQLFeatureNotSupportedException("ON CONFLICT on the lightweight edge table " + table.name()
             + " is not supported: its edges have no record, so no index holds their key (" + clause.position() + ")");
       target = new ArrayList<>();
+      predicate = clause.predicate();
+      if (predicate != null)
+        CheckExpression.checkIndexCondition(table.name(), predicate,
+            column -> table.findColumn(new Identifier(column, true)), database.getSchema());
       if (clause.constraint() != null) {
         // ON CONSTRAINT names a primary key or a unique key, which stands for its columns (fork issue #246)
         final Table.Key key = ConstraintNames.key(table, identifier(clause.constraint()).text());
@@ -654,6 +663,15 @@ public final class WritePlanner {
       return set == null;
     }
 
+    /**
+     * Whether the condition of a partial index follows from the {@code WHERE} of the target: each term of its {@code AND} is
+     * written in that too. PostgreSQL proves more implications (fork issue #978).
+     */
+    private boolean implied(final String condition) {
+      return condition == null || predicate != null && conjuncts(predicate).containsAll(conjuncts(
+          ((SelectItem.Projection) ((SelectStatement) StatementParser.parse("SELECT " + condition)).items().get(0)).expression()));
+    }
+
     /** The unique indexes whose key is the target, or every unique index when the clause has no target. */
     private List<TypeIndex> matching(final Table table) {
       final List<TypeIndex> found = new ArrayList<>();
@@ -663,8 +681,9 @@ public final class WritePlanner {
         wanted.add(column.kind() == Column.Kind.PROPERTY ? column.property()
             : column.kind() == Column.Kind.SOURCE ? Property.OUT_PROPERTY
             : column.kind() == Column.Kind.TARGET ? Property.IN_PROPERTY : "#" + column.name());
-      for (final TypeIndex index : database.getSchema().getType(table.name()).getAllIndexes(true))
-        if (index.isUnique() && (target.isEmpty() || new HashSet<>(index.getPropertyNames()).equals(wanted)))
+      for (final TypeIndex index : database.getSchema().getType(table.name()).getMaintainedIndexes(true))
+        if (index.isUnique() && (target.isEmpty() || new HashSet<>(index.getPropertyNames()).equals(wanted)
+            && implied(index.getCondition())))
           found.add(index);
       return found;
     }
@@ -699,6 +718,9 @@ public final class WritePlanner {
     /** The row that holds the key of the proposed one, {@code null} when there is none. */
     Document find(final Database db, final Table table, final MutableDocument record) {
       for (final TypeIndex index : matching(table)) {
+        // a row outside the condition of a partial index conflicts with none in it
+        if (!held(db, index, record))
+          continue;
         final List<String> properties = index.getPropertyNames();
         final Object[] keys = new Object[properties.size()];
         boolean complete = true;
@@ -729,6 +751,8 @@ public final class WritePlanner {
     /** Remembers a row that the statement inserted, under the key of every unique index it can conflict on. */
     void inserted(final Table table, final Database db, final Document record) {
       for (final TypeIndex index : matching(table)) {
+        if (!held(db, index, record))
+          continue;
         final List<String> properties = index.getPropertyNames();
         final List<Object> keys = new ArrayList<>();
         for (final String property : properties)
@@ -949,8 +973,11 @@ public final class WritePlanner {
    */
   private static void checkEdgeKeys(final Database db, final Table table, final Vertex from, final Vertex to, final NewEdge edge) {
     final DocumentType type = db.getSchema().getType(table.name());
-    for (final TypeIndex index : type.getAllIndexes(true)) {
+    for (final TypeIndex index : type.getMaintainedIndexes(true)) {
       if (!index.isUnique())
+        continue;
+      if (index.getCondition() != null && !held(db, index,
+          new MutableEdge(db, (EdgeType) type, from.getIdentity(), to.getIdentity()).set(edge.properties())))
         continue;
       final List<String> properties = index.getPropertyNames();
       final Object[] keys = new Object[properties.size()];
@@ -2113,6 +2140,28 @@ public final class WritePlanner {
     }
   }
 
+  /** Whether the record has an entry in the index: any record, unless the index is partial and its condition not true. */
+  private static boolean held(final Database db, final TypeIndex index, final Document record) {
+    final String condition = index.getCondition();
+    return condition == null || db.getSchema().getEmbedded().getCheckConstraints().indexCondition(record.getType(), condition)
+        .isTrueFor(record);
+  }
+
+  private static Set<String> conjuncts(final Expression expression) {
+    final Set<String> found = new HashSet<>();
+    final Deque<Expression> left = new ArrayDeque<>();
+    left.push(expression);
+    while (!left.isEmpty()) {
+      final Expression each = left.pop();
+      if (each instanceof Expression.BinaryOp operation && operation.operator() == Expression.BinaryOperator.AND) {
+        left.push(operation.left());
+        left.push(operation.right());
+      } else
+        found.add(AstPrinter.printed(each));
+    }
+    return found;
+  }
+
   /**
    * A unique index that already holds the key of the record: {@code 23505} now, so that a statement inside a transaction fails
    * where PostgreSQL fails it and not at the commit. The engine checks again at the commit, which finds what two statements wrote
@@ -2122,12 +2171,13 @@ public final class WritePlanner {
    */
   private static void checkUnique(final Database db, final MutableDocument record, final Set<String> changed) {
     final DocumentType type = db.getSchema().getType(record.getTypeName());
-    for (final TypeIndex index : type.getAllIndexes(true)) {
-      if (!index.isUnique())
+    for (final TypeIndex index : type.getMaintainedIndexes(true)) {
+      if (!index.isUnique() || !held(db, index, record))
         continue;
       final List<String> properties = index.getPropertyNames();
-      // a generated column changes with the columns it reads
-      if (changed != null && properties.stream().noneMatch(changed::contains)
+      // a generated column changes with the columns it reads, and a partial index is looked at after any change, which can bring the
+      // row into it
+      if (changed != null && index.getCondition() == null && properties.stream().noneMatch(changed::contains)
           && Collections.disjoint(properties,
           db.getSchema().getEmbedded().getCheckConstraints().generatedColumns(type.getName())))
         continue;

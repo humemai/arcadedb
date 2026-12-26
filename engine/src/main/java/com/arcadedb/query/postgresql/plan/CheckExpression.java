@@ -240,6 +240,17 @@ public final class CheckExpression {
     return !found.isEmpty();
   }
 
+  /** Whether the text writes a table before a column. */
+  static boolean qualifies(final String text) {
+    final SelectStatement statement = (SelectStatement) StatementParser.parse("SELECT " + text);
+    final List<Expression> found = new ArrayList<>();
+    walk(((SelectItem.Projection) statement.items().get(0)).expression(), node -> {
+      if (node instanceof Expression.ColumnRef reference && !reference.qualifier().isEmpty())
+        found.add(node);
+    });
+    return !found.isEmpty();
+  }
+
   /** The text with {@code to} in the place of every name that {@code replaced} picks from a column reference. */
   private static String rewritten(final String text, final Function<Expression.ColumnRef, Name> replaced, final String to) {
     final String select = "SELECT " + text;

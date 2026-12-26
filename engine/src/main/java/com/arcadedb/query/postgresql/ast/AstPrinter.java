@@ -260,6 +260,8 @@ public final class AstPrinter {
         text.append(" ON CONSTRAINT ").append(print(conflict.constraint()));
       if (!conflict.target().isEmpty())
         text.append(" (").append(conflict.target().stream().map(AstPrinter::print).collect(Collectors.joining(", "))).append(')');
+      if (conflict.predicate() != null)
+        text.append(" WHERE ").append(print(conflict.predicate()));
       if (conflict.doNothing())
         text.append(" DO NOTHING");
       else {
@@ -270,6 +272,11 @@ public final class AstPrinter {
       }
     }
     return text.append(printReturning(insert.returning())).toString();
+  }
+
+  /** The canonical text of an expression: two that are written alike but for spaces, case of key words, and parentheses agree. */
+  public static String printed(final Expression expression) {
+    return print(expression);
   }
 
   private static String print(final UpdateStatement update) {

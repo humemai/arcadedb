@@ -107,6 +107,9 @@ public final class CreateIndexPlan {
   /** The comment of a dropped index of the same name, which comes back with that index. */
   private String       commentBefore;
   private String[]     built;
+  /** The name in the engine of the partial index built, and its condition. */
+  private String       builtPartial;
+  private String       builtCondition;
 
   public CreateIndexPlan(final Database database, final RelationalCatalog catalog, final CreateIndexStatement statement) {
     this.database = database;
@@ -133,6 +136,10 @@ public final class CreateIndexPlan {
         return null;
       DeclaredIndexes.remove(changed, List.of(recorded));
       Comments.setIndex(changed, recorded, commentBefore);
+      // a partial index stays while another name stands for its key and condition
+      if (builtPartial != null && schema.existsIndex(builtPartial) && DeclaredIndexes.of(changed).values().stream()
+          .noneMatch(index -> index.partial() && builtCondition.equals(index.predicate())))
+        schema.dropIndex(builtPartial);
       if (built != null && DeclaredIndexes.of(changed).values().stream()
           .noneMatch(index -> index.engine() && index.columns().equals(List.of(built)))) {
         final TypeIndex index = treeIndexOf(changed, built);
@@ -210,10 +217,6 @@ public final class CreateIndexPlan {
         throw unsupported("A WHERE clause of an hnsw index", statement.predicate().position());
       CheckExpression.checkIndexCondition(table.name(), statement.predicate(),
           column -> table.findColumn(new Identifier(column, true)), database.getSchema());
-      if (statement.unique())
-        throw new PostgreSQLFeatureNotSupportedException("A unique index with a WHERE clause is not supported by the postgresql"
-            + " language, because the engine would hold the key unique over every row (" + statement.position() + ")",
-            "Leave the WHERE clause out to make the key unique over every row, or check it in the program that writes");
     }
 
     permitted.accept(database.getSchema().getType(table.name()));
@@ -312,6 +315,8 @@ public final class CreateIndexPlan {
 
   /** @return whether an index of the engine stands behind the statement */
   private boolean treeIndex(final Table table, final List<Column> columns) {
+    // the name of a partial index of the engine, which holds the rows of the condition only (fork issue #978)
+    final boolean partial = statement.unique() && statement.predicate() != null;
     for (int i = 0; i < columns.size(); i++) {
       final Name operatorClass = statement.elements().get(i).operatorClass();
       if (operatorClass == null)
@@ -331,6 +336,8 @@ public final class CreateIndexPlan {
       final boolean uniqueAlready = columns.size() == 1 && columns.get(0).kind() == Column.Kind.IDENTITY
           || columns.size() == 2 && columns.get(0).kind() == Column.Kind.SOURCE && columns.get(1).kind() == Column.Kind.TARGET
           && type instanceof EdgeType edge && edge.isUnique();
+      if (partial)
+        throw unsupported("A unique index with a WHERE clause over an end of an edge or a record id", statement.position());
       if (statement.unique() && !uniqueAlready)
         throw unsupported("A unique index over an end of an edge or a record id that is not unique already", statement.position());
       return false;
@@ -345,6 +352,9 @@ public final class CreateIndexPlan {
         throw unsupported("An index over a column of type " + columns.get(i).type(), statement.elements().get(i).position());
     final String[] properties = columns.stream().map(Column::property).toArray(String[]::new);
 
+    if (partial)
+      return partialIndex(type, table, properties);
+
     final TypeIndex existing = treeIndexOf(type, properties);
     if (existing != null) {
       if (statement.unique() && !existing.isUnique())
@@ -358,20 +368,66 @@ public final class CreateIndexPlan {
       final TypeIndex left = treeIndexOf(type, properties);
       if (left != null)
         StatementGuard.unstopped(() -> database.getSchema().dropIndex(left.getName()));
-      for (Throwable cause = e; cause != null; cause = cause.getCause())
-        if (cause instanceof DuplicatedKeyException)
-          throw new PostgreSQLEvaluationException("23505",
-              "could not create unique index: the table " + table.name() + " holds a key more than once", e);
-      throw e;
+      throw duplicatedOr(table, e);
     }
     built = properties;
     return true;
   }
 
+  /** The unique index that holds the key among the rows of the condition only; one with the same key and condition serves. */
+  private boolean partialIndex(final DocumentType type, final Table table, final String[] properties) {
+    final String condition = statement.predicateText();
+    if (DeclaredIndexes.partialIndexOf(type, List.of(properties), condition) != null)
+      return true;
+    // every language asks the condition of a record, so it can read nothing but the columns of the record
+    try {
+      CheckExpression.of(type, type, condition);
+    } catch (final RuntimeException e) {
+      throw unsupported("A unique index with a WHERE clause that needs more than the columns of a row",
+          statement.predicate().position());
+    }
+    // the condition is kept with the index as it is written, and would not follow a rename of the table
+    if (CheckExpression.qualifies(condition))
+      throw new PostgreSQLFeatureNotSupportedException("A table written before a column in the WHERE clause of a unique index is"
+          + " not supported by the postgresql language (" + statement.predicate().position() + ")", "Write the column alone");
+    ((DatabaseInternal) database).getWrappedDatabaseInstance().checkPartialIndexCanBePublished();
+    // a name of the engine is one for the whole database, and stays when ALTER INDEX renames the one that is shown
+    final String given = statement.name() != null ? statement.name().value() : type.getName() + "_partial";
+    String engineName = given;
+    for (int next = 1; database.getSchema().existsIndex(engineName); next++)
+      engineName = given + "_" + next;
+    try {
+      database.getSchema().buildTypeIndex(type.getName(), properties)
+          .withNullsDistinct(properties.length > 1 && ((DatabaseInternal) database).getWrappedDatabaseInstance().canPublishIndexRules())
+          .withCondition(condition).withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(true).withIndexName(engineName)
+          .withCallback(StatementGuard.current().perRecord()).create();
+    } catch (final RuntimeException e) {
+      // an index that could not be built over the rows is not left behind
+      final String left = engineName;
+      if (database.getSchema().existsIndex(left))
+        StatementGuard.unstopped(() -> database.getSchema().dropIndex(left));
+      throw duplicatedOr(table, e);
+    }
+    builtPartial = engineName;
+    builtCondition = condition;
+    return true;
+  }
+
+  /** The error of a build: {@code 23505} when the rows hold a key twice. */
+  private static RuntimeException duplicatedOr(final Table table, final RuntimeException failure) {
+    for (Throwable cause = failure; cause != null; cause = cause.getCause())
+      if (cause instanceof DuplicatedKeyException)
+        return new PostgreSQLEvaluationException("23505",
+            "could not create unique index: the table " + table.name() + " holds a key more than once", failure);
+    return failure;
+  }
+
   /** Makes the index, which stops with the statement: whoever calls it drops what is left of one that fails. */
   static void treeIndex(final Database database, final String typeName, final boolean unique, final String[] properties) {
     // two NULLs are never equal, as in PostgreSQL (fork issue #982); a key of one column holds that in any index
-    database.getSchema().buildTypeIndex(typeName, properties).withNullsDistinct(unique && properties.length > 1)
+    database.getSchema().buildTypeIndex(typeName, properties)
+        .withNullsDistinct(unique && properties.length > 1
+            && ((DatabaseInternal) database).getWrappedDatabaseInstance().canPublishIndexRules())
         .withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(unique).withCallback(StatementGuard.current().perRecord()).create();
   }
 

@@ -1249,12 +1249,13 @@ final class AstBuilder {
     if (context == null)
       return null;
     final List<Name> target = new ArrayList<>();
+    Expression predicate = null;
     Name constraint = null;
     if (context.target instanceof ConflictConstraintContext named)
       constraint = name(named.name);
     if (context.target instanceof ConflictColumnsContext columns) {
       if (columns.predicate != null)
-        throw Diagnostics.notSupported("An index predicate in the target of ON CONFLICT", columns.predicate.getStart());
+        predicate = expression(columns.predicate);
       for (final AExprContext item : columns.items) {
         // PostgreSQL reads an index expression here: only a plain column name is in the subset
         final Expression expression = expression(item);
@@ -1272,7 +1273,7 @@ final class AstBuilder {
       if (target.isEmpty() && constraint == null)
         throw Diagnostics.syntaxError("ON CONFLICT DO UPDATE requires inference specification or constraint name", context.getStart());
     }
-    return new InsertStatement.OnConflict(position(context.getStart()), target, constraint, assignments, where);
+    return new InsertStatement.OnConflict(position(context.getStart()), target, predicate, constraint, assignments, where);
   }
 
   /**

@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.catalog;
 
+import com.arcadedb.index.TypeIndex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.serializer.json.JSONArray;
@@ -49,8 +50,9 @@ public final class DeclaredIndexes {
    * @param engine  whether an index of the engine over these columns stands behind the name; not so for the ends of an edge
    * @param options   what the statement wrote after each column, as PostgreSQL writes it back: the operator class of a tree
    *                  index and {@code DESC}, each empty when there is none (fork issue #380). The engine keeps one order
-   * @param predicate the condition after {@code WHERE} as it was written, {@code null} when there is none. The engine indexes
-   *                  every row, which answers the same
+   * @param predicate the condition after {@code WHERE} as it was written, {@code null} when there is none. An index that is
+   *                  not unique indexes every row, which answers the same; a unique one is a partial index of the engine (fork
+   *                  issue #978)
    * @param method    the access method the statement named when the engine builds nothing for it: {@code gin} over
    *                  {@code jsonb} columns (fork issue #411), whose columns are then those of the table. {@code null} for the
    *                  others, whose method is that of the index of the engine
@@ -77,6 +79,11 @@ public final class DeclaredIndexes {
     /** The same name over the columns {@code columns}, with the condition {@code predicate}. */
     public Index with(final List<String> columns, final String predicate) {
       return new Index(columns, unique, engine, options, predicate, method);
+    }
+
+    /** Whether a partial index of the engine stands behind the name: a unique one with a condition (fork issue #978). */
+    public boolean partial() {
+      return engine && unique && predicate != null;
     }
 
     /** Whether the name is a {@code gin} index that the engine does not build. */
@@ -119,8 +126,10 @@ public final class DeclaredIndexes {
         }
         final String predicate = entry.has("predicate") ? entry.getString("predicate") : null;
         final String method = entry.has("method") ? entry.getString("method") : null;
-        if (!engine || type.getPolymorphicIndexByProperties(columns.toArray(new String[0])) != null)
-          indexes.put(name, new Index(columns, entry.getBoolean("unique"), engine, options, predicate, method));
+        final Index index = new Index(columns, entry.getBoolean("unique"), engine, options, predicate, method);
+        if (!engine || (index.partial() ? partialIndexOf(type, index.columns(), predicate) != null
+            : type.getPolymorphicIndexByProperties(columns.toArray(new String[0])) != null))
+          indexes.put(name, index);
       }
     } catch (final RuntimeException e) {
       // someone changed the value by hand
@@ -129,6 +138,14 @@ public final class DeclaredIndexes {
       indexes.clear();
     }
     return indexes;
+  }
+
+  /** The partial index of the engine over these properties with this condition, of the type or of a supertype, or {@code null}. */
+  public static TypeIndex partialIndexOf(final DocumentType type, final List<String> properties, final String condition) {
+    for (final TypeIndex index : type.getMaintainedIndexes(true))
+      if (condition.equals(index.getCondition()) && index.getPropertyNames().equals(properties))
+        return index;
+    return null;
   }
 
   /** Keeps one more name on the type. */

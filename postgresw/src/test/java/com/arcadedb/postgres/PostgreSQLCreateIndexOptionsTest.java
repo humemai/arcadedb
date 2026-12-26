@@ -227,10 +227,8 @@ class PostgreSQLCreateIndexOptionsTest extends PostgreSQLSideBySideTestBase {
         both(postgres, arcade, MEMORY.get(0));
         both(postgres, arcade, "CREATE TABLE facts (id int PRIMARY KEY, embedding vector(3))");
 
-        // PostgreSQL runs these; a unique partial index and an expression index accept other rows than the engine's would
+        // PostgreSQL runs these; an expression index accepts other rows than the engine's would
         final String[][] refusedHere = {
-            { "CREATE UNIQUE INDEX IF NOT EXISTS memories_live_content ON memories (user_id, content) WHERE deleted_at IS NULL",
-                "A unique index with a WHERE clause" },
             { "CREATE INDEX IF NOT EXISTS memories_lower_content ON memories (lower(content))", "An index on an expression" },
             { "CREATE INDEX memories_n_first ON memories (n NULLS FIRST)", "NULLS" } };
         for (final String[] each : refusedHere) {

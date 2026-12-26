@@ -177,7 +177,6 @@ class CreateIndexOptionsTest extends TestHelper {
 
   @ParameterizedTest
   @CsvSource(delimiter = ';', value = { //
-      "CREATE UNIQUE INDEX ON store (key) WHERE expires_at IS NULL; A unique index with a WHERE clause",
       "CREATE INDEX ON memory USING hnsw (embedding vector_l2_ops) WHERE id > 1; A WHERE clause of an hnsw index",
       "CREATE INDEX ON store (ttl_minutes NULLS FIRST); NULLS", //
       "CREATE INDEX ON store (ttl_minutes DESC NULLS LAST); NULLS", //

@@ -836,6 +836,16 @@ public class ServerDatabase implements DatabaseInternal {
   }
 
   @Override
+  public boolean canPublishIndexRules() {
+    return current().canPublishIndexRules();
+  }
+
+  @Override
+  public void checkPartialIndexCanBePublished() {
+    current().checkPartialIndexCanBePublished();
+  }
+
+  @Override
   public void checkFileRenamesCanBePublished() {
     current().checkFileRenamesCanBePublished();
   }

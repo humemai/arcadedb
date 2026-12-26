@@ -906,7 +906,8 @@ public final class AlterTablePlan {
     for (final Table.Key key : definition.uniqueKeys())
       if (key.columns().equals(index.properties()))
         return key.name();
-    return DeclaredIndexes.of(type).entrySet().stream().filter(each -> each.getValue().columns().equals(index.properties()))
+    return DeclaredIndexes.of(type).entrySet().stream()
+        .filter(each -> !each.getValue().partial() && each.getValue().columns().equals(index.properties()))
         .map(Map.Entry::getKey).findFirst().orElse(index.name());
   }
 
@@ -1519,6 +1520,12 @@ public final class AlterTablePlan {
       throw PostgreSQLEvaluationException.duplicateColumn(to, table.name());
     if (to.equals(from))
       throw PostgreSQLEvaluationException.duplicateColumn(to, table.name());
+    // the index is built again over the rows as they were committed, which have no column of the new name, so a condition
+    // such as IS NULL would hold for every one of them (fork issue #978)
+    for (final TypeIndex index : type.getMaintainedIndexes(false))
+      if (index.getCondition() != null && CheckExpression.reads(index.getCondition(), from))
+        throw refused("RENAME COLUMN of a column that the condition of a unique index reads", statement.position(),
+            "Drop the index, rename the column, and create the index again");
     for (final Iterator<Record> records = StatementGuard.over(database.iterateType(typeName, true)); records.hasNext(); )
       if (records.next().asDocument(true).has(to))
         throw refused("RENAME COLUMN to " + to + ", where a record already holds a property of that name that the table does"
@@ -1731,7 +1738,9 @@ public final class AlterTablePlan {
   }
 
   private static List<IndexSnapshot> indexesOf(final DocumentType type, final String property) {
-    return type.getAllIndexes(false).stream().filter(index -> index.getPropertyNames().contains(property))
+    // the partial ones too, those whose condition reads the column included
+    return type.getMaintainedIndexes(false).stream().filter(index -> index.getPropertyNames().contains(property)
+        || index.getCondition() != null && CheckExpression.reads(index.getCondition(), property))
         .map(IndexSnapshot::of).toList();
   }
 
@@ -2082,7 +2091,7 @@ public final class AlterTablePlan {
     final Map<String, DeclaredIndexes.Index> declared = DeclaredIndexes.of(type);
     final Set<String> columns = Set.copyOf(key.columns());
     final List<List<String>> remaining = new ArrayList<>(others.stream().map(Table.Key::columns).toList());
-    declared.values().stream().filter(each -> each.engine() && each.unique()).forEach(each -> remaining.add(each.columns()));
+    declared.values().stream().filter(each -> each.engine() && each.unique() && !each.partial()).forEach(each -> remaining.add(each.columns()));
 
     final List<Referring> referring = new ArrayList<>();
     for (final DocumentType each : database.getSchema().getTypes())
@@ -2120,7 +2129,7 @@ public final class AlterTablePlan {
     final String[] properties = index.getPropertyNames().toArray(new String[0]);
     requireWaitForIndexBuild("DROP CONSTRAINT of a key that drops its index");
     drop(typeName, IndexSnapshot.of(index));
-    if (declared.values().stream().anyMatch(each -> each.engine() && each.columns().equals(key.columns()))
+    if (declared.values().stream().anyMatch(each -> each.engine() && !each.partial() && each.columns().equals(key.columns()))
         || foreignKeys(database.getSchema().getType(typeName)).stream()
         .anyMatch(foreign -> Set.copyOf(foreign.columns()).equals(columns))) {
       // pushed before the index is made: a build that is stopped can leave a part of it
