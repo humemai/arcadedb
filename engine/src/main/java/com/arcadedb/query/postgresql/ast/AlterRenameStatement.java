@@ -25,10 +25,12 @@ import java.util.Objects;
  * {@code ALTER INDEX [IF EXISTS] name RENAME TO new_name} and the same of a view (fork issue #960).
  *
  * @param index true for {@code ALTER INDEX}, false for {@code ALTER VIEW}
- * @param name  the name as written, with its schema when there is one
+ * @param name    the name as written, with its schema when there is one
+ * @param skipped whether the {@code search_path} of the session finds no relation of the name, so that {@code IF EXISTS} skips the
+ *                statement; the parser leaves it false
  */
-public record AlterRenameStatement(SourcePosition position, boolean index, List<Name> name, boolean ifExists, Name to)
-    implements Statement {
+public record AlterRenameStatement(SourcePosition position, boolean index, List<Name> name, boolean ifExists, Name to,
+    boolean skipped) implements Statement {
   public AlterRenameStatement {
     Objects.requireNonNull(position, "position");
     name = List.copyOf(name);

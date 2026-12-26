@@ -1065,16 +1065,18 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     // that holds the rows of the answer and is its own from then on (fork issue #698), nor a parallel scan of it: what it stopped reading
     // early, by a LIMIT or an error, has its workers ended here (fork issue #695)
     try (final TemporaryFiles files = new TemporaryFiles(database); final TableScans scans = new TableScans(parallelScans, groupedScans)) {
-      final Statement statement = renamedAsAlterTable(parse(query));
-      if (changesSchema(statement))
+      final Statement parsed = parse(query);
+      if (changesSchema(parsed))
         // what is still owed goes first, paused or not: later it would put an older definition over the one made here
         settle(true);
       if (state.failed) {
-        if (statement instanceof TransactionStatement transaction && transaction.kind() != TransactionStatement.Kind.BEGIN)
+        if (parsed instanceof TransactionStatement transaction && transaction.kind() != TransactionStatement.Kind.BEGIN)
           return transaction(TransactionStatement.Kind.ROLLBACK, state);
         throw new PostgreSQLEvaluationException("25P02",
             "current transaction is aborted, commands ignored until end of transaction block");
       }
+      // reads the catalog, so only once the block takes statements
+      final Statement statement = renamedAsAlterTable(parsed);
       if (readOnly && (statement instanceof TransactionStatement || writes(statement)))
         throw new PostgreSQLEvaluationException("25006", "cannot execute " + statementName(statement)
             + " in a read-only query: run it with command (" + statement.position() + ")");

@@ -63,21 +63,23 @@ public final class AlterRenamePlan {
    * neither.
    */
   public AlterTableStatement asAlterTable() {
-    if (!statement.index())
+    if (!statement.index() || statement.skipped())
       return null;
     final String name = name();
     final Name written = statement.name().getLast();
-    if (catalog.findTable(CreateTablePlan.identifier(written)) != null)
+    final Table table = catalog.findTable(CreateTablePlan.identifier(written));
+    if (table != null && table.documentType().getName().equals(name))
       return alterTable(statement.name(), new AlterTableStatement.RenameTable(statement.to()));
     if (declaredIndex() != null)
       return null;
-    for (final Table table : catalog.tables()) {
-      final Table.Key key = ConstraintNames.key(table, name);
+    for (final Table keyed : catalog.tables()) {
+      final Table.Key key = ConstraintNames.key(keyed, name);
       if (key != null)
-        return alterTable(List.of(new Name(written.position(), table.documentType().getName(), true)),
+        return alterTable(List.of(new Name(written.position(), keyed.documentType().getName(), true)),
             new AlterTableStatement.RenameConstraint(new Name(written.position(), key.name(), true), statement.to()));
     }
-    return null;
+    // the name in another case than the one of the table, as an unquoted name may be written
+    return table == null ? null : alterTable(statement.name(), new AlterTableStatement.RenameTable(statement.to()));
   }
 
   private AlterTableStatement alterTable(final List<Name> table, final AlterTableStatement.Action action) {
@@ -91,9 +93,11 @@ public final class AlterRenamePlan {
 
   public PostgreSQLResultSet execute() {
     ((DatabaseInternal) database).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+    final String kind = statement.index() ? "INDEX" : "VIEW";
+    if (statement.skipped())
+      return answer("ALTER " + kind + ": no such relation, nothing to do");
     final String name = name();
     final String to = statement.to().value();
-    final String kind = statement.index() ? "INDEX" : "VIEW";
     final DocumentType indexed = statement.index() ? declaredIndex() : null;
     final Views view = Views.find(database, name);
     if (indexed == null && view == null) {
@@ -142,6 +146,8 @@ public final class AlterRenamePlan {
 
   private void renameIndex(final DocumentType type, final String from, final String to) {
     final String table = type.getName();
+    // as for a view: the old name stays taken until the transaction ends
+    PostgreSQLQueryEngine.holdName(database, from);
     move(type, from, to);
     takeBack = () -> {
       if (database.getSchema().existsType(table)) {

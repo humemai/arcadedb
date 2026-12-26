@@ -128,7 +128,10 @@ final class StorageOptions {
     } catch (final NumberFormatException e) {
       throw refused("invalid value for " + (range.whole() ? "integer" : "floating point") + " option \"" + name + "\": " + written);
     }
-    if (range.whole() && number.abs().compareTo(range.most().max(BigDecimal.ONE).multiply(BigDecimal.TEN)) < 0)
+    // far below one: rounding it would first compute a power of ten as long as its exponent
+    if (range.whole() && number.signum() != 0 && number.scale() - number.precision() > 1)
+      number = BigDecimal.ZERO;
+    else if (range.whole() && number.abs().compareTo(range.most().max(BigDecimal.ONE).multiply(BigDecimal.TEN)) < 0)
       number = number.setScale(0, RoundingMode.HALF_EVEN);
     if (number.compareTo(range.least()) < 0 || number.compareTo(range.most()) > 0)
       throw refused("value " + written + " out of bounds for option \"" + name + "\"");

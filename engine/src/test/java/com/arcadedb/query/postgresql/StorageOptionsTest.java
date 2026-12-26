@@ -64,6 +64,7 @@ class StorageOptionsTest extends TestHelper {
     refused("CREATE INDEX i ON t (a) INCLUDE (nope)", "42703", "column \"nope\" does not exist");
     refused("CREATE INDEX i ON t USING gin (c) INCLUDE (a)", "0A000", "access method \"gin\" does not support included columns");
     refused("CREATE INDEX i ON t USING hnsw (a) WITH (m = 'x')", "22023", "invalid value for integer option \"m\": x");
+    refused("CREATE TABLE u (a int) WITH (fillfactor = '1e-200000000')", "22023", "value 1e-200000000 out of bounds");
     refused("ALTER TABLE t SET (nosuch = 80)", "22023", "unrecognized parameter \"nosuch\"");
     refused("ALTER TABLE t RESET (fillfactor = 80)", "42601", "RESET must not include values for parameters");
     refused("ALTER TABLE t ALTER a SET STATISTICS -5", "22023", "statistics target -5 is too low");

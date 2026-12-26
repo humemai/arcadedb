@@ -23,6 +23,7 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -101,6 +102,40 @@ class AlterRenameTest extends TestHelper {
     assertThat(values("SELECT id AS v FROM v")).containsExactly("1");
     assertThat(state("SELECT * FROM w")).isEqualTo("42P01");
     assertThat(values("SELECT obj_description('v'::regclass) AS v")).containsExactly("of v");
+  }
+
+  @Test
+  void aSearchPathWithoutPublicFindsNeitherIndexNorView() {
+    SessionSettings.set(name -> "search_path".equals(name) ? "" : null);
+    try {
+      assertThat(state("ALTER INDEX i RENAME TO x")).isEqualTo("42P01");
+      assertThat(state("ALTER INDEX t RENAME TO x")).isEqualTo("42P01");
+      assertThat(state("ALTER VIEW v RENAME TO x")).isEqualTo("42P01");
+      assertThat(state("ALTER INDEX IF EXISTS i RENAME TO x")).isNull();
+      assertThat(state("ALTER VIEW IF EXISTS v RENAME TO x")).isNull();
+      sql("ALTER INDEX public.i RENAME TO i2");
+    } finally {
+      SessionSettings.set(null);
+    }
+    assertThat(indexes()).containsExactlyInAnyOrder("i2");
+  }
+
+  @Test
+  void anIndexGoesBeforeATableWhoseNameDiffersInCase() {
+    sql("CREATE TABLE \"I\" (id integer)");
+    sql("ALTER INDEX i RENAME TO i2");
+    assertThat(indexes()).containsExactlyInAnyOrder("i2");
+    assertThat(values("SELECT count(*) AS v FROM \"I\"")).containsExactly("0");
+  }
+
+  @Test
+  void theOldNameOfAnIndexIsHeldUntilTheTransactionEnds() {
+    database.begin();
+    sql("ALTER INDEX i RENAME TO i2");
+    // for every other transaction: a rollback gives the index its name back
+    assertThat(CompletableFuture.supplyAsync(() -> state("CREATE TABLE i (id integer)")).join()).isNotNull();
+    database.rollback();
+    assertThat(indexes()).containsExactlyInAnyOrder("i");
   }
 
   private List<String> indexes() {

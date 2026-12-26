@@ -293,9 +293,10 @@ final class AstBuilder {
         has(relation, PostgreSQLParser.ONLY), null);
   }
 
-  /** The options of {@code VACUUM} in PostgreSQL 18 ({@code ExecVacuum} of {@code vacuum.c}); {@code ANALYZE} has three of them. */
+  /** The options of {@code EXPLAIN} in PostgreSQL 18. */
   private static final Set<String> EXPLAIN_OPTIONS = Set.of("analyze", "verbose", "costs", "settings", "generic_plan", "buffers",
       "serialize", "wal", "timing", "summary", "memory", "format");
+  /** The options of {@code VACUUM} in PostgreSQL 18 ({@code ExecVacuum} of {@code vacuum.c}); {@code ANALYZE} has three of them. */
   private static final Set<String> VACUUM_OPTIONS = Set.of("verbose", "skip_locked", "analyze", "freeze", "full",
       "disable_page_skipping", "index_cleanup", "process_main", "process_toast", "truncate", "parallel", "skip_database_stats",
       "only_database_stats", "buffer_usage_limit");
@@ -359,23 +360,23 @@ final class AstBuilder {
     for (final UtilityOptionContext option : context.options) {
       final String name = utilityOption(option, EXPLAIN_OPTIONS, "EXPLAIN");
       if ("format".equals(name) || "serialize".equals(name)) {
-        final String value = optionValue(option) == null ? null : optionValue(option).toLowerCase(java.util.Locale.ROOT);
+        final String value = optionValue(option) == null ? null : optionValue(option).toLowerCase(Locale.ROOT);
         if ("serialize".equals(name)) {
-          if (!"none".equals(value))
+          if (!"none".equals(value) && !"off".equals(value))
             throw explainRefused(option, name);
         } else if (value == null)
           throw new PostgreSQLSyntaxException("format requires a parameter (" + position(option.getStart()) + ")");
         else if (!"text".equals(value)) {
           if (!Set.of("json", "xml", "yaml").contains(value))
             throw new PostgreSQLEvaluationException("22023", "unrecognized value for EXPLAIN option \"format\": \"" + value + "\"");
-          throw explainRefused(option, "FORMAT " + value.toUpperCase(java.util.Locale.ROOT));
+          throw explainRefused(option, "FORMAT " + value.toUpperCase(Locale.ROOT));
         }
         continue;
       }
       final boolean on = isOn(option, name);
       // what these add is a line or two of a plan that has its own shape here
       if (on && !"costs".equals(name) && !"verbose".equals(name) && !"settings".equals(name))
-        throw explainRefused(option, name.toUpperCase(java.util.Locale.ROOT));
+        throw explainRefused(option, name.toUpperCase(Locale.ROOT));
     }
   }
 
@@ -389,7 +390,7 @@ final class AstBuilder {
     final String value = optionValue(option);
     if (value == null)
       return true;
-    return switch (value.toLowerCase(java.util.Locale.ROOT)) {
+    return switch (value.toLowerCase(Locale.ROOT)) {
       case "true", "on", "1" -> true;
       case "false", "off", "0" -> false;
       default -> throw new PostgreSQLSyntaxException(name + " requires a Boolean value (" + position(option.getStart()) + ")");
@@ -607,7 +608,7 @@ final class AstBuilder {
 
   private AlterRenameStatement alterRename(final AlterRenameStmtContext context) {
     return new AlterRenameStatement(position(context.getStart()), context.kind.getType() == PostgreSQLParser.INDEX,
-        qualifiedName(context.name, context.name.getStart()), has(context, PostgreSQLParser.IF), name(context.newName));
+        qualifiedName(context.name, context.name.getStart()), has(context, PostgreSQLParser.IF), name(context.newName), false);
   }
 
   private AlterSequenceStatement alterSequence(final AlterSequenceStmtContext context) {
@@ -761,10 +762,6 @@ final class AstBuilder {
         context.EXISTS() != null, columns, constraints);
   }
 
-  /**
-   * The constraints of a column. A {@code COLLATE} clause is one of them in the grammar and leaves nothing: the collations that are
-   * taken order as a column without one does (fork issue 924). It takes a column of text, as in PostgreSQL.
-   */
   /** {@code WITH} of {@code CREATE TABLE}, which has no effect (fork issue #966). {@code oids} is no option any more. */
   private void checkTableOptions(final ReloptionsContext context) {
     final StorageOptions options = StorageOptions.ofTable();
@@ -779,6 +776,10 @@ final class AstBuilder {
     }
   }
 
+  /**
+   * The constraints of a column. A {@code COLLATE} clause is one of them in the grammar and leaves nothing: the collations that are
+   * taken order as a column without one does (fork issue 924). It takes a column of text, as in PostgreSQL.
+   */
   private List<CreateTableStatement.Constraint> columnConstraints(final List<ColumnOptionContext> options, final TypeName type) {
     final List<CreateTableStatement.Constraint> constraints = new ArrayList<>();
     boolean collated = false;
