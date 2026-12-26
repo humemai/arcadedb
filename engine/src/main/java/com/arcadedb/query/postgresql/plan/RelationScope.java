@@ -656,10 +656,6 @@ public final class RelationScope implements ExpressionCompiler.Scope {
     return out;
   }
 
-  /**
-   * The reference of {@code *} to the column at {@code index}. Columns of one relation may share a name, as the ones of
-   * {@code unnest} with several arrays do: {@code *} reads each, although the name alone is ambiguous (fork issue #1001).
-   */
   /** The relation and name of each column that another column of its relation has too, found in one pass over a wide table. */
   private Set<List<String>> sharedNames() {
     final Set<List<String>> seen = new HashSet<>();
@@ -672,6 +668,10 @@ public final class RelationScope implements ExpressionCompiler.Scope {
     return shared;
   }
 
+  /**
+   * The reference of {@code *} to the column at {@code index}. Columns of one relation may share a name, as the ones of
+   * {@code unnest} with several arrays do: {@code *} reads each, although the name alone is ambiguous (fork issue #1001).
+   */
   private Expression.ColumnRef expanded(final SelectItem.Star star, final int index, final Set<List<String>> shared) {
     final RelationSource.Field field = fields.get(index);
     final Expression.ColumnRef reference = new Expression.ColumnRef(star.position(),
