@@ -861,6 +861,39 @@ class DiskAnnIndexTest {
   }
 
   @Test
+  void rowsThatTakeTheIdsOfAFailedCommitAfterAReopenStayInTheGraph() throws Exception {
+    final float[][] data = vectors(ROWS, 1);
+    final float[][] lost = vectors(100, 2);
+    final float[][] added = vectors(100, 3);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString())) {
+      try (final Database db = create(factory, data, rids, NATIVE)) {
+        FaultyProvider.slowDelete = 20;
+        commitThatFails(db, rids.get(0), () -> {
+          for (final float[] v : lost)
+            db.newDocument("Doc").set("vector", v).save();
+        });
+        assertThat(stat(db, "nativeGraphDeadRows")).isGreaterThan(0);
+      }
+      try (final Database db = factory.open()) {
+        FaultyProvider.slowDelete = 2;
+        // loads the graph, whose file has rows of the failed commit
+        search(db, data[0]);
+        assertThat(stat(db, "nativeGraphLoads")).isEqualTo(1);
+        final List<RID> fresh = new ArrayList<>();
+        db.transaction(() -> {
+          fresh.clear();
+          for (final float[] v : added)
+            fresh.add(db.newDocument("Doc").set("vector", v).save().getIdentity());
+        });
+        assertThat(reader(db).nativeWalk().live()).isEqualTo(ROWS + added.length);
+        for (int i = 0; i < added.length; i++)
+          assertThat(search(db, added[i])).first().isEqualTo(fresh.get(i));
+      }
+    }
+  }
+
+  @Test
   void aCompactionRightAfterManyDeletesRenamesNoRowToADeletedOne() throws Exception {
     final float[][] data = vectors(ROWS, 1);
     final List<RID> rids = new ArrayList<>();

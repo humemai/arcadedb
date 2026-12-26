@@ -7422,7 +7422,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       try {
         // before the commits are kept out: the graph gives up its deleted rows one by one
         if (nativeGraph != null)
-          nativeGraph.takeOutDead();
+          nativeGraph.takeOutDeadOfNow();
           // Compaction IS a rebuild that also rewrites the data file: the rebuild already reads every page, resolves
         // the LSM merge and produces the live set, so the compacted content is exactly what it computes. Running the
         // two as one pass is what keeps them from disagreeing about which vectors are live - a standalone compactor

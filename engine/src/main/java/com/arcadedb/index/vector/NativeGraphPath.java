@@ -381,8 +381,8 @@ final class NativeGraphPath {
 
   private void bury(final int[] ids, final int count) {
     for (int i = 0; i < count; i++) {
-      dead.add(ids[i]);
       deadCount.incrementAndGet();
+      dead.add(ids[i]);
     }
     // refused when one waits already: that one begins after this and sees these ids too
     if (count > 0)
@@ -395,6 +395,12 @@ final class NativeGraphPath {
       ;
   }
 
+  /** Takes out as many as there are now, while commits may add others. */
+  void takeOutDeadOfNow() {
+    for (int i = deadCount.get(); i > 0 && takeOutOne(); i--)
+      ;
+  }
+
   private boolean takeOutOne() {
     NativeVectorGraph current = null;
     RuntimeException failure = null;
@@ -403,12 +409,15 @@ final class NativeGraphPath {
       final Integer id = dead.poll();
       if (id == null)
         return false;
-      deadCount.decrementAndGet();
-      current = graph;
-      if (current != null)
-        current.delete(id);
-    } catch (final RuntimeException e) {
-      failure = e;
+      try {
+        current = graph;
+        if (current != null)
+          current.delete(id);
+      } catch (final RuntimeException e) {
+        failure = e;
+      } finally {
+        deadCount.decrementAndGet();
+      }
     } finally {
       sweeping.unlock();
     }
@@ -1029,7 +1038,10 @@ final class NativeGraphPath {
     } finally {
       sweeping.unlock();
     }
-    final ByteBuffer live = rowTable(ids, absent).flip();
+    final ByteBuffer live = rowTable(ids, absent);
+    if (gone.length == 0)
+      return live;
+    live.flip();
     final ByteBuffer rows = ByteBuffer.allocate(Math.addExact(live.limit(), Math.multiplyExact(gone.length, SNAPSHOT_ROW_BYTES)));
     int i = 0;
     while (live.hasRemaining() || i < gone.length)
@@ -1081,7 +1093,11 @@ final class NativeGraphPath {
       final long position = rows.getLong();
       final RID rid = i < ids.length && ids[i] == heldId ? locations.getRid(heldId) : null;
       if (rid == null) {
-        gone.add(heldId);
+        // an id that no page has, of a commit that failed, is given out again, so the row cannot wait to be taken out
+        if (heldId > index.highestVectorId())
+          target.delete(heldId);
+        else
+          gone.add(heldId);
         unread.remove(heldId);
         removed++;
       } else if (rid.getBucketId() != bucket || rid.getPosition() != position) {
