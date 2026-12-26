@@ -331,6 +331,7 @@ final class PostgresSessionSettings {
     // the postgresql language works in the zone, so its connections take only a value that names one (fork issue #270)
     final String normalized = "timezone".equals(key) && value != null && usesPostgreSqlLanguage() ? timeZoneName(value)
         : normalize(key, value);
+    savepointUndo.accept(this::snapshot);
     if (local)
       localValues.put(key, normalized);
     else {
@@ -349,6 +350,7 @@ final class PostgresSessionSettings {
    * {@code RESET ALL}: every parameter goes back to its reset value, the {@code SET LOCAL} ones included.
    */
   void resetAll() {
+    savepointUndo.accept(this::snapshot);
     saveForRollback();
     sessionValues.clear();
     localValues.clear();
@@ -642,6 +644,27 @@ final class PostgresSessionSettings {
   }
 
   /** What else ends with every transaction of the connection: its transaction-level advisory locks (fork issue #382). */
+  /** Takes what puts the values back as they are now, when a savepoint is set and they are about to change. */
+  private Consumer<Supplier<Runnable>> savepointUndo = undo -> {
+  };
+
+  void onSavepointUndo(final Consumer<Supplier<Runnable>> undoLog) {
+    savepointUndo = undoLog;
+  }
+
+  private Runnable snapshot() {
+    final Map<String, String> session = new HashMap<>(sessionValues);
+    final Map<String, String> before = rollbackValues == null ? null : new HashMap<>(rollbackValues);
+    final Map<String, String> local = new HashMap<>(localValues);
+    return () -> {
+      sessionValues = new HashMap<>(session);
+      rollbackValues = before == null ? null : new HashMap<>(before);
+      localValues.clear();
+      localValues.putAll(local);
+      ++version;
+    };
+  }
+
   private Runnable transactionEnd = () -> {
   };
 

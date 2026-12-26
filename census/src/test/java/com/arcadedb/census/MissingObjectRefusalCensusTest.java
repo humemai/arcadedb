@@ -238,6 +238,7 @@ class MissingObjectRefusalCensusTest {
       Map.entry("query/postgresql/parser/AstBuilder#windowSpec", "a window name that no WINDOW clause of the statement defines: the "
           + "statement's own error (42704), not a stored object"),
       Map.entry("query/postgresql/PostgreSQLQueryEngine#fetch", SQLSTATE),
+      Map.entry("query/postgresql/Savepoints#existing", SQLSTATE),
       Map.entry("query/postgresql/eval/ExpressionCompiler#regtypeName", SQLSTATE),
       Map.entry("query/postgresql/eval/PostgreSQLEvaluationException#doesNotExist", SQLSTATE),
       Map.entry("query/postgresql/eval/PostgreSQLEvaluationException#noNamedParameter", SQLSTATE),

@@ -132,7 +132,7 @@ unsupportedStatement
   | CREATE TYPE qualifiedName EOF
   // DROP of anything but a table, an index or a view, which dropStmt reads
   | DEALLOCATE | DISCARD ~SEQUENCES | DO | DROP ~(TABLE | INDEX | VIEW | TYPE | SEQUENCE) | EXECUTE | GRANT | IMPORT | LISTEN | LOAD
-  | LOCK | NOTIFY | PREPARE | REASSIGN | REFRESH | REINDEX | RELEASE | RESET | REVOKE | SAVEPOINT
+  | LOCK | NOTIFY | PREPARE | REASSIGN | REFRESH | REINDEX | RESET | REVOKE
   | SECURITY | SET | SHOW | UNLISTEN
   ;
 
@@ -710,6 +710,9 @@ transactionStmt
   | START TRANSACTION transactionModes?                                                # startTransaction
   | (COMMIT | END) transactionKeyword? (unsupportedTransactionChain skipRest)?          # commitTransaction
   | (ROLLBACK | ABORT) transactionKeyword? (unsupportedTransactionChain skipRest)?      # rollbackTransaction
+  | SAVEPOINT savepoint=colId                                                          # setSavepoint
+  | RELEASE SAVEPOINT? savepoint=colId                                                 # releaseSavepoint
+  | ROLLBACK transactionKeyword? TO SAVEPOINT? savepoint=colId                         # rollbackToSavepoint
   ;
 
 transactionKeyword
@@ -737,10 +740,9 @@ unsupportedTransactionChain
   : AND
   ;
 
-// two-phase commit and savepoints: the other statements that start with COMMIT or ROLLBACK
+// two-phase commit: the other statements that start with COMMIT or ROLLBACK
 unsupportedTransactionStmt
   : (COMMIT | ROLLBACK) PREPARED
-  | ROLLBACK transactionKeyword? TO
   ;
 
 // ============================================================================

@@ -160,7 +160,7 @@ class PostgreSQLErrorHintTest extends PostgreSQLSessionAgainstPostgresTestBase {
     });
   }
 
-  /** A schema statement inside a transaction, and a savepoint that cannot be rolled back to, say how to go on. */
+  /** A schema statement inside a transaction, say how to go on. */
   @Test
   void aTransactionSaysHowToGoOn() throws Exception {
     compare((postgres, arcade) -> {
@@ -173,13 +173,9 @@ class PostgreSQLErrorHintTest extends PostgreSQLSessionAgainstPostgresTestBase {
           assertThat(create.getHint()).contains("autocommit=True").contains("isolation_level=\"AUTOCOMMIT\"");
           // the block is aborted
           final ServerErrorMessage savepoint = error(own, "ROLLBACK TO SAVEPOINT a");
-          assertThat(savepoint.getSQLState()).isEqualTo("0A000");
-          assertThat(savepoint.getMessage()).startsWith("ROLLBACK TO SAVEPOINT is not supported");
-          assertThat(savepoint.getHint()).contains("send ROLLBACK");
+          assertThat(savepoint.getSQLState()).isEqualTo("3B001");
+          assertThat(savepoint.getMessage()).contains("savepoint \"a\" does not exist");
           assertThat(error(own, "SELECT 1").getSQLState()).isEqualTo("25P02");
-          own.rollback();
-          // as the hint says
-          assertThat(error(own, "ROLLBACK TO SAVEPOINT a").getHint()).contains("send ROLLBACK");
           own.rollback();
           own.setAutoCommit(true);
           assertThat(answer(own, "CREATE INDEX ON t" + simple + " (a)")).doesNotStartWith("error");

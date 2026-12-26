@@ -83,7 +83,7 @@ class PostgreSQLQueryEngineTest extends TestHelper {
 
   @ParameterizedTest
   @ValueSource(strings = { "CREATE SCHEMA s", "DROP FUNCTION s","(TABLE person)",
-      "SET search_path = x", "SAVEPOINT a", "ROLLBACK TO a",
+      "SET search_path = x", "LISTEN a", "COMMIT PREPARED 'a'",
       "", "   " })
   void analyzeRefusesEverythingOutsideTheLanguageWithFeatureNotSupported(final String statement) {
     assertThatThrownBy(() -> engine().analyze(statement)).as(statement)

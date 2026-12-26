@@ -1,0 +1,166 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.postgresql;
+
+import com.arcadedb.TestHelper;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultSet;
+import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/** {@code SAVEPOINT}, {@code RELEASE} and {@code ROLLBACK TO} of the {@code postgresql} language (fork issue #968). */
+class PostgreSQLSavepointStatementTest extends TestHelper {
+  @Override
+  protected void beginTest() {
+    run("CREATE TABLE t (id int PRIMARY KEY)");
+  }
+
+  @Test
+  void rollbackToTakesBackWhatFollowsTheSavepoint() {
+    run("BEGIN");
+    run("INSERT INTO t VALUES (1)");
+    run("SAVEPOINT a");
+    run("INSERT INTO t VALUES (2)");
+    run("ROLLBACK TO a");
+    run("INSERT INTO t VALUES (3)");
+    run("rollback work to savepoint A");
+    run("INSERT INTO t VALUES (4)");
+    run("RELEASE SAVEPOINT a");
+    run("COMMIT");
+    assertThat(ids()).containsExactly(1, 4);
+  }
+
+  @Test
+  void aFailedBlockGoesOnAfterRollbackTo() {
+    run("BEGIN");
+    run("INSERT INTO t VALUES (1)");
+    run("SAVEPOINT a");
+    assertThatThrownBy(() -> run("INSERT INTO t VALUES (1)")).hasMessageContaining("duplicate key");
+    assertState("25P02", "SELECT 1");
+    assertState("25P02", "RELEASE a");
+    assertState("25P02", "SAVEPOINT b");
+    assertState("3B001", "ROLLBACK TO nothing");
+    run("ROLLBACK TO SAVEPOINT a");
+    run("INSERT INTO t VALUES (2)");
+    run("COMMIT");
+    assertThat(ids()).containsExactly(1, 2);
+  }
+
+  @Test
+  void theNewestOfOneNameIsMeantAndReleaseUncoversTheOlder() {
+    run("BEGIN");
+    run("SAVEPOINT a");
+    run("INSERT INTO t VALUES (1)");
+    run("SAVEPOINT a");
+    run("INSERT INTO t VALUES (2)");
+    run("ROLLBACK TO a");
+    assertThat(ids()).containsExactly(1);
+    run("RELEASE a");
+    run("ROLLBACK TO a");
+    assertThat(ids()).isEmpty();
+    run("COMMIT");
+  }
+
+  @Test
+  void quotedNamesKeepTheirCase() {
+    run("BEGIN");
+    run("SAVEPOINT \"A\"");
+    assertState("3B001", "ROLLBACK TO a");
+    run("ROLLBACK");
+  }
+
+  @Test
+  void outsideABlockTheyAreRefused() {
+    for (final String statement : List.of("SAVEPOINT a", "RELEASE a", "ROLLBACK TO a"))
+      assertState("25P01", statement);
+  }
+
+  @Test
+  void aBlockOfTheCallerTakesThem() {
+    database.begin();
+    run("SAVEPOINT a");
+    run("INSERT INTO t VALUES (1)");
+    run("ROLLBACK TO a");
+    database.commit();
+    assertThat(ids()).isEmpty();
+  }
+
+  @Test
+  void aCursorDeclaredAfterTheSavepointIsClosed() {
+    run("BEGIN");
+    run("INSERT INTO t VALUES (1), (2)");
+    run("DECLARE before_it CURSOR FOR SELECT id FROM t ORDER BY id");
+    run("SAVEPOINT a");
+    run("DECLARE after_it CURSOR FOR SELECT id FROM t ORDER BY id");
+    run("ROLLBACK TO a");
+    run("FETCH 1 FROM before_it");
+    assertState("34000", "FETCH 1 FROM after_it");
+    run("ROLLBACK");
+  }
+
+  @Test
+  void aSchemaChangeAfterTheSavepointIsNotTakenBackAndTheBlockStaysFailed() {
+    run("BEGIN");
+    run("SAVEPOINT a");
+    run("CREATE TABLE made (id int PRIMARY KEY)");
+    assertThatThrownBy(() -> run("ROLLBACK TO a")).hasMessageContaining("the schema changed after it");
+    assertState("25P02", "SELECT 1");
+    run("ROLLBACK");
+    assertThat(database.getSchema().existsType("made")).isFalse();
+  }
+
+  @Test
+  void aSchemaStatementThatFailedAfterTheSavepointIsTakenBack() {
+    run("BEGIN");
+    run("SAVEPOINT a");
+    assertState("42P07", "CREATE TABLE t (id int PRIMARY KEY)");
+    run("ROLLBACK TO a");
+    run("INSERT INTO t VALUES (7)");
+    run("COMMIT");
+    assertThat(ids()).containsExactly(7);
+  }
+
+  private void assertState(final String sqlState, final String statement) {
+    assertThatThrownBy(() -> run(statement)).as(statement).satisfies(
+        e -> assertThat(PostgreSQLErrors.sqlState(e)).isEqualTo(sqlState));
+  }
+
+  private void run(final String statement) {
+    try (final ResultSet rows = database.command("postgresql", statement)) {
+      while (rows.hasNext())
+        rows.next();
+    }
+  }
+
+  private List<Integer> ids() {
+    final List<Integer> ids = new ArrayList<>();
+    try (final ResultSet rows = database.query("postgresql", "SELECT id FROM t ORDER BY id")) {
+      while (rows.hasNext()) {
+        final Result row = rows.next();
+        ids.add(((Number) row.getProperty("id")).intValue());
+      }
+    }
+    return ids;
+  }
+}

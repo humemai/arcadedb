@@ -1319,7 +1319,8 @@ public class TransactionContext implements Transaction {
 
   private static final int MAX_SPARE_JOURNALS = 8;
 
-  private record Savepoint(String name, StatementSavepoint journal, long schemaChanges, String rollbackOnlyReason) {
+  private record Savepoint(String name, StatementSavepoint journal, long schemaChanges, String rollbackOnlyReason,
+      ArrayList<Runnable> undos) {
   }
 
   /**
@@ -1345,7 +1346,7 @@ public class TransactionContext implements Transaction {
         new StatementSavepoint(this) :
         spareJournals.removeLast();
     journal.begin(Integer.MAX_VALUE);
-    savepoints.add(new Savepoint(name, journal, schemaChanges, rollbackOnlyReason));
+    savepoints.add(new Savepoint(name, journal, schemaChanges, rollbackOnlyReason, new ArrayList<>(0)));
     statement = journal;
     // the object queued for the commit is the only copy of its update, and the caller may hold it and change it
     if (updatedRecords != null)
@@ -1394,6 +1395,11 @@ public class TransactionContext implements Transaction {
       journal.rollback();
       undoFailed |= journal.hasUndoFailed();
       journal.end(false);
+      // what the caller keeps outside the transaction, newest first too
+      final ArrayList<Runnable> undos = savepoints.get(i).undos;
+      for (int u = undos.size() - 1; u >= 0; u--)
+        undos.get(u).run();
+      undos.clear();
       if (i > found) {
         savepoints.remove(i);
         spare(journal);
@@ -1421,12 +1427,62 @@ public class TransactionContext implements Transaction {
       return;
     }
     for (int i = savepoints.size() - 1; i >= found; i--) {
-      final StatementSavepoint journal = savepoints.remove(i).journal;
+      final Savepoint released = savepoints.remove(i);
+      final StatementSavepoint journal = released.journal;
       savepoints.get(i - 1).journal.absorb(journal);
+      savepoints.get(i - 1).undos.addAll(released.undos);
       journal.end(false);
       spare(journal);
     }
     statement = savepoints.getLast().journal;
+  }
+
+  /** Whether a savepoint is set, so that {@link #addSavepointUndo} keeps what it is given. */
+  public boolean hasSavepoints() {
+    return topSavepointJournal() != null;
+  }
+
+  /** Whether a savepoint of this name is set. */
+  public boolean hasSavepoint(final String name) {
+    if (savepoints != null)
+      for (final Savepoint savepoint : savepoints)
+        if (savepoint.name.equals(name))
+          return true;
+    return false;
+  }
+
+  /**
+   * For what a caller keeps next to the transaction, such as the settings and cursors of a session: {@code undo} runs when the
+   * newest savepoint, or one below it, is rolled back to. Releasing hands it to the savepoint below; it is forgotten with the last
+   * one. Nothing is kept when no savepoint is set.
+   */
+  public void addSavepointUndo(final Runnable undo) {
+    if (topSavepointJournal() != null)
+      savepoints.getLast().undos.add(undo);
+  }
+
+  /**
+   * For a query language whose statement is itself a savepoint call: runs {@code call} as the statement, not inside it, ending the
+   * journal that {@link #beginStatement} opened for it, which holds nothing.
+   *
+   * @throws TransactionException when the savepoint statement runs inside another statement
+   */
+  public void runSavepointStatement(final Runnable call) {
+    if (statementDepth > 1)
+      throw new TransactionException("A savepoint cannot be set, released or rolled back to inside another statement");
+    final int depth = statementDepth;
+    if (running != null) {
+      final StatementSavepoint ended = running;
+      running = null;
+      statement = topSavepointJournal();
+      ended.end(statement == null);
+    }
+    statementDepth = 0;
+    try {
+      call.run();
+    } finally {
+      statementDepth = depth;
+    }
   }
 
   /** A record that was queued for the commit when a savepoint was set is about to be read or changed through its object. */
