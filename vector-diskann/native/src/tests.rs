@@ -461,3 +461,74 @@ fn another_width_than_the_four_is_refused() {
         assert_eq!(code, DG_E_ARG);
     }
 }
+
+/// Data that moves away from the rows the codes were trained on: a window of 1,000 rows, each new row a bit further, the oldest deleted.
+/// Prints recall@10 of the graph beside a new one trained on the rows of that moment.
+#[test]
+#[ignore = "a measurement"]
+fn moving_data() {
+    const WINDOW: usize = 1000;
+    let bits: u32 = std::env::var("DRIFT_BITS").unwrap().parse().unwrap();
+    let base = rows(9000, 5);
+    let at = |mode: &str, i: usize| -> Vec<f32> {
+        // the spread of one value of `rows` is about 0.34
+        let t = i as f32 / WINDOW as f32;
+        base[i]
+            .iter()
+            .enumerate()
+            .map(|(d, &v)| {
+                let a = if d % 2 == 0 { 0.34 } else { -0.34 };
+                let b = if d % 3 == 0 { 0.34 } else { -0.34 };
+                v + match mode {
+                    "still" => 0.0,
+                    "line 0.25" => 0.25 * t * a,
+                    "line 1" => t * a,
+                    "line 4" => 4.0 * t * a,
+                    // a common direction of fixed length that turns into another one
+                    _ => 2.0 * (a * (1.0 - t / 8.0) + b * t / 8.0),
+                }
+            })
+            .collect()
+    };
+    for metric in [DG_METRIC_L2, DG_METRIC_COSINE] {
+        for mode in ["still", "line 0.25", "line 1", "line 4", "turn"] {
+            let data: Vec<Vec<f32>> = (0..9000).map(|i| at(mode, i)).collect();
+            let g = G::with_bits(&data[..WINDOW], metric, bits);
+            let mut live: HashSet<u64> = HashSet::new();
+            let mut line = String::new();
+            for i in 0..9000 {
+                assert_eq!(g.insert(i as u64, &data[i]), DG_OK);
+                live.insert(i as u64);
+                if i >= WINDOW {
+                    assert_eq!(g.delete((i - WINDOW) as u64), DG_OK);
+                    live.remove(&((i - WINDOW) as u64));
+                }
+                if [999, 1999, 2999, 4999, 8999].contains(&i) {
+                    // queries like the rows of now, none of them a row
+                    let queries: Vec<Vec<f32>> = (0..60)
+                        .map(|q| {
+                            let (x, y) = (&data[i - q * 3], &data[i - q * 3 - 20]);
+                            x.iter().zip(y).map(|(x, y)| 0.6 * x + 0.4 * y).collect()
+                        })
+                        .collect();
+                    let old = recall_of(&g, &data, &live, &queries, 30, metric);
+                    let now: Vec<Vec<f32>> = (0..WINDOW)
+                        .map(|j| data[i + 1 - WINDOW + j].clone())
+                        .collect();
+                    let f = G::with_bits(&now, metric, bits);
+                    for (j, v) in now.iter().enumerate() {
+                        assert_eq!(f.insert((i + 1 - WINDOW + j) as u64, v), DG_OK);
+                    }
+                    let new = recall_of(&f, &data, &live, &queries, 30, metric);
+                    line += &format!(" {old:.3}/{new:.3} ({} cut off)", g.walk().1);
+                }
+            }
+            let m = if metric == DG_METRIC_L2 {
+                "l2"
+            } else {
+                "cosine"
+            };
+            println!("RES {bits} bit | {m} | {mode} |{line}");
+        }
+    }
+}
