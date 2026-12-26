@@ -186,7 +186,7 @@ final class ParallelAggregation {
         else
           groupsLimit.charge(kept - groupsLimit.getChargedBytes());
       }
-      return new Merged(groups, scan.getWorkerCount());
+      return new Merged(groups, scan.getLastRunWorkerCount());
     } finally {
       // A NO-OP ON SUCCESS; ON A FAILURE IT GIVES BACK WHAT THE WORKERS CHARGED, THE ONES STILL STOPPING INCLUDED
       for (final Partial partial : workerPartials)
