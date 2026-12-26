@@ -162,7 +162,7 @@ public class SaveElementStep extends AbstractExecutionStep {
           if (skipDuplicateKey) {
             if (!docType.getName().equals(cachedTypeName)) {
               cachedTypeName = docType.getName();
-              cachedUniqueIndexes = docType.getAllIndexes(true).stream().filter(TypeIndex::isUniqueIfPresent).toList();
+              cachedUniqueIndexes = docType.getMaintainedIndexes(true).stream().filter(TypeIndex::isUniqueIfPresent).toList();
             }
             final DuplicateKeyConflict conflict = findDuplicateKeyConflict(modifiableDoc, cachedUniqueIndexes);
             if (conflict != null)
@@ -202,6 +202,12 @@ public class SaveElementStep extends AbstractExecutionStep {
         continue;
 
       try {
+        // a partial index holds no key of a record that its condition is not true for (fork issue #978)
+        final String condition = index.getCondition();
+        if (condition != null && !doc.getDatabase().getSchema().getEmbedded().getCheckConstraints()
+            .indexCondition(doc.getType(), condition).isTrueFor(doc))
+          continue;
+
         final List<String> keyProperties = index.getPropertyNames();
         final Object[] keyValues = new Object[keyProperties.size()];
         for (int i = 0; i < keyProperties.size(); i++)

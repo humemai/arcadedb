@@ -31,8 +31,10 @@ import java.util.stream.Collectors;
  * is read as that name.
  */
 public final class AstPrinter {
-  /** True while a fingerprint is printed: every number and text literal is then written as {@code ?}. */
+  /** Set while {@link #bare} prints: a column is its name alone. */
   private static final ThreadLocal<Boolean> BARE_COLUMNS  = ThreadLocal.withInitial(() -> Boolean.FALSE);
+
+  /** True while a fingerprint is printed: every number and text literal is then written as {@code ?}. */
   private static final ThreadLocal<Boolean> MASK_LITERALS = ThreadLocal.withInitial(() -> Boolean.FALSE);
 
   private AstPrinter() {

@@ -207,6 +207,28 @@ class UniquePartialIndexTest extends TestHelper {
   }
 
   @Test
+  void aPropertyThatTheConditionReadsStaysUnlessForced() {
+    create();
+    assertThatThrownBy(() -> database.command("sql", "DROP PROPERTY account.deleted").close()).hasStackTraceContaining(INDEX);
+    assertThatThrownBy(() -> database.command("sql", "ALTER PROPERTY account.deleted NAME removed").close())
+        .hasStackTraceContaining(INDEX);
+    database.command("sql", "DROP PROPERTY account.deleted FORCE").close();
+    assertThat(database.getSchema().existsIndex(INDEX)).isFalse();
+    insert(1, "a", false);
+    insert(2, "a", false);
+  }
+
+  @Test
+  void anInsertThatSkipsDuplicatesSkipsThoseOfTheCondition() {
+    create();
+    insert(1, "a", false);
+    write("INSERT INTO account SET id = 2, email = 'a', deleted = false ON DUPLICATE KEY SKIP");
+    write("INSERT INTO account SET id = 3, email = 'a', deleted = true ON DUPLICATE KEY SKIP");
+    assertThat(count("SELECT FROM account")).isEqualTo(2);
+    assertNoDamage();
+  }
+
+  @Test
   void theSubtypesAreHeldToIt() {
     database.command("sql", "CREATE DOCUMENT TYPE early EXTENDS account").close();
     insert(1, "a", false);

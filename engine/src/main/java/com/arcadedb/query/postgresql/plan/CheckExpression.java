@@ -89,7 +89,8 @@ public final class CheckExpression {
 
   /**
    * What the expression is: the condition of a check constraint, or that of a partial index (fork issue #380), which PostgreSQL
-   * checks the same way with its own words. The condition of an index is never run, because the engine indexes every row.
+   * checks the same way with its own words. That of a unique index is run on every write ({@link #isTrueFor}); that of another index
+   * is never run, because the engine indexes every row.
    */
   enum Purpose {
     CHECK, INDEX, GENERATED
@@ -230,7 +231,7 @@ public final class CheckExpression {
   }
 
   /** Whether the text reads the column {@code column}. */
-  static boolean reads(final String text, final String column) {
+  public static boolean reads(final String text, final String column) {
     final SelectStatement statement = (SelectStatement) StatementParser.parse("SELECT " + text);
     final List<Expression> found = new ArrayList<>();
     walk(((SelectItem.Projection) statement.items().get(0)).expression(), node -> {

@@ -901,6 +901,11 @@ public final class AlterTablePlan {
 
   /** The name PostgreSQL knows the index by: that of the key or of the {@code CREATE INDEX} over its columns. */
   private static String relationOf(final TableDefinition definition, final DocumentType type, final IndexSnapshot index) {
+    // a partial index is no key, and its name is the one of the same key and condition (fork issue #978)
+    if (index.metadata() != null && index.metadata().where != null)
+      return DeclaredIndexes.of(type).entrySet().stream().filter(each -> each.getValue().partial()
+              && each.getValue().columns().equals(index.properties()) && index.metadata().where.equals(each.getValue().predicate()))
+          .map(Map.Entry::getKey).findFirst().orElse(index.name());
     if (definition.primaryKey() != null && definition.primaryKey().columns().equals(index.properties()))
       return definition.primaryKey().name();
     for (final Table.Key key : definition.uniqueKeys())

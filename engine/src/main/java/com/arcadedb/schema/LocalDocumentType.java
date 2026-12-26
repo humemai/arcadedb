@@ -18,6 +18,7 @@
  */
 package com.arcadedb.schema;
 
+import com.arcadedb.query.postgresql.plan.CheckExpression;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
@@ -2148,6 +2149,11 @@ public class LocalDocumentType implements DocumentType {
    * #renameProperty} both need the full picture: an index a subtype declared on a property this type owns would
    * otherwise survive a rename or a drop, left pointing at a name the type no longer has under that meaning.
    */
+  private static boolean readsProperty(final TypeIndex index, final String propertyName) {
+    final String condition = index.getCondition();
+    return index.getPropertyNames().contains(propertyName) || condition != null && CheckExpression.reads(condition, propertyName);
+  }
+
   private TypeIndex findIndexOnProperty(final String propertyName) {
     return findIndexOnProperty(propertyName, List.of());
   }
@@ -2155,7 +2161,7 @@ public class LocalDocumentType implements DocumentType {
   /** As {@link #findIndexOnProperty(String)}, passing over the indexes in {@code ignored}. */
   private TypeIndex findIndexOnProperty(final String propertyName, final Collection<TypeIndex> ignored) {
     for (final TypeIndex index : getMaintainedIndexes(true))
-      if (index.getPropertyNames().contains(propertyName) && !ignored.contains(index))
+      if (readsProperty(index, propertyName) && !ignored.contains(index))
         return index;
     for (final TypeIndex index : getSubTypeIndexesOnProperty(propertyName))
       if (!ignored.contains(index))
@@ -2199,7 +2205,7 @@ public class LocalDocumentType implements DocumentType {
         continue;
 
       for (final TypeIndex index : subType.getMaintainedIndexes(false))
-        if (index.getPropertyNames().contains(propertyName) && !result.contains(index))
+        if (readsProperty(index, propertyName) && !result.contains(index))
           result.add(index);
 
       subType.collectSubTypeIndexesOnProperty(changed, changedDeclaration, propertyName, result, visited);
@@ -2463,9 +2469,9 @@ public class LocalDocumentType implements DocumentType {
       for (final TypeIndex index : getSubTypeIndexesOnProperty(propertyName))
         if (!indexes.contains(index))
           indexes.add(index);
-      // the partial ones are not among those of a property that a reader asks for (fork issue #978)
+      // the partial ones are not among those of a property that a reader asks for, and their condition reads it too (fork issue #978)
       for (final TypeIndex index : partialIndexes.values())
-        if (index.getPropertyNames().contains(propertyName) && !indexes.contains(index))
+        if (readsProperty(index, propertyName) && !indexes.contains(index))
           indexes.add(index);
 
       final List<String> indexNames = new ArrayList<>(indexes.size());
