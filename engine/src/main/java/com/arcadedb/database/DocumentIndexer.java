@@ -27,6 +27,7 @@ import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.IndexKeyEquality;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.index.fulltext.FullTextCorpusDeltas;
 import com.arcadedb.index.lsm.LSMTreeIndex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
@@ -1090,7 +1091,7 @@ public class DocumentIndexer {
       updateDocumentInTransaction(tx, document, indexes);
   }
 
-  /** @return whether the removal of an entry was queued in the transaction */
+  /** @return whether the removal of an entry, or of a document from the corpus counters of a full-text index, is in the transaction */
   public boolean deleteDocument(final Document record) {
     if (record.getIdentity() == null)
       // RECORD IS NOT PERSISTENT
@@ -1105,7 +1106,7 @@ public class DocumentIndexer {
       return false;
 
     final List<IndexInternal> metadata = type.getPolymorphicBucketIndexMaintainedInTransaction(bucketId);
-    final int queuedBefore = database.getTransaction().getIndexChanges().getQueuedOperations();
+    final long changesBefore = indexChanges();
     if (metadata != null && !metadata.isEmpty()) {
       final List<IndexInternal> allIndexes = new ArrayList(metadata);
       for (final IndexInternal index : metadata) {
@@ -1139,7 +1140,7 @@ public class DocumentIndexer {
         }
       } catch (final RuntimeException | Error e) {
         // the entries removed before the failure are gone: a part of the delete is in the transaction
-        if (database.getTransaction().getIndexChanges().getQueuedOperations() != queuedBefore)
+        if (indexChanges() != changesBefore)
           database.getTransaction().countCompletedRecordWrite();
         throw e;
       }
@@ -1148,7 +1149,17 @@ public class DocumentIndexer {
       if (record instanceof RecordInternal internal)
         internal.unsetDirty();
     }
-    return database.getTransaction().getIndexChanges().getQueuedOperations() != queuedBefore;
+    return indexChanges() != changesBefore;
+  }
+
+  /**
+   * Only grows. The corpus counters count too: a BM25 index over an empty BY ITEM list has no posting to remove, yet the removal of the
+   * document is counted, and the commit would apply it.
+   */
+  private long indexChanges() {
+    final TransactionContext tx = database.getTransaction();
+    final FullTextCorpusDeltas deltas = FullTextCorpusDeltas.peek(tx);
+    return tx.getIndexChanges().getQueuedOperations() + (deltas != null ? deltas.getRecorded() : 0L);
   }
 
   /**

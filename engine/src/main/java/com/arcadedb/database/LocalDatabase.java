@@ -2799,6 +2799,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
           // Every one of those is answered by retrying, none of them by deleting.
         }
       } catch (final RecordNotFoundException e) {
+        // nothing of the record itself was missing where edges of the vertex were deleted before it. Entries cleaned for a record that
+        // is gone are no half, hence not counted here
+        failedInDelete(record, writesBefore, false, ofVertex, e);
         throw asConcurrentDeleteIfReadHere(record, e);
       } catch (final RecordVetoedException e) {
         // A LISTENER REFUSED THE DELETE OF AN EDGE OF THIS VERTEX (issue #14696), so the vertex stays. Its index entries and EXTERNAL

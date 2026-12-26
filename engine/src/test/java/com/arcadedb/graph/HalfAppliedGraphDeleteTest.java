@@ -25,6 +25,7 @@ import com.arcadedb.database.Record;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.event.AfterRecordDeleteListener;
 import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.TransactionException;
 import com.arcadedb.exception.VertexNotFoundException;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -147,6 +148,51 @@ class HalfAppliedGraphDeleteTest extends TestHelper {
       database.getEvents().unregisterListener(failing);
     }
     counts(3, 1);
+  }
+
+  /**
+   * The edge is deleted and counted when its after-delete listener fails. A not-found from there does not say that the edge was gone
+   * already: the delete of the vertex has to fail with it.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = { "delete", "moveToType" })
+  void aListenerFindsNothingAfterAnEdgeOfAVertexThatGoesWasDeleted(final String call) {
+    final AfterRecordDeleteListener failing = record -> {
+      if (record instanceof Edge)
+        throw new RecordNotFoundException("no audit record", record.getIdentity());
+    };
+    database.getEvents().registerListener(failing);
+    try {
+      database.begin();
+      final Vertex linked = vertex(b);
+      assertThatThrownBy(() -> {
+        if (call.equals("delete"))
+          linked.delete();
+        else
+          linked.moveToType("Other");
+      }).isInstanceOf(RecordNotFoundException.class);
+      commitIsRefused();
+    } finally {
+      database.getEvents().unregisterListener(failing);
+    }
+    counts(3, 1);
+  }
+
+  /**
+   * A BM25 index has no posting for an empty list, but the delete takes the document out of its corpus counters, which the commit
+   * would apply while the vertex stays.
+   */
+  @Test
+  void onlyTheCorpusCountersChangedBeforeTheFailure() {
+    final RID near = near();
+    database.command("sql", "CREATE PROPERTY Near.items LIST OF STRING").close();
+    database.command("sql", "CREATE INDEX ON Near (items BY ITEM) FULL_TEXT METADATA {\"similarity\": \"BM25\"}").close();
+    database.transaction(() -> vertex(near).modify().set("items", List.of()).save());
+    edgeWithAStaleList(near, Vertex.DIRECTION.IN);
+    final Vertex linked = vertex(near);
+    assertThatThrownBy(linked::delete).isInstanceOf(ConcurrentModificationException.class);
+    commitIsRefused();
+    isWhole(near);
   }
 
   /** The conflict comes before the first write, so there is no half. */

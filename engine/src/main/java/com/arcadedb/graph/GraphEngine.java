@@ -2948,11 +2948,16 @@ public class GraphEngine {
    * @throws RecordVetoedException when a before-delete listener refused the delete of the edge
    */
   private boolean deleteEdgeOfDeletedVertex(final Edge edge, final VertexInternal vertex, final boolean force) {
+    final DatabaseInternal db = (DatabaseInternal) edge.getDatabase();
+    final long writesBefore = db.getTransaction().getCompletedRecordWrites();
     try {
-      if (!((DatabaseInternal) edge.getDatabase()).deleteEdgeSkippingEndpoint(edge, vertex.getIdentity(), null))
+      if (!db.deleteEdgeSkippingEndpoint(edge, vertex.getIdentity(), null))
         throw RecordVetoedException.ofDeleteVertexEdge(vertex.getIdentity(), edge.getIdentity());
       return true;
     } catch (final RecordNotFoundException e) {
+      // A DELETE THAT COUNTED A WRITE FOUND THE EDGE: WHAT IS MISSING WAS LOOKED FOR LATER, BY A LISTENER OF THE DELETE SAY
+      if (db.getTransaction().getCompletedRecordWrites() != writesBefore)
+        throw e;
       // ALREADY DELETED, IGNORE IT
       return true;
     } catch (final BrokenChunkChainException e) {
