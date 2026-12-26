@@ -181,8 +181,9 @@ class HttpSessionIsolationAndRollbackTest extends BaseGraphServerTest {
       onWorker("session-end-close", session::close);
 
       assertThat(definingQueryTotals()).isEqualTo(new Totals(2, 11.0));
-      assertThat(aggregateTotals()).as("the rollback of the ended session runs the refresh the insert owes")
-          .isEqualTo(new Totals(2, 11.0));
+      // on the background thread of the database, not on the one that ended the session (issue #13430)
+      await().atMost(30, TimeUnit.SECONDS).untilAsserted(() -> assertThat(aggregateTotals())
+          .as("the rollback of the ended session runs the refresh the insert owes").isEqualTo(new Totals(2, 11.0)));
     }
 
     /** What {@code POST /begin} does, on a worker thread of its own. */

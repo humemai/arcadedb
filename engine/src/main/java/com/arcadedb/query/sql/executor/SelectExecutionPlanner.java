@@ -32,6 +32,7 @@ import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TypeMismatchException;
+import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexCursor;
@@ -1542,6 +1543,11 @@ public class SelectExecutionPlanner {
           info.preAggregateProjection.getItems().add(item);
           info.aggregateProjection.getItems().add(projectionFromAlias(item.getAlias()));
           info.projection.getItems().add(projectionFromAlias(item.getAlias()));
+        } else if (info.groupBy != null && info.aggregateProjection != null) {
+          // THE UNSPLIT GROUP BY: ITS AGGREGATED ROW HOLDS ONLY THE KEYS AND NO LET VARIABLE, SO THE SORT KEY IS COMPUTED ON THE RECORDS
+          // TOO, OR IT IS THE SAME (NULL, OR THE LAST RECORD'S LET VALUE) FOR EVERY GROUP AND THE ROWS ARE NOT SORTED
+          info.aggregateProjection.getItems().add(item);
+          info.projection.getItems().add(projectionFromAlias(item.getAlias()));
         } else {
           info.projection.getItems().add(item);
         }
@@ -1559,8 +1565,9 @@ public class SelectExecutionPlanner {
    * projection drops: a record attribute ({@code @rid}), a record-level function ({@code out()}), a field read only inside
    * a method or index argument ({@code a[b]}) or a {@code CASE}. Any other operand reads the projected row, and every
    * field it is seen to read is brought into the projection the way a bare field is; when the row is projected from a
-   * record (no aggregation), the projection also carries that record under {@link UnwindStep#RECORD_ALIAS}, and the
+   * record (no split aggregation), the projection also carries that record under {@link UnwindStep#RECORD_ALIAS}, and the
    * UNWIND evaluates the operand on the row laid over it, so a name the row lacks is read off the record (issue #11563).
+   * In a GROUP BY without an aggregate the record is one of the group, the one its other values are taken from.
    */
   private static void addUnwindProjections(final QueryPlanningInfo info, final CommandContext context) {
     if (info.unwind == null || info.unwind.getItems() == null || info.unwind.getItems().isEmpty()
@@ -1574,7 +1581,7 @@ public class SelectExecutionPlanner {
     final List<ProjectionItem> earlyOperandProjections = new ArrayList<>();
     final List<String> unwindAliases = new ArrayList<>();
 
-    // an aggregated row is not a record, so no operand can be evaluated against the record there
+    // the row a split aggregation answers is not a record, so no operand can be evaluated against the record there
     final Set<String> lateNames = info.preAggregateProjection == null ? namesReadOnlyAfterProjection(info, true) : null;
     boolean[] overRecord = null;
 
@@ -1676,6 +1683,11 @@ public class SelectExecutionPlanner {
         if (info.preAggregateProjection != null) {
           info.preAggregateProjection.getItems().add(item);
           info.aggregateProjection.getItems().add(projectionFromAlias(item.getAlias()));
+          info.projection.getItems().add(projectionFromAlias(item.getAlias()));
+        } else if (info.groupBy != null && info.aggregateProjection != null) {
+          // THE UNSPLIT GROUP BY: ITS AGGREGATED ROW HOLDS ONLY THE KEYS, SO WHAT THE UNWIND READS IS TAKEN FROM A RECORD OF THE GROUP BY
+          // THE AGGREGATION, AS IT IS WITH AN AGGREGATE IN THE PROJECTION, OR THE UNWIND WOULD READ NULL
+          info.aggregateProjection.getItems().add(item);
           info.projection.getItems().add(projectionFromAlias(item.getAlias()));
         } else {
           info.projection.getItems().add(item);
@@ -1959,6 +1971,10 @@ public class SelectExecutionPlanner {
     if (expression == null || !expression.isBaseIdentifier())
       return false;
     final String name = expression.getDefaultAlias().getStringValue();
+    // A $ VARIABLE IS READ FROM THE CONTEXT BEFORE THE ROW: ON THE AGGREGATED ROW OF THE UNSPLIT PATH IT ANSWERS THE LAST RECORD'S VALUE
+    // FOR EVERY GROUP, SO IT HAS TO BE COMPUTED PER RECORD BY THE SPLIT, WHATEVER NAME IT IS PROJECTED UNDER
+    if (name.startsWith("$"))
+      return false;
     for (final Expression key : groupBy.getItems())
       if (name.equals(key.getDefaultAlias().getStringValue()))
         return true;
@@ -6289,12 +6305,15 @@ public class SelectExecutionPlanner {
     if (match == AMBIGUOUS_ITEM)
       return null;
     final String resolved = baseIdentifierName(match);
-    if (resolved == null || info.preAggregateProjection == null)
+    // What is computed on the records: the pre-aggregate projection, or the aggregation itself in a GROUP BY that is not split
+    final Projection onRecords = info.preAggregateProjection != null ? info.preAggregateProjection
+        : info.groupBy != null ? info.aggregateProjection : null;
+    if (resolved == null || onRecords == null)
       return resolved;
 
-    // A projection split for the aggregation (GROUP BY) holds the forwarded alias as a bare identifier: it names a column of the
-    // pre-aggregate projection, not a stored property, and only resolves to one through the item that computes it there
-    final ProjectionItem preMatch = uniqueItemByAlias(info.preAggregateProjection, resolved);
+    // The projection of an aggregated row (GROUP BY) holds the forwarded alias as a bare identifier: it names a column of that row,
+    // not a stored property, and only resolves to one through the item that computes it on the records
+    final ProjectionItem preMatch = uniqueItemByAlias(onRecords, resolved);
     return preMatch == null || preMatch == AMBIGUOUS_ITEM ? null : baseIdentifierName(preMatch);
   }
 
@@ -6737,7 +6756,7 @@ public class SelectExecutionPlanner {
     if (sortKey == null)
       return null;
     try {
-      if (chosen.keyCondition instanceof AndBlock key && fullySorted(info, key, chosen.getIndex()))
+      if (chosen.keyCondition instanceof AndBlock key && fullySorted(info, key, chosen.getIndex(), context))
         return null;
     } catch (final IndexException e) {
       logSkippedIndex(chosen.getIndex(), e);
@@ -6775,7 +6794,7 @@ public class SelectExecutionPlanner {
           nullsIndexed = false;
         final IndexSearchDescriptor candidate = buildIndexSearchDescriptor(context, index, block, type);
         if (candidate == null || !(candidate.keyCondition instanceof AndBlock key) || key.getSubBlocks().size() != 1
-            || candidate.requiresMultipleIndexLookups() || !fullySorted(info, key, index))
+            || candidate.requiresMultipleIndexLookups() || !fullySorted(info, key, index, context))
           continue;
         // the fewer properties the index holds, the more entries a page fits in
         if (walk == null || properties.size() < walkProperties) {
@@ -7072,7 +7091,7 @@ public class SelectExecutionPlanner {
         filterClusterIds = clazz.getBucketIds(true);
       }
       final boolean indexOrderApplied = orderAsc != null && info.orderBy != null && !info.subTypesConcatenated
-          && fullySorted(info, (AndBlock) desc.keyCondition, desc.getIndex());
+          && fullySorted(info, (AndBlock) desc.keyCondition, desc.getIndex(), context);
       final GetValueFromIndexEntryStep.ScanFallback decimalScan = decimalScanFor(desc, clazz, filterClusters);
       result.add(new GetValueFromIndexEntryStep(context, filterClusterIds,
           decimalScan != null || indexOrderApplied ? decimalScan : scanFallbackFor(desc, clazz, filterClusters, info, context),
@@ -7215,7 +7234,39 @@ public class SelectExecutionPlanner {
     return item.getAlias() != null ? resolveOrderByProperty(item, info) : item.getName();
   }
 
-  private boolean fullySorted(final QueryPlanningInfo info, final AndBlock conditions, final Index idx) {
+  /** Whether the entries of a search come in the order of the ORDER BY, so that no sort step is needed. */
+  private boolean fullySorted(final QueryPlanningInfo info, final AndBlock conditions, final Index idx, final CommandContext context) {
+    return keysCoverSort(info, conditions, idx) && !readsSeveralKeysOfAnEquality(conditions, idx, context);
+  }
+
+  /**
+   * Whether an equality of the key can select more than one key: a DOUBLE or a FLOAT looked up in a DECIMAL key equals every decimal that
+   * narrows to it (issue #14700). The slots after it are then in order only within each of those keys, and so are the entries of a list of
+   * values looked up after it (issue #15882). It depends on the value, so a plan made for a parameter is not reused for another one.
+   */
+  private boolean readsSeveralKeysOfAnEquality(final AndBlock conditions, final Index idx, final CommandContext context) {
+    final Type[] keyTypes = idx instanceof IndexInternal internal ? internal.getKeyTypes() : null;
+    if (!FetchFromIndexStep.holdsDecimal(keyTypes))
+      return false;
+    final List<BooleanExpression> slots = conditions.getSubBlocks();
+    for (int i = 0; i < slots.size() && i < keyTypes.length; i++) {
+      if (keyTypes[i] != Type.DECIMAL || !(slots.get(i) instanceof BinaryCondition condition)
+          || !(condition.getOperator() instanceof EqualsCompareOperator))
+        continue;
+      final Expression right = condition.getRight();
+      if (!right.isLiteral()) {
+        if (!isBareInputParameter(right))
+          // known only when the search runs
+          return true;
+        planDependsOnInputParameters = true;
+      }
+      if (FloatingKeyBound.isLossy(BinaryTypes.TYPE_DECIMAL, right.execute((Result) null, context)))
+        return true;
+    }
+    return false;
+  }
+
+  private boolean keysCoverSort(final QueryPlanningInfo info, final AndBlock conditions, final Index idx) {
     if (!idx.supportsOrderedIterations() || keysOrderOtherThanValues(idx))
       return false;
 

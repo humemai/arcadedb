@@ -2450,7 +2450,9 @@ public enum GlobalConfiguration {
       naming this setting, exactly as the gRPC unary ExecuteQuery path answers RESOURCE_EXHAUSTED, rather than \
       silently truncating: a truncated response indistinguishable from a complete one is the defect issue #5711 \
       fixed. A caller that states no limit at all is never refused: 'arcadedb.server.httpQueryDefaultLimit' is \
-      itself lowered to this ceiling, so such a caller gets the ordinary reported truncation instead. Note that \
+      itself lowered to this ceiling, so such a caller gets the ordinary reported truncation instead. A command a follower \
+      forwards to the leader for a caller that is no HTTP client, and that has no LIMIT of its own, is cut at this ceiling too: \
+      the write is applied in full, the follower logs a warning, and its caller gets no flag. Note that \
       this bounds the SIZE of a response, not the peak cost of refusing one - the rows are serialized up to the \
       ceiling before the result is found to exceed it - nor the work a command does before returning: a write \
       that returns its rows applies to every matching record, and is then rolled back with the refusal. Set to \
@@ -2879,6 +2881,18 @@ public enum GlobalConfiguration {
       for throwaway/test clusters that intentionally want ephemeral storage.""",
       Boolean.class, true),
 
+  HA_RAFT_LOG_METADATA("arcadedb.ha.raftLogMetadata", SCOPE.SERVER,
+      """
+      If true (the default), the leader follows each advance of the commit position with one more Raft log entry \
+      that records it, replicated and forced to disk on every node like any other. A node restarted without a \
+      majority can then replay its own log up to the last recorded commit. If false, that entry is not written: \
+      commits are faster and the log is smaller, and acknowledged commits are just as safe on a majority, but a \
+      restarted node replays nothing past its last snapshot marker until a leader is elected. If a power loss or an \
+      OS crash also costs the cluster its majority for good, rebuilding from one surviving node can then lose the \
+      commits made after that marker (see HA_SNAPSHOT_INTERVAL). Only the leader writes these entries, so set the \
+      same value on every node. Read when the server starts; it can be changed with a rolling restart.""",
+      Boolean.class, true),
+
   HA_RAFT_STORAGE_DIRECTORY("arcadedb.ha.raftStorageDirectory", SCOPE.SERVER,
       """
       Parent directory where Raft storage sub-folders (raft-storage-<nodeName>) are created. \
@@ -3152,8 +3166,11 @@ public enum GlobalConfiguration {
       (issue #9763) and is refused by the same interlock, but this setting does NOT switch that refusal off \
       (issue #11195): it can wait for the peer. \
       \
-      A group or API-token document that grants the 'backupDatabase' permission is refused the same way while a peer \
-      has not proved it knows that permission (issue #11334), and this setting switches that refusal off too. \
+      A group or API-token change that adds a grant of the 'backupDatabase' permission is refused the same way while \
+      a peer has not proved it knows that permission (issue #11334), and this setting switches that refusal off too. \
+      A change that adds no such grant is not refused for the grants the document already holds (issue #15977), so a \
+      token can be revoked and access removed from a group; the seed of a joining peer is refused while the documents \
+      grant the permission at all. \
       \
       The peer is asked over POST /api/v1/cluster/capabilities, the #7219 handshake. Every unknown counts as a \
       no: a peer that is unreachable, whose address identifies no single node, or that runs a build without that \

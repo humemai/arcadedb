@@ -357,6 +357,9 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   private static final long                                              CORPUS_DELTAS_WITHHELD_LOG_THROTTLE_MS = 5 * 60_000L;
   private volatile long                                                  lastCorpusDeltasWithheldLog;
 
+  private static final long                                              FORWARDED_ANSWER_CUT_LOG_THROTTLE_MS = 5 * 60_000L;
+  private volatile long                                                  lastForwardedAnswerCutLog;
+
   /**
    * Throttle window for the "releasing entry unpublished" warning (issue #9411): during a prolonged in-place restart
    * every in-flight commit reaches it, so it is said once per window, with the count of the commits it stood for.
@@ -893,6 +896,14 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   }
 
   /**
+   * The WAL record of a commit as an array nobody writes any more. The record is built in a buffer of its exact size, whose array is
+   * handed over as it is; one that does not fill its array is copied.
+   */
+  private static byte[] walBytes(final TransactionContext.TransactionPhase1 phase1) {
+    return phase1.result.getNotReusable().getContent();
+  }
+
+  /**
    * Whether the transaction this thread would commit is the empty one that closes a write this node forwarded to the leader (issue
    * #12889): the leader answered it ({@link TransactionContext#getWritesCommittedByAnotherNode()}, set on every transaction of the
    * thread by {@link #forwardCommandToLeaderViaRaft}) and the transaction has changed nothing
@@ -1018,7 +1029,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
             // adopt them (see FullTextIndexMetadata.adoptPersistedCounters). The session serializes the schema after this
             if (corpusDeltas != null)
               corpusDeltas.advanceEpochs();
-            final byte[] wal = phase1.result.toByteArray();
+            final byte[] wal = walBytes(phase1);
             schemaWalBuffer.get().add(wal);
             schemaBucketDeltaBuffer.get().add(new HashMap<>(tx.getBucketRecordDelta()));
             final SchemaInstalmentState state = schemaInstalments.get();
@@ -1090,7 +1101,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
           // inside one) is served. Asked after the recording-session gate, which a failed session leaves only once it has
           // quarantined, so a commit that waited for it finds the quarantine
           refuseWriteWhileASchemaChangeIsUnpublished();
-          final byte[] walData = phase1.result.toByteArray();
+          final byte[] walData = walBytes(phase1);
           final Map<Integer, Integer> bucketDeltas = new HashMap<>(tx.getBucketRecordDelta());
           // Read before the commit concludes: the accumulator is released with the transaction
           final FullTextCorpusDeltas corpusDeltas = FullTextCorpusDeltas.peek(tx);
@@ -6948,6 +6959,12 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       }
     }
 
+    // The leader's default row limit is for HTTP clients, and this node's caller is none (one that is gets that limit here as
+    // well): said in a header, so the body, and with it the leader's replay key, does not depend on this node (issue #15996)
+    final boolean noDefaultLimit = wholeRequest == null && !"http".equals(ProtocolContext.get());
+    if (noDefaultLimit)
+      builder.header(LeaderForwardContext.FORWARDED_NO_DEFAULT_LIMIT_HEADER, "true");
+
     // The statement this forward is the work of, on this node (issue #9689). The leader records this node's id for it,
     // so a terminate here reaches the work there: relayed as "terminate query <this id>", which the leader resolves to
     // its own entry. Listed meanwhile as forwarded to the leader, and the client's tag travels with it. Under the cluster
@@ -7011,13 +7028,18 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
           }
         });
 
-      final JSONObject answered = typedAnswer ? new JSONObject(response.body()) : null;
-      final ResultSet resultSet = !typedAnswer ? parseResultSetFromJson(response.body())
+      final JSONObject answered = new JSONObject(response.body());
+      // Cut by the leader's ceiling (by its default limit on a leader that does not read the header), and the write may be
+      // committed: said in the log, not thrown (issue #15996)
+      if (noDefaultLimit && answered.getBoolean("truncated", false))
+        logForwardedAnswerCut(answered.getInt("returned", -1));
+
+      final ResultSet resultSet = !typedAnswer ? parseResultSetFromJson(answered)
           // a statement without rows may be answered in JSON, as its answer is one count
-          : withoutRows && !answered.has(ForwardedAnswer.FIELD) ? ForwardedAnswer.command(parseResultSetFromJson(response.body()))
+          : withoutRows && !answered.has(ForwardedAnswer.FIELD) ? ForwardedAnswer.command(parseResultSetFromJson(answered))
           : ForwardedAnswer.fromJSON(answered);
       // a leader of an older build does not answer them
-      if (answered != null && answered.has(ForwardedSession.SEQUENCES))
+      if (typedAnswer && answered.has(ForwardedSession.SEQUENCES))
         SessionSequences.restore(answered.getJSONObject(ForwardedSession.SEQUENCES).toMap());
       // The answer to the client's own body, in the rendering it asked for (issue #8359): the handler sends it as it is.
       // Parsed as well, for a caller that reads the result set, but only a 'record'-shaped body parses to its rows.
@@ -7125,6 +7147,18 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       LogManager.instance().log(this, Level.WARNING, "Cannot relay the termination of query %s to the leader at %s", e,
           runningQuery.getId(), leaderServerUrl);
     }
+  }
+
+  private void logForwardedAnswerCut(final int returned) {
+    final long now = System.currentTimeMillis();
+    if (now - lastForwardedAnswerCutLog < FORWARDED_ANSWER_CUT_LOG_THROTTLE_MS)
+      return;
+    lastForwardedAnswerCutLog = now;
+    LogManager.instance().log(this, Level.WARNING,
+        "The leader cut the answer to a command forwarded on database '%s' at %d rows, the command itself being applied in full"
+            + " (see '%s'; a leader older than this node cuts at '%s')", getName(), returned,
+        GlobalConfiguration.SERVER_HTTP_QUERY_MAX_RESULT_ROWS.getKey(),
+        GlobalConfiguration.SERVER_HTTP_QUERY_DEFAULT_LIMIT.getKey());
   }
 
   /**
@@ -7242,7 +7276,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * from a local projection with a column of that name, which the gRPC service needs (issues #4688, #12519).
    */
   static ResultSet parseResultSetFromJson(final String json) {
-    final JSONObject responseJson = new JSONObject(json);
+    return parseResultSetFromJson(new JSONObject(json));
+  }
+
+  private static ResultSet parseResultSetFromJson(final JSONObject responseJson) {
     final InternalResultSet resultSet = new InternalResultSet();
 
     if (responseJson.has("result")) {

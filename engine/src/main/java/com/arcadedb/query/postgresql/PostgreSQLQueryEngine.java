@@ -752,7 +752,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       transaction.addAfterCommitCallback(() -> committed = true);
       transaction.addBeforeCommitCallbackIfAbsent(OWED + ":committed",
           () -> transaction.addAfterCommitCallback(() -> committed = true));
-      transaction.addAfterCompletionCallbackIfAbsent(OWED, () -> {
+      transaction.addAfterCompletionCallbackIfAbsent(OWED, (TransactionContext.RunsWhereConcluded) () -> {
         ended = true;
         // queued while the database is still locked, so that no statement of another session comes before it
         if (committed || !replicated)
@@ -1999,7 +1999,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     // the map is not what a failed statement or a savepoint takes back: a cursor declared after a savepoint has its own undo
     transaction.setAttachmentOutsideStatements(CURSORS, made);
     // after what a commit runs, so a cursor that holds is among the held ones by then
-    transaction.addAfterCompletionCallbackIfAbsent(CURSORS, () -> {
+    transaction.addAfterCompletionCallbackIfAbsent(CURSORS, (TransactionContext.RunsWhereConcluded) () -> {
       for (final Cursor cursor : made.values())
         if (cursor.session().held.get(cursor.name()) != cursor)
           end(cursor);
