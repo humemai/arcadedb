@@ -910,15 +910,23 @@ final class ParallelTypeScan {
    * one that started is over. A helper the pool has not started by the time the caller runs out of work is skipped,
    * never waited for: there is nothing left for it, and under a pool saturated by the parked producers of result sets
    * left open the wait could last their whole abandonment timeout (#8594). A failed run cancels the others and is
-   * rethrown as it was thrown when it is unchecked.
+   * rethrown as it was thrown when it is unchecked. Callers that run at the same time share the threads, so there can
+   * be fewer helpers than asked for, or none (fork issue #962, {@link ParallelScanProducerPool#share()}).
    *
    * @param what   what runs, the subject of a message
    * @param bound  the scan to whose database and user a helper binds its thread, {@code null} for work that reads nothing of it
    * @param onWait called on the caller's thread about every 50ms while it waits for the helpers
    */
-  private static <T> List<T> runAssisted(final String what, final ParallelTypeScan bound, final int helpers,
+  private static <T> List<T> runAssisted(final String what, final ParallelTypeScan bound, final int wanted,
       final AssistedRun<T> body, final Runnable onWait) {
-    final ExecutorService executor = ParallelScanProducerPool.getInstance().getExecutorService();
+    try (final ParallelScanProducerPool.Share share = ParallelScanProducerPool.getInstance().share()) {
+      return runAssisted(what, bound, Math.min(wanted, share.width() - 1), body, onWait,
+          ParallelScanProducerPool.getInstance().getExecutorService());
+    }
+  }
+
+  private static <T> List<T> runAssisted(final String what, final ParallelTypeScan bound, final int helpers,
+      final AssistedRun<T> body, final Runnable onWait, final ExecutorService executor) {
     // PER HELPER: 0 = QUEUED, 1 = STARTED, 2 = SKIPPED. A HELPER STARTS ONLY BY WINNING 0 -> 1, SO ONE THE CALLER SKIPPED
     // RETURNS AT ONCE WHENEVER THE POOL GETS TO IT
     final AtomicIntegerArray states = new AtomicIntegerArray(helpers);
