@@ -957,7 +957,8 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
     if (isPartial()) {
       // never answered by another index, and never replaced: only its name can be in the way
       if (database.getSchema().existsIndex(metadata.typeIndexName))
-        throw new SchemaException("Cannot create the index '" + metadata.typeIndexName + "' because it already exists");
+        throw new AlreadyExistsException(AlreadyExistsException.Kind.INDEX,
+            "Cannot create the index '" + metadata.typeIndexName + "' because it already exists");
       return null;
     }
     final TypeIndex own = type.getIndexByProperties(metadata.propertyNames, indexType);

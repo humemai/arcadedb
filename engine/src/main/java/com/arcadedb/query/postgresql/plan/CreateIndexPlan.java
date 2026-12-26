@@ -18,7 +18,6 @@
  */
 package com.arcadedb.query.postgresql.plan;
 
-import com.arcadedb.exception.SchemaException;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.AlreadyExistsException;
@@ -431,7 +430,7 @@ public final class CreateIndexPlan {
   /** Whether the build was refused because an index of the name is there. */
   private static boolean nameTaken(final RuntimeException failure, final String name) {
     for (Throwable cause = failure; cause != null; cause = cause.getCause())
-      if (cause instanceof SchemaException && cause.getMessage().contains("'" + name + "' because it already exists"))
+      if (cause instanceof AlreadyExistsException && cause.getMessage().contains("'" + name + "' because it already exists"))
         return true;
     return false;
   }
