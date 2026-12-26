@@ -2985,13 +2985,13 @@ public final class ExpressionCompiler {
     final TypeName name = e.type();
     if (isRegclass(name)) {
       final Evaluable operand = objectOperand(compile(e.operand()), "regclass");
-      return isOf(operand, "regclass") ? operand : regclass("regclass", operand, true);
+      return isOf(operand, "regclass") ? operand : readNow(e, regclass("regclass", operand, true));
     }
     if (isCatalogType(name, "name"))
       return nameCast(compile(e.operand()));
     if (isCatalogType(name, "regtype")) {
       final Evaluable operand = objectOperand(compile(e.operand()), "regtype");
-      return isOf(operand, "regtype") ? operand : regtypeCast(operand);
+      return isOf(operand, "regtype") ? operand : readNow(e, regtypeCast(operand));
     }
     final EnumTypes enumType = enumTypeOf(name);
     if (enumType != null)
@@ -3489,6 +3489,17 @@ public final class ExpressionCompiler {
       end += Character.charCount(point);
     }
     return text.substring(0, end);
+  }
+
+  /**
+   * PostgreSQL reads a literal as it parses the statement, so the name of nothing is refused also where no row evaluates the cast
+   * (fork issue #948). {@code cast} is that of {@code e}.
+   */
+  private static Evaluable readNow(final Expression.Cast e, final Evaluable cast) {
+    // digits and a dash are an OID to PostgreSQL, not a name
+    if (e.operand() instanceof Expression.StringLiteral literal && !literal.value().strip().matches("-|\\d+"))
+      cast.eval(new Object[0]);
+    return cast;
   }
 
   /**
