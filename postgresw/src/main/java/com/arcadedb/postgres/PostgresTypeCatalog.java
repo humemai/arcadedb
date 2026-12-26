@@ -18,6 +18,9 @@
  */
 package com.arcadedb.postgres;
 
+import java.util.HashSet;
+import java.util.HashMap;
+import java.util.Collection;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -187,7 +190,7 @@ public class PostgresTypeCatalog {
   /**
    * The {@link #COLUMNS} of the row type of a relation, PostgreSQL's composite type of the same name (issue #10873): what
    * {@code pg_class.reltype} names, and what {@code typrelid} leads back from. A row type converts with the generic record
-   * functions and has no array type here, since this protocol never produces a value of either.
+   * functions. Its {@code typarray} is 0 here: the catalog, which lists the array type (fork issue #952), sets it.
    */
   static Map<String, Object> rowTypeColumns(final int oid, final String name, final int namespaceOid, final int relationOid) {
     final Map<String, Object> columns = new LinkedHashMap<>(COLUMNS.size() * 2);
@@ -213,6 +216,58 @@ public class PostgresTypeCatalog {
         case "typstorage" -> "x";
         default -> null;
       });
+    return columns;
+  }
+
+  /**
+   * The name of the array type of each of these types, by the name of the type: the name with a leading underscore, or with more
+   * while another type has it. A type with fewer underscores chooses first, so that {@code orders} and {@code _orders} have
+   * {@code __orders} and {@code ___orders}, as on PostgreSQL when they are made in that order.
+   */
+  static Map<String, String> arrayTypeNames(final Collection<String> elements) {
+    final Set<String> taken = new HashSet<>(elements);
+    final Map<String, String> names = new HashMap<>(elements.size() * 2);
+    elements.stream().sorted(Comparator.comparingInt(PostgresTypeCatalog::leadingUnderscores).thenComparing(Function.identity()))
+        .forEach(element -> {
+          String name = "_" + element;
+          while (!taken.add(name))
+            name = "_" + name;
+          names.put(element, name);
+        });
+    return names;
+  }
+
+  private static int leadingUnderscores(final String name) {
+    int count = 0;
+    while (count < name.length() && name.charAt(count) == '_')
+      count++;
+    return count;
+  }
+
+  /**
+   * The {@code pg_type} columns of the array type of a row type or an enum type (fork issue #952), as PostgreSQL makes one for
+   * each: {@code typelem} naming the element, whose {@code typarray} is {@code oid}.
+   *
+   * @param name as {@link #arrayTypeNames} gives it
+   */
+  static Map<String, Object> arrayTypeColumns(final int oid, final Map<String, Object> element, final String name) {
+    final Map<String, Object> columns = new LinkedHashMap<>(element);
+    columns.put("oid", oid);
+    columns.put("typname", name);
+    columns.put("typelem", element.get("oid"));
+    columns.put("typarray", 0);
+    columns.put("typtype", "b");
+    columns.put("typcategory", "A");
+    columns.put("typlen", -1);
+    columns.put("typbyval", Boolean.FALSE);
+    columns.put("typrelid", 0);
+    columns.put("typinput", "array_in");
+    columns.put("typoutput", "array_out");
+    columns.put("typreceive", "array_recv");
+    columns.put("typsend", "array_send");
+    // the alignment of the element, which is int for an enum and double for a row
+    columns.put("typalign", element.get("typalign"));
+    columns.put("typstorage", "x");
     return columns;
   }
 
@@ -255,10 +310,19 @@ public class PostgresTypeCatalog {
     final List<String> aliases = join.aliases;
 
     final PostgresType element;
-    if (type == null && rowTypeOf(oid, rowTypes.get()) != null)
-      // a row type has no element, as a scalar has none - under the columns it projected
-      return answer(requested, aliases, List.of());
-    else if (type == null)
+    // made once: each call walks the schema
+    final List<Map<String, Object>> ofSchema = type == null ? rowTypes.get() : List.of();
+    final Map<String, Object> own = type == null ? rowTypeOf(oid, ofSchema) : null;
+    if (own != null) {
+      // the array type of a row type or an enum type has that as its element; the element type itself has none
+      final Map<String, Object> of = own.get("typelem") instanceof Integer elementOid ? rowTypeOf(elementOid, ofSchema) : null;
+      if (of == null)
+        return answer(requested, aliases, List.of());
+      final Map<String, Object> row = new LinkedHashMap<>(requested.size());
+      for (int i = 0; i < requested.size(); i++)
+        row.put(aliases.get(i), of.get(requested.get(i)));
+      return answer(requested, aliases, List.of(row));
+    } else if (type == null)
       // An OID this protocol does not produce is still answered as text, as it always has been: a driver
       // that asks about an unknown array is better served by the delimiter and element of the most common
       // one than by an empty result it has no fallback for.

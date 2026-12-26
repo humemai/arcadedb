@@ -563,8 +563,8 @@ class PostgresCatalogTest {
   void aPlainEnumerationOfPgTypeListsEveryTypeInOidOrder() {
     final PostgresCatalog.Answer answer = resolve("SELECT oid, typname FROM pg_catalog.pg_type ORDER BY oid");
 
-    // the built-in types and the row type of every relation (issue #10873)
-    assertThat(answer.rows).hasSize(PostgresType.values().length + database.getSchema().getTypes().size());
+    // the built-in types, and the row type of every relation (issue #10873) with its array type (fork issue #952)
+    assertThat(answer.rows).hasSize(PostgresType.values().length + 2 * database.getSchema().getTypes().size());
     assertThat(names(answer.rows, "oid")).isSorted();
   }
 

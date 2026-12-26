@@ -71,7 +71,10 @@ class NameAndRegtypeCastTest extends TestHelper {
     database.command("postgresql", "CREATE TYPE mood AS ENUM ('sad', 'ok')");
     assertThat(text("SELECT 'mood'::regtype AS v")).isEqualTo("mood");
     assertThat(text("SELECT 'public.mood'::regtype AS v")).isEqualTo("mood");
-    for (final String type : new String[] { "int4range", "pg_catalog.inet", "xml[]", "mood[]" })
+    // and its array type, under both of its names (fork issue #952)
+    assertThat(text("SELECT 'mood[]'::regtype AS v")).isEqualTo("mood[]");
+    assertThat(text("SELECT '_mood'::regtype AS v")).isEqualTo("mood[]");
+    for (final String type : new String[] { "int4range", "pg_catalog.inet", "xml[]" })
       assertThatThrownBy(() -> database.query("postgresql", "SELECT '" + type + "'::regtype AS v").stream().count())
           .isInstanceOfSatisfying(PostgreSQLEvaluationException.class, e -> assertThat(e.getSqlState()).isEqualTo("0A000"));
   }

@@ -65,6 +65,7 @@ import com.arcadedb.query.postgresql.AdvisoryLocks;
 import com.arcadedb.query.postgresql.PostgreSQLErrors;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
+import com.arcadedb.query.postgresql.Savepoints;
 import com.arcadedb.query.postgresql.SessionSettings;
 import com.arcadedb.query.postgresql.SessionState;
 import com.arcadedb.query.postgresql.SessionTimeZone;
@@ -268,6 +269,9 @@ public class PostgresNetworkExecutor extends Thread {
   private static final String                                         ROWS_OPERATION    = "Postgres result";
   /** A buffer that grew larger than this for one row is not kept for the next. */
   private static final int                                            MAX_REUSED_BUFFER = 256 * 1024;
+  /** What a savepoint keeps one undo of, see {@code TransactionContext.addSavepointUndo}. */
+  private static final Object                                         PORTALS_UNDO      = new Object();
+  private static final Object                                         SETTINGS_UNDO     = new Object();
   /** The estimated heap of a prepared statement and of a portal, without what follows from their text and values. */
   private static final int                                            STATEMENT_BYTES   = 1024;
   private static final int                                            PORTAL_BYTES      = 512;
@@ -277,13 +281,6 @@ public class PostgresNetworkExecutor extends Thread {
   private static final int                                            PARAMETER_BYTES   = 24;
   /** PostgreSQL itself caps a statement at 65535 parameters. */
   static final int                                                    MAX_STATEMENT_PARAMETERS = 65535;
-  /** Shared between the simple and extended query protocol's identical ROLLBACK TO refusal (issue #7846). */
-  private static final String                                         ROLLBACK_TO_NOT_SUPPORTED_MESSAGE =
-      "ROLLBACK TO SAVEPOINT is not supported by this server: it cannot discard the writes made since the savepoint";
-  /** The way out of that refusal (fork issue #238). */
-  private static final String                                         ROLLBACK_TO_HINT                  =
-      "There are no savepoints: send ROLLBACK, which discards the whole transaction, then run each unit of work in its own"
-          + " transaction";
   /** Shared between every path that refuses a statement inside an aborted transaction block (SQLSTATE 25P02). */
   private static final String                                         ABORTED_TRANSACTION_MESSAGE       =
       "current transaction is aborted, commands ignored until end of transaction block";
@@ -416,6 +413,7 @@ public class PostgresNetworkExecutor extends Thread {
    * {@code errorInTransaction} survives.
    */
   private boolean  skipUntilSync              = false;
+  private long     portalsBound               = 0;
   /**
    * The Syncs received on this connection: each closes one exchange of extended-protocol messages. Tells a statement a client
    * parsed and bound in the same exchange from one it prepared on its own (issue #11838), see
@@ -655,6 +653,9 @@ public class PostgresNetworkExecutor extends Thread {
               () -> server.getHA() != null ? server.getHA().getLeaderForRefusal() : null);
       AdvisoryLocks.set(advisoryLocks);
       sessionSettings.onTransactionEnd(advisoryLocks::endTransaction);
+      // what a rollback to a savepoint gives back besides the records
+      sessionSettings.onSavepointUndo(undo -> addSavepointUndo(SETTINGS_UNDO, undo));
+      advisoryLocks.onSavepointUndo(undo -> addSavepointUndo(undo, undo));
 
       writeMessage("authentication ok", () -> channel.writeUnsignedInt(0), 'R', 8);
 
@@ -785,7 +786,8 @@ public class PostgresNetworkExecutor extends Thread {
       skipUntilSync = false;
       // The failure that got here was answered by the message that raised it: a rollback that cannot complete now
       // has no earlier ErrorResponse left to protect, and closes the connection (issue #8264)
-      if (!abortOrCloseConnection(this::rollbackActiveTransaction))
+      // but for a block with a savepoint, which ROLLBACK TO brings back with what was done before it
+      if (!(explicitTransactionStarted && hasSavepoints()) && !abortOrCloseConnection(this::rollbackActiveTransaction))
         return;
       if (!explicitTransactionStarted)
         // The SETs of the discarded implicit block go with it (issue #8242); an explicit block's wait for its ROLLBACK
@@ -894,7 +896,7 @@ public class PostgresNetworkExecutor extends Thread {
     // same way queryTargetType/aliasToSourceProperty are already memoized per statement.
     final PostgresPortal portal = type == 'S' ? preparedStatements.get(portalName) : getPortal(portalName, false);
 
-    if (errorInTransaction && !endsTransactionBlock(portal)) {
+    if (errorInTransaction && !endsTransactionBlock(portal) && !isRollbackTo(portal)) {
       // The block is aborted and only the client's COMMIT/ROLLBACK/END ends it, so this Describe never runs -
       // but it is owed a reply, and PostgreSQL's own exec_describe_*_message answers 25P02 rather than nothing.
       // Returning silently here left a client that had recovered past a Sync waiting for a RowDescription that
@@ -1061,8 +1063,8 @@ public class PostgresNetworkExecutor extends Thread {
         portal.rowsDescribed = true;
       } else
         // In practice SAVEPOINT/RELEASE/SET and BEGIN/COMMIT/ROLLBACK (issues #6930, #7905): they are the
-        // portals that carry no statement, never produce a result, and never get columns - ROLLBACK TO used to
-        // be one of them too, but fails at Parse instead since issue #7846, so it never reaches here. An
+        // portals that carry no statement, never produce a result, and never get columns - ROLLBACK TO is
+        // one of them. An
         // INSERT/UPDATE/DELETE does NOT land here - it is run by the first arm and announced under whatever
         // columns its rows carried, empty ones included, exactly like the {cypher} write with no RETURN. The arm is kept
         // general rather than written as `ignoreExecution` because it is also the backstop that keeps the
@@ -1453,7 +1455,7 @@ public class PostgresNetworkExecutor extends Thread {
       if (skipUntilSync)
         return;
 
-      if (errorInTransaction) {
+      if (errorInTransaction && !isRollbackTo(getPortal(portalName, false))) {
         final PostgresPortal abortedPortal = getPortal(portalName, false);
         if (endsTransactionBlock(abortedPortal)) {
           // A portal bound from a COMMIT/ROLLBACK/END, parsed in this block or long before it (issue #8029): the latter is what a
@@ -1522,7 +1524,7 @@ public class PostgresNetworkExecutor extends Thread {
         // CommandComplete, not NoData - NoData ('n') is a Describe-only reply and is never a legal answer to
         // Execute (issue #6930). The tag comes from portal.query, so PostgresCommandTag spells it BEGIN/COMMIT/ROLLBACK
         // exactly as it did when these three carried an empty result set instead (issue #7905). ROLLBACK TO
-        // used to be one of these too, but fails at Parse instead since issue #7846, so it never reaches here.
+        // is one of these.
         writeCommandComplete(portal.query, 0);
       else if (portal.copyStatement != null) {
         // COPY ... TO STDOUT (issue #7188): the rows go out as CopyData, and there is nothing to slice by the
@@ -1963,6 +1965,7 @@ public class PostgresNetworkExecutor extends Thread {
       if (errorInTransaction) {
         profile.addDeserializationNanos(System.nanoTime() - deserStart);
         final String abortedUpperCaseText = queryText.toUpperCase(Locale.ENGLISH);
+        final PostgresTransactionStatement rollbackTo;
         if (isTransactionEndStatement(abortedUpperCaseText) || endsTransactionBlock(parsedTransactionControl(queryText))) {
           // Real Postgres treats a COMMIT of an aborted transaction the same as a ROLLBACK (with a
           // warning): there is nothing left to commit, so both end keywords just discard the transaction.
@@ -1973,11 +1976,9 @@ public class PostgresNetworkExecutor extends Thread {
           writeCommandComplete("ROLLBACK", 0);
         } else if (isEmptyStatement(queryText)) {
           emptyQueryResponse();
-        } else if (abortedUpperCaseText.startsWith("ROLLBACK TO ")) {
-          // PostgreSQL would run it: say why this server cannot, and what to do (fork issue #238). The block stays aborted
-          pendingErrorHint = ROLLBACK_TO_HINT;
-          writeError(ERROR_SEVERITY.ERROR, ROLLBACK_TO_NOT_SUPPORTED_MESSAGE, PostgresCopyStatement.SQLSTATE_FEATURE_NOT_SUPPORTED);
-          return false;
+        } else if (isRollbackTo(rollbackTo = parseSavepointWithMarker(queryText))) {
+          applySavepoint(rollbackTo.control, rollbackTo.savepoint);
+          writeCommandComplete("ROLLBACK", 0);
         } else {
           // Every other statement is refused, not silently swallowed (issue #6457): the client needs an
           // ErrorResponse to know its statement never ran, and errorInTransaction must stay set so the
@@ -2019,18 +2020,6 @@ public class PostgresNetworkExecutor extends Thread {
         return true;
       }
 
-      // ROLLBACK TO <savepoint> promises to discard every write made since that savepoint, but this server has
-      // no savepoint checkpoint to roll back to (issue #7846): SAVEPOINT and RELEASE below are harmless no-ops
-      // (nothing is lost by accepting or discarding a marker nothing else reads), but a CommandComplete here
-      // would tell the client its rollback succeeded while every write since the savepoint is still pending and
-      // will be persisted by the next COMMIT. Refusing it - and aborting the transaction the same way any other
-      // statement is refused once the session is aborted - is the only reply that cannot silently lose data.
-      if (query.query.toUpperCase(Locale.ENGLISH).startsWith("ROLLBACK TO ")) {
-        pendingErrorHint = ROLLBACK_TO_HINT;
-        failSimpleQuery(ROLLBACK_TO_NOT_SUPPORTED_MESSAGE, PostgresCopyStatement.SQLSTATE_FEATURE_NOT_SUPPORTED);
-        return false;
-      }
-
       // Reused below for both the schema-fallback and the target-type resolution, but only set in the one
       // branch that reaches database.command(...) below: none of SET/SAVEPOINT/RELEASE/SHOW/a system query/
       // BEGIN are valid SQL productions (no bare "SET"/"SHOW" statement exists in SQLParser.g4), so parsing
@@ -2054,7 +2043,12 @@ public class PostgresNetworkExecutor extends Thread {
       final String upperCaseText = query.query.toUpperCase(Locale.ENGLISH);
       final PostgresSystemQuery systemQuery = PostgresSystemQuery.parse(query.query);
       PostgresTransactionStatement transactionStatement;
-      if (isSettingCommand(query.language, upperCaseText)) {
+      if ((transactionStatement = PostgresTransactionStatement.parseSavepoint(query.query)) != null) {
+        applySavepoint(transactionStatement.control, transactionStatement.savepoint);
+        commandTag = transactionStatement.commandText();
+        answersNoRows = true;
+        resultSet = new IteratorResultSet(Collections.emptyIterator());
+      } else if (isSettingCommand(query.language, upperCaseText)) {
         // Throws for a SET this server cannot parse or cannot honour, which the catch arms below answer with an
         // ErrorResponse: a CommandComplete SET is only ever sent for a SET that did what it asked (issue #8392)
         sessionSettings.apply(resolveSetCommand(query.language, query.query));
@@ -2067,10 +2061,6 @@ public class PostgresNetworkExecutor extends Thread {
         final PostgresSessionCommand sessionCommand = PostgresSessionCommand.parse(query.query);
         applySessionCommand(sessionCommand);
         commandTag = sessionCommand.tag();
-        answersNoRows = true;
-        resultSet = new IteratorResultSet(Collections.emptyIterator());
-      } else if (upperCaseText.startsWith("SAVEPOINT ") ||
-          upperCaseText.startsWith("RELEASE ")) {
         answersNoRows = true;
         resultSet = new IteratorResultSet(Collections.emptyIterator());
       } else if (systemQuery != null)
@@ -2599,7 +2589,22 @@ public class PostgresNetworkExecutor extends Thread {
     portal.portalCharge = charge;
     if (portal.statement.statementCharge != null)
       portal.statementCharge = portal.statement.statementCharge.retain();
+    portal.boundAt = ++portalsBound;
     releasePortal(portals.put(name, portal));
+  }
+
+  /**
+   * As in PostgreSQL, a portal bound after a savepoint is gone when it is rolled back to; the one that rolls back stays. One
+   * undo for each savepoint, so a long block keeps no portal that was closed, nor an undo for each savepoint it released.
+   */
+  private void dropLaterPortalsOnRollback() {
+    final long bound = portalsBound;
+    addSavepointUndo(PORTALS_UNDO, () -> () -> portals.values().removeIf(portal -> {
+      if (portal.boundAt <= bound || portal.transactionControl == PostgresPortal.TransactionControl.ROLLBACK_TO)
+        return false;
+      releasePortal(portal);
+      return true;
+    }));
   }
 
   /** A uuid parameter as the {@code java.util.UUID} it is, the elements of a uuid[] too: its canonical text as the wire read it. */
@@ -5097,7 +5102,7 @@ public class PostgresNetworkExecutor extends Thread {
         return;
       }
 
-      if (errorInTransaction && !endsTransactionBlock(preparedStatement)) {
+      if (errorInTransaction && !endsTransactionBlock(preparedStatement) && !isRollbackTo(preparedStatement)) {
         // A prepared COMMIT/ROLLBACK/END is let through (issue #8029): it is the statement that ends the block, and
         // executeCommand() runs it as the rollback it has to be. Refusing it here left a client that reuses a cached
         // transaction-end statement - Bind+Execute with no Parse - no way out of the aborted block at all.
@@ -5354,8 +5359,13 @@ public class PostgresNetworkExecutor extends Thread {
         return;
       }
       final long[] declaredTypes = new long[paramCount];
-      for (int i = 0; i < paramCount; i++)
+      for (int i = 0; i < paramCount; i++) {
         declaredTypes[i] = channel.readUnsignedInt();
+        // a parameter declared as the array of an enum type or a row type (fork issue #952) is one of no type: the language has no
+        // such value, and reads the array literal that a client sends by the context of the parameter
+        if (PostgresCatalog.isSchemaArrayOid(database, declaredTypes[i]))
+          declaredTypes[i] = 0L;
+      }
       final String statementText = normalizeStatementText(statementTextAsSent);
 
       try {
@@ -5424,11 +5434,14 @@ public class PostgresNetworkExecutor extends Thread {
         // client that sends "ROLLBACK;" must not fall through to the silent return below (issue #6548 review
         // follow-up).
         final String abortedUpperCaseText = portal.query.toUpperCase(Locale.ENGLISH);
-        if (abortedUpperCaseText.startsWith("ROLLBACK TO ")) {
-          // As in the simple protocol (fork issue #238)
-          setExtendedProtocolError();
-          pendingErrorHint = ROLLBACK_TO_HINT;
-          writeError(ERROR_SEVERITY.ERROR, ROLLBACK_TO_NOT_SUPPORTED_MESSAGE, PostgresCopyStatement.SQLSTATE_FEATURE_NOT_SUPPORTED);
+        final PostgresTransactionStatement rollbackTo = PostgresTransactionStatement.parseSavepoint(portal.query);
+        if (isRollbackTo(rollbackTo)) {
+          // behind the failure in the same pipeline it is discarded with the rest, as in PostgreSQL
+          if (skipUntilSync || refuseLiveNamedStatement(portalName))
+            return;
+          recordSavepoint(portal, rollbackTo);
+          registerPreparedStatement(portalName, portal);
+          writeMessage("parse complete", null, '1', 4);
           return;
         }
         final PostgresTransactionStatement endStatement = PostgresTransactionStatement.parse(abortedUpperCaseText);
@@ -5449,7 +5462,10 @@ public class PostgresNetworkExecutor extends Thread {
           portal.ignoreExecution = true;
           registerPreparedStatement(portalName, portal);
           writeMessage("parse complete", null, '1', 4);
-        }
+        } else if (!skipUntilSync && portalName.isEmpty())
+          // as PostgreSQL drops the unnamed statement before it refuses the new one: a Bind behind this Parse must not run
+          // the ROLLBACK TO that was there before
+          dropPreparedStatement(portalName);
         return;
       }
 
@@ -5505,6 +5521,7 @@ public class PostgresNetworkExecutor extends Thread {
 
       final String upperCaseText = portal.query.toUpperCase(Locale.ENGLISH);
       final PostgresSystemQuery systemQuery = PostgresSystemQuery.parse(portal.query);
+      final PostgresTransactionStatement savepointStatement = PostgresTransactionStatement.parseSavepoint(portal.query);
 
       if (isEmptyStatement(portal.query)) {
         // An empty statement is a statement (issue #11028): PostgreSQL's exec_parse_message registers it and answers
@@ -5515,19 +5532,9 @@ public class PostgresNetworkExecutor extends Thread {
         portal.emptyQuery = true;
         portal.isExpectingResult = false;
         portal.ignoreExecution = true;
-      } else if (upperCaseText.startsWith("SAVEPOINT ") ||
-          upperCaseText.startsWith("RELEASE ")) {
-        portal.ignoreExecution = true;
-      } else if (upperCaseText.startsWith("ROLLBACK TO ")) {
-        // Mirror queryCommand()'s ROLLBACK TO refusal (issue #7846): failed here, at Parse, the same way a
-        // statement this server can't parse is - no portal is registered and no ParseComplete is sent, only
-        // the ErrorResponse. bindCommand() already drains a Bind that names a missing prepared statement
-        // without resurrecting it (issue #6660), so the rest of this pipelined request is handled the same
-        // way it is for any other rejected Parse.
-        setExtendedProtocolError();
-        pendingErrorHint = ROLLBACK_TO_HINT;
-        writeError(ERROR_SEVERITY.ERROR, ROLLBACK_TO_NOT_SUPPORTED_MESSAGE, PostgresCopyStatement.SQLSTATE_FEATURE_NOT_SUPPORTED);
-        return;
+      } else if (savepointStatement != null) {
+        // applied at Execute, like the other transaction statements
+        recordSavepoint(portal, savepointStatement);
       } else if (isSettingCommand(portal.language, upperCaseText)) {
         // portal.query arrives here without its trailing ';' (normalized at the top of this method, issue #8245):
         // a Parse message keeps the terminator glued onto the text, which otherwise reaches parseSetCommand()
@@ -6094,6 +6101,13 @@ public class PostgresNetworkExecutor extends Thread {
     if (blockRanStatement || !((DatabaseInternal) database).getTransaction().hasChangedNothing())
       throw new PostgresSessionSettings.SettingException("SET TRANSACTION ISOLATION LEVEL must be called before any query",
           PostgresSessionSettings.SQLSTATE_ACTIVE_TRANSACTION);
+    // the block is begun again at the level, which would forget its savepoints
+    if (hasSavepoints()) {
+      if (level == ((DatabaseInternal) database).getTransaction().getIsolationLevel())
+        return;
+      throw new PostgresSessionSettings.SettingException("SET TRANSACTION ISOLATION LEVEL must not be called in a subtransaction",
+          PostgresSessionSettings.SQLSTATE_ACTIVE_TRANSACTION);
+    }
     database.rollback();
     beginBlock(level);
     declareClientsBlock();
@@ -7651,7 +7665,8 @@ public class PostgresNetworkExecutor extends Thread {
     if (explicitTransactionStarted) {
       errorInTransaction = true;
       // a failed block can only roll back: PostgreSQL lets its transaction-level locks go now, not at the ROLLBACK (fork issue #871)
-      if (advisoryLocks != null)
+      // With a savepoint the block can still go on: the locks go back with the ROLLBACK TO
+      if (advisoryLocks != null && !hasSavepoints())
         advisoryLocks.endTransaction();
     }
   }
@@ -8050,7 +8065,10 @@ public class PostgresNetworkExecutor extends Thread {
     if (portal.transactionControl == null)
       return false;
 
-    applyTransactionControl(portal.transactionControl, portal.isolationLevel);
+    if (portal.savepointName != null)
+      applySavepoint(portal.transactionControl, portal.savepointName);
+    else
+      applyTransactionControl(portal.transactionControl, portal.isolationLevel);
     if (portal.transactionControl == PostgresPortal.TransactionControl.BEGIN && portal.transactionReadOnly)
       sessionSettings.transactionReadOnly = true;
     portal.transactionControl = null;
@@ -8107,6 +8125,66 @@ public class PostgresNetworkExecutor extends Thread {
       endTransactionBlockState();
     }
     }
+  }
+
+  /**
+   * {@code SAVEPOINT}, {@code RELEASE} or {@code ROLLBACK TO} in the open block. Records and index entries are the transaction's
+   * to take back; the settings, the portals, the cursors and the locks of the session registered their own undo.
+   */
+  private void applySavepoint(final PostgresPortal.TransactionControl control, final String name) {
+    final String keywords = control == PostgresPortal.TransactionControl.ROLLBACK_TO ? "ROLLBACK TO SAVEPOINT"
+        : control == PostgresPortal.TransactionControl.RELEASE ? "RELEASE SAVEPOINT" : "SAVEPOINT";
+    if (!explicitTransactionStarted)
+      throw new PostgreSQLEvaluationException("25P01", keywords + " can only be used in transaction blocks");
+    switch (control) {
+    case SAVEPOINT -> {
+      Savepoints.set(database, name);
+      dropLaterPortalsOnRollback();
+    }
+    case RELEASE -> Savepoints.release(database, name);
+    case ROLLBACK_TO -> {
+      Savepoints.rollbackTo(database, name);
+      // the savepoint stays, and its undo ran
+      dropLaterPortalsOnRollback();
+      errorInTransaction = false;
+    }
+    default -> throw new IllegalStateException("Not a savepoint statement: " + control);
+    }
+  }
+
+  private static void recordSavepoint(final PostgresPortal portal, final PostgresTransactionStatement statement) {
+    portal.transactionControl = statement.control;
+    portal.savepointName = statement.savepoint;
+    // the command tag is read from the text
+    portal.query = statement.commandText();
+    portal.ignoreExecution = true;
+  }
+
+  /** The savepoint statement behind the language marker of the text, if it has one; null for every other text. */
+  private PostgresTransactionStatement parseSavepointWithMarker(final String text) {
+    try {
+      return PostgresTransactionStatement.parseSavepoint(getLanguageAndQuery(text).query);
+    } catch (final PostgresQueryLanguages.Refusal refusal) {
+      // a refused marker: the failed block answers it as it answers every other statement
+      return null;
+    }
+  }
+
+  private static boolean isRollbackTo(final PostgresTransactionStatement statement) {
+    return statement != null && statement.control == PostgresPortal.TransactionControl.ROLLBACK_TO;
+  }
+
+  private static boolean isRollbackTo(final PostgresPortal portal) {
+    return portal != null && portal.transactionControl == PostgresPortal.TransactionControl.ROLLBACK_TO;
+  }
+
+  private boolean hasSavepoints() {
+    return database.isTransactionActive() && ((DatabaseInternal) database).getTransaction().hasSavepoints();
+  }
+
+  private void addSavepointUndo(final Object key, final Supplier<Runnable> undo) {
+    if (hasSavepoints())
+      ((DatabaseInternal) database).getTransaction().addSavepointUndo(key, undo);
   }
 
   /**

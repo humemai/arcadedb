@@ -1430,6 +1430,12 @@ final class AstBuilder {
   }
 
   private TransactionStatement transaction(final TransactionStmtContext context) {
+    if (context instanceof PostgreSQLParser.SetSavepointContext set)
+      return savepoint(context, TransactionStatement.Kind.SAVEPOINT, set.savepoint);
+    if (context instanceof PostgreSQLParser.ReleaseSavepointContext release)
+      return savepoint(context, TransactionStatement.Kind.RELEASE, release.savepoint);
+    if (context instanceof PostgreSQLParser.RollbackToSavepointContext rollback)
+      return savepoint(context, TransactionStatement.Kind.ROLLBACK_TO, rollback.savepoint);
     final TransactionStatement.Kind kind;
     PostgreSQLParser.TransactionModesContext modes = null;
     if (context instanceof BeginTransactionContext begin) {
@@ -1456,7 +1462,12 @@ final class AstBuilder {
         else if (mode instanceof PostgreSQLParser.AccessModeContext access)
           readOnly = access.ONLY() != null;
       }
-    return new TransactionStatement(position(context.getStart()), kind, isolation, readOnly);
+    return new TransactionStatement(position(context.getStart()), kind, isolation, readOnly, null);
+  }
+
+  private TransactionStatement savepoint(final TransactionStmtContext context, final TransactionStatement.Kind kind,
+      final PostgreSQLParser.ColIdContext name) {
+    return new TransactionStatement(position(context.getStart()), kind, null, null, name(name).value());
   }
 
   /** {@code qualified_name} of a table: one part or schema and name; a name with three parts is a cross-database reference. */

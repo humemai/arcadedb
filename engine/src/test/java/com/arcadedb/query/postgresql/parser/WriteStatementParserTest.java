@@ -234,10 +234,7 @@ class WriteStatementParserTest {
         new String[] { "START TRANSACTION READ ONLY, ISOLATION LEVEL SERIALIZABLE", "The isolation level SERIALIZABLE is not supported",
             "ISOLATION" },
         new String[] { "COMMIT AND CHAIN", "AND CHAIN is not supported", "AND" },
-        new String[] { "ROLLBACK TO SAVEPOINT a", "ROLLBACK TO is not supported", "ROLLBACK" },
-        new String[] { "COMMIT PREPARED 'x'", "COMMIT PREPARED is not supported", "COMMIT" },
-        new String[] { "SAVEPOINT a", "SAVEPOINT is not supported", "SAVEPOINT" },
-        new String[] { "RELEASE a", "RELEASE is not supported", "RELEASE" });
+        new String[] { "COMMIT PREPARED 'x'", "COMMIT PREPARED is not supported", "COMMIT" });
   }
 
   @ParameterizedTest

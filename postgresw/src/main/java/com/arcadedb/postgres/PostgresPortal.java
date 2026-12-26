@@ -158,6 +158,10 @@ public class PostgresPortal {
   public Database.TRANSACTION_ISOLATION_LEVEL isolationLevel;
   /** True for a {@code BEGIN READ ONLY}, recorded next to {@link #transactionControl} and applied with it at Execute. */
   public boolean                   transactionReadOnly  = false;
+  /** The name a {@code SAVEPOINT}, {@code RELEASE} or {@code ROLLBACK TO} gives, recorded next to {@link #transactionControl}. */
+  public String                    savepointName;
+  /** The number of the Bind that made the portal, among those of its connection. */
+  long                             boundAt;
   /**
    * The parsed {@code SET}/{@code RESET} statement, or null for everything else (issue #8135). Parse only
    * parses and RECORDS it here, exactly as it does {@link #transactionControl}; {@code executeCommand()} applies it
@@ -174,11 +178,11 @@ public class PostgresPortal {
   public PostgresSessionCommand sessionCommand;
 
   /**
-   * The three transaction-control statements this server recognizes ahead of the SQL grammar, in any of their
+   * The transaction-control statements this server recognizes ahead of the SQL grammar, in any of their
    * accepted spellings ({@code BEGIN WORK}, {@code COMMIT TRANSACTION}, {@code END}, ...).
    */
   public enum TransactionControl {
-    BEGIN, COMMIT, ROLLBACK
+    BEGIN, COMMIT, ROLLBACK, SAVEPOINT, RELEASE, ROLLBACK_TO
   }
   /**
    * Non-null when the statement is a {@code COPY ... TO STDOUT} (issue #7188): Describe answers {@code NoData},
@@ -286,6 +290,7 @@ public class PostgresPortal {
     portal.catalogAnsweredAtParse = template.catalogAnsweredAtParse;
     portal.transactionControl = template.transactionControl;
     portal.isolationLevel = template.isolationLevel;
+    portal.savepointName = template.savepointName;
     portal.setting = template.setting;
     portal.sessionCommand = template.sessionCommand;
     portal.copyStatement = template.copyStatement;

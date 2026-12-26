@@ -122,6 +122,7 @@ import com.arcadedb.query.postgresql.plan.TableScans;
 import com.arcadedb.query.postgresql.plan.WriteErrors;
 import com.arcadedb.query.postgresql.plan.WritePlanner;
 import com.arcadedb.query.postgresql.plan.join.JoinWarnings;
+import com.arcadedb.query.sql.executor.DDLExecutionPlan;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
@@ -519,7 +520,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
    * dropped, so a {@code DROP} that more statements follow is refused before it drops anything.
    */
   public static void statementsFollow(final Database database, final boolean follow) {
-    ((DatabaseInternal) database).getTransaction().setAttachment(FOLLOWED, follow);
+    ((DatabaseInternal) database).getTransaction().setAttachmentOutsideStatements(FOLLOWED, follow);
   }
 
   /** The key under which a server says that the transaction is that of a message of several statements, which it ends. */
@@ -531,7 +532,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
    * the current transaction is such a one. A {@code DROP TABLE} there sets the table aside until the message ends.
    */
   public static void statementOfMessage(final Database database, final boolean message) {
-    ((DatabaseInternal) database).getTransaction().setAttachment(MESSAGE, message);
+    ((DatabaseInternal) database).getTransaction().setAttachmentOutsideStatements(MESSAGE, message);
   }
 
   /**
@@ -1048,6 +1049,33 @@ public class PostgreSQLQueryEngine implements QueryEngine {
    *                 {@code command}, which is what {@link #analyze} says by reporting it as not idempotent
    */
   private ResultSet execute(final String query, final Parameters parameters, final boolean readOnly) {
+    final boolean underSavepoint = database.isTransactionActive() && database.getTransaction().hasSavepoints();
+    final long saves = underSavepoint ? DDLExecutionPlan.schemaChangesOf(database) : 0;
+    boolean done = false;
+    try {
+      final ResultSet answer = executeStatement(query, parameters, readOnly);
+      done = true;
+      return answer;
+    } finally {
+      // one that failed partway can leave a change too
+      if (underSavepoint && database.isTransactionActive() && (done || DDLExecutionPlan.schemaChangesOf(database) != saves))
+        reportSchemaChangeUnderSavepoint(parse(query), DDLExecutionPlan.schemaChangesOf(database) != saves);
+    }
+  }
+
+  /**
+   * A savepoint does not take back a schema statement, whose work ends with the transaction, so it is reported and
+   * {@code ROLLBACK TO} is refused. One that found nothing to do is not: it asked for no save of the schema. A sequence that is
+   * altered or restarted moves without one. {@code TRUNCATE} without {@code RESTART IDENTITY} deletes records only.
+   */
+  private void reportSchemaChangeUnderSavepoint(final Statement statement, final boolean saved) {
+    final boolean moved = statement instanceof AlterSequenceStatement
+        || statement instanceof TruncateStatement truncate && truncate.restartIdentity();
+    if (moved || saved && !(statement instanceof TruncateStatement) && changesSchema(statement))
+      database.getTransaction().reportSchemaChange();
+  }
+
+  private ResultSet executeStatement(final String query, final Parameters parameters, final boolean readOnly) {
     // what current_user and current_database() answer for the statements of this thread from now on (fork issue #242)
     SessionIdentity.set(database.getName(), database.getCurrentUserName());
     // a transaction that the caller ended itself left its schema changes to this statement (fork issues #229 and #230)
@@ -1073,8 +1101,13 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         // what is still owed goes first, paused or not: later it would put an older definition over the one made here
         settle(true);
       if (state.failed) {
-        if (parsed instanceof TransactionStatement transaction && transaction.kind() != TransactionStatement.Kind.BEGIN)
-          return transaction(TransactionStatement.Kind.ROLLBACK, state);
+        if (parsed instanceof TransactionStatement transaction) {
+          if (transaction.kind() == TransactionStatement.Kind.COMMIT || transaction.kind() == TransactionStatement.Kind.ROLLBACK)
+            return transaction(TransactionStatement.Kind.ROLLBACK, state);
+          // the one statement that brings a failed block back
+          if (transaction.kind() == TransactionStatement.Kind.ROLLBACK_TO)
+            return savepoint(transaction, state);
+        }
         throw new PostgreSQLEvaluationException("25P02",
             "current transaction is aborted, commands ignored until end of transaction block");
       }
@@ -1090,7 +1123,11 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         throw new PostgreSQLEvaluationException("25006", "cannot execute " + statementName(parsed)
             + " in a read-only transaction (" + statement.position() + ")");
       if (statement instanceof TransactionStatement transaction)
-        return transaction.kind() == TransactionStatement.Kind.BEGIN ? begin(transaction, state) : transaction(transaction.kind(), state);
+        return switch (transaction.kind()) {
+          case BEGIN -> begin(transaction, state);
+          case COMMIT, ROLLBACK -> transaction(transaction.kind(), state);
+          case SAVEPOINT, RELEASE, ROLLBACK_TO -> savepoint(transaction, state);
+        };
       // what the extension would add is built in: nothing is read or changed, in a transaction block too (fork issue #231)
       if (statement instanceof CreateExtensionStatement extension)
         return new PostgreSQLResultSet(List.of(), new PostgreSQLResultSet.Plan(List.of("CREATE EXTENSION "
@@ -1826,7 +1863,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     // the wrapper of the database ends the transaction, so a high availability server replicates what a COMMIT wrote
     final DatabaseInternal transactions = database.getWrappedDatabaseInstance();
     switch (kind) {
-    case BEGIN -> throw new IllegalStateException("BEGIN is run by begin()");
+    case BEGIN, SAVEPOINT, RELEASE, ROLLBACK_TO -> throw new IllegalStateException(kind + " is run elsewhere");
     case COMMIT -> {
       // in a nested level the statement ends that level only: the block goes on
       if (database.getNestedTransactions() <= 1) {
@@ -1865,6 +1902,28 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     return new PostgreSQLResultSet(List.of(), new PostgreSQLResultSet.Plan(List.of(kind.name()))).withAffectedRows(0);
   }
 
+  /**
+   * {@code SAVEPOINT}, {@code RELEASE} and {@code ROLLBACK TO}, in a block that {@code BEGIN} or the caller opened. The PostgreSQL
+   * protocol runs its own.
+   */
+  private ResultSet savepoint(final TransactionStatement statement, final Block state) {
+    final String keywords = statement.kind().keywords();
+    if (!database.isTransactionActive() || !state.open && database.getTransaction().isImplicit())
+      throw new PostgreSQLEvaluationException("25P01", keywords + " can only be used in transaction blocks");
+    database.getTransaction().runSavepointStatement(() -> {
+      switch (statement.kind()) {
+      case SAVEPOINT -> Savepoints.set(database, statement.savepoint());
+      case RELEASE -> Savepoints.release(database, statement.savepoint());
+      case ROLLBACK_TO -> Savepoints.rollbackTo(database, statement.savepoint());
+      default -> throw new IllegalStateException("Not a savepoint statement: " + statement.kind());
+      }
+    });
+    if (statement.kind() == TransactionStatement.Kind.ROLLBACK_TO)
+      state.failed = false;
+    final String tag = statement.kind() == TransactionStatement.Kind.ROLLBACK_TO ? "ROLLBACK" : statement.kind().name();
+    return new PostgreSQLResultSet(List.of(), new PostgreSQLResultSet.Plan(List.of(tag))).rowless().withAffectedRows(0);
+  }
+
   // ------------------------------------------------------------------------------------------------ cursors (fork issue #392)
 
   /** The key under which a transaction keeps its cursors: they end with it, as in PostgreSQL. */
@@ -1880,7 +1939,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     if (!create)
       return null;
     final Map<String, Cursor> made = new LinkedHashMap<>();
-    transaction.setAttachment(CURSORS, made);
+    // the map is not what a failed statement or a savepoint takes back: a cursor declared after a savepoint has its own undo
+    transaction.setAttachmentOutsideStatements(CURSORS, made);
     // after what a commit runs, so a cursor that holds is among the held ones by then
     transaction.addAfterCompletionCallbackIfAbsent(CURSORS, () -> {
       for (final Cursor cursor : made.values())
@@ -1917,6 +1977,10 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     if (block) {
       final Map<String, Cursor> own = cursorsOfTransaction(true);
       own.put(name, cursor);
+      database.getTransaction().addSavepointUndo(() -> {
+        if (own.remove(name, cursor))
+          end(cursor);
+      });
       if (declare.hold())
         // a cursor that holds is kept past the commit unless it was closed, and is gone with a transaction that does not commit
         database.getTransaction().addAfterCommitCallback(() -> {
@@ -1996,7 +2060,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       case DropStatement drop -> "DROP " + drop.kind();
       case TruncateStatement ignored -> "TRUNCATE TABLE";
       case CommentStatement ignored -> "COMMENT";
-      case TransactionStatement transaction -> transaction.kind().name();
+      case TransactionStatement transaction -> transaction.kind().keywords();
       case LockingSelectStatement locking -> "SELECT " + locking.clauses().get(0).mode().clause();
       default -> throw new IllegalStateException("Not a write: " + statement);
     };

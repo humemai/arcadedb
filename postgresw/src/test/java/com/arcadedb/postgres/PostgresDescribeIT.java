@@ -237,23 +237,8 @@ class PostgresDescribeIT extends PostgresWireProtocolTestBase {
 
   // Regression: #6930
   @Test
-  @DisplayName("[#6930] Describe(P)+Execute on a SAVEPOINT portal answers NoData then CommandComplete 'SAVEPOINT'")
-  void savepointPortalDescribeAndExecute() throws Exception {
-    assertReplySequenceForIgnoredExecutionStatement("SAVEPOINT test_savepoint", "SAVEPOINT");
-  }
-
-  // Regression: #6930
-  @Test
-  @DisplayName("[#6930] Describe(P)+Execute on a RELEASE portal answers NoData then CommandComplete 'RELEASE'")
-  void releasePortalDescribeAndExecute() throws Exception {
-    assertReplySequenceForIgnoredExecutionStatement("SAVEPOINT test_savepoint2", "SAVEPOINT");
-    assertReplySequenceForIgnoredExecutionStatement("RELEASE test_savepoint2", "RELEASE");
-  }
-
-  // Regression: #6930
-  @Test
-  @DisplayName("[#7846] Parse on a ROLLBACK TO statement answers ErrorResponse, not ParseComplete, and aborts the transaction")
-  void rollbackToStatementFailsAtParse() throws Exception {
+  @DisplayName("[#6930] Describe(P)+Execute on SAVEPOINT, ROLLBACK TO and RELEASE portals answers NoData then CommandComplete")
+  void savepointPortalsDescribeAndExecute() throws Exception {
     try (final Socket socket = new Socket()) {
       socket.connect(new InetSocketAddress("localhost", getServerPostgresPort()), 2000);
       final DataOutputStream out = new DataOutputStream(socket.getOutputStream());
@@ -263,34 +248,23 @@ class PostgresDescribeIT extends PostgresWireProtocolTestBase {
       assertTimeoutPreemptively(Duration.ofSeconds(10), () -> {
         sendSimpleQuery(out, "BEGIN");
         readMessageOfType(in, 'Z');
+        for (final String[] step : new String[][] { { "SAVEPOINT test_savepoint", "SAVEPOINT" },
+            { "ROLLBACK TO test_savepoint", "ROLLBACK" }, { "RELEASE test_savepoint", "RELEASE" } }) {
+          sendParse(out, "", step[0]);
+          sendBind(out, "", "");
+          sendDescribe(out, 'P', "");
+          sendExecute(out, "");
+          sendSync(out);
 
-        // A ROLLBACK TO this server can't honor must not be silently accepted the way SAVEPOINT/RELEASE are
-        // above: this server has no savepoint checkpoint to roll back to, so claiming success here would let
-        // the client believe writes made after the savepoint were undone when they are still pending.
-        sendParse(out, "", "ROLLBACK TO test_savepoint4");
-        sendBind(out, "", "");
-        sendDescribe(out, 'P', "");
-        sendExecute(out, "");
-        sendSync(out);
-
-        boolean sawError = false;
-        WireMessage message;
-        do {
-          message = readWireMessage(in);
-          if (message.type() == 'E')
-            sawError = true;
-          // ParseComplete must not appear: Parse itself is what refuses the statement.
-          assertThat(message.type()).as("ROLLBACK TO must not be accepted as ParseComplete").isNotEqualTo('1');
-        } while (message.type() != 'Z');
-        assertThat(sawError).as("ROLLBACK TO must be refused with an ErrorResponse").isTrue();
-        // Sync's own error-recovery branch (syncCommand()) has rolled the underlying transaction back at this
-        // point, but it does not END the transaction block: the session stays aborted and reports 'E' until the
-        // client sends COMMIT/ROLLBACK/END, exactly as the simple query protocol already behaved and as real
-        // PostgreSQL requires (issue #7851 - this used to report 'T', which told the client the transaction was
-        // healthy and free to take further statements). The ROLLBACK below is that end of block.
-        assertThat(message.body()[0]).as("Sync leaves the aborted transaction aborted").isEqualTo((byte) 'E');
-
-        sendSimpleQuery(out, "ROLLBACK");
+          assertThat(readWireMessage(in).type()).isEqualTo('1');
+          assertThat(readWireMessage(in).type()).isEqualTo('2');
+          assertThat(readWireMessage(in).type()).as("Describe('P') on a %s portal must answer NoData", step[0]).isEqualTo('n');
+          final WireMessage executeReply = readWireMessage(in);
+          assertThat(executeReply.type()).as("Execute on a %s portal must answer CommandComplete", step[0]).isEqualTo('C');
+          assertThat(tagOf(executeReply)).isEqualTo(step[1]);
+          assertThat(readWireMessage(in).type()).isEqualTo('Z');
+        }
+        sendSimpleQuery(out, "COMMIT");
         readMessageOfType(in, 'Z');
       });
     }

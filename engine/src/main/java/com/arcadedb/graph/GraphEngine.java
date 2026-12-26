@@ -682,10 +682,15 @@ public class GraphEngine {
     recordCreated(edge.getType(), edge, fromVertex.getIdentity(), toVertex.getIdentity());
     // EVERY LIGHTWEIGHT EDGE IS CREATED THROUGH HERE (Java API, SQL, Cypher, async): A REGULAR ONE WAS ALREADY REPORTED
     // BY ITS RECORD'S save(). A LISTENER THAT THROWS FAILS THE CREATION, AS A RECORD LISTENER DOES: THE APPEND ABOVE IS
-    // IN THE SAME TRANSACTION, SO ITS ROLLBACK TAKES THE EDGE BACK OUT
+    // IN THE SAME TRANSACTION, SO ITS ROLLBACK TAKES THE EDGE BACK OUT, AND A COMMIT IS REFUSED
     if (edge instanceof LightEdge)
-      for (final EdgeWriteListener listener : edgeWriteListeners)
-        listener.onLightEdgeCreated(edge);
+      try {
+        for (final EdgeWriteListener listener : edgeWriteListeners)
+          listener.onLightEdgeCreated(edge);
+      } catch (final RuntimeException | Error e) {
+        failedHalfway(database, "creating an edge of type '" + edge.getTypeName() + "'", e);
+        throw e;
+      }
   }
 
   /**
@@ -4162,7 +4167,7 @@ public class GraphEngine {
   private RID moveTo(final Vertex vertex, final MutableVertex replacement, final String typeName, final String bucketName) {
     final Database db = vertex.getDatabase();
     boolean moveTx = !db.isTransactionActive();
-    boolean deleted = false;
+    boolean deletes = false;
     try {
       if (moveTx)
         db.begin();
@@ -4197,9 +4202,9 @@ public class GraphEngine {
 
       // DELETE THE OLD RECORD FIRST TO AVOID ISSUES WITH UNIQUE CONSTRAINTS. A STEP A LISTENER OR A TRIGGER REFUSES FAILS THE MOVE
       // (ISSUE #14975): A REFUSED DELETE WOULD OTHERWISE LEAVE THE ORIGINAL BESIDE ITS COPY, A REFUSED CREATE WOULD LOSE THE VERTEX
+      deletes = oldIdentity != null && !((DatabaseInternal) db).getTransaction().isDeletedInTransaction(oldIdentity);
       if (!((DatabaseInternal) db).deleteRecordReportingVeto(vertex))
         throw RecordVetoedException.ofDelete(oldIdentity);
-      deleted = true;
 
       if (!newVertex.saveReportingVeto(bucketName))
         throw RecordVetoedException.ofCreate(typeName);
@@ -4246,7 +4251,8 @@ public class GraphEngine {
     } catch (final RuntimeException | Error ex) {
       if (moveTx)
         db.rollback();
-      else if (deleted)
+      else if (deletes && ((DatabaseInternal) db).getTransaction().isDeletedInTransaction(vertex.getIdentity()))
+        // asked from the transaction: a listener that throws after the delete leaves it done, and the call did not return
         failedHalfway((DatabaseInternal) db, "moving a vertex to type '" + typeName + "'", ex);
 
       throw ex;

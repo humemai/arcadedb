@@ -20,6 +20,8 @@ package com.arcadedb.postgres;
 
 import com.arcadedb.database.Database;
 
+import java.util.Locale;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
@@ -36,10 +38,13 @@ import java.util.regex.Pattern;
  * {@code [ NOT ] DEFERRABLE}, the same modes {@code SET TRANSACTION} takes, parsed by the same
  * {@link #isolationOfModes} so both refuse the same things the same way.
  * <p>
+ * {@code SAVEPOINT name}, {@code RELEASE [ SAVEPOINT ] name} and {@code ROLLBACK [ WORK | TRANSACTION ] TO [ SAVEPOINT ] name}
+ * are read by {@link #parseSavepoint}.
+ * <p>
  * A statement PostgreSQL would accept but this server cannot honor - {@code READ ONLY}, {@code SERIALIZABLE},
  * {@code AND CHAIN} - is recognized with a {@link #refusal()} (SQLSTATE {@code 0A000}) rather than left to the SQL
  * grammar to refuse as a syntax error. Text that is none of these shapes - a comment, {@code BEGIN ISOLATION
- * READ_COMMITTED}, {@code COMMIT RETRY 3}, {@code ROLLBACK TO SAVEPOINT} - is not recognized at all, so the caller's
+ * READ_COMMITTED}, {@code COMMIT RETRY 3} - is not recognized at all, so the caller's
  * grammar fallback (issue #8273) still sees ArcadeDB's own spellings.
  */
 final class PostgresTransactionStatement {
@@ -48,6 +53,10 @@ final class PostgresTransactionStatement {
   private static final Pattern WHITESPACE     = Pattern.compile("\\s+");
   private static final Pattern MODE_SEPARATOR = Pattern.compile("[\\s,]+");
   private static final Pattern EMPTY_MODE     = Pattern.compile(",\\s*,");
+  private static final Pattern SAVEPOINT      = Pattern.compile(
+      "(?:(SAVEPOINT)|(RELEASE)(?:\\s+SAVEPOINT)?|ROLLBACK(?:\\s+(?:WORK|TRANSACTION))?\\s+TO(?:\\s+SAVEPOINT)?)"
+          // a quoted name reaches a session of sql between backticks
+          + "(?:\\s+|(?=[\"`]))(\"(?:[^\"]++|\"\")++\"|`[^`]+`|[\\p{L}_][\\p{L}\\p{M}\\p{N}_$]*)", Pattern.CASE_INSENSITIVE);
 
   final PostgresPortal.TransactionControl    control;
   /** The level a BEGIN / START TRANSACTION asked for, or null for the database default. */
@@ -57,6 +66,8 @@ final class PostgresTransactionStatement {
   /** True for a BEGIN / START TRANSACTION that asked for {@code READ ONLY} and was accepted with it. */
   final boolean                              readOnly;
   private final PostgresSessionSettings.SettingException refusal;
+  /** The name a savepoint statement gives, folded as PostgreSQL folds an identifier; null for every other statement. */
+  String                                             savepoint;
 
   private PostgresTransactionStatement(final PostgresPortal.TransactionControl control,
       final Database.TRANSACTION_ISOLATION_LEVEL isolation, final String tag, final PostgresSessionSettings.SettingException refusal) {
@@ -71,6 +82,14 @@ final class PostgresTransactionStatement {
     this.tag = tag;
     this.refusal = refusal;
     this.readOnly = readOnly;
+  }
+
+  /**
+   * A savepoint statement as {@link PostgresCommandTag} reads its tag: the verb of {@code SAVEPOINT} and {@code RELEASE} is
+   * followed by the name.
+   */
+  String commandText() {
+    return control == PostgresPortal.TransactionControl.ROLLBACK_TO ? tag : tag + " " + savepoint;
   }
 
   /**
@@ -94,7 +113,8 @@ final class PostgresTransactionStatement {
    * accepts while the block is aborted.
    */
   boolean endsBlock() {
-    return refusal == null && control != PostgresPortal.TransactionControl.BEGIN;
+    return refusal == null
+        && (control == PostgresPortal.TransactionControl.COMMIT || control == PostgresPortal.TransactionControl.ROLLBACK);
   }
 
   /**
@@ -119,8 +139,68 @@ final class PostgresTransactionStatement {
   }
 
   /**
-   * The statement with each comment replaced by a space, trimmed and without a trailing {@code ;}. A text with a quote or a
-   * dollar sign outside its comments is given back as it is: no transaction statement that this class reads has one.
+   * {@code SAVEPOINT}, {@code RELEASE} or {@code ROLLBACK TO}, with comments read as white space.
+   *
+   * @param statement the statement as sent, trimmed and without its trailing {@code ;}: the case of a quoted name matters
+   *
+   * @return the statement, or null when the text is none of them
+   */
+  static PostgresTransactionStatement parseSavepoint(final String statement) {
+    if (statement.isEmpty())
+      return null;
+    // Cheap rejection first: this runs on every statement the wire dispatches, comments and all, so nothing is copied before the
+    // first word is one of these
+    final int word = firstWord(statement);
+    if (!statement.regionMatches(true, word, "SAVEPOINT", 0, 9) && !statement.regionMatches(true, word, "RELEASE", 0, 7)
+        && !statement.regionMatches(true, word, "ROLLBACK", 0, 8))
+      return null;
+    final Matcher matcher = SAVEPOINT.matcher(withoutComments(statement));
+    if (!matcher.matches())
+      return null;
+    final PostgresPortal.TransactionControl control = matcher.group(1) != null ? PostgresPortal.TransactionControl.SAVEPOINT
+        : matcher.group(2) != null ? PostgresPortal.TransactionControl.RELEASE : PostgresPortal.TransactionControl.ROLLBACK_TO;
+    final String tag = control == PostgresPortal.TransactionControl.ROLLBACK_TO ? "ROLLBACK" : control.name();
+    final PostgresTransactionStatement parsed = new PostgresTransactionStatement(control, null, tag, null);
+    final String name = matcher.group(3);
+    parsed.savepoint = switch (name.charAt(0)) {
+      case '"' -> name.substring(1, name.length() - 1).replace("\"\"", "\"");
+      case '`' -> name.substring(1, name.length() - 1);
+      default -> name.toLowerCase(Locale.ROOT);
+    };
+    return parsed;
+  }
+
+  /** Where the first word of the text begins, behind white space and comments. */
+  private static int firstWord(final String text) {
+    int depth = 0;
+    int i = 0;
+    while (i < text.length()) {
+      final char c = text.charAt(i);
+      final char next = i + 1 < text.length() ? text.charAt(i + 1) : 0;
+      if (c == '/' && next == '*') {
+        ++depth;
+        i += 2;
+      } else if (depth > 0) {
+        if (c == '*' && next == '/') {
+          --depth;
+          ++i;
+        }
+        ++i;
+      } else if (c == '-' && next == '-') {
+        while (i < text.length() && text.charAt(i) != '\n' && text.charAt(i) != '\r')
+          ++i;
+      } else if (Character.isWhitespace(c))
+        ++i;
+      else
+        break;
+    }
+    return i;
+  }
+
+  /**
+   * The statement with each comment replaced by a space, trimmed and without a trailing {@code ;}. A quoted identifier is kept as
+   * it is. A text with a string quote or a dollar quote outside its comments is given back as it is: no transaction statement
+   * that this class reads has one.
    */
   private static String withoutComments(final String text) {
     if (text.indexOf("--") < 0 && text.indexOf("/*") < 0)
@@ -144,7 +224,14 @@ final class PostgresTransactionStatement {
         while (i + 1 < text.length() && text.charAt(i + 1) != '\n' && text.charAt(i + 1) != '\r')
           ++i;
         kept.append(' ');
-      } else if (c == '\'' || c == '"' || c == '$')
+      } else if (c == '"' || c == '`') {
+        final int end = text.indexOf(c, i + 1);
+        if (end < 0)
+          return text;
+        // a doubled quote starts the next quoted part
+        kept.append(text, i, end + 1);
+        i = end;
+      } else if (c == '\'' || c == '$' && (i == 0 || !Character.isLetterOrDigit(text.charAt(i - 1)) && text.charAt(i - 1) != '_'))
         return text;
       else
         kept.append(c);

@@ -326,7 +326,7 @@ public class PostgresCatalog {
    * language has built in, and not PostgreSQL's {@code plpgsql}, a language that it does not have (fork issue #247, decided). A
    * statement of another language keeps the refusal.
    */
-  private static final Map<String, List<String>> LANGUAGE_RELATIONS = Map.of("pg_opclass",
+  private static final Map<String, List<String>> LANGUAGE_RELATIONS = withStatistics(Map.of("pg_opclass",
       List.of("oid", "opcmethod", "opcname", "opcnamespace", "opcowner", "opcfamily", "opcintype", "opcdefault", "opckeytype"),
       "pg_extension",
       List.of("oid", "extname", "extowner", "extnamespace", "extrelocatable", "extversion", "extconfig", "extcondition"),
@@ -334,7 +334,48 @@ public class PostgresCatalog {
       // pg_extension) and the extensions that can be installed (vector alone), fork issue #141
       "pg_language", List.of("oid", "lanname", "lanowner", "lanispl", "lanpltrusted", "lanplcallfoid", "laninline", "lanvalidator",
           "lanacl"),
-      "pg_available_extensions", List.of("name", "default_version", "installed_version", "comment"));
+      "pg_available_extensions", List.of("name", "default_version", "installed_version", "comment")));
+
+  /**
+   * The statistics views of PostgreSQL 18 that benchmark and monitoring programs read (fork issue #946), with their columns, which a
+   * statement of the {@code postgresql} language reads. A counter that the server does not keep is NULL: see {@link #statisticsRows}.
+   */
+  private static Map<String, List<String>> statisticsViews() {
+    final List<String> tableKeys = List.of("relid", "schemaname", "relname");
+    final List<String> indexKeys = List.of("relid", "indexrelid", "schemaname", "relname", "indexrelname");
+    return Map.of(
+        "pg_stat_archiver", List.of("archived_count", "last_archived_wal", "last_archived_time", "failed_count", "last_failed_wal",
+            "last_failed_time", "stats_reset"),
+        "pg_stat_bgwriter", List.of("buffers_clean", "maxwritten_clean", "buffers_alloc", "stats_reset"),
+        "pg_stat_database", List.of("datid", "datname", "numbackends", "xact_commit", "xact_rollback", "blks_read", "blks_hit",
+            "tup_returned", "tup_fetched", "tup_inserted", "tup_updated", "tup_deleted", "conflicts", "temp_files", "temp_bytes",
+            "deadlocks", "checksum_failures", "checksum_last_failure", "blk_read_time", "blk_write_time", "session_time",
+            "active_time", "idle_in_transaction_time", "sessions", "sessions_abandoned", "sessions_fatal", "sessions_killed",
+            "parallel_workers_to_launch", "parallel_workers_launched", "stats_reset"),
+        "pg_stat_database_conflicts", List.of("datid", "datname", "confl_tablespace", "confl_lock", "confl_snapshot",
+            "confl_bufferpin", "confl_deadlock", "confl_active_logicalslot"),
+        "pg_stat_user_tables", joined(tableKeys, "seq_scan", "last_seq_scan", "seq_tup_read", "idx_scan", "last_idx_scan",
+            "idx_tup_fetch", "n_tup_ins", "n_tup_upd", "n_tup_del", "n_tup_hot_upd", "n_tup_newpage_upd", "n_live_tup",
+            "n_dead_tup", "n_mod_since_analyze", "n_ins_since_vacuum", "last_vacuum", "last_autovacuum", "last_analyze",
+            "last_autoanalyze", "vacuum_count", "autovacuum_count", "analyze_count", "autoanalyze_count", "total_vacuum_time",
+            "total_autovacuum_time", "total_analyze_time", "total_autoanalyze_time"),
+        "pg_statio_user_tables", joined(tableKeys, "heap_blks_read", "heap_blks_hit", "idx_blks_read", "idx_blks_hit",
+            "toast_blks_read", "toast_blks_hit", "tidx_blks_read", "tidx_blks_hit"),
+        "pg_stat_user_indexes", joined(indexKeys, "idx_scan", "last_idx_scan", "idx_tup_read", "idx_tup_fetch"),
+        "pg_statio_user_indexes", joined(indexKeys, "idx_blks_read", "idx_blks_hit"));
+  }
+
+  private static List<String> joined(final List<String> first, final String... rest) {
+    final List<String> columns = new ArrayList<>(first);
+    Collections.addAll(columns, rest);
+    return Collections.unmodifiableList(columns);
+  }
+
+  private static Map<String, List<String>> withStatistics(final Map<String, List<String>> relations) {
+    final Map<String, List<String>> all = new HashMap<>(relations);
+    all.putAll(statisticsViews());
+    return Collections.unmodifiableMap(all);
+  }
 
   /** The rows of pg_opclass, generated on PostgreSQL 18.7: see {@link #operatorClassRows}. */
   private static final String OPERATOR_CLASSES_RESOURCE = "postgresql-operator-classes.txt";
@@ -812,6 +853,11 @@ public class PostgresCatalog {
     for (final String column : List.of("oid", "opcmethod", "opcnamespace", "opcowner", "opcfamily", "opcintype", "opckeytype"))
       operatorClassTypes.put(column, PostgresType.INTEGER);
     operatorClassTypes.put("opcdefault", PostgresType.BOOLEAN);
+    for (final Map.Entry<String, List<String>> view : statisticsViews().entrySet()) {
+      final Map<String, PostgresType> types = COLUMN_TYPES.computeIfAbsent(view.getKey(), r -> new HashMap<>());
+      for (final String column : view.getValue())
+        types.put(column, statisticType(column));
+    }
     final Map<String, PostgresType> languageTypes = COLUMN_TYPES.computeIfAbsent("pg_language", r -> new HashMap<>());
     for (final String column : List.of("oid", "lanowner", "lanplcallfoid", "laninline", "lanvalidator"))
       languageTypes.put(column, PostgresType.INTEGER);
@@ -879,6 +925,17 @@ public class PostgresCatalog {
         throw new IllegalStateException("Catalog relation '" + relation + "' has no column '" + column + "' to type");
       types.put(column, type);
     }
+  }
+
+  /** The type that PostgreSQL 18 gives a column of a statistics view, {@code name} aside, which is announced as a varchar here. */
+  private static PostgresType statisticType(final String column) {
+    if (column.endsWith("name") || column.endsWith("_wal"))
+      return PostgresType.VARCHAR;
+    if (column.endsWith("relid") || "datid".equals(column) || "numbackends".equals(column))
+      return PostgresType.INTEGER;
+    if (column.startsWith("last_") || "stats_reset".equals(column) || "checksum_last_failure".equals(column))
+      return PostgresType.TIMESTAMPTZ;
+    return column.endsWith("_time") ? PostgresType.DOUBLE : PostgresType.LONG;
   }
 
   private PostgresCatalog() {
@@ -1888,7 +1945,8 @@ public class PostgresCatalog {
       return derivedTable(entry, context, outer);
     if (context.relational && LANGUAGE_RELATIONS.containsKey(entry.relation)) {
       final List<String> columns = LANGUAGE_RELATIONS.get(entry.relation);
-      return new JoinedEntry(columns, LANGUAGE_ROWS.get(entry.relation), nullColumns(columns));
+      final List<Map<String, Object>> fixed = LANGUAGE_ROWS.get(entry.relation);
+      return new JoinedEntry(columns, fixed != null ? fixed : context.statisticsViewRows(entry.relation), nullColumns(columns));
     }
     if (context.relational && isInformationSchemaView(entry.relation))
       return languageView(entry.relation, context);
@@ -2450,6 +2508,7 @@ public class PostgresCatalog {
     private Map<Integer, String>      namesByOid;
     private List<Sequence>            sequences;
     private Map<Integer, String>      namesByRowTypeOid;
+    private Map<Integer, String>      namesByArrayTypeOid;
     private Map<String, DocumentType> typesByFoldedName;
     /** The types that hold the rows of a materialized view or a continuous aggregate, by name (issue #10691). */
     private Map<String, MaterializedRelation> materializedRelations;
@@ -2700,6 +2759,16 @@ public class PostgresCatalog {
       return rows;
     }
 
+    /** The rows of a statistics view, made once for a statement, as {@link #joinRows} are. */
+    List<Map<String, Object>> statisticsViewRows(final String view) {
+      List<Map<String, Object>> rows = joinRows.get(view);
+      if (rows == null) {
+        rows = statisticsRows(view, this);
+        joinRows.put(view, rows);
+      }
+      return rows;
+    }
+
     /** @return false when one more level of nesting would pass {@link #MAX_NESTING} */
     boolean enter() {
       if (nesting >= MAX_NESTING)
@@ -2813,8 +2882,24 @@ public class PostgresCatalog {
         // an enum type is named as format_type prints it too (fork issue #492)
         for (final EnumTypes enumType : relationalEnums(this))
           namesByRowTypeOid.putIfAbsent(enumTypeOidOf(enumType.name()), enumType.name());
+        for (final Views view : relationalViews(this))
+          namesByRowTypeOid.putIfAbsent(rowTypeOidOf(view.name()), view.name());
       }
       return namesByRowTypeOid.get(oid);
+    }
+
+    /** The relation or enum type whose array type has {@code oid} (fork issue #952), or null. */
+    String elementOfArrayTypeNamed(final int oid) {
+      if (namesByArrayTypeOid == null) {
+        namesByArrayTypeOid = new HashMap<>();
+        for (final DocumentType type : sortedTypes(this))
+          namesByArrayTypeOid.putIfAbsent(arrayTypeOidOf(rowTypeOidOf(type.getName())), type.getName());
+        for (final Views view : relationalViews(this))
+          namesByArrayTypeOid.putIfAbsent(arrayTypeOidOf(rowTypeOidOf(view.name())), view.name());
+        for (final EnumTypes enumType : relationalEnums(this))
+          namesByArrayTypeOid.putIfAbsent(arrayTypeOidOf(enumTypeOidOf(enumType.name())), enumType.name());
+      }
+      return namesByArrayTypeOid.get(oid);
     }
 
     /**
@@ -3038,18 +3123,41 @@ public class PostgresCatalog {
       rows.add(inSchema(row, row.of("pg_type").get("typnamespace"), PG_CATALOG_SCHEMA).complete());
     }
 
-    // The row type of every relation (issue #10873), in the relation's own schema, carrying the relation typrelid names
+    // the names of the types of the schema, for those of their array types
+    final Set<String> taken = new HashSet<>();
     for (final DocumentType type : sortedTypes(context))
+      taken.add(type.getName());
+    for (final Views view : relationalViews(context))
+      taken.add(view.name());
+    for (final EnumTypes type : relationalEnums(context))
+      taken.add(type.name());
+
+    final Map<String, String> arrayNames = PostgresTypeCatalog.arrayTypeNames(taken);
+
+    // The row type of every relation (issue #10873), in the relation's own schema, carrying the relation typrelid names
+    for (final DocumentType type : sortedTypes(context)) {
       rows.add(relationRow(context, type).complete());
+      rows.add(typeRow(context, arrayTypeColumns(rowTypeColumns(type.getName()), arrayNames)));
+    }
+    for (final Views view : relationalViews(context)) {
+      rows.add(typeRow(context, rowTypeColumns(view.name())));
+      rows.add(typeRow(context, arrayTypeColumns(rowTypeColumns(view.name()), arrayNames)));
+    }
 
     // the enum types of the postgresql language (fork issue #492), in the schema of the database
     for (final EnumTypes type : relationalEnums(context)) {
-      final Row row = singletonRow(context);
-      row.of("pg_type").putAll(enumTypeColumns(type.name()));
-      rows.add(row.complete());
+      rows.add(typeRow(context, enumTypeColumns(type.name())));
+      rows.add(typeRow(context, arrayTypeColumns(enumTypeColumns(type.name()), arrayNames)));
     }
 
     return rows;
+  }
+
+  /** A row of {@code pg_type} for a type of the schema of the database that no relation's row describes. */
+  private static Row typeRow(final Context context, final Map<String, Object> columns) {
+    final Row row = singletonRow(context);
+    row.of("pg_type").putAll(columns);
+    return row.complete();
   }
 
   /**
@@ -3402,6 +3510,43 @@ public class PostgresCatalog {
       case "pg_settings" -> settingRows(context);
       default -> familyRows(relation, context);
     };
+  }
+
+  /**
+   * The rows of a statistics view (fork issue #946): the one of the server or of this database, or one for each table or index. The
+   * server keeps none of the counters, so they are NULL, except for {@code n_live_tup}, which is the number of records of the table.
+   */
+  private static List<Map<String, Object>> statisticsRows(final String view, final Context context) {
+    final List<Map<String, Object>> rows = new ArrayList<>();
+    switch (view) {
+      case "pg_stat_archiver", "pg_stat_bgwriter" -> rows.add(statisticsRow(view));
+      case "pg_stat_database", "pg_stat_database_conflicts" ->
+          rows.add(statisticsRow(view, "datid", FIRST_USER_OID, "datname", context.catalog()));
+      case "pg_stat_user_tables", "pg_statio_user_tables" -> {
+        for (final DocumentType type : sortedTypes(context)) {
+          final Map<String, Object> row = statisticsRow(view, "relid", oidOf(type.getName()), "schemaname", context.schema(),
+              "relname", type.getName());
+          if (row.containsKey("n_live_tup"))
+            row.put("n_live_tup", context.database().countType(type.getName(), false));
+          rows.add(row);
+        }
+      }
+      default -> {
+        for (final PostgresCatalogIndexes.Info index : context.indexes())
+          rows.add(statisticsRow(view, "relid", index.tableOid(), "indexrelid", index.oid(), "schemaname", context.schema(),
+              "relname", index.type().getName(), "indexrelname", index.name()));
+      }
+    }
+    return rows;
+  }
+
+  private static Map<String, Object> statisticsRow(final String view, final Object... namesAndValues) {
+    final Map<String, Object> row = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+    for (final String column : LANGUAGE_RELATIONS.get(view))
+      row.put(column, null);
+    for (int i = 0; i < namesAndValues.length; i += 2)
+      row.put((String) namesAndValues[i], namesAndValues[i + 1]);
+    return row;
   }
 
   /** {@code pg_description}: the comments on the tables, their columns and indexes, and the views (fork issue #852). */
@@ -3958,20 +4103,24 @@ public class PostgresCatalog {
   }
 
   /**
-   * The name of the relation row type {@code oid} is, as {@code format_type} prints it, among the relations the user bound to
+   * The name of the row type or array type {@code oid} is, as {@code format_type} prints it, among the types that the user bound to
    * {@code database}'s context may read (issue #13978), or null for an OID that is none: what a refused Bind parameter is named by.
    * Name order decides a collision, as in {@link Context#rowTypeNamed}. Walks the schema, so it is for an error path only.
    */
   static String rowTypeNameOf(final Database database, final long oid) {
     if (database == null || oid < FIRST_USER_OID || oid >= FIRST_USER_OID + OID_SPACE)
       return null;
-    String found = null;
-    for (final DocumentType type : readableTypes(database)) {
-      final String name = type.getName();
-      if (rowTypeOidOf(name) == oid && (found == null || name.compareTo(found) < 0))
-        found = name;
-    }
-    return found == null ? null : PostgresCatalogIndexes.quoteIdentifier(found);
+    final List<Map<String, Object>> types = rowTypes(database);
+    for (final Map<String, Object> type : types)
+      if ((Integer) type.get("oid") == oid) {
+        final int element = (Integer) type.get("typelem");
+        if (element == 0)
+          return PostgresCatalogIndexes.quoteIdentifier((String) type.get("typname"));
+        for (final Map<String, Object> of : types)
+          if ((Integer) of.get("oid") == element)
+            return PostgresCatalogIndexes.quoteIdentifier((String) of.get("typname")) + "[]";
+      }
+    return null;
   }
 
   /**
@@ -4041,7 +4190,7 @@ public class PostgresCatalog {
 
   /** The {@code pg_type} columns of an enum type (fork issue #492), the one answer of every path that reads it. */
   private static Map<String, Object> enumTypeColumns(final String name) {
-    return PostgresTypeCatalog.enumTypeColumns(enumTypeOidOf(name), name, SCHEMA_OID);
+    return withArray(PostgresTypeCatalog.enumTypeColumns(enumTypeOidOf(name), name, SCHEMA_OID));
   }
 
   /** {@code pg_sequence}: one row per sequence that {@code CREATE SEQUENCE} made (fork issue #477). */
@@ -4079,7 +4228,32 @@ public class PostgresCatalog {
 
   /** The {@code pg_type} columns of the row type of a relation (issue #10873), the one answer of every path that reads it. */
   private static Map<String, Object> rowTypeColumns(final String typeName) {
-    return PostgresTypeCatalog.rowTypeColumns(rowTypeOidOf(typeName), typeName, SCHEMA_OID, oidOf(typeName));
+    return withArray(PostgresTypeCatalog.rowTypeColumns(rowTypeOidOf(typeName), typeName, SCHEMA_OID, oidOf(typeName)));
+  }
+
+  /** {@code typarray} of a row type or an enum type (fork issue #952). */
+  private static Map<String, Object> withArray(final Map<String, Object> columns) {
+    columns.put("typarray", arrayTypeOidOf((Integer) columns.get("oid")));
+    return columns;
+  }
+
+  /** The OID of the array type of the row type or enum type with {@code elementOid}. */
+  private static int arrayTypeOidOf(final int elementOid) {
+    return FIRST_USER_OID + Math.floorMod(("pg_type:array:" + elementOid).hashCode(), OID_SPACE);
+  }
+
+  private static Map<String, Object> arrayTypeColumns(final Map<String, Object> element, final Map<String, String> names) {
+    return PostgresTypeCatalog.arrayTypeColumns((Integer) element.get("typarray"), element, names.get((String) element.get("typname")));
+  }
+
+  /** Whether {@code oid} is that of the array type of an enum type, a table, or a view of {@code database}. */
+  static boolean isSchemaArrayOid(final Database database, final long oid) {
+    if (database == null || oid < FIRST_USER_OID || oid >= FIRST_USER_OID + OID_SPACE || PostgresType.byCode((int) oid) != null)
+      return false;
+    for (final Map<String, Object> type : rowTypes(database))
+      if ((Integer) type.get("oid") == oid)
+        return (Integer) type.get("typelem") != 0;
+    return false;
   }
 
   /**
@@ -4098,11 +4272,17 @@ public class PostgresCatalog {
     for (final Views view : Views.all(database))
       names.add(view.name());
     names.sort(null);
-    final List<Map<String, Object>> rowTypes = new ArrayList<>(names.size());
+    final List<Map<String, Object>> rowTypes = new ArrayList<>(2 * names.size());
     for (final String name : names)
       rowTypes.add(rowTypeColumns(name));
     for (final EnumTypes type : EnumTypes.all(database))
       rowTypes.add(enumTypeColumns(type.name()));
+    final Set<String> taken = new HashSet<>();
+    for (final Map<String, Object> rowType : rowTypes)
+      taken.add((String) rowType.get("typname"));
+    final Map<String, String> arrayNames = PostgresTypeCatalog.arrayTypeNames(taken);
+    for (int i = 0, elements = rowTypes.size(); i < elements; i++)
+      rowTypes.add(arrayTypeColumns(rowTypes.get(i), arrayNames));
     return rowTypes;
   }
 
@@ -4629,9 +4809,10 @@ public class PostgresCatalog {
 
     if (owner == null || owner.derived != null || owner.function != null)
       return null;
-    final Set<String> declared = RELATIONS.get(owner.relation);
-    return declared != null && columnsByRelation.get(owner.relation) == declared && declared.contains(reference.name) ?
-        owner.relation : null;
+    final Collection<String> declared = columnsByRelation.get(owner.relation);
+    // a relation of this catalog, or one that only a statement of the language reads
+    return declared != null && (declared == RELATIONS.get(owner.relation) || declared == LANGUAGE_RELATIONS.get(owner.relation))
+        && declared.contains(reference.name) ? owner.relation : null;
   }
 
   /** The type of a column from its first value that is not null; a varchar when every row is NULL in it, or there is no row. */
@@ -5637,10 +5818,20 @@ public class PostgresCatalog {
           schema == null || "pg_catalog".equals(schema)) && !(array && type.isArrayType()))
         return !array ? type.code : type.arrayCode == 0 ? null : (Object) type.arrayCode;
 
-      // the array of a type of the tables is there, with no row here
-      final Integer own = schema == null || ofTables ? ownTypeOid(name, written.indexOf('"') >= 0, context) : null;
-      if (own != null && (ofTables || !context.searchPathSkips()))
-        return array ? null : own;
+      final boolean quoted = written.indexOf('"') >= 0;
+      Integer own = schema == null || ofTables ? ownTypeOid(name, quoted, context) : null;
+      // the array type of a type of the tables under its own name (fork issue #952)
+      boolean ownIsArray = false;
+      if (own == null && name.startsWith("_") && (schema == null || ofTables)) {
+        final Integer element = elementOfArrayName(name, quoted, context);
+        if (element != null) {
+          own = arrayTypeOidOf(element);
+          ownIsArray = true;
+        }
+      }
+      // PostgreSQL has no array of an array type
+      if (own != null && !(array && ownIsArray) && (ofTables || !context.searchPathSkips()))
+        return array ? arrayTypeOidOf(own) : own;
       // as the cast of PostgreSQL, and unlike to_regtype (fork issue #927), also for a type that the search_path leaves out
       if (required && schema != null && !ofTables && !"pg_catalog".equals(schema) && !"information_schema".equals(schema))
         throw new PostgreSQLEvaluationException("3F000", "schema \"" + schema + "\" does not exist");
@@ -5679,6 +5870,24 @@ public class PostgresCatalog {
       if (table == null && context.typesByFoldedName != null && context.typesByFoldedName.containsKey(name.toLowerCase(Locale.ENGLISH)))
         return null;
       return !quoted && inAnotherCase.size() == 1 ? inAnotherCase.getFirst() : null;
+    }
+
+    /**
+     * The OID of the type of the schema whose array type has {@code name} (fork issue #952), {@code null} without one: the name that
+     * {@code pg_type} lists, or for one in another case the name with one underscore ahead of that of the type.
+     */
+    private static Integer elementOfArrayName(final String name, final boolean quoted, final Context context) {
+      final Set<String> elements = new HashSet<>();
+      for (final DocumentType type : sortedTypes(context))
+        elements.add(type.getName());
+      for (final Views view : relationalViews(context))
+        elements.add(view.name());
+      for (final EnumTypes type : relationalEnums(context))
+        elements.add(type.name());
+      for (final Map.Entry<String, String> array : PostgresTypeCatalog.arrayTypeNames(elements).entrySet())
+        if (array.getValue().equals(name))
+          return ownTypeOid(array.getKey(), true, context);
+      return ownTypeOid(name.substring(1), quoted, context);
     }
 
     /**
@@ -5723,10 +5932,13 @@ public class PostgresCatalog {
 
     /** The name of a relation's row type as {@code format_type} and {@code regtype} print it, or null for an OID that is none. */
     private static String rowTypeName(final int oid, final Context context) {
-      final String relation = context.rowTypeNamed(oid);
+      String relation = context.rowTypeNamed(oid);
+      final boolean array = relation == null;
+      if (array)
+        relation = context.elementOfArrayTypeNamed(oid);
       if (relation == null)
         return null;
-      final String printed = PostgresCatalogIndexes.quoteIdentifier(relation);
+      final String printed = PostgresCatalogIndexes.quoteIdentifier(relation) + (array ? "[]" : "");
       return context.searchPathSkips() ? context.schema() + "." + printed : printed;
     }
 

@@ -87,8 +87,6 @@ public final class StatementHints {
       // a table and an index are dropped by the language itself
       case "DROP" -> NO_WAY + ": the language makes no object of this kind, so it drops none";
       case "CREATE" -> create();
-      case "SAVEPOINT", "RELEASE" ->
-          "There are no savepoints: leave the statement out and run each unit of work in its own transaction";
       case "SET", "RESET", "SHOW", "DISCARD" -> "Leave the statement out: this language has no settings";
       case "COPY" -> "Load the rows with INSERT, many rows in one statement";
       case "REINDEX", "CHECKPOINT", "CLUSTER" -> "Leave the statement out: there is nothing to do";

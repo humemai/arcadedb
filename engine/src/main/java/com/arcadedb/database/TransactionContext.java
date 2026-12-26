@@ -1212,13 +1212,14 @@ public class TransactionContext implements Transaction {
   /**
    * Call it when an operation of several writes fails after the first one. What it wrote is in the transaction, so a caller that handles
    * the failure and commits would store half of the operation, such as an edge record that no vertex lists. The commit is refused instead,
-   * as after a delete that was refused halfway. A statement is taken back to its savepoint by the layer that runs it.
+   * as after a delete that was refused halfway. A statement is taken back to its savepoint by the layer that runs it, and a rollback to a
+   * savepoint of the transaction lifts the refusal with the half it takes back.
    */
   public void failedHalfway(final String operation, final Throwable cause) {
-    if (statement == null)
+    if (running == null)
       setRollbackOnly(operation + " failed after a part of it was written (" + cause.getClass().getSimpleName() + ")");
     else
-      statement.nestedStatementFailed(cause);
+      running.nestedStatementFailed(cause);
   }
 
   /** Why {@link #commit1stPhase(boolean)} will refuse this transaction, or {@code null} when it will not. */
@@ -1319,7 +1320,8 @@ public class TransactionContext implements Transaction {
 
   private static final int MAX_SPARE_JOURNALS = 8;
 
-  private record Savepoint(String name, StatementSavepoint journal, long schemaChanges, String rollbackOnlyReason) {
+  private record Savepoint(String name, StatementSavepoint journal, long schemaChanges, String rollbackOnlyReason,
+      LinkedHashMap<Object, Runnable> undos) {
   }
 
   /**
@@ -1345,7 +1347,7 @@ public class TransactionContext implements Transaction {
         new StatementSavepoint(this) :
         spareJournals.removeLast();
     journal.begin(Integer.MAX_VALUE);
-    savepoints.add(new Savepoint(name, journal, schemaChanges, rollbackOnlyReason));
+    savepoints.add(new Savepoint(name, journal, schemaChanges, rollbackOnlyReason, new LinkedHashMap<>(0)));
     statement = journal;
     // the object queued for the commit is the only copy of its update, and the caller may hold it and change it
     if (updatedRecords != null)
@@ -1394,6 +1396,12 @@ public class TransactionContext implements Transaction {
       journal.rollback();
       undoFailed |= journal.hasUndoFailed();
       journal.end(false);
+      // what the caller keeps outside the transaction, newest first too
+      final LinkedHashMap<Object, Runnable> undos = savepoints.get(i).undos;
+      final Runnable[] newestFirst = undos.values().toArray(new Runnable[0]);
+      undos.clear();
+      for (int u = newestFirst.length - 1; u >= 0; u--)
+        newestFirst[u].run();
       if (i > found) {
         savepoints.remove(i);
         spare(journal);
@@ -1421,12 +1429,71 @@ public class TransactionContext implements Transaction {
       return;
     }
     for (int i = savepoints.size() - 1; i >= found; i--) {
-      final StatementSavepoint journal = savepoints.remove(i).journal;
+      final Savepoint released = savepoints.remove(i);
+      final StatementSavepoint journal = released.journal;
       savepoints.get(i - 1).journal.absorb(journal);
+      released.undos.forEach(savepoints.get(i - 1).undos::putIfAbsent);
       journal.end(false);
       spare(journal);
     }
     statement = savepoints.getLast().journal;
+  }
+
+  /** Whether a savepoint is set, so that {@link #addSavepointUndo} keeps what it is given. */
+  public boolean hasSavepoints() {
+    return topSavepointJournal() != null;
+  }
+
+  /** Whether a savepoint of this name is set. */
+  public boolean hasSavepoint(final String name) {
+    if (savepoints != null)
+      for (final Savepoint savepoint : savepoints)
+        if (savepoint.name.equals(name))
+          return true;
+    return false;
+  }
+
+  /**
+   * For what a caller keeps next to the transaction, such as the settings and cursors of a session: {@code undo} runs when the
+   * newest savepoint, or one below it, is rolled back to. Releasing hands it to the savepoint below; it is forgotten with the last
+   * one. Nothing is kept when no savepoint is set.
+   */
+  public void addSavepointUndo(final Runnable undo) {
+    addSavepointUndo(undo, () -> undo);
+  }
+
+  /**
+   * {@link #addSavepointUndo(Runnable)} for what one undo takes back whole, such as a copy of the settings as they were: each
+   * savepoint keeps the first one made under {@code key}, also over the ones that releases hand down, and {@code undo} is asked
+   * for only then.
+   */
+  public void addSavepointUndo(final Object key, final Supplier<Runnable> undo) {
+    if (topSavepointJournal() != null)
+      savepoints.getLast().undos.computeIfAbsent(key, k -> undo.get());
+  }
+
+  /**
+   * For a query language whose statement is itself a savepoint call: runs {@code call} as the statement, not inside it, ending the
+   * journal that {@link #beginStatement} opened for it, which holds nothing.
+   *
+   * @throws TransactionException when the savepoint statement runs inside another statement
+   */
+  public void runSavepointStatement(final Runnable call) {
+    if (statementDepth > 1)
+      throw new TransactionException("A savepoint cannot be set, released or rolled back to inside another statement");
+    final int depth = statementDepth;
+    if (running != null) {
+      final StatementSavepoint ended = running;
+      running = null;
+      statement = topSavepointJournal();
+      ended.end(statement == null);
+    }
+    statementDepth = 0;
+    try {
+      call.run();
+    } finally {
+      statementDepth = depth;
+    }
   }
 
   /** A record that was queued for the commit when a savepoint was set is about to be read or changed through its object. */
@@ -5668,6 +5735,12 @@ public class TransactionContext implements Transaction {
    *                 conflict-rebase, which stays leader-only.
    */
   public TransactionPhase1 commit1stPhase(final boolean isLeader) {
+    // What a statement that still runs has left half applied (see StatementSavepoint.nestedStatementFailed) is judged when it ends, and a
+    // commit inside it comes before that. Not marked here: the statement can still fail and be taken back, and the transaction goes on
+    if (running != null && running.getNestedFailure() != null)
+      throw new TransactionException("Transaction cannot be committed: an operation of the statement that is running failed after a part of "
+          + "it was written (" + running.getNestedFailure().getClass().getSimpleName() + "). Let the statement fail, or roll back");
+
     // nothing is taken back past this point, and the commit writes pages of its own
     if (topSavepointJournal() != null)
       endJournals();

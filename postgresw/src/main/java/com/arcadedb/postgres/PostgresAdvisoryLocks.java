@@ -38,6 +38,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
@@ -145,6 +146,9 @@ final class PostgresAdvisoryLocks {
     private       int          rows;
     /** The warnings not sent yet, {@code null} when there is none. */
     private       List<String> warnings;
+    // takes what gives back a transaction-level lock, for a savepoint that is rolled back to; nothing without one
+    private       Consumer<Supplier<Runnable>> savepointUndo = undo -> {
+    };
     // A statement that may be run again (null otherwise): what this run took and released, what the failed runs before it took
     // and this run has not taken again, and what they released and this run has not released again
     private       List<Taken>  granted;
@@ -159,6 +163,15 @@ final class PostgresAdvisoryLocks {
       this.leader = leader;
     }
 
+    void onSavepointUndo(final Consumer<Supplier<Runnable>> undoLog) {
+      savepointUndo = undoLog;
+    }
+
+    private void undoable(final Taken taken) {
+      if (taken.transaction())
+        savepointUndo.accept(() -> () -> release(this, taken.key(), taken.shared(), true));
+    }
+
     @Override
     public void lock(final long key, final int space, final boolean shared, final boolean transaction) {
       final Taken taken = new Taken(new Key(space, key), shared, transaction);
@@ -167,6 +180,8 @@ final class PostgresAdvisoryLocks {
       acquire(this, taken.key(), shared, transaction, true);
       if (granted != null)
         granted.add(taken);
+      else
+        undoable(taken);
     }
 
     @Override
@@ -189,6 +204,8 @@ final class PostgresAdvisoryLocks {
         return false;
       if (granted != null)
         granted.add(taken);
+      else
+        undoable(taken);
       return true;
     }
 
@@ -276,6 +293,9 @@ final class PostgresAdvisoryLocks {
     @Override
     public void endStatement() {
       final List<Taken> left = kept;
+      // what the statement holds in the end: what a run took and another run did not take again is released below
+      if (granted != null)
+        granted.forEach(this::undoable);
       granted = released = kept = credits = null;
       if (left != null)
         for (final Taken taken : left)
@@ -321,8 +341,25 @@ final class PostgresAdvisoryLocks {
       session.keys.add(key);
       session.rows++;
     }
-    holders.computeIfAbsent(key, k -> new IdentityHashMap<>(4)).computeIfAbsent(session, s -> new Hold()).row = mode;
+    final Hold hold = holders.computeIfAbsent(key, k -> new IdentityHashMap<>(4)).computeIfAbsent(session, s -> new Hold());
+    final RowMode previous = hold.row;
+    hold.row = mode;
+    session.savepointUndo.accept(() -> () -> restoreRow(session, key, previous));
     return RowLock.TAKEN;
+  }
+
+  /** The row lock as the session held it before: none, or the weaker mode. */
+  private synchronized void restoreRow(final Session session, final Key key, final RowMode previous) {
+    final Map<Session, Hold> held = holders.get(key);
+    final Hold hold = held != null ? held.get(session) : null;
+    if (hold == null || hold.row == null)
+      return;
+    hold.row = previous;
+    if (previous == null)
+      session.rows--;
+    if (hold.empty())
+      forget(session, key, held);
+    notifyAll();
   }
 
   /**

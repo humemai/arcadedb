@@ -29,11 +29,19 @@ import java.util.Objects;
  * {@code READ WRITE}, {@code null} when it names neither.
  * {@code BEGIN} and {@code START TRANSACTION} are one kind, as are {@code COMMIT} and {@code END}, {@code ROLLBACK} and
  * {@code ABORT}.
+ * <p>
+ * {@code SAVEPOINT}, {@code RELEASE [SAVEPOINT]} and {@code ROLLBACK TO [SAVEPOINT]} are the other kinds; {@code savepoint} is
+ * the name they give, {@code null} for every other kind.
  */
 public record TransactionStatement(SourcePosition position, Kind kind, Database.TRANSACTION_ISOLATION_LEVEL isolation,
-    Boolean readOnly) implements Statement {
+    Boolean readOnly, String savepoint) implements Statement {
   public enum Kind {
-    BEGIN, COMMIT, ROLLBACK
+    BEGIN, COMMIT, ROLLBACK, SAVEPOINT, RELEASE, ROLLBACK_TO;
+
+    /** The kind as a message names it. */
+    public String keywords() {
+      return this == ROLLBACK_TO ? "ROLLBACK TO SAVEPOINT" : this == RELEASE ? "RELEASE SAVEPOINT" : name();
+    }
   }
 
   public TransactionStatement {
