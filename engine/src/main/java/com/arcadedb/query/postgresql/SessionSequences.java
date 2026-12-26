@@ -18,6 +18,8 @@
  */
 package com.arcadedb.query.postgresql;
 
+import com.arcadedb.serializer.json.JSONObject;
+
 import java.util.HashMap;
 import java.util.Map;
 
@@ -65,6 +67,26 @@ public final class SessionSequences {
   /** The key of the sequence that {@code nextval} used last, {@code null} when none. */
   public static String lastKey() {
     return values().lastKey;
+  }
+
+  /** The values as they go with a forwarded statement and come back with its answer (fork issue #928). */
+  public static JSONObject toJSON() {
+    final Values values = values();
+    final JSONObject bySequence = new JSONObject();
+    values.bySequence.forEach(bySequence::put);
+    final JSONObject sent = new JSONObject().put("values", bySequence);
+    if (values.lastKey != null)
+      sent.put("last", values.lastKey);
+    return sent;
+  }
+
+  /** Makes {@code sent}, what {@link #toJSON} wrote on another server, the values of this session. */
+  public static void restore(final Map<?, ?> sent) {
+    final Values values = new Values();
+    if (sent.get("values") instanceof Map<?, ?> bySequence)
+      bySequence.forEach((key, value) -> values.bySequence.put(String.valueOf(key), ((Number) value).longValue()));
+    values.lastKey = sent.get("last") instanceof String key ? key : null;
+    SessionState.current().sequences = values;
   }
 
   /** Forgets the values: the session ended. */

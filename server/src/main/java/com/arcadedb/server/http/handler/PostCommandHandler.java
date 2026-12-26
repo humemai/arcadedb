@@ -32,6 +32,7 @@ import com.arcadedb.query.postgresql.ForwardedSession;
 import com.arcadedb.query.postgresql.plan.PostgreSQLResultSet;
 import com.arcadedb.query.postgresql.PostgreSQLJsonResultSet;
 import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
+import com.arcadedb.query.postgresql.SessionSequences;
 import com.arcadedb.query.postgresql.eval.ForwardedParameters;
 import com.arcadedb.query.sql.antlr.SQLAntlrParser;
 import com.arcadedb.query.sql.executor.ExecutionPlan;
@@ -406,7 +407,8 @@ public class PostCommandHandler extends AbstractQueryHandler {
       final boolean detailedProfile = "detailed".equalsIgnoreCase(profileExecution);
 
       // A statement that a replica forwards runs under the settings of the session there, and only this one
-      if (typedAnswer && requestMap.get(ForwardedSession.FIELD) instanceof Map<?, ?> settings) {
+      if ((typedAnswer || PostgreSQLQueryEngine.ENGINE_NAME.equals(language))
+          && requestMap.get(ForwardedSession.FIELD) instanceof Map<?, ?> settings) {
         forwardedSession = true;
         ForwardedSession.set(settings, user != null ? user.getName() : null);
       }
@@ -446,6 +448,9 @@ public class PostCommandHandler extends AbstractQueryHandler {
           if (typed == null)
             throw resultSetTooLarge(maxResultRows);
           response.put(ForwardedAnswer.FIELD, typed);
+          // after the rows: reading them may take values
+          if (forwardedSession)
+            response.put(ForwardedSession.SEQUENCES, SessionSequences.toJSON());
           Metrics.counter("http.command").increment();
           recordProfilerMetrics("http.command", profile);
           recordServerProfile(database.getName(), language, command, profile, qResult);
@@ -533,6 +538,8 @@ public class PostCommandHandler extends AbstractQueryHandler {
 
         if (detailedProfile)
           response.put("profile", profile.toJSON());
+        if (forwardedSession)
+          response.put(ForwardedSession.SEQUENCES, SessionSequences.toJSON());
 
         Metrics.counter("http.command").increment();
         recordProfilerMetrics("http.command", profile);

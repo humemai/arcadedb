@@ -29,6 +29,7 @@ import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.index.Index;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.SQLQueryEngine;
+import com.arcadedb.query.postgresql.SessionSequences;
 import com.arcadedb.query.postgresql.catalog.Sequences;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.SqlAstInspector;
@@ -192,7 +193,10 @@ public abstract class AbstractProperty implements Property {
     if (counter != null) {
       // a serial or identity column of the postgresql language: the next value of its counter (fork issue #221)
       final Database database = owner.getSchema().getEmbedded().getDatabase();
-      return Type.convert(database, Sequences.next(database, counter), type.javaDefaultType);
+      final long value = Sequences.next(database, counter);
+      // as in PostgreSQL, currval and lastval of the session answer it from now on (fork issue #928)
+      SessionSequences.given(counter, value);
+      return Type.convert(database, value, type.javaDefaultType);
     }
 
     if (current.expression() == null)
