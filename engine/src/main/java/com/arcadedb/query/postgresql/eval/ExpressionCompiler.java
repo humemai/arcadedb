@@ -3549,10 +3549,13 @@ public final class ExpressionCompiler {
       if (type == null || type == PgType.ARRAY) {
         final String own = text.startsWith("public.") ? text.substring("public.".length()) : text;
         final EnumTypes enumType = scope.enumType(own);
-        // an enum type has no array type here (fork issue #952)
-        if (enumType != null && !array)
-          return Format.quoteIdent(enumType.name());
-        if (enumType != null || LACKING_TYPES.contains(text))
+        if (enumType != null)
+          return Format.quoteIdent(enumType.name()) + (array ? "[]" : "");
+        // the array type of an enum type under its own name (fork issue #952)
+        final EnumTypes element = own.startsWith("_") && !array ? scope.enumType(own.substring(1)) : null;
+        if (element != null)
+          return Format.quoteIdent(element.name()) + "[]";
+        if (LACKING_TYPES.contains(text))
           throw PostgreSQLEvaluationException.unsupported("The type " + written.trim() + " is not supported by the postgresql language");
         throw new PostgreSQLEvaluationException("42704", "type \"" + written + "\" does not exist");
       }

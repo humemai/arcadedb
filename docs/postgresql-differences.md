@@ -539,7 +539,7 @@ An enum type is a list of labels in a fixed order. It is kept in the schema as t
 | `RENAME VALUE` to a label that is there | `42710` | the same |
 | `ALTER TYPE` or `DROP TYPE` of a type that is not there | `42704`, `DROP TYPE IF EXISTS` skips it | the same |
 | `ALTER TYPE` of a table, `DROP TYPE` of a table or a view | `42809`, `2BP01` | the same |
-| `pg_type` | a row of kind `e` for each type, and one for the array of it | the row of kind `e` in `public`. No array type: `typarray` is `0` |
+| `pg_type` | a row of kind `e` for each type, and one for the array of it | the same, in `public`, and the row types of tables and views have their array types too (fork issue [#952](https://github.com/humemai/arcadedb/issues/952)). A column or a value of an enum array type is not supported |
 | `pg_enum` | a row for each label, `enumsortorder` a real number that takes fractions when a label is put in between | a row for each label, `enumsortorder` the position, `1` to `n`, which changes when a label is put in between. Read the order, not the number |
 | A transaction block | the change follows the transaction. A label that the block added cannot be used before the commit (`55P04`) | the change follows the transaction, a rollback takes it back. A label that the block added can be used at once, which PostgreSQL refuses |
 | `CREATE TYPE ... AS (...)`, `AS RANGE`, a shell type, `ALTER TYPE ... RENAME TO`, `SET SCHEMA`, `ADD ATTRIBUTE` | allowed | `0A000` with a hint: write `CREATE TYPE name AS ENUM`, or declare the column `jsonb`; `ALTER TYPE` adds and renames labels, and for any other change the type is dropped and made again |

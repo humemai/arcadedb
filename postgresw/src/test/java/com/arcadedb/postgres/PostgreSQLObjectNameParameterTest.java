@@ -73,17 +73,19 @@ class PostgreSQLObjectNameParameterTest extends PostgreSQLSideBySideTestBase {
       execute(arcade, "CREATE VIEW v AS SELECT a FROM t");
       assertThat(column(arcade, "SELECT relname FROM pg_catalog.pg_class WHERE reltype = 'v'::regtype")).containsExactly("v");
       // types of PostgreSQL that this server has no rows for are no error
-      for (final String known : new String[] { "'point'", "'money[]'", "'bit varying(3)'", "'-'", "'mood[]'", "'t[]'", "'v[]'",
-          "'pg_class'" })
+      for (final String known : new String[] { "'point'", "'money[]'", "'bit varying(3)'", "'-'", "'pg_class'" })
         assertThat(column(arcade, byType + known + "::regtype")).as(known).isEmpty();
+      // the array types of the types of the schema (fork issue #952)
+      for (final String own : new String[] { "mood", "t", "v" })
+        assertThat(column(arcade, byType + "'" + own + "[]'::regtype")).as(own).containsExactly("_" + own);
     }
   }
 
   /**
    * The spellings of a type name (fork issue #927): the name, then what {@code SELECT typname FROM pg_type WHERE oid = name::regtype}
    * answers with public on the search_path and with an empty one, "" for no row and else a SQLSTATE. The answers are those of
-   * PostgreSQL 18 with pgvector, but for these. No row where pg_type here has none: the array of a type of the schema, the row type
-   * of a view or of pg_class, point, a domain of information_schema. A name that is not quoted finds a type in another case, as the
+   * PostgreSQL 18 with pgvector, but for these. No row where pg_type here has none: the row type of pg_class, point, a domain of
+   * information_schema. A name that is not quoted finds a type in another case, as the
    * language does. No row and no error for information_schema.nosuch, and where the parser of the language reads no type name.
    */
   private static final String[][] SPELLINGS = {
@@ -93,27 +95,27 @@ class PostgreSQLObjectNameParameterTest extends PostgreSQLSideBySideTestBase {
       { "point", "", "" },
       { "nosuch", "42704", "42704" },
       { "nosuch[]", "42704", "42704" },
-      { "Person[]", "", "42704" },
-      { "\"Person\"[]", "", "42704" },
+      { "Person[]", "_Person", "42704" },
+      { "\"Person\"[]", "_Person", "42704" },
       { "\"Person\"", "Person", "42704" },
       { "person", "Person", "42704" },
       { "mood", "mood", "42704" },
       { "\"Mood\"", "Mood", "42704" },
       { "MOOD", "mood", "42704" },
-      { "mood[]", "", "42704" },
-      { "mood[][]", "", "42704" },
-      { "mood []", "", "42704" },
-      { "mood[3]", "", "42704" },
-      { "mood ARRAY", "", "42704" },
+      { "mood[]", "_mood", "42704" },
+      { "mood[][]", "_mood", "42704" },
+      { "mood []", "_mood", "42704" },
+      { "mood[3]", "_mood", "42704" },
+      { "mood ARRAY", "_mood", "42704" },
       { "\"mood\"", "mood", "42704" },
       { "public.mood", "mood", "mood" },
       { "public.\"Mood\"", "Mood", "Mood" },
-      { "public.mood[]", "", "" },
+      { "public.mood[]", "_mood", "_mood" },
       { "nosuchschema.mood", "3F000", "3F000" },
       { "pg_catalog.v", "42704", "42704" },
-      { "v", "", "42704" },
-      { "public.v", "", "" },
-      { "V", "", "42704" },
+      { "v", "v", "42704" },
+      { "public.v", "v", "v" },
+      { "V", "v", "42704" },
       { "\"V\"", "42704", "42704" },
       { "public.vector", "vector", "vector" },
       { "public.vector(3)", "vector", "vector" },

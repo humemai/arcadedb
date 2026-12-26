@@ -635,9 +635,12 @@ class PostgresTypeCatalogTest {
         assertThat(row.get("oid")).isNotNull();
       });
 
-      // The same set the dedicated pg_type recogniser answers with, so the two surfaces cannot disagree.
-      assertThat(names(answer.rows, "typname")).containsExactlyInAnyOrderElementsOf(
+      // The same set the dedicated pg_type recogniser answers with, so the two surfaces cannot disagree, and the array type of the
+      // one relation (fork issue #952)
+      final List<Object> expected = new ArrayList<>(
           PostgresTypeCatalog.types().stream().map(t -> PostgresTypeCatalog.columnValue(t, "typname")).toList());
+      expected.add("_Article");
+      assertThat(names(answer.rows, "typname")).containsExactlyInAnyOrderElementsOf(expected);
     }
 
     // Regression: #7224
@@ -646,16 +649,16 @@ class PostgresTypeCatalogTest {
       final PostgresCatalog.Answer answer = resolve(
           "SELECT t.typname, n.nspname, n.oid, t.typnamespace FROM pg_type t JOIN pg_namespace n ON (t.typnamespace = n.oid)");
 
-      // the built-in types and the row type of the one relation (issue #10873)
-      assertThat(answer.rows).hasSize(PostgresTypeCatalog.types().size() + 1);
+      // the built-in types and the row type of the one relation (issue #10873) and its array type (fork issue #952)
+      assertThat(answer.rows).hasSize(PostgresTypeCatalog.types().size() + 2);
       assertThat(names(answer.rows, "typname")).doesNotContainNull();
       // The schema a built-in type lives in is pg_catalog, which is also what pg_type.typnamespace already says -
       // so the column the query joins ON and the row it joins TO have to agree, or the join it wrote is a lie. A row type is
       // in the schema of its relation.
-      assertThat(answer.rows).filteredOn(row -> !"Article".equals(row.get("typname"))).extracting(row -> row.get("nspname"))
+      assertThat(answer.rows).filteredOn(row -> !String.valueOf(row.get("typname")).endsWith("Article")).extracting(row -> row.get("nspname"))
           .containsOnly("pg_catalog");
-      assertThat(answer.rows).filteredOn(row -> "Article".equals(row.get("typname"))).extracting(row -> row.get("nspname"))
-          .containsExactly(database.getName());
+      assertThat(answer.rows).filteredOn(row -> String.valueOf(row.get("typname")).endsWith("Article"))
+          .extracting(row -> row.get("nspname")).containsExactly(database.getName(), database.getName());
       assertThat(answer.rows).allSatisfy(row -> assertThat(row.get("oid")).isEqualTo(row.get("typnamespace")));
     }
 
@@ -665,7 +668,7 @@ class PostgresTypeCatalogTest {
     void theFromOrderDoesNotChangeTheAnswer() {
       final PostgresCatalog.Answer answer = resolve("SELECT t.typname FROM pg_namespace n, pg_type t");
 
-      assertThat(answer.rows).hasSize(PostgresTypeCatalog.types().size() + 1);
+      assertThat(answer.rows).hasSize(PostgresTypeCatalog.types().size() + 2);
       assertThat(names(answer.rows, "typname")).doesNotContainNull();
     }
 
@@ -697,7 +700,7 @@ class PostgresTypeCatalogTest {
       final PostgresCatalog.Answer typeFirst = resolve("SELECT t.typname, r.rolname FROM pg_type t, pg_roles r");
       final PostgresCatalog.Answer rolesFirst = resolve("SELECT t.typname, r.rolname FROM pg_roles r, pg_type t");
 
-      assertThat(typeFirst.rows).hasSize(PostgresTypeCatalog.types().size() + 1);
+      assertThat(typeFirst.rows).hasSize(PostgresTypeCatalog.types().size() + 2);
       assertThat(names(typeFirst.rows, "typname")).doesNotContainNull();
       // The two orders have to agree on the ROWS, not merely on how many there are: a ranking regression could keep
       // the count and the non-null names while answering about a different relation.
@@ -738,7 +741,7 @@ class PostgresTypeCatalogTest {
     void aScalarSubqueryIsAnUnknownOperandRatherThanAnUnreadablePredicate() {
       // typrelid is 0 for every type this protocol produces, so `= 0 OR <unknown>` is TRUE for all of them.
       assertThat(resolve("SELECT typname FROM pg_type t WHERE t.typrelid = 0 OR (SELECT c.relkind = 'c' FROM pg_class c "
-          + "WHERE c.oid = t.typrelid)").rows).hasSize(PostgresTypeCatalog.types().size());
+          + "WHERE c.oid = t.typrelid)").rows).hasSize(PostgresTypeCatalog.types().size() + 1);
 
       // A sub-select this catalog can answer is evaluated rather than left UNKNOWN (issue #10228): no table has the
       // OID 0 a type's typrelid holds, so the sub-select is NULL for every type and selects none of them.
@@ -956,8 +959,8 @@ class PostgresTypeCatalogTest {
     @Test
     void everyTypeIsListedWithItsSchemaAndNoRangeOrEnum() {
       final List<List<Object>> rows = rowsOf(EVERY_TYPE);
-      // the built-in types and the row type of the one relation (issue #10873), which is in the relation's schema
-      assertThat(rows).hasSize(PostgresTypeCatalog.types().size() + 1);
+      // the built-in types and the row type of the one relation (issue #10873) and its array type (fork issue #952), which is in the relation's schema
+      assertThat(rows).hasSize(PostgresTypeCatalog.types().size() + 2);
       for (final PostgresType type : PostgresTypeCatalog.types())
         assertThat(rows).contains(List.of("pg_catalog", type.code, type.typeName));
       assertThat(rows).filteredOn(row -> "Person".equals(row.get(2))).extracting(row -> row.get(0)).containsExactly(database.getName());
@@ -1039,7 +1042,7 @@ class PostgresTypeCatalogTest {
 
       // every type once, the built-in ones and the row type of the one relation: the driver keeps the first row it reads for a name
       final List<List<Object>> all = rowsOf(SQL_TYPE_42_7_15 + SQL_TYPE_ORDER_42_7_15);
-      assertThat(all).hasSize(PostgresTypeCatalog.types().size() + 1);
+      assertThat(all).hasSize(PostgresTypeCatalog.types().size() + 2);
       assertThat(all).extracting(row -> row.get(3)).doesNotHaveDuplicates();
       for (final PostgresType type : PostgresTypeCatalog.types())
         // void is the one pseudo-type (fork issue #422), every other one a base type

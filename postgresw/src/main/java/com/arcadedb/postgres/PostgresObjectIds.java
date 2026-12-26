@@ -87,6 +87,12 @@ final class PostgresObjectIds {
           name = each.typeName;
           break;
         }
+    // the array type of a type of the schema has another name when a type has the one with one underscore
+    final Long element = prefix.isEmpty() ? null : objects(type).byName().get(name);
+    if (element != null && !objects(type).byOid().get(element).builtIn())
+      for (final Map.Entry<Long, Row> entry : objects(type).byOid().entrySet())
+        if (entry.getValue().element() == element.longValue())
+          return entry.getKey();
     // a type of the schema of the tables that a built-in type of its name hides
     if (qualified && type == PostgresType.REGTYPE)
       for (final Map.Entry<Long, Row> entry : objects(type).byOid().entrySet())

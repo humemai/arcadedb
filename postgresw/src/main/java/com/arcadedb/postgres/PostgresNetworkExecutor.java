@@ -5354,8 +5354,13 @@ public class PostgresNetworkExecutor extends Thread {
         return;
       }
       final long[] declaredTypes = new long[paramCount];
-      for (int i = 0; i < paramCount; i++)
+      for (int i = 0; i < paramCount; i++) {
         declaredTypes[i] = channel.readUnsignedInt();
+        // a parameter declared as the array of an enum type or a row type (fork issue #952) is one of no type: the language has no
+        // such value, and reads the array literal that a client sends by the context of the parameter
+        if (PostgresCatalog.isSchemaArrayOid(database, declaredTypes[i]))
+          declaredTypes[i] = 0L;
+      }
       final String statementText = normalizeStatementText(statementTextAsSent);
 
       try {
