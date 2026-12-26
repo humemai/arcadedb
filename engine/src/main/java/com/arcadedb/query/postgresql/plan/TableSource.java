@@ -788,8 +788,9 @@ public final class TableSource implements RelationSource {
     final List<PartialKey> out = new ArrayList<>();
     for (final TypeIndex index : type.getMaintainedIndexes(false)) {
       final String where = index.getCondition();
-      if (where != null && index.isUnique() && index.getType() == Schema.INDEX_TYPE.LSM_TREE && index.getPropertyNames().stream()
-          .allMatch(name -> type.getPropertyIfExists(name) instanceof Property property && hasKeys(property)))
+      if (where != null && index.isUnique() && index.getType() == Schema.INDEX_TYPE.LSM_TREE && index.isReadyForQueries()
+          && index.getPropertyNames().stream()
+              .allMatch(name -> type.getPropertyIfExists(name) instanceof Property property && hasKeys(property)))
         out.add(new PartialKey(List.copyOf(index.getPropertyNames()), where));
     }
     return out;
