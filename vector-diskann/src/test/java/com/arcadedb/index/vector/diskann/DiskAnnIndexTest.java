@@ -998,6 +998,28 @@ class DiskAnnIndexTest {
     }
   }
 
+  @Test
+  void rowsNoSearchReachesAreLinkedAfterABuildARebuildAndALoad() {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    FaultyProvider.relinks.set(0);
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString())) {
+      try (final Database db = create(factory, data, rids, NATIVE)) {
+        assertThat(FaultyProvider.relinks.get()).isEqualTo(1);
+        add(db, one(5));
+        assertThat(FaultyProvider.relinks.get()).as("not after a single write").isEqualTo(1);
+        db.command("sql", "REBUILD INDEX `Doc[vector]`");
+        assertThat(FaultyProvider.relinks.get()).isEqualTo(2);
+        assertThat(index(db).getStats()).containsKey("nativeGraphRelinked");
+        assertThat(reader(db).nativeWalk().unreached()).isZero();
+      }
+      try (final Database db = factory.open()) {
+        search(db, data[0]);
+        assertThat(FaultyProvider.relinks.get()).isEqualTo(3);
+      }
+    }
+  }
+
   private static void copyFiles(final Path from, final Path to) throws IOException {
     Files.createDirectories(to);
     try (final Stream<Path> old = Files.list(to)) {

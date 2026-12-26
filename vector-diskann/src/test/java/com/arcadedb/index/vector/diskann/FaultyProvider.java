@@ -5,6 +5,7 @@ import com.arcadedb.index.vector.NativeVectorGraph;
 import java.nio.file.Path;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * What the engine sees in this test run: {@link DiskAnnProvider}, with two faults the tests can switch on. It answers to the same name and
@@ -21,6 +22,8 @@ public final class FaultyProvider implements NativeVectorGraph.Provider {
   static volatile CountDownLatch together;
   /** The widest beam a search had. */
   static volatile int     widest;
+  /** The times the engine asked for links to the rows that no search reaches. */
+  static final AtomicInteger relinks = new AtomicInteger();
 
   private final DiskAnnProvider real = new DiskAnnProvider();
 
@@ -88,6 +91,12 @@ public final class FaultyProvider implements NativeVectorGraph.Provider {
       @Override
       public Walk walk() {
         return graph.walk();
+      }
+
+      @Override
+      public long relink() {
+        relinks.incrementAndGet();
+        return graph.relink();
       }
 
       @Override

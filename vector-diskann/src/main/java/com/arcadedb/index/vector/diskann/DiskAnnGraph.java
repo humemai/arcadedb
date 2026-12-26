@@ -34,7 +34,7 @@ import static java.lang.foreign.ValueLayout.JAVA_LONG;
 /**
  * The FFM binding of the native DiskANN3 graph (native/src/lib.rs): rows are caller ids, the graph holds codes and links in native memory.
  * <p>
- * Calls may come from any thread. Inserts run beside inserts and searches; the library itself runs delete, remap, walk, and save alone among
+ * Calls may come from any thread. Inserts run beside inserts and searches; the library itself runs delete, remap, walk, relink, and save alone among
  * writes. {@link #close()} waits for the calls that run and refuses later ones. Run with {@code --enable-native-access=ALL-UNNAMED}.
  */
 public final class DiskAnnGraph implements AutoCloseable {
@@ -68,7 +68,7 @@ public final class DiskAnnGraph implements AutoCloseable {
     }
   }
 
-  private static final int ABI = 5;
+  private static final int ABI = 6;
   /** Codes of native/src/lib.rs. */
   static final int NOT_FOUND = -2;
   static final int EXISTS    = -3;
@@ -76,7 +76,7 @@ public final class DiskAnnGraph implements AutoCloseable {
 
   /** The library's exports, bound once. */
   public static final class Library {
-    private final MethodHandle lastError, create, insert, delete, search, nearestAmong, remap, walk, stats, save, load, payload, close;
+    private final MethodHandle lastError, create, insert, delete, search, nearestAmong, remap, walk, relink, stats, save, load, payload, close;
 
     public Library(final Path file) {
       checkPlatform();
@@ -102,6 +102,7 @@ public final class DiskAnnGraph implements AutoCloseable {
           FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_LONG, ADDRESS, JAVA_INT, ADDRESS, ADDRESS, ADDRESS));
       remap = bind(linker, symbols, "dg_remap", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_LONG, ADDRESS, ADDRESS));
       walk = bind(linker, symbols, "dg_walk", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, ADDRESS));
+      relink = bind(linker, symbols, "dg_relink", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS));
       stats = bind(linker, symbols, "dg_stats", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, ADDRESS));
       save = bind(linker, symbols, "dg_save",
           FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, ADDRESS, JAVA_INT, ADDRESS, JAVA_LONG));
@@ -230,6 +231,17 @@ public final class DiskAnnGraph implements AutoCloseable {
       MemorySegment.copy(out, JAVA_LONG, 0, result, 0, 2);
     });
     return new Walk(result[0], result[1]);
+  }
+
+  /** Gives the rows that no search can reach a link; returns how many links that took. */
+  public long relink() {
+    final long[] result = new long[1];
+    run((arena, graph) -> {
+      final MemorySegment out = arena.allocate(JAVA_LONG);
+      library.check((int) library.relink.invokeExact(graph, out));
+      result[0] = out.get(JAVA_LONG, 0);
+    });
+    return result[0];
   }
 
   /** The native bytes of the slots in use (codes, links, states, ids; not the id map). */

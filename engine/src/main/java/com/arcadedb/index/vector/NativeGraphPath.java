@@ -114,6 +114,7 @@ final class NativeGraphPath {
   private volatile int                        readers;
   private volatile long                       inserted;
   private volatile long                       deleted;
+  private volatile long                       relinked;
   // the filtered searches, by what answered them
   private final    LongAdder                  compared = new LongAdder();
   private final    LongAdder                  walked   = new LongAdder();
@@ -543,6 +544,7 @@ final class NativeGraphPath {
   /** Publishes a graph just built and saves it. Commits are kept out. */
   private void done(final NativeVectorGraph built, final int rows, final Set<Integer> unread, final int readingThreads,
       final long start) {
+    relinked += built.relink();
     if (!publish(built, true, unread))
       return;
     buildMillis = System.currentTimeMillis() - start;
@@ -875,8 +877,11 @@ final class NativeGraphPath {
       final CaughtUp caught = catchUp(loaded, ByteBuffer.wrap(saved.payload()), ids, unread, guard);
       if (loaded.size() > ids.length)
         throw new IllegalStateException("it holds " + loaded.size() + " rows, the pages " + ids.length);
+      // also when no row had to be caught up: a graph saved beside writes is a picture of no single moment
+      final long linked = loaded.relink();
+      relinked += linked;
       taken = true;
-      if (publish(loaded, caught.inserted() > 0 || caught.deleted() > 0, unread)) {
+      if (publish(loaded, linked > 0 || caught.inserted() > 0 || caught.deleted() > 0, unread)) {
         loadMillis = System.currentTimeMillis() - start;
         loads++;
         inserted = caught.inserted();
@@ -1125,6 +1130,7 @@ final class NativeGraphPath {
     stats.put("nativeGraphNoRoom", (long) noRoom);
     stats.put("nativeGraphLoadInserted", inserted);
     stats.put("nativeGraphLoadDeleted", deleted);
+    stats.put("nativeGraphRelinked", relinked);
     stats.put("nativeGraphFiltersCompared", compared.sum());
     stats.put("nativeGraphFiltersWalked", walked.sum());
     stats.put("nativeGraphFiltersScored", scored.sum());

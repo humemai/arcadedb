@@ -77,6 +77,9 @@ public interface NativeVectorGraph extends AutoCloseable {
 
   Walk walk();
 
+  /** Gives the rows that no search can reach a link; returns how many links that took. */
+  long relink();
+
   /** The live rows. */
   long size();
 

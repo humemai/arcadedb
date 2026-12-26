@@ -6,7 +6,7 @@
 //! Every export returns a code (`DG_OK` or a negative one) and runs inside `catch_unwind`. After a panic the handle answers `DG_E_INTERNAL` to
 //! everything but `dg_close`: a `parking_lot` lock does not mark the state it guarded, so nothing of it is trusted again.
 //!
-//! Threads: none are started here. Inserts run beside inserts and beside searches; delete, remap, walk, and save run alone among writes;
+//! Threads: none are started here. Inserts run beside inserts and beside searches; delete, remap, walk, relink, and save run alone among writes;
 //! searches never wait for a writer's lock. `dg_close` must run alone.
 
 mod codes;
@@ -31,7 +31,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use store::Store;
 
-pub const DG_ABI_VERSION: u32 = 5;
+pub const DG_ABI_VERSION: u32 = 6;
 pub const DG_OK: c_int = 0;
 pub const DG_E_ARG: c_int = -1;
 pub const DG_E_NOT_FOUND: c_int = -2;
@@ -473,6 +473,24 @@ pub unsafe extern "C" fn dg_walk(h: *const Handle, live: *mut u64, unreached: *m
             let (l, u) = h.graph.walk();
             live.write(l as u64);
             unreached.write(u as u64);
+            Ok(())
+        })
+    }
+}
+
+/// Gives the rows that no path from the start point reaches a link; `*linked` is how many links that took.
+///
+/// # Safety
+/// `h` is a live handle; `linked` is a place for one number.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dg_relink(h: *const Handle, linked: *mut u64) -> c_int {
+    // SAFETY: by this function's contract
+    unsafe {
+        with(h, |h| {
+            if linked.is_null() {
+                return arg("dg_relink: an output is missing");
+            }
+            linked.write(h.graph.link_lost() as u64);
             Ok(())
         })
     }

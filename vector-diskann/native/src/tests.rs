@@ -304,6 +304,57 @@ fn walk_counts_a_row_that_was_cut_off() {
     );
 }
 
+fn relink(g: &G) -> u64 {
+    let mut linked = 0;
+    // SAFETY: a live handle and a place
+    assert_eq!(unsafe { dg_relink(g.0, &mut linked) }, DG_OK);
+    linked
+}
+
+/// Takes every link from a row outside `lost` to a row in it, and, with `full`, fills every other list with rows outside `lost`.
+fn cut_off(g: &G, lost: &[u64], full: bool) {
+    // SAFETY: a live handle that only this thread uses
+    let graph = unsafe { &(*g.0).graph };
+    let victims: HashSet<u32> = lost.iter().map(|id| graph.ids.lock()[id]).collect();
+    let all: Vec<u32> = graph.ids.lock().values().copied().collect();
+    let mut others: Vec<u32> = all.into_iter().filter(|x| !victims.contains(x)).collect();
+    others.sort_unstable();
+    let mut list = Vec::new();
+    for slot in others.iter().copied().chain([crate::store::START]) {
+        graph.store.links(slot, &mut list);
+        list.retain(|x| !victims.contains(x));
+        if full {
+            // the next rows first, so that all of them stay on a path
+            let at = others.partition_point(|&x| x <= slot);
+            let ring = others[at..].iter().chain(&others).copied();
+            let next: Vec<u32> = ring.filter(|&x| x != slot).take(32).collect();
+            list.retain(|x| !next.contains(x));
+            list.splice(0..0, next);
+            list.truncate(32);
+        }
+        graph.store.write_links(slot, &list, true);
+    }
+}
+
+#[test]
+fn rows_that_no_walk_reaches_get_a_link() {
+    let data = rows(500, 13);
+    let lost: Vec<u64> = (100..160).collect();
+    for full in [false, true] {
+        let (g, _) = built(&data);
+        assert_eq!(relink(&g), 0, "nothing is lost");
+        cut_off(&g, &lost, full);
+        assert_eq!(g.walk(), (500, 60), "full: {full}");
+        let linked = relink(&g);
+        assert!((1..=60).contains(&linked), "{linked} links, full: {full}");
+        assert_eq!(g.walk(), (500, 0), "no reached row was lost, full: {full}");
+        for &id in &lost {
+            let found = g.search(&data[id as usize], 10, 500);
+            assert!(found.contains(&id), "row {id}, full: {full}");
+        }
+    }
+}
+
 #[test]
 fn a_saved_graph_loads_and_answers_the_same_and_a_damaged_file_is_refused() {
     let data = rows(1500, 17);

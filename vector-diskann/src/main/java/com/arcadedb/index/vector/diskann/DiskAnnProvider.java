@@ -111,6 +111,11 @@ public final class DiskAnnProvider implements NativeVectorGraph.Provider {
       }
 
       @Override
+      public long relink() {
+        return graph.relink();
+      }
+
+      @Override
       public long size() {
         return graph.size();
       }

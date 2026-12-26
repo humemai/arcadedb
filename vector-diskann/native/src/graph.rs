@@ -18,7 +18,7 @@ use diskann::neighbor::Neighbor;
 use diskann::{ANNError, ANNResult};
 use diskann_utils::Reborrow;
 use diskann_vector::DistanceFunction;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::pin::pin;
@@ -28,6 +28,8 @@ use std::task::{Context, Poll, Waker};
 const LOOKAHEAD: usize = 12;
 /// Replacements of the in-place delete (the value of `diskann-inmem`).
 const REPLACEMENTS: NonZeroUsize = NonZeroUsize::new(3).unwrap();
+/// How many of the nearest rows are looked at for one that can take a link to a row that no walk reaches.
+const NEAR: usize = 64;
 
 /// How an insert ended.
 #[derive(Debug, PartialEq, Eq)]
@@ -152,29 +154,97 @@ impl Graph {
         Ok(())
     }
 
-    /// Follows every link from the start point, the way a search can (only through readable slots). Returns the live rows, and those of them that
-    /// no path reaches: a search can never return these, whatever its effort, and its recall does not show which they are.
+    /// Returns the live rows, and those of them that no path from the start point reaches: a search can never return these, whatever its effort,
+    /// and its recall does not show which they are.
     pub fn walk(&self) -> (usize, usize) {
         let _w = self.writes.write();
         let _g = self.store.epochs.enter();
-        let mut seen = vec![false; self.store.slots()];
-        let mut queue = VecDeque::from([START]);
-        seen[START as usize] = true;
-        let mut reached = 0;
-        let mut list = Vec::new();
-        while let Some(slot) = queue.pop_front() {
-            reached += usize::from(self.store.state(slot) == LIVE);
-            self.store.links(slot, &mut list);
-            for &next in &list {
-                if (next as usize) < seen.len() && !seen[next as usize] && self.store.readable(next)
-                {
-                    seen[next as usize] = true;
-                    queue.push_back(next);
-                }
+        let reached = Reached::new(&self.store);
+        let found = (0..)
+            .zip(&reached.seen)
+            .filter(|&(slot, &seen)| seen && self.store.state(slot) == LIVE)
+            .count();
+        let live = self.ids.lock().len();
+        (live, live - found)
+    }
+
+    /// Gives every row that no path reaches a link from one that is reached. Returns how many links that took; with none lost, which is the
+    /// normal case, one walk over the graph is all it does.
+    pub fn link_lost(&self) -> usize {
+        let _w = self.writes.write();
+        let _g = self.store.epochs.enter();
+        let mut reached = Reached::new(&self.store);
+        let mut linked = 0;
+        for slot in 0..reached.seen.len() as u32 {
+            // one linked before may have led here
+            if !reached.seen[slot as usize] && self.store.state(slot) == LIVE {
+                self.link(slot);
+                reached.from(slot);
+                linked += 1;
             }
         }
-        let live = self.ids.lock().len();
-        (live, live - reached)
+        linked
+    }
+
+    /// A link to `lost` from a reached row near it.
+    fn link(&self, lost: u32) {
+        let near = self.near(lost);
+        let mut links = Vec::new();
+        for &from in &near {
+            self.live_links(from, &mut links);
+            // a link to a deleted row is room too
+            if links.len() < self.store.max_degree {
+                links.push(lost);
+                self.store.write_links(from, &links, true);
+                return;
+            }
+        }
+        // all of them are full: the nearest gives one of its links to `lost`, so that the way to that row now leads through `lost`
+        let from = near[0];
+        self.live_links(from, &mut links);
+        let moved = links.pop().expect("a full list");
+        links.push(lost);
+        self.store.write_links(from, &links, true);
+        self.live_links(lost, &mut links);
+        if !links.contains(&moved) {
+            // no reached row depends on a link of `lost`, which was not reached
+            links.truncate(self.store.max_degree - 1);
+            links.push(moved);
+            self.store.write_links(lost, &links, true);
+        }
+    }
+
+    fn live_links(&self, slot: u32, out: &mut Vec<u32>) {
+        self.store.links(slot, out);
+        out.retain(|&x| self.store.readable(x));
+    }
+
+    /// The rows nearest to `slot` by their codes that a walk from the start point meets, nearest first; all of them are reached ones.
+    fn near(&self, slot: u32) -> Vec<u32> {
+        let code = self.store.code(slot);
+        let distance = |to: u32| {
+            let pair = code.zip(self.store.code(to));
+            pair.and_then(|(a, b)| self.coder.between(a, b))
+                .unwrap_or(f32::MAX)
+        };
+        // (distance, slot, its links were followed)
+        let mut beam = vec![(distance(START), START, false)];
+        let mut met = HashSet::from([START]);
+        let mut links = Vec::new();
+        while let Some(next) = beam.iter_mut().find(|x| !x.2) {
+            next.2 = true;
+            let from = next.1;
+            self.live_links(from, &mut links);
+            for &to in &links {
+                if met.insert(to) {
+                    let d = distance(to);
+                    let at = beam.partition_point(|x| x.0 <= d);
+                    beam.insert(at, (d, to, false));
+                }
+            }
+            beam.truncate(NEAR);
+        }
+        beam.into_iter().map(|x| x.1).collect()
     }
 
     pub fn search(&self, v: &[f32], knn: Knn, ids: &mut [u64], d: &mut [f32]) -> ANNResult<usize> {
@@ -236,6 +306,43 @@ impl Graph {
             (ids[i], d[i]) = (self.store.id(slot), distance);
         }
         Ok(k)
+    }
+}
+
+/// The slots that a walk from the start point reaches: it follows links only to readable slots, as a search does.
+struct Reached<'a> {
+    store: &'a Store,
+    seen: Vec<bool>,
+}
+
+impl<'a> Reached<'a> {
+    fn new(store: &'a Store) -> Self {
+        let mut reached = Self {
+            store,
+            seen: vec![false; store.slots()],
+        };
+        reached.from(START);
+        reached
+    }
+
+    /// Marks `slot` and all that is reached from it.
+    fn from(&mut self, slot: u32) {
+        if std::mem::replace(&mut self.seen[slot as usize], true) {
+            return;
+        }
+        let mut todo = vec![slot];
+        let mut links = Vec::new();
+        while let Some(slot) = todo.pop() {
+            self.store.links(slot, &mut links);
+            for &next in &links {
+                if self.store.readable(next)
+                    && let Some(seen) = self.seen.get_mut(next as usize)
+                    && !std::mem::replace(seen, true)
+                {
+                    todo.push(next);
+                }
+            }
+        }
     }
 }
 
