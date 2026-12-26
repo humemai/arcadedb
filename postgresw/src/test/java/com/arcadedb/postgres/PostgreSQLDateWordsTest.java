@@ -40,6 +40,7 @@ class PostgreSQLDateWordsTest extends PostgreSQLSideBySideTestBase {
         // a fraction of a second is written as the column type, as the time that 'now' left has one
         both(postgres, arcade, "ALTER TABLE e ADD CONSTRAINT e_from CHECK (n > '2000-01-01 10:00:00.25')");
         both(postgres, arcade, "ALTER TABLE e ADD CONSTRAINT e_rows CHECK ((d, n) > ('yesterday', '2000-01-01'))");
+        both(postgres, arcade, "ALTER TABLE e ADD CONSTRAINT e_array CHECK (s <> '\\uD83D\\uDE00' AND d = ANY (ARRAY['yesterday', 'today']::date[]))");
         // past the time of the constraint
         Thread.sleep(10);
         sameError(postgres, arcade, "INSERT INTO e (n) VALUES ('now')", "23514");

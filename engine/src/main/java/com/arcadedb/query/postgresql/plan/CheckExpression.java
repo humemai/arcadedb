@@ -93,6 +93,8 @@ public final class CheckExpression {
 
   private static final Pattern MOVING_DAY  = Pattern.compile("\\b(now|today|tomorrow|yesterday)\\b", Pattern.CASE_INSENSITIVE);
   private static final Pattern UNREAD_TIME = Pattern.compile("for type (date|timestamp|time)\\b(?! with time zone).*#word");
+  private static final Pattern MORE_OF_A_LITERAL = Pattern.compile(
+      "(?:[ \\t\\r\\f]*+\\n\\s*+'(?:[^']|'')*+')*+(?:\\s*+[Uu][Ee][Ss][Cc][Aa][Pp][Ee]\\s*+'.')?");
   private static final Set<String> SYSTEM_COLUMNS = Set.of("tableoid", "xmin", "cmin", "xmax", "cmax", "ctid");
 
   /**
@@ -236,8 +238,6 @@ public final class CheckExpression {
    * @param declared the column of a name, as {@link #compile} takes it
    */
   static String withWordsFixed(final String text, final Function<String, Column> declared, final Schema schema) {
-    if (!MOVING_DAY.matcher(text).find())
-      return text;
     final String select = "SELECT " + text;
     // by place, from the last one, so that the places of the others stay; a comparison of rows names a constant more than once
     final Map<Integer, Expression.StringLiteral> words = new TreeMap<>(Comparator.reverseOrder());
@@ -250,9 +250,12 @@ public final class CheckExpression {
         readAsText.add(cast.operand());
     });
     words.values().removeIf(readAsText::contains);
+    if (words.isEmpty())
+      return text;
     final StringBuilder changed = new StringBuilder(select);
     for (final Expression.StringLiteral literal : words.values()) {
-      final int start = literal.position().offset();
+      // a position counts code points, and a string counts UTF-16 units
+      final int start = select.offsetByCodePoints(0, literal.position().offset());
       final int end = endOfLiteral(select, start);
       final PgType type = typeReadFrom(select.substring(0, start), select.substring(end), literal.value(), declared, schema);
       if (type != null)
@@ -283,8 +286,11 @@ public final class CheckExpression {
       else if (text.charAt(i) == '\'') {
         if (i + 1 < text.length() && text.charAt(i + 1) == '\'')
           i++;
-        else
-          return i + 1;
+        else {
+          // the segments on further lines that the constant goes on in, and the UESCAPE of U&'...'
+          final Matcher rest = MORE_OF_A_LITERAL.matcher(text).region(i + 1, text.length());
+          return rest.lookingAt() ? rest.end() : i + 1;
+        }
       }
   }
 
@@ -300,7 +306,9 @@ public final class CheckExpression {
       @Override
       public Evaluable column(final Expression.ColumnRef reference) {
         final Column column = declared.apply(reference.column().value());
-        return new Evaluable.Slot(PgType.of(column.type()), column.typeName(), 0);
+        // a column that is no property, as the end of a link table, is a text here
+        return column == null ? new Evaluable.Slot(PgType.TEXT, "text", 0)
+            : new Evaluable.Slot(PgType.of(column.type()), column.typeName(), 0);
       }
 
       @Override
@@ -384,7 +392,7 @@ public final class CheckExpression {
     found.sort(Comparator.comparingInt((Name name) -> name.position().offset()).reversed());
     final StringBuilder changed = new StringBuilder(select);
     for (final Name name : found) {
-      final int start = name.position().offset();
+      final int start = select.offsetByCodePoints(0, name.position().offset());
       int end = start;
       if (select.charAt(start) == '"') {
         for (end = start + 1; end < select.length(); end++)

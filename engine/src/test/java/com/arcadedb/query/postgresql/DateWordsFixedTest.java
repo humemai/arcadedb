@@ -45,16 +45,36 @@ class DateWordsFixedTest extends TestHelper {
   @Test
   void everyPlaceAWordIsReadAsADayHoldsTheDay() {
     run("CREATE TABLE event (d date, at timestamp, t time, s text)");
-    final LocalDate today = LocalDate.now();
-    final String[] conditions = { "d >= 'today'", "d > date 'tomorrow' - 2", "d > CAST(' ToDay ' AS date)", "d > 'today'::date",
-        "d IN ('yesterday', 'tomorrow', '2999-01-01')", "d BETWEEN 'yesterday' AND 'tomorrow'", "coalesce(d, 'today') > '2000-01-01'",
-        "greatest(d, 'today') > '2000-01-01'", "CASE WHEN d IS NULL THEN 'today' ELSE d END > '2000-01-01'",
-        "d = ANY ('{today,tomorrow}'::date[])", "(d, at) > ('today', 'now')", "t < 'now'", "at > 'today'", "d >= E'today'",
-        "d >= $$today$$" };
-    for (int i = 0; i < conditions.length; i++)
-      run("ALTER TABLE event ADD CONSTRAINT c" + i + " CHECK (" + conditions[i] + ")");
-    assertThat(checks("event").toLowerCase()).doesNotContain("today", "tomorrow", "yesterday", "now")
-        .contains("(d, at) > ('" + today + "', '", "d >= '" + today + "'", "'" + today.minusDays(1) + "'", "'" + today.plusDays(1) + "'");
+    final LocalDate day = LocalDate.now();
+    final String today = "'" + day + "'";
+    final String yesterday = "'" + day.minusDays(1) + "'";
+    final String tomorrow = "'" + day.plusDays(1) + "'";
+    // each condition with the text that is kept of it
+    final String[][] conditions = {
+        { "d >= 'today'", "d >= " + today },
+        { "d > date 'tomorrow' - 2", "d > date " + tomorrow + " - 2" },
+        { "d > CAST(' ToDay ' AS date)", "d > CAST(' " + day + " ' AS date)" },
+        { "d > 'today'::date", "d > " + today + "::date" },
+        { "d IN ('yesterday', 'tomorrow', '2999-01-01')", "d IN (" + yesterday + ", " + tomorrow + ", '2999-01-01')" },
+        { "d BETWEEN 'yesterday' AND 'tomorrow'", "d BETWEEN " + yesterday + " AND " + tomorrow },
+        { "coalesce(d, 'today') > '2000-01-01'", "coalesce(d, " + today + ") > '2000-01-01'" },
+        { "greatest(d, 'today') > '2000-01-01'", "greatest(d, " + today + ") > '2000-01-01'" },
+        { "CASE WHEN d IS NULL THEN 'today' ELSE d END > '2000-01-01'",
+            "CASE WHEN d IS NULL THEN " + today + " ELSE d END > '2000-01-01'" },
+        { "d = ANY ('{today,tomorrow}'::date[])", "d = ANY ('{" + day + "," + day.plusDays(1) + "}'::date[])" },
+        { "d = ANY (ARRAY['today', 'tomorrow']::date[])", "d = ANY (ARRAY[" + today + ", " + tomorrow + "]::date[])" },
+        { "d >= E'today'", "d >= " + today },
+        { "d >= $$today$$", "d >= " + today },
+        { "d >= 'to'\n'day'", "d >= " + today },
+        { "s <> '\uD83D\uDE00\uD83D\uDE00' AND d >= 'today'", "s <> '\uD83D\uDE00\uD83D\uDE00' AND d >= " + today } };
+    for (int i = 0; i < conditions.length; i++) {
+      run("ALTER TABLE event ADD CONSTRAINT c" + i + " CHECK (" + conditions[i][0] + ")");
+      assertThat(kept("event", "c" + i)).isEqualTo(conditions[i][1]);
+    }
+    // a time of day and a time stamp hold the moment
+    run("ALTER TABLE event ADD CONSTRAINT moment CHECK (t < 'now' AND at > 'today' AND (d, at) > ('today', 'now'))");
+    assertThat(kept("event", "moment")).matches("t < '[0-9:.]+' AND at > '" + day + " 00:00:00' AND \\(d, at\\) > \\('" + day
+        + "', '" + day + " [0-9:.]+'\\)");
   }
 
   @Test
@@ -66,6 +86,22 @@ class DateWordsFixedTest extends TestHelper {
       run("ALTER TABLE event ADD CONSTRAINT c" + i + " CHECK (" + conditions[i] + ")");
       assertThat(checks("event")).contains(conditions[i].replace("\"", "\\\""));
     }
+  }
+
+  @Test
+  void theWordsOfAStatementAreReadAtItsOwnTime() throws InterruptedException {
+    run("SELECT 1");
+    run("CREATE TABLE first (at timestamp CHECK (at <= 'now'))");
+    Thread.sleep(10);
+    run("CREATE TABLE second (at timestamp CHECK (at <= 'now'))");
+    assertThat(checks("second").replaceAll("[^0-9]", "")).isNotEqualTo(checks("first").replaceAll("[^0-9]", ""));
+  }
+
+  @Test
+  void anIndexOfALinkTableMayReadItsEnds() {
+    run("CREATE TABLE person (id bigint PRIMARY KEY)");
+    run("CREATE TABLE knows (source_id bigint NOT NULL REFERENCES person (id), target_id bigint NOT NULL REFERENCES person, d date)");
+    run("CREATE INDEX knows_new ON knows (d) WHERE source_id IS NOT NULL AND d > 'today'");
   }
 
   @Test
@@ -91,6 +127,11 @@ class DateWordsFixedTest extends TestHelper {
 
   private String checks(final String type) {
     return String.valueOf(database.getSchema().getType(type).getCustomValue(CheckConstraint.CUSTOM_KEY));
+  }
+
+  private String kept(final String type, final String name) {
+    return CheckConstraint.fromJson(checks(type)).stream().filter(check -> check.name().equals(name)).findFirst().orElseThrow()
+        .expression();
   }
 
   private String plan(final String query) {

@@ -1157,6 +1157,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         return new PostgreSQLResultSet(List.of(), new PostgreSQLResultSet.Plan(List.of("CREATE EXTENSION "
             + extension.name().value() + ": built in, nothing to do"))).rowless().withAffectedRows(0);
       if (statement instanceof CreateTableStatement create) {
+        // the time that 'now' in its definition reads and keeps (fork issue #1016), not that of an earlier statement
+        TransactionClock.now(database);
         final CreateTablePlan plan = new CreateTablePlan(database, catalog(), create);
         final PostgreSQLResultSet made = plan.execute();
         if (plan.created() != null && database.isTransactionActive())
@@ -1220,6 +1222,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       if (statement instanceof CreateIndexStatement create) {
         if (create.concurrently())
           requireOutsideBlock(state);
+        TransactionClock.now(database);
         final CreateIndexPlan plan = new CreateIndexPlan(database, catalog(), create);
         final PostgreSQLResultSet made = plan.execute(table -> requireTableOfBlock(state, table, create));
         // a transaction that a server opened around the statement can still be ended by a later one of the same run (fork issue
