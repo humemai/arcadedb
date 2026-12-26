@@ -154,9 +154,16 @@ final class ForeignKeyChecks {
     postponed.forEach((id, note) -> (later.test(note.key().key()) ? waiting : due).put(id, note));
     postponed = waiting;
     // in the order in which it was written, which says whose violation is told
+    final boolean putOff = !due.isEmpty();
     due.putAll(pending);
     pending = due;
-    checkStatement(later);
+    try {
+      checkStatement(later);
+    } catch (final ForeignKeyException e) {
+      if (putOff)
+        e.markPutOff();
+      throw e;
+    }
   }
 
   /**

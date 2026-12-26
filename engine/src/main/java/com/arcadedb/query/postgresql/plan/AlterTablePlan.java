@@ -1763,6 +1763,7 @@ public final class AlterTablePlan {
       setCustomValue(typeName, ForeignKey.CUSTOM_KEY, ForeignKey.toJson(foreignKeys(type).stream()
           .map(key -> key.name().equals(from) ? new ForeignKey(to, key.columns(), key.referencedType(), key.referencedColumns(),
               key.onDelete(), key.onUpdate(), key.deferral()) : key).toList()));
+      ((DatabaseInternal) database).getTransaction().renameConstraintMode(from, to);
     } else if (check) {
       setCustomValue(typeName, CheckConstraint.CUSTOM_KEY, CheckConstraint.toJson(checks(type).stream()
           .map(each -> each.name().equals(from) ? new CheckConstraint(to, each.expression()) : each).toList()));

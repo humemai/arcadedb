@@ -5623,8 +5623,9 @@ public class PostgresNetworkExecutor extends Thread {
    *   <li>{@code SET NAMES <encoding>} - {@code client_encoding}, and {@code SET SCHEMA <schema>} - {@code search_path};</li>
    *   <li>{@code SET TRANSACTION <modes>} - {@code transaction_isolation}, and
    *   {@code SET SESSION CHARACTERISTICS AS TRANSACTION <modes>} - {@code default_transaction_isolation};</li>
-   *   <li>{@code SET CONSTRAINTS ALL DEFERRED | IMMEDIATE} - nothing: no constraint of this server is deferrable, and
-   *   PostgreSQL accepts the statement without effect on non-deferrable constraints.</li>
+   *   <li>{@code SET CONSTRAINTS ALL DEFERRED | IMMEDIATE} - nothing: in the other languages no constraint can be put off, and
+   *   PostgreSQL accepts the statement without effect on non-deferrable constraints. The {@code postgresql} language runs the
+   *   statement itself and never comes here.</li>
    * </ul>
    * Returns null when the command is none of these.
    */
@@ -6449,8 +6450,8 @@ public class PostgresNetworkExecutor extends Thread {
    * {@link #withLeaderRedirect}.
    */
   private String clientMessage(final String message, final Throwable cause) {
-    // a foreign key refuses in PostgreSQL's words, and at a COMMIT this server runs itself (fork issue #958)
-    if (PostgreSQLErrors.sqlState(cause) != null || cause instanceof ForeignKeyException) {
+    // a deferred foreign key refuses in PostgreSQL's words too, at a COMMIT this server runs itself (fork issue #958)
+    if (PostgreSQLErrors.sqlState(cause) != null || cause instanceof ForeignKeyException key && key.isPutOff()) {
       // An error of the postgresql language: worded as PostgreSQL words it, with no prefix of ours and without the (line, column)
       // that the parser ends its messages with, which goes in the field PostgreSQL has for it, the position (fork issue #12), and
       // without the hint, which goes in the field of the hint (fork issue #241). The text is about the statement the client wrote,

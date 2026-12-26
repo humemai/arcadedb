@@ -342,4 +342,24 @@ class DeferrableForeignKeyTest extends TestHelper {
     assertThat(rows("SELECT pid FROM c")).isEmpty();
   }
 
+
+  @Test
+  void aTruncateLeavesNoCheckWaiting() {
+    run("CREATE TABLE p (id integer PRIMARY KEY)",
+        "CREATE TABLE c (pid integer CONSTRAINT cfk REFERENCES p DEFERRABLE INITIALLY DEFERRED)", "INSERT INTO p VALUES (1)",
+        "INSERT INTO c VALUES (1)");
+
+    run("BEGIN", "TRUNCATE p, c", "TRUNCATE p, c", "ALTER TABLE c ADD COLUMN x integer", "COMMIT");
+  }
+
+  @Test
+  void aRenamedConstraintKeepsItsModeAndABrokenDeclarationIsNoKey() {
+    run("CREATE TABLE p (id integer PRIMARY KEY)", "CREATE TABLE c (pid integer CONSTRAINT cfk REFERENCES p DEFERRABLE)",
+        "CREATE TABLE other (id integer)");
+    database.command("sql", "ALTER TYPE other CUSTOM arcadedb_foreignKeys = 'no list'");
+
+    run("BEGIN", "SET CONSTRAINTS cfk DEFERRED", "ALTER TABLE c RENAME CONSTRAINT cfk TO cfk2", "INSERT INTO c VALUES (9)",
+        "INSERT INTO p VALUES (9)", "COMMIT");
+  }
+
 }

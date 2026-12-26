@@ -55,14 +55,23 @@ public final class SetConstraintsPlan {
     boolean found = false;
     boolean another = false;
     for (final DocumentType type : SecurityHelper.readableTypes(database)) {
+      final List<ForeignKey> declared;
+      final boolean named;
+      try {
+        declared = AlterTablePlan.foreignKeys(type);
+        named = AlterTablePlan.constraintNames(type).contains(name);
+      } catch (final RuntimeException e) {
+        // custom values are open to users: a type whose declarations do not parse declares nothing
+        continue;
+      }
       // the keys a type declares: a subtype has the names of its parent's without them
-      for (final ForeignKey key : AlterTablePlan.foreignKeys(type))
+      for (final ForeignKey key : declared)
         if (key.name().equals(name)) {
           if (key.deferral() == ForeignKey.Deferral.NOT_DEFERRABLE)
             throw notDeferrable(name);
           found = true;
         }
-      another |= AlterTablePlan.constraintNames(type).contains(name);
+      another |= named;
     }
     if (!found)
       throw another ? notDeferrable(name)

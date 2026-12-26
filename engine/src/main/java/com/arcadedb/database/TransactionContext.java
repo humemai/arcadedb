@@ -6821,9 +6821,24 @@ public class TransactionContext implements Transaction {
    * @throws com.arcadedb.exception.ForeignKeyException when a key does not hold
    */
   public void checkForeignKeys() {
+    checkForeignKeys(Set.of());
+  }
+
+  /**
+   * As {@link #checkForeignKeys()}, for a statement that emptied tables, their referring tables with them: the keys that refer to
+   * one of them are checked at once, which leaves no check of theirs waiting, as PostgreSQL's {@code TRUNCATE} leaves none.
+   */
+  public void checkForeignKeys(final Set<String> emptied) {
     final ForeignKeyChecks checks = indexChanges.getForeignKeyChecks();
     if (checks != null && status == STATUS.BEGUN)
-      checks.checkStatement(this::isDeferred);
+      checks.checkStatement(key -> !emptied.contains(key.referencedType()) && isDeferred(key));
+  }
+
+  /** A constraint that is renamed keeps the mode {@code SET CONSTRAINTS} gave it. */
+  public void renameConstraintMode(final String from, final String to) {
+    final Boolean mode = constraintModes == null ? null : constraintModes.remove(from);
+    if (mode != null)
+      constraintModes.put(to, mode);
   }
 
   /**
