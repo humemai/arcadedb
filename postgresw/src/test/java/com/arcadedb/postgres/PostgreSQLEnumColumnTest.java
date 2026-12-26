@@ -171,7 +171,7 @@ class PostgreSQLEnumColumnTest extends PostgreSQLSideBySideTestBase {
             "INSERT INTO c SELECT 14, coalesce(v, 'ok'::mood) FROM e WHERE id = 3", "INSERT INTO c SELECT 15, t::mood FROM e WHERE id = 2",
             "INSERT INTO c SELECT 16, (SELECT v FROM e WHERE id = 1)", "INSERT INTO c WITH w AS (SELECT v FROM e WHERE id = 2) SELECT 17, v FROM w",
             "INSERT INTO c SELECT 18, v FROM (SELECT DISTINCT v FROM e WHERE v > 'sad') s",
-            "INSERT INTO e (id, t) SELECT 20, v FROM e WHERE id = 1", "INSERT INTO e (id, t) SELECT 21, relname FROM pg_class WHERE relname = 'e'",
+            "INSERT INTO e (id, t) SELECT 20, v FROM e WHERE id = 1", "INSERT INTO e (id, t) SELECT 21, 'e'::name",
             "INSERT INTO c SELECT id, v FROM e WHERE id < 4 ON CONFLICT (id) DO UPDATE SET v = greatest(excluded.v, 'ok'::mood)",
             "UPDATE c SET v = e.v FROM e WHERE e.id = c.id AND e.id = 2", "UPDATE c SET v = 'happy'::mood FROM e WHERE e.id + 3 = c.id AND e.id = 1",
             "MERGE INTO c USING (SELECT id + 17 AS id, v FROM e WHERE id < 4) s ON c.id = s.id WHEN MATCHED THEN UPDATE SET v = 'sad'::mood"
@@ -199,10 +199,10 @@ class PostgreSQLEnumColumnTest extends PostgreSQLSideBySideTestBase {
             }
         sameValues(postgres, arcade, "SELECT id, v FROM c ORDER BY id");
         for (final String query : new String[] { "SELECT 30, o FROM e", "SELECT 30, t FROM e", "SELECT 30, n FROM e", "SELECT 30, true",
-            "SELECT 30, ARRAY['sad']", "SELECT 30, relname FROM pg_class", "SELECT 30, o FROM e UNION ALL SELECT 31, 'x'" })
+            "SELECT 30, ARRAY['sad']", "SELECT 30, 'sad'::name", "SELECT 30, o FROM e UNION ALL SELECT 31, 'x'" })
           sameError(postgres, arcade, "INSERT INTO c " + query, "42804");
         sameError(postgres, arcade, "INSERT INTO c SELECT 30, 'angry'", "22P02");
-        sameError(postgres, arcade, "INSERT INTO c SELECT 30, v FROM e UNION ALL SELECT 31, o FROM e", "42804");
+        sameError(postgres, arcade, "INSERT INTO c SELECT 30, v FROM e UNION ALL SELECT 31, o FROM e", "42846");
         sameError(postgres, arcade, "INSERT INTO e (id, n) SELECT 30, v FROM c", "42804");
         sameError(postgres, arcade, "UPDATE c SET v = e.o FROM e WHERE e.id = c.id", "42804");
         sameError(postgres, arcade, "MERGE INTO c USING e ON c.id = e.id WHEN MATCHED THEN UPDATE SET v = e.o", "42804");
