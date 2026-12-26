@@ -142,6 +142,11 @@ final class MaterializedSource implements RelationSource {
   }
 
   @Override
+  public long mostRows() {
+    return materialization.plan().mostRows();
+  }
+
+  @Override
   public List<Field> columns() {
     return columns;
   }

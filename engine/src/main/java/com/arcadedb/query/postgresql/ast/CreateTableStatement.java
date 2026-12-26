@@ -69,7 +69,8 @@ public record CreateTableStatement(SourcePosition position, List<Name> table, bo
    *
    * @param name      the name after {@code CONSTRAINT}, {@code null} when there is none
    * @param columns   the columns of a table constraint, empty for a constraint of a column
-   * @param value     the expression of a {@code DEFAULT} or of a {@code CHECK}, else {@code null}
+   * @param value     the expression of a {@code DEFAULT} or of a {@code CHECK}, the {@code START} of an identity column that writes
+   *                  one, else {@code null}
    * @param reference what a foreign key refers to, else {@code null}
    * @param text      the expression of a {@code CHECK} as the statement writes it, else {@code null}
    */

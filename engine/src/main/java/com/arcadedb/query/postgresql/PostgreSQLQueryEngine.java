@@ -1351,8 +1351,21 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     }
   }
 
+  /** What the name of a dropped type is held under: it is no name of a relation (fork issue #951). No name starts with NUL. */
+  private static final String TYPE_HELD = "\u0000";
+
+  /** As {@link #holdName}, for the name of a type, which an index may take. */
+  public static void holdTypeName(final Database database, final String name) {
+    holdName(database, TYPE_HELD + name);
+  }
+
   /** Whether another transaction than the current one dropped a relation or a type of this name and has not ended. */
   public static boolean isNameHeld(final Database database, final String name) {
+    return isRelationNameHeld(database, name) || isRelationNameHeld(database, TYPE_HELD + name);
+  }
+
+  /** As {@link #isNameHeld}, without the types: for the name of an index. */
+  public static boolean isRelationNameHeld(final Database database, final String name) {
     if (!(database instanceof DatabaseInternal internal
         && internal.getQueryEngine(ENGINE_NAME) instanceof PostgreSQLQueryEngine engine))
       return false;

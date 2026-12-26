@@ -151,6 +151,7 @@ final class ColumnNames {
       case Expression.Subscript subscript -> expression(subscript.base(), names) && (subscript.index() == null || expression(subscript.index(), names))
           && (subscript.upper() == null || expression(subscript.upper(), names));
       case Expression.IsNull test -> expression(test.operand(), names);
+      case Expression.BooleanTest test -> expression(test.operand(), names);
       case Expression.InList in -> expression(in.operand(), names) && all(in.values(), names);
       case Expression.Quantified quantified -> expression(quantified.operand(), names) && expression(quantified.array(), names);
       case Expression.Exists exists -> statement(exists.query(), names);

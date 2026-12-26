@@ -226,6 +226,7 @@ public final class CheckClause {
       case Expression.BinaryOp binary -> binary(binary);
       case Expression.IsNull test -> new Part(Shape.NULL_TEST, PgType.BOOL, test.negated() ? "IS NOT NULL" : "IS NULL",
           List.of(part(test.operand())));
+      case Expression.BooleanTest test -> new Part(Shape.NULL_TEST, PgType.BOOL, test.test(), List.of(part(test.operand())));
       case Expression.Between between -> {
         final Part low = comparison(between.negated() ? "<" : ">=", between.operand(), between.low());
         final Part high = comparison(between.negated() ? ">" : "<=", between.operand(), between.high());

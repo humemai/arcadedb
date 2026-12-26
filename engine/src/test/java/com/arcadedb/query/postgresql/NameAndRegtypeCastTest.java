@@ -19,6 +19,7 @@
 package com.arcadedb.query.postgresql;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.query.postgresql.PostgreSQLCatalogException;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
@@ -63,6 +64,27 @@ class NameAndRegtypeCastTest extends TestHelper {
       assertThat(e.getSqlState()).isEqualTo("42704");
       assertThat(e.getMessage()).contains("type \"nosuch\" does not exist");
     });
+  }
+
+  @Test
+  void aRegtypeNamesAnEnumTypeAndRefusesATypeThatOnlyPostgreSQLHas() {
+    database.command("postgresql", "CREATE TYPE mood AS ENUM ('sad', 'ok')");
+    assertThat(text("SELECT 'mood'::regtype AS v")).isEqualTo("mood");
+    assertThat(text("SELECT 'public.mood'::regtype AS v")).isEqualTo("mood");
+    for (final String type : new String[] { "int4range", "pg_catalog.inet", "xml[]", "mood[]" })
+      assertThatThrownBy(() -> database.query("postgresql", "SELECT '" + type + "'::regtype AS v").stream().count())
+          .isInstanceOfSatisfying(PostgreSQLEvaluationException.class, e -> assertThat(e.getSqlState()).isEqualTo("0A000"));
+  }
+
+  @Test
+  void aLiteralOfNothingIsRefusedAlsoWhereNoRowEvaluatesTheCast() {
+    database.command("postgresql", "CREATE TABLE none (id int)");
+    for (final String from : new String[] { "FROM none", "WHERE false" }) {
+      assertThatThrownBy(() -> database.query("postgresql", "SELECT 'nosuch'::regtype AS v " + from).stream().count())
+          .isInstanceOfSatisfying(PostgreSQLEvaluationException.class, e -> assertThat(e.getSqlState()).isEqualTo("42704"));
+      assertThatThrownBy(() -> database.query("postgresql", "SELECT 'nosuch'::regclass AS v " + from).stream().count())
+          .isInstanceOfSatisfying(PostgreSQLCatalogException.class, e -> assertThat(e.getSqlState()).isEqualTo("42P01"));
+    }
   }
 
   @Test

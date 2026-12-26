@@ -159,6 +159,8 @@ public class TransactionContext implements Transaction {
    * are a different record, handed out by a scan as a document rather than skipped as somebody's content.
    */
   public static final byte SLOT_KIND_CHUNK_COLLAPSED_TO_PLACEHOLDER_CONTENT = 6;
+  /** A further chunk of a multi-page record, written into a free slot of an existing page: only ever an insert (fork issue #956). */
+  public static final byte SLOT_KIND_NEXT_CHUNK              = 7;
 
   private final DatabaseInternal                     database;
   private final Map<Integer, Integer>                newPageCounters       = new ConcurrentHashMap<>();
@@ -4058,6 +4060,20 @@ public class TransactionContext implements Transaction {
   }
 
   /**
+   * Records that a free slot of an existing page receives a further chunk of a multi-page record (fork issue #956). It is replayed as the
+   * insert of that slot, from the page this transaction wrote. A later change of the chunk poisons the page, as every write to a chain does.
+   *
+   * @return false when the page is not merged at the commit
+   */
+  public boolean trackRebasableInsertedChunk(final int fileId, final int pageNumber, final int slot) {
+    trackRebasableInsert(fileId, pageNumber, slot);
+    if (!slotMerge || isSlotRebasePagePoisoned(fileId, pageNumber))
+      return false;
+    slotRebaseByPage.get(packPageKey(fileId, pageNumber)).trackKind(slot, SLOT_KIND_NEXT_CHUNK);
+    return true;
+  }
+
+  /**
    * Records a record update that stayed INSIDE its page - an overwrite of the same size or smaller, or a growth the
    * page could host by shifting the records that follow (#5279) - as rebasable, keeping {@code baseBody} (the
    * pre-image) so the rebase can distinguish a false page conflict (a concurrent write to another slot) from a
@@ -4255,7 +4271,7 @@ public class TransactionContext implements Transaction {
     try {
       final MutablePage current;
       if (written)
-        current = rebaseSlots(own);
+        current = rebaseSlots(own, null);
       else {
         modifiedPages.remove(pageId);
         current = getPageToModify(pageId, bucket.getPageSize(), false);
@@ -4834,6 +4850,8 @@ public class TransactionContext implements Transaction {
    *
    * @param ownPage the page as this transaction wrote it: the final images of the slots it INSERTED are read from it
    *                (#10661), everything else comes from the images tracked at write time.
+   * @param withoutRoom takes the records that grew and find no room on the committed page, for {@link #spillRebasedGrowths}: they
+   *                    are not written yet. Null to refuse them.
    *
    * @return the freshly rebased page, ALREADY COMPRESSED and ready to be version-checked and committed. The
    * compression is part of the contract, not the caller's job: see the note at the end of the method body (#5608).
@@ -4842,7 +4860,7 @@ public class TransactionContext implements Transaction {
    *                                         or the page can no longer host a record: the caller falls back to a
    *                                         normal full-transaction retry.
    */
-  private MutablePage rebaseSlots(final MutablePage ownPage) throws IOException {
+  private MutablePage rebaseSlots(final MutablePage ownPage, final List<RebasedGrowth> withoutRoom) throws IOException {
     final PageId pageId = ownPage.getPageId();
     final long key = packPageKey(pageId.getFileId(), pageId.getPageNumber());
     final SlotRebaseBuffer buffer = slotRebaseByPage.get(key);
@@ -4856,9 +4874,11 @@ public class TransactionContext implements Transaction {
       if (!buffer.isTracked(slot) || !buffer.isFinalImageOnPage(slot))
         continue;
       // #11788: an insert that outgrew the page left a chunk head in its slot
-      ownImages[slot] = buffer.kindOf(slot) == SLOT_KIND_FIRST_CHUNK ?
-          bucket.readHeadChunkImage(ownPage, slot) :
-          bucket.readPlainRecordBody(ownPage, slot);
+      ownImages[slot] = switch (buffer.kindOf(slot)) {
+        case SLOT_KIND_FIRST_CHUNK -> bucket.readInsertedChunkImage(ownPage, slot, LocalBucket.FIRST_CHUNK);
+        case SLOT_KIND_NEXT_CHUNK -> bucket.readInsertedChunkImage(ownPage, slot, LocalBucket.NEXT_CHUNK);
+        default -> bucket.readPlainRecordBody(ownPage, slot);
+      };
       if (ownImages[slot] == null)
         // Cannot happen while every later write to the slot either tracks an image of its own or poisons the page.
         // Refusing the merge is the safe answer if it ever does: the retry re-runs the whole transaction.
@@ -4909,9 +4929,18 @@ public class TransactionContext implements Transaction {
       if (!bucket.rebaseRecordOnPage(committed, slot, finalBody, baseBody, buffer.kindOf(slot))//
           && (insertedHere || buffer.kindOf(slot) != SLOT_KIND_RECORD
           || ownPage.isStaleReadRecorded() && (ownPage.isWholePageRead() || ownPage.isSlotRead(slot))
-          || !replayEdgeAppendsOnSlot(bucket, committed, slot, baseBody, finalBody)))
-        throw new ConcurrentModificationException(
-            "Slot rebase not possible on page " + pageId + " slot " + slot + " (concurrent change to the same record). Please retry the operation");
+          || !replayEdgeAppendsOnSlot(bucket, committed, slot, baseBody, finalBody))) {
+        // #944: the record is the one this transaction started from, so what is missing is only the room to grow
+        final byte kind = buffer.kindOf(slot);
+        final boolean noRoom = !insertedHere && (kind == SLOT_KIND_RECORD && finalBody.length > baseBody.length
+            || kind == SLOT_KIND_RECORD_SPILLED_TO_CHUNK) && Arrays.equals(bucket.readPlainRecordBody(committed, slot), baseBody);
+        if (!noRoom || withoutRoom == null)
+          throw new ConcurrentModificationException("Slot rebase not possible on page " + pageId + " slot " + slot + (noRoom ? NO_ROOM_TO_GROW : insertedHere ?
+              " (concurrent changes to the page took the place of a new record). Please retry the operation" :
+              " (concurrent change to the same record). Please retry the operation"));
+        withoutRoom.add(new RebasedGrowth(bucket, committed, slot, finalBody, baseBody, kind));
+      } else if (SPILL_TEST_HOOK != null && buffer.kindOf(slot) == SLOT_KIND_NEXT_CHUNK)
+        SPILL_TEST_HOOK.chunkReplayed();
     }
 
     // #5608: MUST stay here, in the method that produces the rebased page. A shrinking update or a delete replayed
@@ -4921,9 +4950,89 @@ public class TransactionContext implements Transaction {
     bucket.compressPage(committed, false);
 
     // Counted AFTER the compression, for the reason given at the end of rebaseEdgeAppends: only a merge that really
-    // produced a committable page belongs in the statistic operators watch.
-    database.getPageManager().incrementTxPageSlotMerges();
+    // produced a committable page belongs in the statistic operators watch. A commit counts its pages itself, once their records are placed.
+    if (withoutRoom == null)
+      database.getPageManager().incrementTxPageSlotMerges();
     return committed;
+  }
+
+  private static final String NO_ROOM_TO_GROW =
+      " (concurrent changes to other records of the page took the room this record grew into). Please retry the operation";
+
+  /** A record this transaction made longer, which finds no room on the committed page (#944). */
+  private record RebasedGrowth(LocalBucket bucket, MutablePage page, int slot, byte[] body, byte[] baseBody, byte kind) {
+  }
+
+  /**
+   * Test hook: called at the end of {@link #spillRebasedGrowths} with the transaction, the records it moved, and what each page was for
+   * the commit before their chunks were written: {@code own}, {@code rebased}, or {@code created}. A page the chunks brought in is not named.
+   */
+  interface SpillTestHook {
+    void spilled(TransactionContext tx, List<RID> records, Map<PageId, String> pagesBefore);
+
+    /** A further chunk of a record was written again on a newer page (#956). */
+    default void chunkReplayed() {
+    }
+  }
+
+  static volatile SpillTestHook SPILL_TEST_HOOK;
+
+  /**
+   * Writes the records {@link #rebaseSlots} found no room for: each keeps its slot and goes on on other pages, as an update that
+   * finds its page full does (#944). Runs after every page of the commit is rebased, since the chunks can land on any page of the
+   * bucket, one that was not part of the commit included: such a page is added to {@code pages}.
+   */
+  private void spillRebasedGrowths(final List<RebasedGrowth> growths, final List<MutablePage> rebased, final List<MutablePage> pages)
+      throws IOException {
+    final SpillTestHook hook = SPILL_TEST_HOOK;
+    final Map<PageId, String> pagesBefore = hook != null ? new HashMap<>() : null;
+    if (hook != null) {
+      pages.forEach(p -> pagesBefore.put(p.getPageId(), "own"));
+      rebased.forEach(p -> pagesBefore.put(p.getPageId(), "rebased"));
+      if (newPages != null)
+        newPages.keySet().forEach(p -> pagesBefore.put(p, "created"));
+    }
+
+    // REPEATABLE_READ keeps the pages it only read as they were then. Nothing reads them any more, and a chunk must not land on an old one
+    immutablePages.keySet().removeIf(pageId -> growths.stream().anyMatch(growth -> growth.bucket.getFileId() == pageId.getFileId()));
+
+    final Map<Integer, LocalBucket> buckets = new HashMap<>();
+    for (final RebasedGrowth growth : growths) {
+      if (!growth.bucket.spillRebasedRecord(growth.page, growth.slot, growth.body, growth.baseBody, growth.kind))
+        throw new ConcurrentModificationException("Slot rebase not possible on page " + growth.page.getPageId() + " slot " + growth.slot + NO_ROOM_TO_GROW);
+      buckets.put(growth.bucket.getFileId(), growth.bucket);
+    }
+
+    final Set<MutablePage> known = Collections.newSetFromMap(new IdentityHashMap<>());
+    known.addAll(pages);
+    known.addAll(rebased);
+    for (final Iterator<MutablePage> it = modifiedPages.values().iterator(); it.hasNext(); ) {
+      final MutablePage page = it.next();
+      final LocalBucket bucket = buckets.get(page.getPageId().getFileId());
+      if (bucket == null)
+        continue;
+      if (page.getModifiedRange()[1] <= 0) {
+        if (!known.contains(page))
+          it.remove();
+        continue;
+      }
+      // measured again, for the free space the chunks took
+      bucket.compressPage(page, false);
+      if (!known.contains(page)) {
+        database.getPageManager().checkPageVersion(page, false);
+        pages.add(page);
+      }
+    }
+    if (newPages != null)
+      for (final MutablePage page : newPages.values()) {
+        final LocalBucket bucket = buckets.get(page.getPageId().getFileId());
+        if (bucket != null)
+          bucket.compressPage(page, false);
+      }
+
+    if (hook != null)
+      hook.spilled(this, growths.stream().map(g -> new RID(g.bucket.getFileId(),
+          (long) g.page.getPageId().getPageNumber() * g.bucket.getMaxRecordsInPage() + g.slot)).toList(), pagesBefore);
   }
 
   @Override
@@ -5640,9 +5749,18 @@ public class TransactionContext implements Transaction {
         for (final MutablePage ownPage : pagesToRebase)
           addRebasedPage(rebaseEdgeAppends(ownPage), pages);
 
-      if (slotPagesToRebase != null)
+      if (slotPagesToRebase != null) {
+        final List<RebasedGrowth> withoutRoom = new ArrayList<>(0);
+        final List<MutablePage> rebased = new ArrayList<>(slotPagesToRebase.size());
         for (final MutablePage ownPage : slotPagesToRebase)
-          addRebasedPage(rebaseSlots(ownPage), pages);
+          rebased.add(rebaseSlots(ownPage, withoutRoom));
+        if (!withoutRoom.isEmpty())
+          spillRebasedGrowths(withoutRoom, rebased, pages);
+        for (final MutablePage page : rebased) {
+          addRebasedPage(page, pages);
+          pageManager.incrementTxPageSlotMerges();
+        }
+      }
 
       if (newPages != null)
         for (final MutablePage p : newPages.values()) {

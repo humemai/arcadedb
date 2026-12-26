@@ -76,6 +76,8 @@ final class MergeSourceNames {
             new Expression.BinaryOp(op.position(), op.operator(), expression(op.left()), expression(op.right()));
         case Expression.Subscript subscript -> new Expression.Subscript(subscript.position(), expression(subscript.base()),
             expression(subscript.index()), subscript.slice(), expression(subscript.upper()));
+        case Expression.BooleanTest test ->
+            new Expression.BooleanTest(test.position(), expression(test.operand()), test.truth(), test.negated());
         case Expression.IsNull isNull ->
             new Expression.IsNull(isNull.position(), expression(isNull.operand()), isNull.negated());
         case Expression.InList in ->

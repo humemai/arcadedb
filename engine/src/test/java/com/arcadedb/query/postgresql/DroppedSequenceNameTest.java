@@ -71,6 +71,24 @@ class DroppedSequenceNameTest extends TestHelper {
     database.rollback();
   }
 
+  /** PostgreSQL gives an index no row type, so it may have the name of a type (fork issue #951). */
+  @Test
+  void anIndexOfAnotherSessionMayTakeTheNameOfADroppedType() {
+    sql("CREATE TYPE e AS ENUM ('a')");
+    sql("CREATE VIEW v AS SELECT 1 AS n");
+    sql("CREATE TABLE indexed (id integer)");
+    database.begin();
+    sql("DROP TYPE e");
+    sql("DROP VIEW v");
+
+    assertThat(elsewhere("CREATE INDEX v ON indexed (id)")).isEqualTo("42P07");
+    assertThat(elsewhere("CREATE INDEX e ON indexed (id)")).isNull();
+    database.rollback();
+
+    assertThat(EnumTypes.find(database, "e")).isNotNull();
+    sql("SELECT 'a'::e");
+  }
+
   /** As the name of a sequence, so that a rollback never leaves a view and a table of one name (fork issue #936). */
   @Test
   void anotherSessionCannotTakeTheNameOfADroppedViewOrEnumType() {

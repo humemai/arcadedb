@@ -50,6 +50,11 @@ public interface QueryPlan {
     return -1;
   }
 
+  /** The most rows that the query can give, as its {@code LIMIT} says before it runs; -1 when nothing says it. */
+  default long mostRows() {
+    return -1;
+  }
+
   /**
    * The type of every column as the evaluator computes with it. A plan that is an operand of a set operation keeps the type
    * {@code unknown} of a column that is only a string literal or {@code NULL}, so that the set operation can resolve it with

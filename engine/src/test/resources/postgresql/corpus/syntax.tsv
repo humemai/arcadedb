@@ -1472,7 +1472,7 @@ out-for-update	ok	inside	-	SELECT name FROM person FOR UPDATE	s3	-
 out-tablesample	ok	outside	-	SELECT * FROM person TABLESAMPLE SYSTEM (10)	s3	-
 out-rollup	ok	inside	-	SELECT city, count(*) FROM person GROUP BY ROLLUP (city)	s3	-
 out-similar-to	ok	inside	-	SELECT name FROM person WHERE name SIMILAR TO 'A%'	s3	-
-out-is-true	ok	outside	-	SELECT true IS TRUE	s3	-
+out-is-true	ok	inside	-	SELECT true IS TRUE	s3	-
 out-array-constructor	ok	inside	-	SELECT ARRAY[1, 2]	s3	-
 out-json-arrow	ok	inside	-	SELECT '{"a": 1}'::jsonb -> 'a'	s3	-
 out-function-in-from	ok	inside	-	SELECT a.x FROM generate_series(1, 3) AS a(x)	s3	-

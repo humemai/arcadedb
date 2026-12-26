@@ -503,6 +503,7 @@ public final class AstPrinter {
       case Expression.Subscript subscript -> print(subscript.base()) + "[" + (subscript.slice() ?
           (subscript.index() == null ? "" : print(subscript.index())) + ":" + (subscript.upper() == null ? "" : print(subscript.upper()))
           : print(subscript.index())) + "]";
+      case Expression.BooleanTest test -> "(" + print(test.operand()) + " " + test.test() + ")";
       case Expression.IsNull isNull -> "(" + print(isNull.operand()) + (isNull.negated() ? " IS NOT NULL)" : " IS NULL)");
       case Expression.InList in ->
           "(" + print(in.operand()) + (in.negated() ? " NOT IN (" : " IN (") + printAll(in.values()) + "))";

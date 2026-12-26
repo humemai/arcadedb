@@ -83,9 +83,9 @@ public record AlterTableStatement(SourcePosition position, List<Name> table, boo
 
   /**
    * {@code ALTER [COLUMN] c ADD GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY}, with the name after {@code SEQUENCE NAME}, empty
-   * without one (fork issue #848).
+   * without one (fork issue #848), and that of {@code START WITH}, {@code null} when not written (fork issue #954).
    */
-  public record AddIdentity(Name column, boolean always, List<Name> sequence) implements Action {
+  public record AddIdentity(Name column, boolean always, List<Name> sequence, Long start) implements Action {
   }
 
   public AlterTableStatement(final SourcePosition position, final List<Name> table, final boolean ifExists,

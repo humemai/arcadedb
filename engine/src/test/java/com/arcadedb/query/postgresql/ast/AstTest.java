@@ -138,6 +138,7 @@ class AstTest {
       case Expression.BinaryOp e -> "binary";
       case Expression.Subscript e -> "subscript";
       case Expression.IsNull e -> "isnull";
+      case Expression.BooleanTest e -> "boolean-test";
       case Expression.InList e -> "in";
       case Expression.InSubquery e -> "in-subquery";
       case Expression.ScalarSubquery e -> "scalar-subquery";

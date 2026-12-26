@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.plan.infoschema;
 
+import com.arcadedb.schema.Property;
 import com.arcadedb.database.Database;
 import com.arcadedb.query.postgresql.PostgreSQLUndefinedTableException;
 import com.arcadedb.query.postgresql.ast.Name;
@@ -273,12 +274,19 @@ public final class InformationSchema {
         // them, and are those of PostgreSQL for a declared identity column, fork issue #221)
         final String generation = column.identityGeneration();
         final boolean counted = generation != null && column.kind() == Column.Kind.PROPERTY;
+        long start = 1;
+        if (counted && catalog.database().getSchema().existsType(table.name())) {
+          final Property property = catalog.database().getSchema().getType(table.name()).getPolymorphicPropertyIfExists(column.property());
+          if (property != null)
+            start = Sequences.columnStart(catalog.database(), property.getDefaultValueDefinition());
+        }
         rows.add(row(view, db, RelationalCatalog.SCHEMA, table.name(), column.name(), position, column.defaultText(),
             yesNo(column.nullable()), a.dataType(), ColumnAttributes.characterMaximumLength(column), a.characterOctetLength(),
             a.numericPrecision(), a.numericPrecisionRadix(), a.numericScale(),
             a.datetimePrecision(), null, null, null, null, null, null, null, null, null, null, null, db, column.type() == ColumnType.ENUM ? RelationalCatalog.SCHEMA : PG_CATALOG, a.udtName(), null,
-            null, null, null, Integer.toString(position), "NO", yesNo(generation != null), generation, counted ? "1" : null,
-            counted ? "1" : null, counted ? largest(column.type()) : null, counted ? "1" : null, "NO", "NEVER", null, "YES"));
+            null, null, null, Integer.toString(position), "NO", yesNo(generation != null), generation,
+            counted ? Long.toString(start) : null, counted ? "1" : null, counted ? largest(column.type()) : null, counted ? "1" : null,
+            "NO", "NEVER", null, "YES"));
       }
     }
     for (final Views stored : catalog.views()) {

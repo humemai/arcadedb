@@ -290,6 +290,19 @@ public final class SelectPlan implements QueryPlan {
     forEachRow(memory, limitValue, offsetCount(), sink);
   }
 
+  @Override
+  public long mostRows() {
+    if (limit == null || !limit.isConstant())
+      return -1;
+    try {
+      final Long most = limitCount();
+      return most == null ? -1 : most;
+    } catch (final PostgreSQLEvaluationException e) {
+      // LIMIT -1 or 1 / 0: the error is of the run
+      return -1;
+    }
+  }
+
   /** The {@code LIMIT}, {@code null} for none. */
   Long limitCount() {
     return count(limit, "LIMIT", "2201W");

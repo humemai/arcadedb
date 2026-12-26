@@ -25,6 +25,7 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.IndexCursor;
+import com.arcadedb.query.postgresql.SessionSequences;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Property;
@@ -77,6 +78,8 @@ public final class Sequences {
   private static final String  SEQTYPE   = "seqtype";
   /** A new text with each restart, so that the rollback of one sees a later restart of another session (fork issue #935). */
   private static final String  RESTARTED = "restarted";
+  /** The session of the last {@code setval} and a text of that call, so that the rollback of a restart sees one of another session. */
+  private static final String  SET_BY    = "setBy";
   private static final String  FUNCTION  = "postgresql_nextval(";
   private static final Pattern DEFAULT   = Pattern.compile("postgresql_nextval\\('([0-9a-f]{32})'\\)");
   private static final int     ATTEMPTS  = 10;
@@ -118,12 +121,30 @@ public final class Sequences {
    *
    * @return the key of the counter
    */
-  public static String create(final Database database, final String table, final String column, final long maximum) {
+  public static String create(final Database database, final String table, final String column, final long maximum,
+      final long start) {
     makeType(database);
     final String key = UUID.randomUUID().toString().replace("-", "");
-    committed(database, () -> database.newDocument(TYPE_NAME).set(KEY, key).set(LAST, 0L).set(MAXIMUM, maximum)
-        .set("table_name", table).set("column_name", column).save());
+    committed(database, () -> {
+      final MutableDocument counter = database.newDocument(TYPE_NAME).set(KEY, key).set(LAST, start - 1).set(MAXIMUM, maximum)
+          .set("table_name", table).set("column_name", column);
+      // the counter of a column that starts at 1 holds no start
+      if (start != 1)
+        counter.set("start", start);
+      counter.save();
+    });
     return key;
+  }
+
+  private static long startOf(final Document counter) {
+    final Long start = counter.getLong("start");
+    return start == null ? 1 : start;
+  }
+
+  /** The first value of the counter that the default of a column reads, 1 when it reads none. */
+  public static long columnStart(final Database database, final Object definition) {
+    final String key = keyOf(definition);
+    return key == null ? 1 : startOf(counter(database, key));
   }
 
   /** The keys of the counters that belong to the columns of the type, which go with it. */
@@ -253,16 +274,17 @@ public final class Sequences {
    * @throws PostgreSQLEvaluationException with SQLSTATE {@code 22023} when {@code from} is below 1 or above the largest of the column
    */
   public static Runnable restart(final Database database, final String key, final Long from) {
-    final Object[] before = new Object[4];
+    final Object[] before = new Object[5];
     final String stamp = newKey();
     committed(database, () -> {
       final MutableDocument counter = counter(database, key).modify();
       before[0] = counter.get(LAST);
       before[1] = counter.get("called");
       before[3] = counter.getString(RESTARTED);
+      before[4] = counter.getString(SET_BY);
       counter.set(RESTARTED, stamp);
       if (counter.getString(NAME) == null) {
-        final long next = from == null ? 1 : from;
+        final long next = from != null ? from : startOf(counter);
         final long maximum = counter.getLong(MAXIMUM);
         if (next < 1)
           throw new PostgreSQLEvaluationException("22023", "RESTART value (" + next + ") cannot be less than MINVALUE (1)");
@@ -278,7 +300,7 @@ public final class Sequences {
       final MutableDocument counter = counter(database, key).modify();
       final long last = ((Number) before[0]).longValue();
       // the counter of a column that is as the restart left it has given nothing, however high it was set
-      if (!stamp.equals(counter.getString(RESTARTED))
+      if (!stamp.equals(counter.getString(RESTARTED)) || setByAnother(counter, (String) before[4])
           || (counter.getString(NAME) == null ? counter.getLong(LAST) > last && !counter.getLong(LAST).equals(before[2])
           : Named.of(counter).isPast(last, Boolean.TRUE.equals(before[1]))))
         return;
@@ -297,33 +319,44 @@ public final class Sequences {
       counter.set(RESTARTED, stamp);
   }
 
-  /** The mark of a restart of a sequence of its own, and that of the restart before it, {@code null} for none. */
-  public record Restart(String stamp, String before) {
+  /** Whether another session has run {@code setval} since the counter held {@code seen} as its last one (fork issue #949). */
+  private static boolean setByAnother(final MutableDocument counter, final String seen) {
+    final String now = counter.getString(SET_BY);
+    return now != null && !now.equals(seen) && !now.startsWith(SessionSequences.token());
+  }
+
+  /**
+   * The mark of a restart of a sequence of its own, that of the restart before it, and that of the last {@code setval} before it,
+   * {@code null} for none.
+   */
+  public record Restart(String stamp, String before, String setBy) {
   }
 
   /** As {@link #update}, for {@code ALTER SEQUENCE ... RESTART}: the answer is what {@link #undoRestart} needs. */
   public static Restart restartNamed(final Database database, final String key, final UnaryOperator<Named> change) {
     final String stamp = newKey();
-    final String[] before = new String[1];
+    final String[] before = new String[2];
     committed(database, () -> {
       final MutableDocument counter = counter(database, key).modify();
       before[0] = counter.getString(RESTARTED);
+      before[1] = counter.getString(SET_BY);
       Named.write(counter, change.apply(Named.of(counter)));
       counter.set(RESTARTED, stamp).save();
     });
-    return new Restart(stamp, before[0]);
+    return new Restart(stamp, before[0], before[1]);
   }
 
   /**
    * As {@link #update}, for the rollback of {@link #restartNamed}. {@code back} is told whether no
-   * later restart was made (fork issue #935); then the one before counts as the last one again.
+   * later restart was made (fork issue #935) and no {@code setval} of another session; after no later restart, the one before
+   * counts as the last one again.
    */
   public static void undoRestart(final Database database, final String key, final Restart restart,
       final BiFunction<Named, Boolean, Named> back) {
     committed(database, () -> {
       final MutableDocument counter = counter(database, key).modify();
       final boolean latest = restart.stamp().equals(counter.getString(RESTARTED));
-      Named.write(counter, back.apply(Named.of(counter), latest));
+      Named.write(counter, back.apply(Named.of(counter), latest && !setByAnother(counter, restart.setBy())));
       if (latest)
         restoreRestarted(counter, restart.before());
       counter.save();
@@ -368,6 +401,7 @@ public final class Sequences {
   public static long setValue(final Database database, final String key, final String name, final long value, final boolean called) {
     committed(database, () -> {
       final MutableDocument counter = counter(database, key).modify();
+      counter.set(SET_BY, SessionSequences.token() + newKey());
       if (counter.getString(NAME) != null) {
         Named.set(counter, value, called);
         counter.save();

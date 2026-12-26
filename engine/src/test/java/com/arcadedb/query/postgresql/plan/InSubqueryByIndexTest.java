@@ -314,6 +314,109 @@ class InSubqueryByIndexTest extends TestHelper {
     }
   }
 
+  /** {@code = (SELECT ...)} and {@code = ANY (ARRAY(SELECT ...))} are read as {@code IN (SELECT ...)} is (fork issue #947). */
+  @Test
+  void oneValueAndAnArrayAreLookedUp() {
+    reads(1, "id = (SELECT 5)");
+    reads(1, "(SELECT 5) = id");
+    reads(1, "id = (SELECT 5) AND x = 5");
+    reads(3 + 1, "id = (SELECT v FROM few WHERE v = $1)", 6);
+    reads(3 + 1, "id = (SELECT max(w) / 10 FROM few)");
+    reads(3 + 1, "name = (SELECT max(t) FROM few)");
+    reads(3 + 1, "pad = (SELECT d FROM few WHERE v = 5)");
+    reads(6, "grp = (SELECT 3) AND sub IN (5, 6)");
+    // no row, NULL, and a value that no row has
+    reads(3, "id = (SELECT v FROM few WHERE v > 100)");
+    reads(0, "id = (SELECT NULL::integer)");
+    reads(0, "id = (SELECT 5000000000)");
+    reads(0, "id = ANY (ARRAY(SELECT NULL::integer))");
+    reads(3, "id = ANY (ARRAY(SELECT v FROM few WHERE v > 100))");
+    reads(3 + 2, "id = ANY (ARRAY(SELECT v FROM few))");
+    reads(2, "id = SOME (ARRAY(VALUES (6), (5), (5), (7000)))");
+    reads(3 + 2, "id = ANY (ARRAY(SELECT v FROM few)::int[])");
+    reads(3 + 2, "id = ANY (ARRAY(SELECT v FROM few)::bigint[])");
+    reads(3 + 2, "name = ANY (ARRAY(SELECT t FROM few))");
+    reads(3 + 2, "name = ANY (ARRAY(SELECT t FROM few)::text[])");
+    reads(3, "id = ANY (ARRAY(SELECT g FROM generate_series(10, 90) g ORDER BY g DESC LIMIT 3))");
+  }
+
+  @Test
+  void otherComparisonsWithOneValueOrAnArrayReadTheTable() {
+    // many values, another type, a cast that can fail or cut, and every other operator
+    readsAll(0, "id = ANY (ARRAY(SELECT g FROM generate_series(0, 200) g))");
+    readsAll(0, "id = (SELECT 5.0)");
+    readsAll(0, "id = ANY (ARRAY(SELECT 5::bigint)::int[])");
+    readsAll(3, "name = ANY (ARRAY(SELECT c FROM few)::text[])");
+    readsAll(0, "id <> ALL (ARRAY(SELECT 5))");
+    readsAll(0, "id < (SELECT 5)");
+    assertThat(plan("SELECT x FROM p WHERE id = (SELECT 5) AND big = ANY (ARRAY(SELECT 50::bigint))"))
+        .contains("OR FETCH FROM INDEX p (id = subquery, big IN subquery) when the subquery gives few values");
+    // each row has another value, and a value of its own time
+    for (final String where : List.of("id = (SELECT p.x)", "id = ANY (ARRAY(SELECT p.x))", "id = (SELECT (random() * 0)::integer)"))
+      assertThat(plan("SELECT x FROM p WHERE " + where)).as(where).contains("SCAN TYPE p").doesNotContain("OR FETCH");
+  }
+
+  /** More than one row for {@code =} and a cast that fails are errors, whether the rows of the table are looked up or not. */
+  @Test
+  void anErrorOfTheValuesIsRaised() {
+    for (final String table : List.of("p", "plain")) {
+      assertThatThrownBy(() -> rows("SELECT x FROM " + table + " WHERE id = (SELECT v FROM few)")).as(table)
+          .hasMessageContaining("more than one row returned by a subquery used as an expression");
+      assertThatThrownBy(() -> rows("SELECT x FROM " + table + " WHERE id = ANY (ARRAY(SELECT 5000000000)::int[])")).as(table)
+          .hasMessageContaining("out of range");
+    }
+  }
+
+  /** A query with a small {@code LIMIT} names the rows of the table that it is joined to. */
+  @Test
+  void theRowsOfAQueryWithALimitAreLookedUp() {
+    final String next = "WITH next AS (SELECT g AS id FROM generate_series(4, 90) g ORDER BY g DESC LIMIT %s) ";
+    for (final String join : List.of("SELECT p.id, p.x, next.id FROM p, next WHERE p.id = next.id", "SELECT * FROM p JOIN next ON p.id = next.id",
+        "SELECT p.x FROM p, next WHERE next.id = p.id AND p.x > 88",
+        "SELECT p.x, n.id FROM p, (SELECT id FROM next LIMIT 3) n WHERE p.id = n.id")) {
+      final String sql = next.formatted("3") + join + " ORDER BY 1";
+      final List<List<Object>> expected = rows(sql.replaceAll("\\bp\\b", "plain"));
+      final long before = recordsRead();
+      assertThat(rows(sql)).as(sql).isNotEmpty().isEqualTo(expected);
+      assertThat(recordsRead() - before).as(sql).isEqualTo(3);
+    }
+    // the same row twice, NULL, and rows that the table does not have
+    final long before = recordsRead();
+    assertThat(rows("SELECT p.id FROM p, (SELECT v FROM (VALUES (5), (5), (NULL), (7000)) t(v) LIMIT 4) n WHERE p.id = n.v")).hasSize(2);
+    assertThat(recordsRead() - before).isEqualTo(2);
+    // no LIMIT, one that is large for the table, a column without an index, and a table that its own terms look up
+    for (final String sql : List.of("SELECT p.x FROM p, (SELECT g AS id FROM generate_series(4, 90) g) n WHERE p.id = n.id",
+        "SELECT p.x FROM p, (SELECT g AS id FROM generate_series(4, 90) g LIMIT 1000) n WHERE p.id = n.id",
+        "SELECT p.x FROM p, (SELECT g AS id FROM generate_series(4, 90) g LIMIT 3) n WHERE p.x = n.id"))
+      assertThat(plan(sql)).as(sql).contains("SCAN TYPE p").doesNotContain("for each left row");
+    assertThat(plan("SELECT p.x FROM p, (SELECT g AS id FROM generate_series(4, 90) g LIMIT 3) n WHERE p.id = n.id AND p.grp = 5"))
+        .contains("FETCH FROM INDEX p");
+  }
+
+  /** An {@code UPDATE} reads each row once more to change it, and a {@code DELETE} twice. */
+  @Test
+  void writesReadTheRowsThatTheyChange() {
+    final String keys = "SELECT g FROM generate_series(10, 90) g ORDER BY g LIMIT 3";
+    for (final String where : List.of(" WHERE id = ANY (ARRAY(" + keys + "))", " WHERE id = ANY (ARRAY(" + keys + ")::int[])", " WHERE id = (SELECT 11)")) {
+      final int rows = where.contains("ANY") ? 3 : 1;
+      changes(rows, "UPDATE p SET x = x + 1" + where);
+      changes(rows, "DELETE FROM p" + where);
+    }
+    final String next = "WITH next AS (SELECT g AS id FROM generate_series(100, 190) g ORDER BY g LIMIT 3) ";
+    changes(3, next + "UPDATE p SET x = x + 1 FROM next WHERE p.id = next.id");
+    changes(3, next + "DELETE FROM p USING next WHERE p.id = next.id");
+  }
+
+  private void changes(final int rows, final String sql) {
+    database.transaction(() -> {
+      final long before = recordsRead();
+      try (final ResultSet answer = database.command("postgresql", sql + (sql.contains(" next") ? " RETURNING p.id" : " RETURNING id"))) {
+        assertThat(answer.stream().count()).as(sql).isLessThanOrEqualTo(rows);
+      }
+      assertThat(recordsRead() - before).as(sql).isLessThanOrEqualTo(4L * rows);
+    });
+  }
+
   private long recordsRead() {
     return (Long) database.getStats().get("readRecord");
   }

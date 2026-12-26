@@ -62,6 +62,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.regex.Matcher;
@@ -235,6 +236,7 @@ public final class ExpressionCompiler {
       case Expression.BinaryOp e -> binary(e);
       case Expression.Subscript e -> subscript(e);
       case Expression.IsNull e -> isNull(e);
+      case Expression.BooleanTest e -> booleanTest(e);
       case Expression.InList e -> inList(e);
       case Expression.InSubquery e -> inSubquery(e);
       case Expression.Quantified e -> quantified(e);
@@ -458,6 +460,7 @@ public final class ExpressionCompiler {
         out.add(e.upper());
     }
     case Expression.IsNull e -> out.add(e.operand());
+    case Expression.BooleanTest e -> out.add(e.operand());
     case Expression.InList e -> {
       out.add(e.operand());
       out.addAll(e.values());
@@ -2278,6 +2281,13 @@ public final class ExpressionCompiler {
     return Evaluable.Node.pure(PgType.BOOL, row -> (operand.eval(row) == null) != negated, operand);
   }
 
+  private Evaluable booleanTest(final Expression.BooleanTest e) {
+    final Evaluable operand = booleanOperand(compile(e.operand()), e.test());
+    final Boolean truth = e.truth();
+    final boolean negated = e.negated();
+    return Evaluable.Node.pure(PgType.BOOL, row -> Objects.equals(operand.eval(row), truth) != negated, operand);
+  }
+
   /**
    * The {@code OR} of the comparisons, as nodes that a negation turns into the terms of an {@code AND}, so that a filter stops at
    * the first {@code NULL} of a {@code NOT IN}. The tree is balanced, so that a long list is no deep recursion; it is still tested
@@ -2985,13 +2995,13 @@ public final class ExpressionCompiler {
     final TypeName name = e.type();
     if (isRegclass(name)) {
       final Evaluable operand = objectOperand(compile(e.operand()), "regclass");
-      return isOf(operand, "regclass") ? operand : regclass("regclass", operand, true);
+      return isOf(operand, "regclass") ? operand : readNow(e, regclass("regclass", operand, true));
     }
     if (isCatalogType(name, "name"))
       return nameCast(compile(e.operand()));
     if (isCatalogType(name, "regtype")) {
       final Evaluable operand = objectOperand(compile(e.operand()), "regtype");
-      return isOf(operand, "regtype") ? operand : regtypeCast(operand);
+      return isOf(operand, "regtype") ? operand : readNow(e, regtypeCast(operand));
     }
     final EnumTypes enumType = enumTypeOf(name);
     if (enumType != null)
@@ -3492,9 +3502,20 @@ public final class ExpressionCompiler {
   }
 
   /**
+   * PostgreSQL reads a literal as it parses the statement, so the name of nothing is refused also where no row evaluates the cast
+   * (fork issue #948). {@code cast} is that of {@code e}.
+   */
+  private static Evaluable readNow(final Expression.Cast e, final Evaluable cast) {
+    // digits and a dash are an OID to PostgreSQL, not a name
+    if (e.operand() instanceof Expression.StringLiteral literal && !literal.value().strip().matches("-|\\d+"))
+      cast.eval(new Object[0]);
+    return cast;
+  }
+
+  /**
    * {@code x::regtype} (fork issue #560): the name of a type of the language as PostgreSQL's {@code format_type} writes it
-   * ({@code 'int4'::regtype} is {@code integer}). The language has no OIDs, so the value is that name; a name that is no type is
-   * {@code 42704}, as in PostgreSQL.
+   * ({@code 'int4'::regtype} is {@code integer}), or that of an enum type. The language has no OIDs, so the value is that name; a name
+   * that is no type is {@code 42704}, as in PostgreSQL, and a type that only PostgreSQL has is not supported.
    */
   private Evaluable regtypeCast(final Evaluable operand) {
     if (operand.type() != PgType.UNKNOWN && !operand.type().isText())
@@ -3504,7 +3525,13 @@ public final class ExpressionCompiler {
     return strictCall(PgType.TEXT, "regtype", a, v -> regtypeName((String) v[0]));
   }
 
-  private static String regtypeName(final String written) {
+  /** The types of PostgreSQL that the language lacks. */
+  private static final Set<String> LACKING_TYPES = Set.of(("aclitem bit box char cid cidr circle datemultirange daterange gtsvector inet int2vector "
+      + "int4multirange int4range int8multirange int8range jsonpath line lseg macaddr macaddr8 money nummultirange numrange oid oidvector path "
+      + "point polygon refcursor regcollation regconfig regdictionary regnamespace regoper regoperator regproc regprocedure regrole tid timetz "
+      + "tsmultirange tsquery tsrange tstzmultirange tstzrange tsvector txid_snapshot varbit xid xid8 xml").split(" "));
+
+  private String regtypeName(final String written) {
     String text = written.trim().toLowerCase(Locale.ROOT);
     if (text.startsWith("pg_catalog."))
       text = text.substring("pg_catalog.".length());
@@ -3519,8 +3546,16 @@ public final class ExpressionCompiler {
       break;
     default: {
       final PgType type = text.isEmpty() || text.contains(".") || text.contains(" ") ? null : PgType.byName(List.of(text));
-      if (type == null || type == PgType.ARRAY)
+      if (type == null || type == PgType.ARRAY) {
+        final String own = text.startsWith("public.") ? text.substring("public.".length()) : text;
+        final EnumTypes enumType = scope.enumType(own);
+        // an enum type has no array type here (fork issue #952)
+        if (enumType != null && !array)
+          return Format.quoteIdent(enumType.name());
+        if (enumType != null || LACKING_TYPES.contains(text))
+          throw PostgreSQLEvaluationException.unsupported("The type " + written.trim() + " is not supported by the postgresql language");
         throw new PostgreSQLEvaluationException("42704", "type \"" + written + "\" does not exist");
+      }
       shown = type.displayName();
     }
     }

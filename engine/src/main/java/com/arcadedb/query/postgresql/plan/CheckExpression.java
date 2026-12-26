@@ -377,6 +377,7 @@ public final class CheckExpression {
         children.add(e.upper());
     }
     case Expression.IsNull e -> children.add(e.operand());
+    case Expression.BooleanTest e -> children.add(e.operand());
     case Expression.InList e -> {
       children.add(e.operand());
       children.addAll(e.values());

@@ -30,7 +30,7 @@ import java.util.Objects;
  * {@code *}, and parentheses leave no node.
  *
  * <p>The nodes below are the whole subset. A construct of PostgreSQL that is not here (a subquery, {@code ROW}, an array, a
- * window function, {@code SIMILAR TO}, {@code IS DISTINCT FROM}, {@code IS TRUE}, an operator the subset does not
+ * window function, {@code SIMILAR TO}, {@code IS DOCUMENT}, an operator the subset does not
  * name, and the others the parser lists) is refused with SQLSTATE 0A000 before a tree exists.
  */
 public sealed interface Expression extends Node {
@@ -271,6 +271,24 @@ public sealed interface Expression extends Node {
     public IsNull {
       Objects.requireNonNull(position, "position");
       Objects.requireNonNull(operand, "operand");
+    }
+  }
+
+  /**
+   * {@code a_expr IS [NOT] TRUE}, {@code FALSE}, or {@code UNKNOWN} (fork issue #955): true or false, never {@code NULL}.
+   *
+   * @param truth   the value the operand is tested for, {@code null} for {@code UNKNOWN}
+   * @param negated true for {@code IS NOT}
+   */
+  record BooleanTest(SourcePosition position, Expression operand, Boolean truth, boolean negated) implements Expression {
+    public BooleanTest {
+      Objects.requireNonNull(position, "position");
+      Objects.requireNonNull(operand, "operand");
+    }
+
+    /** The test as written after its operand. */
+    public String test() {
+      return (negated ? "IS NOT " : "IS ") + (truth == null ? "UNKNOWN" : truth ? "TRUE" : "FALSE");
     }
   }
 

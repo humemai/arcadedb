@@ -105,6 +105,11 @@ public interface RelationSource {
   /** The columns of every row, in order. */
   List<Field> columns();
 
+  /** The most rows that the source can give, as a {@code LIMIT} says before anything is read; -1 when nothing says it. */
+  default long mostRows() {
+    return -1;
+  }
+
   /** The types of the values of a row. */
   default List<PgType> types() {
     return columns().stream().map(Field::type).toList();
