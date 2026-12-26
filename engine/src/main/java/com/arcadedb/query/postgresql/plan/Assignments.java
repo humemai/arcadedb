@@ -33,6 +33,8 @@ import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.eval.ValueInput;
 
+import java.util.List;
+
 /**
  * The rule that decides which value a column takes, as PostgreSQL's assignment casts have it: a string literal (and a text
  * parameter) is read with the input function of the type of the column ({@code 22P02} for a bad text, {@code 22003} out of
@@ -108,6 +110,8 @@ final class Assignments {
       return typeName;
     if (type != PgType.ARRAY || !typeName.startsWith("_"))
       return type.displayName();
+    if (ValueInput.isEnumArray(typeName))
+      return ValueInput.shownType(typeName);
     final PgType element = ValueInput.elementType(typeName);
     return (element == null ? typeName.substring(1) : element.displayName()) + "[]";
   }
@@ -151,6 +155,10 @@ final class Assignments {
     if (value == null)
       return null;
     final PgType to = typeOf(column);
+    // an array of the labels of an enum type is written to a text column as array_out writes it (fork issue #999)
+    if (from == PgType.ARRAY && to.isText() && value instanceof List<?> items
+        && items.stream().allMatch(item -> item == null || item instanceof EnumValue))
+      return ExpressionCompiler.arrayText(items, PgType.ENUM);
     switch (to) {
     case JSONB:
       return ValueInput.toJson(value);

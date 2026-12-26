@@ -30,6 +30,7 @@ import com.arcadedb.query.postgresql.eval.Parameters;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.eval.TemporaryFiles;
+import com.arcadedb.query.postgresql.eval.ValueInput;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 import com.arcadedb.query.postgresql.plan.join.RowStore;
 import com.arcadedb.schema.DocumentType;
@@ -127,6 +128,8 @@ public final class CreateTableAsPlan {
       return new TypeName(position, List.of("public", name), List.of(), null, 0);
     // a string literal or NULL in the select list has no type until it meets one: PostgreSQL makes it text
     final String type = "unknown".equals(name) ? "text" : name;
+    if (ValueInput.isEnumArray(type))
+      return new TypeName(position, List.of(ValueInput.enumElement(type)), List.of(), null, 1);
     return type.startsWith("_") ? new TypeName(position, List.of(type.substring(1)), List.of(), null, 1)
         : new TypeName(position, List.of(type), List.of(), null, 0);
   }

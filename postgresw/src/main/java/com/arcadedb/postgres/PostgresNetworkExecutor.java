@@ -72,6 +72,7 @@ import com.arcadedb.query.postgresql.SessionState;
 import com.arcadedb.query.postgresql.SessionTimeZone;
 import com.arcadedb.query.postgresql.StatementGuard;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
+import com.arcadedb.query.postgresql.eval.EnumArray;
 import com.arcadedb.query.postgresql.eval.JsonbText;
 import com.arcadedb.query.postgresql.eval.ObjectText;
 import com.arcadedb.query.postgresql.eval.PaddedText;
@@ -80,6 +81,7 @@ import com.arcadedb.query.postgresql.eval.PgInterval;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.TransactionClock;
 import com.arcadedb.query.postgresql.eval.UnknownText;
+import com.arcadedb.query.postgresql.eval.ValueInput;
 import com.arcadedb.query.postgresql.eval.VarcharText;
 import com.arcadedb.query.postgresql.plan.PostgreSQLResultSet;
 import com.arcadedb.query.sql.SQLQueryEngine;
@@ -2635,13 +2637,20 @@ public class PostgresNetworkExecutor extends Thread {
     return value;
   }
 
+  private static PostgresPortal.EnumArrayParameter enumArrayOf(final PostgresPortal statement, final int index) {
+    return statement == null || statement.enumArrayParameters == null ? null : statement.enumArrayParameters.get(index);
+  }
+
   private Object[] getParams(PostgresPortal portal) {
     Object[] parameters = portal.parameterValues != null ? portal.parameterValues.toArray() : new Object[0];
 
     if (PostgresQueryLanguages.POSTGRESQL.equals(portal.language)) {
       // a text value of a parameter the client declared no type for is unknown to the language, which types it from its context
       for (int i = 0; i < parameters.length && portal.parameterTypes != null && i < portal.parameterTypes.size(); i++)
-        if (portal.parameterTypes.get(i) == 0L && parameters[i] instanceof String text)
+        if (!portal.catalogQuery && enumArrayOf(portal.statement, i) != null)
+          // the language reads it as an array of the labels of that type, in either format (fork issue #999)
+          parameters[i] = new EnumArray(enumArrayOf(portal.statement, i).type(), parameters[i]);
+        else if (portal.parameterTypes.get(i) == 0L && parameters[i] instanceof String text)
           parameters[i] = new UnknownText(text);
         else if (parameters[i] instanceof String text && portal.parameterTypes.get(i) == PostgresType.VARCHAR.code)
           parameters[i] = new VarcharText(text);
@@ -2651,10 +2660,6 @@ public class PostgresNetworkExecutor extends Thread {
           parameters[i] = PostgresLanguageAnswer.instants(portal.parameterTypes.get(i), text);
         else if (parameters[i] instanceof String text && portal.parameterTypes.get(i) == PostgresType.INTERVAL.code)
           parameters[i] = PgInterval.parse(text, null);
-        else if (parameters[i] instanceof List && portal.statement != null && portal.statement.enumArrayParameters != null
-            && portal.statement.enumArrayParameters.get(i))
-          // sent in binary: a text[], also with no element or only NULLs
-          parameters[i] = PostgresLanguageAnswer.typedArray(PostgresType.ARRAY_TEXT.code, parameters[i]);
         else if (portal.parameterTypes.get(i) == PostgresType.UUID.code || portal.parameterTypes.get(i) == PostgresType.ARRAY_UUID.code)
           // the wire reads a uuid as its canonical text, for every language (issue #11838); the language types it as the uuid it is
           // (fork issue #225), and a uuid[] by its elements
@@ -5441,7 +5446,7 @@ public class PostgresNetworkExecutor extends Thread {
 
       // a parameter declared as the array of an enum type or a row type (fork issue #952) is one of no type: the language has no
       // such value, and reads the array literal that a client sends by the context of the parameter
-      final BitSet enumArrayParameters = forgetSchemaArrayTypes(declaredTypes);
+      final Map<Integer, PostgresPortal.EnumArrayParameter> enumArrayParameters = forgetSchemaArrayTypes(declaredTypes);
 
       final PostgresPortal portal = new PostgresPortal(query.query, query.language);
       portal.queryOffset = errorQueryOffset;
@@ -7265,23 +7270,23 @@ public class PostgresNetworkExecutor extends Thread {
    * the array of an enum type, {@code null} for none. The schema is walked at most once, however many parameters there are (fork
    * issue #993).
    */
-  private BitSet forgetSchemaArrayTypes(final long[] declaredTypes) {
-    Map<Long, Boolean> arrays = null;
-    BitSet ofEnums = null;
+  private Map<Integer, PostgresPortal.EnumArrayParameter> forgetSchemaArrayTypes(final long[] declaredTypes) {
+    Map<Long, String> arrays = null;
+    Map<Integer, PostgresPortal.EnumArrayParameter> ofEnums = null;
     for (int i = 0; i < declaredTypes.length && database != null; i++) {
       if (!PostgresCatalog.mayBeSchemaTypeOid(declaredTypes[i]))
         continue;
       if (arrays == null)
         arrays = PostgresCatalog.schemaArrayOids(database);
-      final Boolean ofEnum = arrays.get(declaredTypes[i]);
-      if (ofEnum == null)
+      final String enumType = arrays.get(declaredTypes[i]);
+      if (enumType == null)
         continue;
-      declaredTypes[i] = 0L;
-      if (ofEnum) {
+      if (!enumType.isEmpty()) {
         if (ofEnums == null)
-          ofEnums = new BitSet();
-        ofEnums.set(i);
+          ofEnums = new HashMap<>();
+        ofEnums.put(i, new PostgresPortal.EnumArrayParameter(enumType, declaredTypes[i]));
       }
+      declaredTypes[i] = 0L;
     }
     return ofEnums;
   }
@@ -7296,8 +7301,7 @@ public class PostgresNetworkExecutor extends Thread {
     final long declared = portal.parameterTypes != null && index < portal.parameterTypes.size() ? portal.parameterTypes.get(index) : 0L;
     final PostgresPortal statement = portal.statement;
     // the language has no array of an enum type: in the binary format its elements are their labels (fork issue #994)
-    if (declared == 0L && formatCode == 1 && statement != null && statement.enumArrayParameters != null
-        && statement.enumArrayParameters.get(index))
+    if (declared == 0L && formatCode == 1 && statement != null && enumArrayOf(statement, index) != null)
       return PostgresType.ARRAY_TEXT.code;
     if (declared != 0L || formatCode != 1 || statement == null || statement.catalogQuery || statement.ignoreExecution
         || !PostgresQueryLanguages.POSTGRESQL.equals(statement.language))
@@ -7569,6 +7573,11 @@ public class PostgresNetworkExecutor extends Thread {
       types[i] = PostgresLanguageAnswer.parameterType(portal.parameterTypes.get(i));
       final String objectType = PostgresLanguageAnswer.objectTypeName(portal.parameterTypes.get(i));
       arrayNames[i] = objectType != null ? objectType : PostgresLanguageAnswer.parameterArrayName(portal.parameterTypes.get(i));
+      final PostgresPortal.EnumArrayParameter labels = enumArrayOf(portal, i);
+      if (labels != null) {
+        types[i] = PgType.ARRAY;
+        arrayNames[i] = ValueInput.enumArrayType(labels.type());
+      }
     }
     final PostgreSQLQueryEngine engine = (PostgreSQLQueryEngine) database.getQueryEngine(PostgresQueryLanguages.POSTGRESQL);
     // a constant of the statement can be an instant, which is made as it is planned (fork issue #223), or current_setting (#247)
@@ -7580,9 +7589,12 @@ public class PostgresNetworkExecutor extends Thread {
     final PostgreSQLQueryEngine.Description description = describeAsTheLeaderWould(engine, portal.query,
         () -> engine.describeStatement(portal.query, types, Arrays.asList(arrayNames)));
     portal.plannedColumns = description.columns();
-    portal.inferredParameterTypes = IntStream.range(0, description.parameterTypes().size())
-        .mapToObj(i -> PostgresLanguageAnswer.parameterOid(description.parameterTypes().get(i), description.parameterTypeNames().get(i)))
-        .toList();
+    portal.inferredParameterTypes = IntStream.range(0, description.parameterTypes().size()).mapToObj(i -> {
+      // the array of an enum type is announced as the client declared it
+      final PostgresPortal.EnumArrayParameter labels = enumArrayOf(portal, i);
+      return labels != null ? labels.oid()
+          : PostgresLanguageAnswer.parameterOid(description.parameterTypes().get(i), description.parameterTypeNames().get(i));
+    }).toList();
     portal.columnOrigins = PostgresLanguageAnswer.origins(description.columns());
     return description.columns().isEmpty() ? null : PostgresLanguageAnswer.wireColumns(description.columns());
   }

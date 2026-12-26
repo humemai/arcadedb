@@ -67,6 +67,7 @@ import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.TransactionClock;
 import com.arcadedb.query.postgresql.catalog.ClockDefault;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.postgresql.eval.ValueInput;
 import com.arcadedb.query.postgresql.parser.StatementParser;
 import com.arcadedb.query.postgresql.plan.infoschema.InformationSchema;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
@@ -880,7 +881,8 @@ public final class WritePlanner {
 
   /** The type a slot counts as: a text parameter is {@code unknown} as it is in PostgreSQL, which gives it the type of its column. */
   private static PgType effectiveType(final Expression expression, final Evaluable value) {
-    if (expression instanceof Expression.ParameterRef && takesColumnType(value.type()))
+    // the array of an enum type says what it is (fork issue #999)
+    if (expression instanceof Expression.ParameterRef && takesColumnType(value.type()) && !ValueInput.isEnumArray(value.typeName()))
       return PgType.UNKNOWN;
     return value.type();
   }

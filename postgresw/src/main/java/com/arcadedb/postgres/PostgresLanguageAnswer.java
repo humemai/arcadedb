@@ -394,7 +394,8 @@ final class PostgresLanguageAnswer {
           BYTEA, UUID, INTERVAL ->
           PostgresType.byName(type.typeName()).code;
       case VECTOR -> wireType(type.typeName()).code;
-      case ARRAY -> typeName.startsWith("_") ? wireType(typeName).code : 0L;
+      // none for the array of an enum type, which has no wire type: the client sends its text
+      case ARRAY -> typeName.startsWith("_") && !ValueInput.isEnumArray(typeName) ? wireType(typeName).code : 0L;
       default -> 0L;
     };
   }

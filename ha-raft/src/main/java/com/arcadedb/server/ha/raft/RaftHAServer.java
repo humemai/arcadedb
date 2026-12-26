@@ -4894,10 +4894,14 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
   // Asked for a forwarded statement with a regclass or regtype parameter, so the same verdict as the ones above.
   // Every peer, not only the leader: an election while the request is on its way can give it to any of them to read
   final TxPreparedAtCapabilityCache postgresqlObjectParametersCapability = new TxPreparedAtCapabilityCache(
-      () -> capabilityMonitor.allPeersSupportOnceAsked(PeerCapabilities.POSTGRESQL_OBJECT_PARAMETERS, false), System::currentTimeMillis,
-      1_000L);
+      () -> capabilityMonitor.allPeersSupportOnceAsked(PeerCapabilities.POSTGRESQL_OBJECT_PARAMETERS, false)
+          && capabilityMonitor.allPeersSupportOnceAsked(PeerCapabilities.POSTGRESQL_ENUM_ARRAY_PARAMETERS, false),
+      System::currentTimeMillis, 1_000L);
 
-  /** Whether every peer, so the leader, reads a forwarded {@code regclass} or {@code regtype} parameter as one (fork issue #842). */
+  /**
+   * Whether every peer, so the leader, reads a forwarded {@code regclass} or {@code regtype} parameter, and an array of an enum
+   * type, as one (fork issues #842 and #999).
+   */
   public boolean canForwardPostgresqlObjectParameters() {
     return postgresqlObjectParametersCapability.isCapable();
   }

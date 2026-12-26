@@ -618,6 +618,12 @@ public final class ExpressionCompiler {
       return new Evaluable.Constant(PgType.VARCHAR, varchar.text());
     if (value instanceof ObjectText object)
       return new Evaluable.Constant(PgType.TEXT, object.name(), null, object.typeName());
+    if (value instanceof EnumArray labels) {
+      final EnumTypes enumType = scope.enumType(labels.type());
+      if (enumType == null)
+        throw PostgreSQLEvaluationException.unsupported("The type " + labels.type() + "[] is not supported in this place");
+      return new Evaluable.Constant(PgType.ARRAY, enumLabels(labels.value(), enumType), null, ValueInput.enumArrayType(enumType.name()));
+    }
     final PgType type = PgType.ofJavaValue(value);
     if (type == null)
       throw PostgreSQLEvaluationException.unsupported("The postgresql language has no type for the value of parameter $"
@@ -773,10 +779,15 @@ public final class ExpressionCompiler {
   /** The element type of the arrays among the branches, {@code null} when none says it; two that differ do not match. */
   private static PgType elementOfArrays(final List<Evaluable> items, final String what) {
     PgType element = null;
+    String name = null;
     for (final Evaluable item : items) {
       final PgType found = item.type() == PgType.ARRAY ? ValueInput.elementType(item.typeName()) : null;
       if (found == null)
         continue;
+      if (name != null && differentEnumArrays(name, item.typeName()))
+        throw PostgreSQLEvaluationException.mismatch(
+            what + " types " + ValueInput.shownType(name) + " and " + ValueInput.shownType(item.typeName()) + " cannot be matched");
+      name = item.typeName();
       if (element != null && element != found && !(element.isString() && found.isString()))
         throw PostgreSQLEvaluationException.mismatch(what + " types " + element.displayName() + "[] and " + found.displayName()
             + "[] cannot be matched");
@@ -784,6 +795,11 @@ public final class ExpressionCompiler {
         element = found;
     }
     return element;
+  }
+
+  /** Whether one of the two names an array of enum labels and the other another type of array. */
+  private static boolean differentEnumArrays(final String left, final String right) {
+    return (ValueInput.isEnumArray(left) || ValueInput.isEnumArray(right)) && !left.equals(right);
   }
 
   /** The name of the type of a {@code CASE} or {@code COALESCE}, which for an array says the element type. */
@@ -1596,6 +1612,10 @@ public final class ExpressionCompiler {
   private static Evaluable arrayComparison(final Expression.BinaryOperator operator, final Evaluable left, final Evaluable right) {
     final boolean distinctness = operator == Expression.BinaryOperator.IS_DISTINCT_FROM
         || operator == Expression.BinaryOperator.IS_NOT_DISTINCT_FROM;
+    // as texts the labels would compare by their spelling, and an unknown one would be taken (fork issue #999)
+    if (ValueInput.isEnumArray(left.typeName()) || ValueInput.isEnumArray(right.typeName()))
+      throw PostgreSQLEvaluationException.unsupported(
+          "A comparison of arrays of an enum type is not supported by the postgresql language: compare a value with = ANY");
     final ArrayPair pair = arrayPair(operator.symbol(), left, right);
     return new Evaluable.Node(PgType.BOOL, row -> {
       final List<Object> x = elements(pair.left().eval(row), pair.element());
@@ -1699,6 +1719,9 @@ public final class ExpressionCompiler {
     final PgType b = right.type();
     final boolean leftArray = a == PgType.ARRAY || a == PgType.UNKNOWN;
     final boolean rightArray = b == PgType.ARRAY || b == PgType.UNKNOWN;
+    if (a == PgType.ARRAY && b == PgType.ARRAY && differentEnumArrays(left.typeName(), right.typeName()))
+      throw PostgreSQLEvaluationException.noOperator("||", ValueInput.shownType(left.typeName()),
+          ValueInput.shownType(right.typeName()));
     final PgType first = leftArray ? declaredElement(left) : a;
     final PgType second = rightArray ? declaredElement(right) : b;
     final PgType element;
@@ -1892,6 +1915,8 @@ public final class ExpressionCompiler {
         throw PostgreSQLEvaluationException.noFunction(name, types(args));
       final Evaluable other = args[1].type() == PgType.UNKNOWN ? arrayOfUntyped(args[1], element) : args[1];
       final PgType added = other.type() == PgType.ARRAY ? ValueInput.elementType(other.typeName()) : null;
+      if (other.type() == PgType.ARRAY && differentEnumArrays(array.typeName(), other.typeName()))
+        throw PostgreSQLEvaluationException.noFunction(name, types(args));
       if (added != element) {
         // anycompatiblearray: the elements take the type that || gives them
         if (added == null || !(element.isNumber() && added.isNumber() || element.isString() && added.isString()
@@ -2003,7 +2028,7 @@ public final class ExpressionCompiler {
    * a backslash before a quote or a backslash, when it is empty, the word {@code NULL} in any case, or holds a brace, a comma, a
    * double quote, a backslash, or white space.
    */
-  private static String arrayText(final Object array, final PgType element) {
+  public static String arrayText(final Object array, final PgType element) {
     final StringBuilder out = new StringBuilder("{");
     for (final Object item : ValueInput.asList(array)) {
       if (out.length() > 1)
@@ -2600,13 +2625,25 @@ public final class ExpressionCompiler {
    * the type of the operand.
    */
   private Evaluable quantified(final Expression.Quantified e) {
-    final Evaluable compiledOperand = compile(e.operand());
-    final Evaluable compiled = compile(e.array());
+    Evaluable compiledOperand = compile(e.operand());
+    Evaluable compiled = compile(e.array());
+    // a literal or a parameter beside a value of an enum type is an array of its labels, as in PostgreSQL (fork issue #999)
+    if (compiledOperand.type() == PgType.ENUM && compiled.type() == PgType.UNKNOWN) {
+      final EnumTypes enumType = scope.enumType(compiledOperand.typeName());
+      if (enumType != null)
+        compiled = enumArrayCast(compiled, enumType);
+    }
     final PgType from = compiled.type();
     if (from != PgType.UNKNOWN && from != PgType.ARRAY)
       throw new PostgreSQLEvaluationException("42809", "op ANY/ALL (array) requires array on right side");
 
-    PgType element = from == PgType.ARRAY ? ValueInput.elementType(compiled.typeName()) : null;
+    final EnumTypes elements = from == PgType.ARRAY && ValueInput.isEnumArray(compiled.typeName())
+        ? scope.enumType(ValueInput.enumElement(compiled.typeName())) : null;
+    if (elements != null && compiledOperand.type() == PgType.UNKNOWN)
+      if (compiledOperand instanceof Evaluable.Constant constant)
+        compiledOperand = new Evaluable.Constant(PgType.ENUM, enumLabels(Arrays.asList(constant.value()), elements).get(0), null,
+            elements.name());
+    PgType element = elements != null ? PgType.ENUM : from == PgType.ARRAY ? ValueInput.elementType(compiled.typeName()) : null;
     // an array that a caller binds as a Java collection or array says what it holds with its values
     if (element == null && compiled instanceof Evaluable.Constant constant && from == PgType.ARRAY)
       element = elementTypeOfValues(constant.value());
@@ -2617,7 +2654,7 @@ public final class ExpressionCompiler {
             "The element type of this array is not known to the language: cast it, as in x::text[]");
       element = compiledOperand.type() == PgType.UNKNOWN ? PgType.TEXT : textual(compiledOperand.type());
     }
-    if (!ValueInput.isElementType(element))
+    if (element != PgType.ENUM && !ValueInput.isElementType(element))
       throw PostgreSQLEvaluationException.unsupported("ANY and ALL over an array of " + element.displayName()
           + " are not supported: one dimension of booleans, numbers, text, uuids, dates or timestamps");
 
@@ -2628,7 +2665,7 @@ public final class ExpressionCompiler {
     final Evaluable array = from == PgType.UNKNOWN ? arrayOfUntyped(compiled, element) : compiled;
     // the comparison of the operand with an element, typed as PostgreSQL types "operand op element"
     final Evaluable compare = comparison(e.operator(), new Evaluable.Slot(operand.type(), operand.typeName(), 0),
-        new Evaluable.Slot(element, 1));
+        elements != null ? new Evaluable.Slot(element, elements.name(), 1) : new Evaluable.Slot(element, 1));
     // as for one value: a text of a written or bound array that a column of record ids is compared with is a record id
     if (isWritten(e.array()) && array.isConstant()) {
       final String ids = recordIdColumn(e.operand());
@@ -2700,6 +2737,9 @@ public final class ExpressionCompiler {
       return null;
     final PgType written = typed ? ValueInput.elementType(compiled.typeName()) : null;
     if (written == null && !(compiled instanceof Evaluable.Constant))
+      return null;
+    // no lookup of the labels of an enum type: the rows are compared one by one
+    if (column == PgType.ENUM)
       return null;
     // as in quantified: a literal, a parameter with no type, and an empty array that nothing types have the type of the column
     final PgType element = written != null ? written : textual(column);
@@ -3020,6 +3060,13 @@ public final class ExpressionCompiler {
     final EnumTypes enumType = enumTypeOf(name);
     if (enumType != null)
       return enumCast(e, enumType);
+    final EnumTypes elementsType = enumArrayTypeOf(name);
+    if (elementsType != null) {
+      if (e.operand() instanceof Expression.ArrayConstructor array && array.elements().isEmpty())
+        return new Evaluable.Node(PgType.ARRAY, ValueInput.enumArrayType(elementsType.name()), row -> List.of(),
+            new Evaluable.Constant(PgType.UNKNOWN, null));
+      return enumArrayCast(compile(e.operand()), elementsType);
+    }
     final PgType target = PgType.byName(name.name());
     if (target == PgType.INTERVAL)
       return intervalCast(e);
@@ -3086,6 +3133,53 @@ public final class ExpressionCompiler {
     return scope.enumType(name.name().get(name.name().size() - 1));
   }
 
+  /** The enum type whose array of one dimension a type name names, as {@code mood[]} does, {@code null} for any other name. */
+  private EnumTypes enumArrayTypeOf(final TypeName name) {
+    if (name.arrayDimensions() != 1 || !name.modifiers().isEmpty() || name.name().isEmpty() || name.name().size() > 2
+        || name.name().size() == 2 && !"public".equals(name.name().get(0)))
+      return null;
+    return scope.enumType(name.name().get(name.name().size() - 1));
+  }
+
+  /**
+   * An array of the labels of an enum type, from a literal, a parameter, or an array of texts (fork issue #999):
+   * {@code '{sad,ok}'::mood[]}. It is a value only, the language has no column of one. A label that the type has not is
+   * {@code 22P02}.
+   */
+  private Evaluable enumArrayCast(final Evaluable compiled, final EnumTypes enumType) {
+    final Evaluable operand = shown(compiled);
+    final PgType from = operand.type();
+    final String typeName = ValueInput.enumArrayType(enumType.name());
+    if (from == PgType.ARRAY) {
+      final PgType source = ValueInput.elementType(operand.typeName());
+      if (!typeName.equals(operand.typeName())
+          && (source == null || !source.isString() || ValueInput.isEnumArray(operand.typeName())))
+        throw new PostgreSQLEvaluationException("42846", "cannot cast type " + ValueInput.shownType(operand.typeName()) + " to " + enumType.name() + "[]");
+    } else if (from != PgType.UNKNOWN && !from.isString())
+      throw new PostgreSQLEvaluationException("42846", "cannot cast type " + ValueInput.shownType(operand.typeName()) + " to " + enumType.name() + "[]");
+    inferArrayParameter(operand, typeName);
+    if (operand instanceof Evaluable.Constant constant) {
+      // a bad literal is an error before any row is read
+      final Object value = enumLabels(constant.value(), enumType);
+      return new Evaluable.Node(PgType.ARRAY, typeName, row -> value, operand);
+    }
+    return new Evaluable.Node(PgType.ARRAY, typeName, row -> enumLabels(operand.eval(row), enumType), operand);
+  }
+
+  /** The values of the enum type that an array of its labels holds, {@code null} for {@code null}. */
+  private static List<Object> enumLabels(final Object array, final EnumTypes enumType) {
+    final List<Object> labels = ValueInput.toArray(array, PgType.TEXT);
+    if (labels == null)
+      return null;
+    final List<Object> values = new ArrayList<>(labels.size());
+    for (final Object label : labels) {
+      if (label != null && enumType.indexOf(label.toString()) < 0)
+        throw PostgreSQLEvaluationException.invalidEnumLabel(label.toString(), enumType.name());
+      values.add(label == null ? null : enumType.valueOf(label.toString()));
+    }
+    return values;
+  }
+
   /**
    * {@code 'sad'::mood}: the label read by the input function of the enum type ({@code 22P02} for a label it has not), from a
    * string constant or a text. Any other type has no cast to an enum type.
@@ -3096,9 +3190,9 @@ public final class ExpressionCompiler {
     final Evaluable operand = shown(compile(e.operand()));
     final PgType from = operand.type();
     if (from != PgType.ENUM && from != PgType.UNKNOWN && !from.isString())
-      throw new PostgreSQLEvaluationException("42846", "cannot cast type " + operand.typeName() + " to " + enumType.name());
+      throw new PostgreSQLEvaluationException("42846", "cannot cast type " + ValueInput.shownType(operand.typeName()) + " to " + enumType.name());
     if (from == PgType.ENUM && !enumType.name().equals(operand.typeName()))
-      throw new PostgreSQLEvaluationException("42846", "cannot cast type " + operand.typeName() + " to " + enumType.name());
+      throw new PostgreSQLEvaluationException("42846", "cannot cast type " + ValueInput.shownType(operand.typeName()) + " to " + enumType.name());
     final Evaluable.RowFunction read = row -> {
       final Object value = operand.eval(row);
       if (value == null || value instanceof EnumValue)
@@ -3197,6 +3291,10 @@ public final class ExpressionCompiler {
           "cannot cast type " + from.displayName() + " to " + element.displayName() + "[]");
     // a uuid casts to and from the text types only
     final PgType source = from == PgType.ARRAY ? ValueInput.elementType(operand.typeName()) : null;
+    // a label of an enum type casts to the text types only
+    if (from == PgType.ARRAY && ValueInput.isEnumArray(operand.typeName()) && !element.isString())
+      throw new PostgreSQLEvaluationException("42846",
+          "cannot cast type " + ValueInput.shownType(operand.typeName()) + " to " + element.displayName() + "[]");
     if (source != null && source != element
         && (element == PgType.UUID && !source.isString() || source == PgType.UUID && !element.isString()))
       throw new PostgreSQLEvaluationException("42846",
@@ -4156,10 +4254,10 @@ public final class ExpressionCompiler {
       else if (given == PgType.ARRAY) {
         final String element = args[0].typeName();
         final PgType elementType = element.startsWith("_") ? PgType.byName(List.of(element.substring(1))) : null;
-        if (elementType == null)
+        if (elementType == null && !ValueInput.isEnumArray(element))
           throw PostgreSQLEvaluationException.unsupported("pg_typeof of an array whose element type is not known is not supported"
               + " by the postgresql language. Hint: Cast the array to a type with its element type, as in pg_typeof(x::int[])");
-        typeName = elementType.displayName() + "[]";
+        typeName = elementType == null ? ValueInput.shownType(element) : elementType.displayName() + "[]";
       } else if (Set.of("name", "regtype", "regclass").contains(args[0].typeName()))
         typeName = args[0].typeName();
       else

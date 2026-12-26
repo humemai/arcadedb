@@ -2986,14 +2986,20 @@ public class SelectPlanner {
       return null;
     final PgType left = ValueInput.elementType(leftName);
     final PgType right = ValueInput.elementType(rightName);
-    if (left != null && right != null) {
+    // an array of an enum type goes with its own kind only, which the names have told
+    if (left != null && right != null && !ValueInput.isEnumArray(leftName) && !ValueInput.isEnumArray(rightName)) {
       if (left == right || left.isString() && right.isString())
         return null;
       if (left.isNumber() && right.isNumber() || left.isDateTime() && right.isDateTime())
         return SetTypes.resolve(left, right, operation);
     }
     throw new PostgreSQLEvaluationException("42846",
-        operation + " could not convert type " + rightName.substring(1) + "[] to " + leftName.substring(1) + "[]");
+        operation + " could not convert type " + shownElement(rightName) + "[] to " + shownElement(leftName) + "[]");
+  }
+
+  /** The element type in the name of an array type, as an error message writes it. */
+  private static String shownElement(final String arrayName) {
+    return ValueInput.isEnumArray(arrayName) ? ValueInput.enumElement(arrayName) : arrayName.substring(1);
   }
 
   /**

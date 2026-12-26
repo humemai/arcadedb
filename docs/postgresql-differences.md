@@ -566,7 +566,7 @@ An enum type is a list of labels in a fixed order. It is kept in the schema as t
 | `RENAME VALUE` to a label that is there | `42710` | the same |
 | `ALTER TYPE` or `DROP TYPE` of a type that is not there | `42704`, `DROP TYPE IF EXISTS` skips it | the same |
 | `ALTER TYPE` of a table, `DROP TYPE` of a table or a view | `42809`, `2BP01` | the same |
-| `pg_type` | a row of kind `e` for each type, and one for the array of it | the same, in `public`, and the row types of tables and views have their array types too (fork issue [#952](https://github.com/humemai/arcadedb/issues/952)). A column or a value of an enum array type is not supported. A parameter declared as one is read by its context; sent in the binary format, it is a `text[]` of the labels (fork issue [#994](https://github.com/humemai/arcadedb/issues/994)) |
+| `pg_type` | a row of kind `e` for each type, and one for the array of it | the same, in `public`, and the row types of tables and views have their array types too (fork issue [#952](https://github.com/humemai/arcadedb/issues/952)). A column of an enum array type is not supported; [values](#comparison-and-order-of-an-enum) of one are (fork issue [#999](https://github.com/humemai/arcadedb/issues/999)) |
 | `pg_enum` | a row for each label, `enumsortorder` a real number that takes fractions when a label is put in between | a row for each label, `enumsortorder` the position, `1` to `n`, which changes when a label is put in between. Read the order, not the number |
 | A transaction block | the change follows the transaction. A label that the block added cannot be used before the commit (`55P04`) | the change follows the transaction, a rollback takes it back. A label that the block added can be used at once, which PostgreSQL refuses |
 | `CREATE TYPE ... AS (...)`, `AS RANGE`, a shell type, `ALTER TYPE ... RENAME TO`, `SET SCHEMA`, `ADD ATTRIBUTE` | allowed | `0A000` with a hint: write `CREATE TYPE name AS ENUM`, or declare the column `jsonb`; `ALTER TYPE` adds and renames labels, and for any other change the type is dropped and made again |
@@ -625,7 +625,8 @@ The value that a scan returns is read with its position in the type as the type 
 | A label that the type has not as the operand (`m = 'angry'`) | `22P02` | the same |
 | An enum column and a number, `text`, or another enum type (`m = 1`, `m = 'ok'::text`) | `42883` | the same |
 | A bare string as the branch of `coalesce` or `CASE` next to an enum column | read as the type | `0A000` with a hint: write `'ok'::mood` |
-| An array of the type (`ARRAY[...]::mood[]`, `array_agg(m)`, `= ANY (...)`) | allowed | `0A000` with a hint: use `jsonb_agg` or a column of `text[]` |
+| An array of labels as a value: a parameter declared `mood[]`, `'{sad,ok}'::mood[]`, `ARRAY['sad','ok']::mood[]` | allowed | the same with `= ANY`, `<> ALL`, `cardinality`, `array_length`, `unnest`, and a cast to `text` or `text[]` (fork issue [#999](https://github.com/humemai/arcadedb/issues/999)); a result column of one is `text[]` on the wire, and two of them are not compared (`0A000`) |
+| An array made from values of the type (`ARRAY[m]`, `array_agg(m)`) | allowed | `0A000` with a hint: use `jsonb_agg` or a column of `text[]` |
 | `UNIQUE` and `PRIMARY KEY` over an enum column | allowed | the same |
 | `FOREIGN KEY` over an enum column | allowed | `0A000` with a hint: use a text column |
 | [`COPY`](#copy) | allowed | the same |

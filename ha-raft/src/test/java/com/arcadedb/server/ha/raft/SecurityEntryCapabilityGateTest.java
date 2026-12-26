@@ -99,7 +99,8 @@ class SecurityEntryCapabilityGateTest {
         PeerCapabilities.SCHEMA_FILE_RENAMES, PeerCapabilities.DATABASE_CONFIGURATION_ENTRY,
         PeerCapabilities.TX_FULLTEXT_CORPUS_DELTAS, PeerCapabilities.FIXED_WIDTH_FLOAT_ARRAYS, PeerCapabilities.RESTORE_FENCE,
         PeerCapabilities.TS_DOWNSAMPLED_GRANULARITY, PeerCapabilities.SECURITY_BACKUP_PERMISSION,
-        PeerCapabilities.POSTGRESQL_OBJECT_PARAMETERS, PeerCapabilities.INDEX_KEY_RULES);
+        PeerCapabilities.POSTGRESQL_OBJECT_PARAMETERS, PeerCapabilities.INDEX_KEY_RULES,
+        PeerCapabilities.POSTGRESQL_ENUM_ARRAY_PARAMETERS);
   }
 
   // -------------------------------------------------------------------------------------------------------

@@ -34,6 +34,7 @@ import com.arcadedb.query.postgresql.catalog.Comments;
 import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.query.postgresql.eval.Parameters;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.postgresql.eval.ValueInput;
 import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.util.ArrayList;
@@ -164,7 +165,8 @@ public final class CreateViewPlan {
       final int retyped = firstDifference(before.types(), types);
       if (retyped >= 0)
         throw new PostgreSQLEvaluationException("42P16", "cannot change data type of view column \""
-            + before.columns().get(retyped) + "\" from " + before.types().get(retyped) + " to " + types.get(retyped)
+            + before.columns().get(retyped) + "\" from " + ValueInput.shownType(before.types().get(retyped)) + " to "
+            + ValueInput.shownType(types.get(retyped))
             + ". Hint: DROP VIEW " + name + " and CREATE VIEW it again");
     }
     replaced = before;
