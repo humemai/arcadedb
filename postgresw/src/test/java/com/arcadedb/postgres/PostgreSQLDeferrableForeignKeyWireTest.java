@@ -150,6 +150,22 @@ class PostgreSQLDeferrableForeignKeyWireTest extends PostgreSQLSideBySideTestBas
   }
 
   @Test
+  void setConstraintsIsNoSettingHoweverItIsSpaced() throws Exception {
+    try (final Connection connection = arcade("")) {
+      run(connection, "CREATE TABLE p (id integer PRIMARY KEY)");
+      run(connection, "CREATE TABLE c (pid integer CONSTRAINT cfk REFERENCES p DEFERRABLE)");
+
+      run(connection, "BEGIN READ ONLY");
+      run(connection, "SET CONSTRAINTS ALL IMMEDIATE");
+      run(connection, "ROLLBACK");
+      connection.setAutoCommit(false);
+      run(connection, "SET CONSTRAINTS\n cfk DEFERRED");
+      run(connection, "INSERT INTO c VALUES (1)");
+      assertThat(commitError(connection)).startsWith("23503");
+    }
+  }
+
+  @Test
   void theCatalogTellsTheDeferral() throws Exception {
     try (final Connection connection = arcade("")) {
       run(connection, "CREATE TABLE p (id integer PRIMARY KEY)");

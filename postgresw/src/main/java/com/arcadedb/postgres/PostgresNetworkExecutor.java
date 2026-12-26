@@ -5491,9 +5491,9 @@ public class PostgresNetworkExecutor extends Thread {
    * True for the statements {@link #parseSetCommand} answers: {@code SET ...} and {@code RESET ...} (issue #8242).
    */
   private static boolean isSettingCommand(final String language, final String upperCaseText) {
-    // SET CONSTRAINTS is a statement of the postgresql language about its transaction, no setting (fork issue #958)
-    return upperCaseText.startsWith("RESET ") || upperCaseText.startsWith("SET ")
-        && !(upperCaseText.startsWith("SET CONSTRAINTS ") && PostgresQueryLanguages.POSTGRESQL.equalsIgnoreCase(language));
+    if (PostgresQueryLanguages.POSTGRESQL.equalsIgnoreCase(language) && PostgresCommandTag.isSetConstraints(upperCaseText))
+      return false;
+    return upperCaseText.startsWith("RESET ") || upperCaseText.startsWith("SET ");
   }
 
   /**

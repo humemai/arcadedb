@@ -302,4 +302,44 @@ class DeferrableForeignKeyTest extends TestHelper {
         "COMMIT");
   }
 
+
+  @Test
+  void aCheckThatWaitsKeepsBothTables() {
+    run("CREATE TABLE p (id integer PRIMARY KEY)",
+        "CREATE TABLE c (pid integer CONSTRAINT cfk REFERENCES p DEFERRABLE INITIALLY DEFERRED)", "INSERT INTO p VALUES (1)",
+        "INSERT INTO c VALUES (1)", "BEGIN", "DELETE FROM p");
+
+    assertThat(refused("ALTER TABLE c DROP CONSTRAINT cfk")).startsWith("55006");
+    run("ROLLBACK");
+  }
+
+  @Test
+  void setConstraintsReadsTheDeclaredKeyAndNotWhatASubtypeInherits() {
+    run("CREATE TABLE p (id integer PRIMARY KEY)",
+        "CREATE TABLE c (pid integer CONSTRAINT cfk REFERENCES p DEFERRABLE)");
+    database.command("sql", "CREATE VERTEX TYPE c2 EXTENDS c");
+
+    run("BEGIN", "SET CONSTRAINTS cfk DEFERRED", "COMMIT");
+  }
+
+  @Test
+  void aKeyThatIsMadeDeferredAfterAWriteWaits() {
+    run("CREATE TABLE p (id integer PRIMARY KEY)", "CREATE TABLE c (id integer, pid integer CONSTRAINT cfk REFERENCES p)",
+        "BEGIN", "INSERT INTO p VALUES (7)", "INSERT INTO c VALUES (1, 7)",
+        "ALTER TABLE c ALTER CONSTRAINT cfk DEFERRABLE INITIALLY DEFERRED", "DELETE FROM c", "DELETE FROM p",
+        "INSERT INTO c VALUES (2, 7)", "INSERT INTO p VALUES (7)", "COMMIT");
+  }
+
+  @Test
+  void anActionThatIsOwedIsNotLostWithAStatementThatIsUndone() {
+    run("CREATE TABLE p (id integer PRIMARY KEY)", "CREATE TABLE c (pid integer REFERENCES p ON DELETE CASCADE)",
+        "CREATE TABLE d (pid integer REFERENCES p)", "INSERT INTO p VALUES (1)", "INSERT INTO c VALUES (1)");
+    database.begin();
+    database.command("sql", "DELETE FROM p");
+
+    assertThat(refused("INSERT INTO d VALUES (9)")).startsWith("23503");
+    database.commit();
+    assertThat(rows("SELECT pid FROM c")).isEmpty();
+  }
+
 }

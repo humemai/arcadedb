@@ -53,16 +53,24 @@ public final class SetConstraintsPlan {
     if (written.size() > 1 && !"public".equals(written.get(written.size() - 2).value()))
       throw new PostgreSQLEvaluationException("3F000", "schema \"" + written.get(written.size() - 2).value() + "\" does not exist");
     boolean found = false;
+    boolean another = false;
     for (final DocumentType type : SecurityHelper.readableTypes(database)) {
-      if (!AlterTablePlan.constraintNames(type).contains(name))
-        continue;
-      if (AlterTablePlan.foreignKeys(type).stream()
-          .noneMatch(key -> key.name().equals(name) && key.deferral() != ForeignKey.Deferral.NOT_DEFERRABLE))
-        throw new PostgreSQLEvaluationException("42809", "constraint \"" + name + "\" is not deferrable");
-      found = true;
+      // the keys a type declares: a subtype has the names of its parent's without them
+      for (final ForeignKey key : AlterTablePlan.foreignKeys(type))
+        if (key.name().equals(name)) {
+          if (key.deferral() == ForeignKey.Deferral.NOT_DEFERRABLE)
+            throw notDeferrable(name);
+          found = true;
+        }
+      another |= AlterTablePlan.constraintNames(type).contains(name);
     }
     if (!found)
-      throw new PostgreSQLEvaluationException("42704", "constraint \"" + name + "\" does not exist");
+      throw another ? notDeferrable(name)
+          : new PostgreSQLEvaluationException("42704", "constraint \"" + name + "\" does not exist");
     return name;
+  }
+
+  private static PostgreSQLEvaluationException notDeferrable(final String name) {
+    return new PostgreSQLEvaluationException("42809", "constraint \"" + name + "\" is not deferrable");
   }
 }
