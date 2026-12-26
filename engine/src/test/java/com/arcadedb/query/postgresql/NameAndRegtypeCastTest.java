@@ -20,9 +20,12 @@ package com.arcadedb.query.postgresql;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.query.postgresql.PostgreSQLCatalogException;
+import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
+
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -37,6 +40,23 @@ class NameAndRegtypeCastTest extends TestHelper {
       final Object value = rows.next().getProperty("v");
       return String.valueOf(value);
     }
+  }
+
+  @Test
+  void theTypeNamesAreBuiltOnceForAllTheRows() {
+    database.command("postgresql", "CREATE TABLE t (n text)");
+    database.transaction(() -> {
+      for (int i = 0; i < 100; i++)
+        database.command("postgresql", "INSERT INTO t VALUES ('t')");
+    });
+    final AtomicInteger builds = new AtomicInteger();
+    RelationalCatalog.TEST_TYPE_NAMES_BUILD = builds::incrementAndGet;
+    try {
+      assertThat(text("SELECT count(n::regtype) + count(('_' || n)::regtype) AS v FROM t")).isEqualTo("200");
+    } finally {
+      RelationalCatalog.TEST_TYPE_NAMES_BUILD = null;
+    }
+    assertThat(builds).hasValue(1);
   }
 
   @Test

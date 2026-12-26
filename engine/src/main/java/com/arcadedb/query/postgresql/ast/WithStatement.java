@@ -42,8 +42,9 @@ public record WithStatement(SourcePosition position, List<Cte> ctes, Statement b
    * @param columns the names after the name in parentheses, empty when there is no list
    * @param query   a {@link SelectStatement}, a {@link SetOperationStatement} or a {@link WithStatement}; or a {@link WriteStatement}
    *                whose RETURNING rows the name reads, in the {@code WITH} of the statement itself (fork issue #381)
+   * @param materialized true for {@code AS MATERIALIZED}, false for {@code AS NOT MATERIALIZED}, {@code null} for neither
    */
-  public record Cte(Name name, List<Name> columns, Statement query) {
+  public record Cte(Name name, List<Name> columns, Statement query, Boolean materialized) {
     public Cte {
       Objects.requireNonNull(name, "name");
       Objects.requireNonNull(query, "query");

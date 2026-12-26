@@ -21,6 +21,7 @@ package com.arcadedb.query.postgresql.plan;
 import com.arcadedb.TestHelper;
 import com.arcadedb.query.postgresql.catalog.Comments;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
+import com.arcadedb.query.postgresql.catalog.Sequences;
 import com.arcadedb.query.postgresql.catalog.Table;
 import com.arcadedb.query.postgresql.Answers;
 import org.junit.jupiter.api.Test;
@@ -242,6 +243,97 @@ class CommentTest extends TestHelper {
     // the key of another table that goes with the table that it refers to
     run("DROP TABLE p CASCADE");
     assertThat(comment("things", "things_e_fkey")).isNull();
+  }
+
+  /** The comment of a sequence is taken out of the schema with it (fork issue #994), however it goes, and kept by a rollback. */
+  @Test
+  void theCommentOfADroppedSequenceGoesWithIt() {
+    run("CREATE SEQUENCE s");
+    run("CREATE TABLE things (id serial, n int GENERATED ALWAYS AS IDENTITY, k int)");
+    run("CREATE TABLE others (id serial)");
+    for (final String name : new String[] { "s", "things_id_seq", "things_n_seq", "others_id_seq" })
+      run("COMMENT ON SEQUENCE " + name + " IS '" + name + "'");
+    assertThat(sequenceComments()).isEqualTo(4);
+
+    for (final String drop : new String[] { "DROP SEQUENCE s", "ALTER TABLE things DROP COLUMN id", "DROP TABLE others" }) {
+      run("BEGIN");
+      run(drop);
+      run("ROLLBACK");
+      assertThat(sequenceComments()).as(drop).isEqualTo(4);
+    }
+    assertThat(value("obj_description('s'::regclass)")).isEqualTo("s");
+    assertThat(value("obj_description('things_id_seq'::regclass)")).isEqualTo("things_id_seq");
+
+    run("DROP SEQUENCE s");
+    assertThat(sequenceComments()).isEqualTo(3);
+    run("ALTER TABLE things DROP COLUMN id");
+    assertThat(sequenceComments()).isEqualTo(2);
+    run("BEGIN");
+    run("DROP TABLE others");
+    run("COMMIT");
+    assertThat(sequenceComments()).isEqualTo(1);
+    run("DROP TABLE things");
+    assertThat(sequenceComments()).isZero();
+  }
+
+  /** A child table keeps its own comment on a constraint that it has from its parent, which follows the constraint. */
+  @Test
+  void theCommentOnAnInheritedConstraintFollowsItFromTheParent() {
+    run("CREATE TABLE parent (k int CONSTRAINT positive CHECK (k > 0))");
+    run("CREATE TABLE child (w int)");
+    run("CREATE TABLE grandchild (x int)");
+    database.command("sql", "ALTER TYPE child SUPERTYPE +parent").close();
+    database.command("sql", "ALTER TYPE grandchild SUPERTYPE +child").close();
+    run("COMMENT ON CONSTRAINT positive ON child IS 'child'");
+    run("COMMENT ON CONSTRAINT positive ON grandchild IS 'grandchild'");
+
+    run("ALTER TABLE parent RENAME CONSTRAINT positive TO above");
+    assertThat(comment("child", "above")).isEqualTo("child");
+    assertThat(comment("grandchild", "above")).isEqualTo("grandchild");
+    assertThat(comment("child", "positive")).isNull();
+
+    run("BEGIN");
+    run("ALTER TABLE parent DROP CONSTRAINT above");
+    assertThat(comment("grandchild", "above")).isNull();
+    run("ROLLBACK");
+    assertThat(comment("grandchild", "above")).isEqualTo("grandchild");
+
+    run("ALTER TABLE parent DROP CONSTRAINT above");
+    run("ALTER TABLE parent ADD CONSTRAINT above CHECK (k > 1)");
+    assertThat(comment("child", "above")).isNull();
+    assertThat(comment("grandchild", "above")).isNull();
+
+    run("ALTER TABLE parent ALTER COLUMN k SET NOT NULL");
+    run("COMMENT ON CONSTRAINT parent_k_not_null ON grandchild IS 'old'");
+    run("ALTER TABLE parent ALTER COLUMN k DROP NOT NULL, ALTER COLUMN k SET NOT NULL");
+    assertThat(comment("grandchild", "parent_k_not_null")).isNull();
+  }
+
+  /** A table below keeps the comment of its own constraint, and loses that on a foreign key that goes with its table. */
+  @Test
+  void theCommentOfATableBelowStaysWithItsOwnConstraint() {
+    run("CREATE TABLE referred (id int PRIMARY KEY)");
+    run("CREATE TABLE parent (k int CONSTRAINT a CHECK (k > 0), j int CONSTRAINT nn NOT NULL, r int CONSTRAINT fk REFERENCES referred)");
+    run("CREATE TABLE other (i int CONSTRAINT nn NOT NULL)");
+    run("CREATE TABLE child (w int CONSTRAINT b CHECK (w > 0))");
+    database.command("sql", "ALTER TYPE child SUPERTYPE +parent").close();
+    database.command("sql", "ALTER TYPE child SUPERTYPE +other").close();
+    run("COMMENT ON CONSTRAINT a ON child IS 'inherited'");
+    run("COMMENT ON CONSTRAINT b ON child IS 'own'");
+    run("COMMENT ON CONSTRAINT nn ON child IS 'both'");
+    run("COMMENT ON CONSTRAINT fk ON child IS 'key'");
+
+    run("ALTER TABLE parent RENAME CONSTRAINT a TO b");
+    assertThat(comment("child", "b")).isEqualTo("own");
+    assertThat(comment("child", "a")).isNull();
+    run("ALTER TABLE parent ALTER COLUMN j DROP NOT NULL");
+    assertThat(comment("child", "nn")).isEqualTo("both");
+    run("DROP TABLE referred CASCADE");
+    assertThat(comment("child", "fk")).isNull();
+  }
+
+  private long sequenceComments() {
+    return database.getSchema().getType(Sequences.TYPE_NAME).getCustomKeys().stream().filter(key -> key.startsWith("postgresql_comment:")).count();
   }
 
   /** The text that the schema keeps: no catalog of this language lists the constraints. */

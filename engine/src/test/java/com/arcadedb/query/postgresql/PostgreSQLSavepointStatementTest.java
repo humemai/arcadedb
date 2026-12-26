@@ -19,6 +19,9 @@
 package com.arcadedb.query.postgresql;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.TransactionContext;
+import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
@@ -119,35 +122,226 @@ class PostgreSQLSavepointStatementTest extends TestHelper {
     run("ROLLBACK");
   }
 
+  /** One schema change each: ROLLBACK TO takes it back inside the block, and the COMMIT keeps it taken back. */
   @Test
-  void aSchemaChangeAfterTheSavepointIsNotTakenBackAndTheBlockStaysFailed() {
-    run("BEGIN");
-    run("SAVEPOINT a");
-    run("CREATE TABLE made (id int PRIMARY KEY)");
-    assertThatThrownBy(() -> run("ROLLBACK TO a")).hasMessageContaining("the schema changed after it");
-    assertState("25P02", "SELECT 1");
-    run("ROLLBACK");
-    assertThat(database.getSchema().existsType("made")).isFalse();
+  void aSchemaChangeAfterTheSavepointIsTakenBack() {
+    schemaFixture();
+    final String before = schema();
+    for (final String change : List.of("CREATE TABLE made (id serial PRIMARY KEY, t_id int REFERENCES t)",
+        "CREATE TABLE made AS SELECT id FROM t", "DROP TABLE kept", "CREATE VIEW seen2 AS SELECT id FROM t",
+        "CREATE OR REPLACE VIEW seen AS SELECT id, id + 1 AS next FROM t", "DROP VIEW seen", "CREATE SEQUENCE more",
+        "DROP SEQUENCE numbers", "ALTER SEQUENCE numbers RESTART WITH 100", "ALTER SEQUENCE numbers RENAME TO figures",
+        "CREATE TYPE size AS ENUM ('s')", "ALTER TYPE mood ADD VALUE 'sad'", "DROP TYPE mood",
+        "COMMENT ON TABLE t IS 'x'", "COMMENT ON COLUMN t.id IS 'x'", "ALTER TABLE t ADD COLUMN w int DEFAULT 5",
+        "ALTER TABLE t ADD COLUMN w int NOT NULL DEFAULT 5", "ALTER TABLE kept DROP COLUMN v",
+        "ALTER TABLE kept ALTER COLUMN v TYPE bigint", "ALTER TABLE kept ALTER COLUMN v SET NOT NULL",
+        "ALTER TABLE kept ADD CONSTRAINT kept_v UNIQUE (v)", "ALTER TABLE kept RENAME COLUMN v TO w",
+        "ALTER TABLE kept RENAME TO renamed", "ALTER TABLE keyed DROP CONSTRAINT keyed_v_key", "ALTER TABLE keyed DROP COLUMN v",
+        "ALTER TABLE keyed ALTER COLUMN v TYPE bigint", "TRUNCATE kept RESTART IDENTITY", "TRUNCATE kept")) {
+      run("BEGIN");
+      run("SAVEPOINT a");
+      try {
+        run(change);
+        run("ROLLBACK TO a");
+        assertThat(schema()).as(change).isEqualTo(before);
+        // and once more, from the same savepoint
+        run(change);
+        run("ROLLBACK TO a");
+        run("COMMIT");
+      } catch (final RuntimeException e) {
+        throw new AssertionError(change + ": " + e.getMessage(), e);
+      }
+      assertThat(schema()).as(change + ", committed").isEqualTo(before);
+    }
+    // RESTART was taken back every time
+    assertThat(column("SELECT nextval('numbers') AS n", "n")).containsExactly(1);
   }
 
-  /** Not only the first schema statement of the transaction. */
+  /** As a test fixture of a framework does: tables made, filled, indexed and altered under a savepoint, and all gone. */
   @Test
-  void aSchemaChangeAfterAnEarlierOneIsNotTakenBackEither() {
-    run("CREATE TABLE kept (id int PRIMARY KEY)");
+  void tablesMadeAndFilledAfterTheSavepointGoWithWhatWasAddedToThem() {
+    run("BEGIN");
+    run("INSERT INTO t VALUES (1)");
+    for (int round = 0; round < 3; round++) {
+      run("SAVEPOINT a");
+      run("CREATE TABLE parent (id serial PRIMARY KEY, name text)");
+      run("CREATE TABLE child (id serial PRIMARY KEY, parent_id int)");
+      run("INSERT INTO parent (name) VALUES ('p')");
+      run("SAVEPOINT b");
+      run("INSERT INTO child (parent_id) VALUES (1)");
+      run("ALTER TABLE child ADD CONSTRAINT child_parent FOREIGN KEY (parent_id) REFERENCES parent");
+      run("CREATE INDEX child_parent_id ON child (parent_id)");
+      run("ALTER TABLE parent ADD COLUMN extra int DEFAULT 1");
+      run("ROLLBACK TO a");
+      assertThat(database.getSchema().existsType("parent")).isFalse();
+      assertThat(database.getSchema().existsType("child")).isFalse();
+      run("RELEASE a");
+    }
+    run("INSERT INTO t VALUES (2)");
+    run("COMMIT");
+    assertThat(ids()).containsExactly(1, 2);
+    run("CREATE TABLE parent (id serial PRIMARY KEY)");
+  }
+
+  /** Changes made before the savepoint stay, those after it go, also when a release came in between. */
+  @Test
+  void onlyWhatFollowsTheSavepointIsTakenBack() {
+    run("BEGIN");
+    run("CREATE TABLE first (id int PRIMARY KEY)");
+    run("SAVEPOINT a");
+    run("CREATE TABLE second (id int PRIMARY KEY)");
+    run("SAVEPOINT b");
+    run("CREATE TABLE third (id int PRIMARY KEY)");
+    run("CREATE INDEX first_id ON first (id)");
+    run("ALTER TABLE first ADD COLUMN w int");
+    run("RELEASE b");
+    run("INSERT INTO first VALUES (1, 2)");
+    run("ROLLBACK TO a");
+    assertThat(database.getSchema().existsType("second")).isFalse();
+    assertThat(database.getSchema().existsType("third")).isFalse();
+    assertState("42703", "SELECT w FROM first");
+    run("ROLLBACK TO a");
+    run("CREATE INDEX first_id ON first (id)");
+    run("INSERT INTO first VALUES (1)");
+    run("COMMIT");
+    assertThat(database.getSchema().existsType("first")).isTrue();
+    assertThat(database.getSchema().existsType("second")).isFalse();
+  }
+
+  @Test
+  void aDroppedTableComesBackWithItsRowsAndARollbackOfTheBlockStillWorks() {
+    schemaFixture();
+    final String before = schema();
+    run("BEGIN");
+    run("INSERT INTO kept (v) VALUES (3)");
+    run("SAVEPOINT a");
+    run("DROP TABLE kept");
+    run("CREATE TABLE kept (other int)");
+    run("ROLLBACK TO a");
+    assertThat(column("SELECT v FROM kept ORDER BY v", "v")).containsExactly(2, 3);
+    run("DROP TABLE kept");
+    run("ROLLBACK");
+    assertThat(schema()).isEqualTo(before);
+    assertThat(column("SELECT v FROM kept ORDER BY v", "v")).containsExactly(2);
+  }
+
+  /** The take-back of an ALTER TABLE reads and writes rows, which it cannot do over writes that are still pending. */
+  @Test
+  void anAlteredTableWithPendingRowsIsRefusedAndTheBlockCanOnlyBeRolledBack() {
+    schemaFixture();
+    final String before = schema();
+    run("BEGIN");
+    run("INSERT INTO kept (v) VALUES (3)");
+    run("SAVEPOINT a");
+    run("ALTER TABLE kept ADD COLUMN w int");
+    assertState("0A000", "ROLLBACK TO a");
+    assertState("25P02", "SELECT 1");
+    assertState("0A000", "ROLLBACK TO a");
+    run("ROLLBACK");
+    assertThat(schema()).isEqualTo(before);
+    assertThat(column("SELECT v FROM kept ORDER BY v", "v")).containsExactly(2);
+  }
+
+  /** The first schema change of the block is under the savepoint: the COMMIT has still to be known as one. */
+  @Test
+  void aSchemaChangeAfterRollbackToIsCommitted() {
+    schemaFixture();
+    run("BEGIN");
+    run("SAVEPOINT a");
+    run("CREATE TABLE gone (id int)");
+    run("ROLLBACK TO a");
+    run("ALTER TABLE t ADD COLUMN w int");
+    run("CREATE TABLE stays (id int)");
+    run("DROP TABLE kept");
+    run("COMMIT");
+    run("SELECT w FROM t");
+    run("SELECT id FROM stays");
+    assertThat(database.getSchema().existsType("kept")).isFalse();
+    assertThat(database.getSchema().existsType("gone")).isFalse();
+  }
+
+  /** The counters of a TRUNCATE that a nested level committed stay, and there is nothing to run for them. */
+  @Test
+  void rollbackToAfterATruncateOfANestedTransaction() {
+    schemaFixture();
+    run("BEGIN");
+    run("SAVEPOINT a");
+    database.transaction(() -> run("TRUNCATE kept RESTART IDENTITY"), false);
+    run("ROLLBACK TO a");
+    run("COMMIT");
+  }
+
+  /** The index made under a savepoint goes with ROLLBACK TO, and the table it was made before stays. */
+  @Test
+  void anIndexOfAnOlderTableOfTheBlockGoesWithRollbackTo() {
+    run("BEGIN");
+    run("CREATE TABLE made (id int)");
+    run("SAVEPOINT a");
+    run("CREATE UNIQUE INDEX made_id ON made (id)");
+    run("ROLLBACK TO a");
+    run("INSERT INTO made VALUES (1), (1)");
+    run("COMMIT");
+  }
+
+  /** A rollback to a savepoint of the Java API takes no schema change back, so it is refused. */
+  @Test
+  void aSavepointOfTheJavaApiDoesNotTakeBackSchemaChanges() {
+    database.begin();
+    final TransactionContext transaction = ((DatabaseInternal) database).getTransaction();
+    transaction.setSavepoint("a");
+    run("CREATE TABLE made (id int)");
+    assertThatThrownBy(() -> transaction.rollbackToSavepoint("a")).hasMessageContaining("the schema changed after it");
+    database.rollback();
+  }
+
+  @Test
+  void aSchemaChangeOfANestedTransactionThatRolledBackIsNotTakenBack() {
+    run("BEGIN");
+    run("SAVEPOINT a");
+    assertThatThrownBy(() -> database.transaction(() -> {
+      run("CREATE TABLE nested (id int)");
+      throw new IllegalStateException("no");
+    }, false)).hasMessage("no");
+    assertState("0A000", "ROLLBACK TO a");
+    run("ROLLBACK");
+  }
+
+  @Test
+  void aSchemaChangeOfSqlIsRefused() {
+    run("BEGIN");
+    run("SAVEPOINT a");
+    database.command("sql", "CREATE DOCUMENT TYPE Other").close();
+    assertThatThrownBy(() -> run("ROLLBACK TO a")).hasMessageContaining("the schema changed after it");
+    run("ROLLBACK");
+  }
+
+  private void schemaFixture() {
+    run("INSERT INTO t VALUES (1)");
+    run("CREATE TABLE kept (id serial PRIMARY KEY, v int)");
+    run("INSERT INTO kept (v) VALUES (2)");
     run("CREATE VIEW seen AS SELECT id FROM t");
     run("CREATE SEQUENCE numbers");
-    for (final String change : List.of("DROP TABLE kept", "CREATE TABLE later (id int PRIMARY KEY)", "DROP VIEW seen",
-        "CREATE VIEW seen2 AS SELECT id FROM t", "CREATE TYPE mood AS ENUM ('a')", "CREATE SEQUENCE more",
-        "ALTER SEQUENCE numbers RESTART WITH 100", "COMMENT ON TABLE t IS 'x'", "ALTER TABLE t ADD COLUMN w int",
-        "TRUNCATE kept RESTART IDENTITY")) {
-      run("BEGIN");
-      run("CREATE TABLE scratch (id int PRIMARY KEY)");
-      run("SAVEPOINT a");
-      run(change);
-      assertThatThrownBy(() -> run("ROLLBACK TO a")).as(change).hasMessageContaining("the schema changed after it");
-      run("ROLLBACK");
-      assertThat(database.getSchema().existsType("kept")).isTrue();
-    }
+    run("CREATE TYPE mood AS ENUM ('a')");
+    run("CREATE TABLE keyed (id int PRIMARY KEY, v int UNIQUE)");
+    run("INSERT INTO keyed VALUES (1, 1)");
+  }
+
+  private String schema() {
+    final StringBuilder text = new StringBuilder();
+    for (final String query : List.of(
+        "SELECT table_name, column_name, data_type, is_nullable, column_default FROM information_schema.columns"
+            + " WHERE table_schema = 'public' ORDER BY table_name, ordinal_position",
+        "SELECT constraint_name, table_name FROM information_schema.table_constraints ORDER BY constraint_name",
+        "SELECT sequence_name FROM information_schema.sequences ORDER BY sequence_name",
+        "SELECT col_description('t'::regclass, 1) AS c, obj_description('t'::regclass) AS o",
+        "SELECT id FROM t ORDER BY id", "SELECT id, v FROM kept ORDER BY id"))
+      try (final ResultSet rows = database.query("postgresql", query)) {
+        rows.stream().forEach(row -> text.append(row.toJSON()).append('\n'));
+      }
+    // asked of the catalog, as a query that fails would fail the block
+    for (final String type : List.of("mood", "size"))
+      text.append(EnumTypes.find(database, type)).append('\n');
+    return text.toString();
   }
 
   @Test
@@ -171,6 +365,84 @@ class PostgreSQLSavepointStatementTest extends TestHelper {
     run("INSERT INTO t VALUES (7)");
     run("COMMIT");
     assertThat(ids()).containsExactly(7);
+  }
+
+  /** What was noted for a foreign key of a table that is taken back does not stand in the way of the same table made again. */
+  @Test
+  void aTableWithAForeignKeyIsMadeAgainAfterRollbackTo() {
+    run("INSERT INTO t VALUES (1)");
+    run("BEGIN");
+    for (int round = 0; round < 3; round++) {
+      run("SAVEPOINT a");
+      run("CREATE TABLE made (id serial PRIMARY KEY, t_id int REFERENCES t)");
+      run("CREATE INDEX made_t ON made (t_id)");
+      run("INSERT INTO made (t_id) VALUES (1)");
+      if (round < 2)
+        run("ROLLBACK TO a");
+    }
+    run("SAVEPOINT b");
+    assertThatThrownBy(() -> run("INSERT INTO made (t_id) VALUES (9)")).hasMessageContaining("violates foreign key constraint");
+    run("ROLLBACK TO b");
+    run("COMMIT");
+    assertThatThrownBy(() -> run("DELETE FROM t WHERE id = 1")).hasMessageContaining("violates foreign key constraint");
+    run("DELETE FROM made");
+    run("DELETE FROM t WHERE id = 1");
+    assertThat(ids()).isEmpty();
+  }
+
+  /** The commit reads the keys of what is left: the table that referred to the deleted row was taken back. */
+  @Test
+  void aRowIsDeletedAfterTheTableThatReferredToItsTableIsTakenBack() {
+    run("INSERT INTO t VALUES (1), (2)");
+    run("BEGIN");
+    run("SAVEPOINT a");
+    run("CREATE TABLE made (id serial PRIMARY KEY, t_id int REFERENCES t)");
+    run("DELETE FROM t WHERE id = 1");
+    run("INSERT INTO made (t_id) VALUES (2)");
+    run("ROLLBACK TO a");
+    run("DELETE FROM t WHERE id = 1");
+    run("COMMIT");
+    assertThat(ids()).containsExactly(2);
+  }
+
+  /** A row that lost its key in what is taken back does not count as deleted when the same tables are made again. */
+  @Test
+  void aDeleteThatIsTakenBackDoesNotCascadeLater() {
+    run("BEGIN");
+    for (int round = 0; round < 2; round++) {
+      run("SAVEPOINT a");
+      run("CREATE TABLE p (id int PRIMARY KEY)");
+      run("CREATE TABLE c (id int PRIMARY KEY, p_id int REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE)");
+      run("INSERT INTO p VALUES (1)");
+      if (round == 0) {
+        run("DELETE FROM p WHERE id = 1");
+        run("ROLLBACK TO a");
+      }
+    }
+    run("INSERT INTO c VALUES (1, 1)");
+    run("UPDATE p SET id = 2");
+    run("COMMIT");
+    assertThat(column("SELECT p_id FROM c", "p_id")).containsExactly(2);
+  }
+
+  /** The record id of a row that is taken back can be given to another row, which then has nothing to do with the key. */
+  @Test
+  void anUpdateThatIsTakenBackDoesNotMoveRowsLater() {
+    run("CREATE TABLE p (id int PRIMARY KEY)");
+    run("CREATE TABLE c (id int PRIMARY KEY, p_id int REFERENCES p ON UPDATE CASCADE)");
+    run("BEGIN");
+    run("SAVEPOINT a");
+    run("INSERT INTO p VALUES (3)");
+    run("UPDATE p SET id = 4 WHERE id = 3");
+    run("ROLLBACK TO a");
+    run("INSERT INTO p VALUES (9)");
+    run("INSERT INTO p VALUES (3)");
+    run("INSERT INTO c VALUES (1, 3)");
+    run("SAVEPOINT b");
+    assertThatThrownBy(() -> run("DELETE FROM p WHERE id = 3")).hasMessageContaining("violates foreign key constraint");
+    run("ROLLBACK TO b");
+    run("COMMIT");
+    assertThat(column("SELECT p_id FROM c", "p_id")).containsExactly(3);
   }
 
   /** What a deferred foreign key checks at the COMMIT are the writes that are left (fork issue #958). */
@@ -224,6 +496,12 @@ class PostgreSQLSavepointStatementTest extends TestHelper {
     try (final ResultSet rows = database.command("postgresql", statement)) {
       while (rows.hasNext())
         rows.next();
+    }
+  }
+
+  private List<Integer> column(final String query, final String name) {
+    try (final ResultSet rows = database.query("postgresql", query)) {
+      return rows.stream().map(row -> ((Number) row.getProperty(name)).intValue()).toList();
     }
   }
 

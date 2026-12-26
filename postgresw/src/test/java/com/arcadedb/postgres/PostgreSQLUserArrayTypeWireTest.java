@@ -31,6 +31,7 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -74,6 +75,50 @@ class PostgreSQLUserArrayTypeWireTest extends PostgresWireProtocolTestBase {
       // each array type is found under the name that pg_type lists for it
       assertThat(rows(statement, "SELECT typname FROM pg_type WHERE oid = '__orders'::regtype")).containsExactly("__orders");
       assertThat(rows(statement, "SELECT typname FROM pg_type WHERE oid = '___orders'::regtype")).containsExactly("___orders");
+    }
+  }
+
+  @Test
+  void theSchemaIsWalkedOnceForAThousandArrayParameters() throws Exception {
+    try (final Connection connection = connect(); final Statement statement = connection.createStatement()) {
+      statement.execute("CREATE TYPE mood AS ENUM ('sad', 'ok')");
+      final PGobject moods = new PGobject();
+      moods.setType("_mood");
+      moods.setValue("{ok}");
+      final String sql = "SELECT greatest(" + "cardinality(CAST(? AS text[])), ".repeat(999) + "cardinality(CAST(? AS text[])))";
+      final AtomicInteger walks = new AtomicInteger();
+      PostgresCatalog.TEST_SCHEMA_ARRAY_OIDS_BUILD = walks::incrementAndGet;
+      try (final PreparedStatement query = connection.prepareStatement(sql)) {
+        for (int i = 1; i <= 1_000; i++)
+          query.setObject(i, moods);
+        try (final ResultSet rows = query.executeQuery()) {
+          assertThat(rows.next()).isTrue();
+          assertThat(rows.getInt(1)).isEqualTo(1);
+        }
+      } finally {
+        PostgresCatalog.TEST_SCHEMA_ARRAY_OIDS_BUILD = null;
+      }
+      assertThat(walks).hasValue(1);
+    }
+  }
+
+  @Test
+  void theArrayTypeNamesAreBuiltOnceForAStatement() throws Exception {
+    try (final Connection connection = connect(); final Statement statement = connection.createStatement()) {
+      statement.execute("CREATE TYPE mood AS ENUM ('sad', 'ok')");
+      for (int i = 0; i < 20; i++)
+        statement.execute("CREATE TABLE t" + i + " (x int)");
+      final AtomicInteger builds = new AtomicInteger();
+      PostgresCatalog.TEST_ARRAY_NAMES_BUILD = builds::incrementAndGet;
+      try {
+        // each row of pg_class asks for the array type under its own name
+        assertThat(rows(statement, "SELECT count(('_' || relname)::regtype) FROM pg_class WHERE relname LIKE 't%' AND relkind = 'r'"))
+            .containsExactly("20");
+      } finally {
+        PostgresCatalog.TEST_ARRAY_NAMES_BUILD = null;
+      }
+      // once as the statement is parsed and once as it runs, not once for each of the 20 rows
+      assertThat(builds).hasValue(2);
     }
   }
 

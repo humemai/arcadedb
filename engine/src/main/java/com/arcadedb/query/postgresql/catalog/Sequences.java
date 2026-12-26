@@ -254,6 +254,11 @@ public final class Sequences {
           database.deleteRecord(found.next().asDocument());
       }
     });
+    // and the comment of each goes with it (fork issue #994)
+    if (Comments.hasSequenceComments(database))
+      for (final String key : keys)
+        if (Comments.ofSequence(database, key) != null)
+          Comments.setSequence(database, key, null);
   }
 
   /**

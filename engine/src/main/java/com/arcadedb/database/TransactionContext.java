@@ -461,6 +461,7 @@ public class TransactionContext implements Transaction {
   // Schema changes of this context's blocks (issue #14550): a schema statement is not part of the transaction, so no rollback takes it
   // back and a block that made one is unsafe to replay. Kept apart from commitCount for the reason above: no buffered write was published
   private       long                                 schemaChanges                = 0;
+  private       long                                 ownSchemaChanges                = 0;
   // The edges of unidirectional types this context's transactions created or deleted, for the queries that read their
   // incoming side (issue #8625). Created on the first such change; outlives the transaction, like the context.
   private       UnidirectionalEdgeChanges            unidirectionalEdgeChanges;
@@ -868,6 +869,14 @@ public class TransactionContext implements Transaction {
    */
   public void reportSchemaChange() {
     ++schemaChanges;
+  }
+
+  /**
+   * As {@link #reportSchemaChange()}, for a change that the caller takes back itself, in the {@code after} of
+   * {@link #rollbackToSavepoint(String, Runnable)}: a rollback to a savepoint without one is refused.
+   */
+  public void reportOwnSchemaChange() {
+    ++ownSchemaChanges;
   }
 
   /**
@@ -1320,13 +1329,14 @@ public class TransactionContext implements Transaction {
 
   private static final int MAX_SPARE_JOURNALS = 8;
 
-  private record Savepoint(String name, StatementSavepoint journal, long schemaChanges, String rollbackOnlyReason,
-      LinkedHashMap<Object, Runnable> undos) {
+  private record Savepoint(String name, StatementSavepoint journal, long schemaChanges, long ownSchemaChanges,
+      String rollbackOnlyReason, LinkedHashMap<Object, Runnable> undos) {
   }
 
   /**
    * Sets a savepoint: {@link #rollbackToSavepoint} takes the records and the index entries of the transaction back to this moment.
-   * Schema changes are not taken back: after a schema statement the rollback is refused, and one made through the Java schema API
+   * Schema changes are not taken back here: after a schema statement that was reported (see {@link #reportSchemaChange()}) the
+   * rollback is refused; a query language that reports none takes its own back. One made through the Java schema API
    * is not noticed.
    * Savepoints stack and a name may repeat, the newest one being meant. There is no limit on their number or on what is changed
    * under them: what it takes to undo the changes is memory of the transaction, like the pages it writes, held until the savepoint
@@ -1347,7 +1357,7 @@ public class TransactionContext implements Transaction {
         new StatementSavepoint(this) :
         spareJournals.removeLast();
     journal.begin(Integer.MAX_VALUE);
-    savepoints.add(new Savepoint(name, journal, schemaChanges, rollbackOnlyReason, new LinkedHashMap<>(0)));
+    savepoints.add(new Savepoint(name, journal, schemaChanges, ownSchemaChanges, rollbackOnlyReason, new LinkedHashMap<>(0)));
     statement = journal;
     // the object queued for the commit is the only copy of its update, and the caller may hold it and change it
     if (updatedRecords != null)
@@ -1370,11 +1380,20 @@ public class TransactionContext implements Transaction {
    *                              rollback-only
    */
   public void rollbackToSavepoint(final String name) {
+    rollbackToSavepoint(name, null);
+  }
+
+  /**
+   * As {@link #rollbackToSavepoint(String)}, then runs {@code after} before the savepoint journals again: for what takes back
+   * changes that are not journaled, such as those of the schema, and needs the records back first. What it does to the
+   * transaction is not taken back by a later rollback to the savepoint. What it throws leaves the savepoint set.
+   */
+  public void rollbackToSavepoint(final String name, final Runnable after) {
     checkSavepointCall();
     final int found = findSavepoint(name);
     final Savepoint target = savepoints.get(found);
     final String refusal = "Cannot roll back to savepoint '" + name + "': ";
-    if (schemaChanges != target.schemaChanges)
+    if (schemaChanges != target.schemaChanges || after == null && ownSchemaChanges != target.ownSchemaChanges)
       throw new TransactionException(refusal + "the schema changed after it");
     for (int i = savepoints.size() - 1; i >= found; i--) {
       final StatementSavepoint journal = savepoints.get(i).journal;
@@ -1407,8 +1426,15 @@ public class TransactionContext implements Transaction {
         spare(journal);
       }
     }
-    target.journal.begin(Integer.MAX_VALUE);
-    statement = target.journal;
+    try {
+      if (after != null && !undoFailed) {
+        after.run();
+        ownSchemaChanges = target.ownSchemaChanges;
+      }
+    } finally {
+      target.journal.begin(Integer.MAX_VALUE);
+      statement = target.journal;
+    }
     if (undoFailed) {
       for (final Savepoint savepoint : savepoints)
         savepoint.journal.markUnrestorable("an earlier rollback to a savepoint failed halfway");
@@ -7073,7 +7099,8 @@ public class TransactionContext implements Transaction {
   }
 
   public void removeFile(final int fileId) {
-    if (statement != null)
+    // a file that the transaction holds nothing of, such as an index that ALTER TABLE drops, takes nothing from a journal
+    if (statement != null && holdsWritesOfFile(fileId))
       statement.markUnrestorable("the statement dropped a file");
     if (newPages != null)
       newPages.values().removeIf(mutablePage -> fileId == mutablePage.getPageId().getFileId());
@@ -7099,6 +7126,13 @@ public class TransactionContext implements Transaction {
     final PaginatedComponent component = (PaginatedComponent) database.getSchema().getFileByIdIfExists(fileId);
     if (component instanceof LSMTreeIndexAbstract)
       indexChanges.removeIndex(component.getName());
+  }
+
+  private boolean holdsWritesOfFile(final int fileId) {
+    // which index a queued entry is for cannot be asked any more here, so any entry counts
+    return !indexChanges.isEmpty() || newPages != null && newPages.keySet().stream().anyMatch(page -> page.getFileId() == fileId)
+        || modifiedPages != null && modifiedPages.keySet().stream().anyMatch(page -> page.getFileId() == fileId)
+        || updatedRecords != null && updatedRecords.keySet().stream().anyMatch(rid -> rid.bucketId == fileId);
   }
 
   /**
@@ -7135,7 +7169,8 @@ public class TransactionContext implements Transaction {
    * @throws com.arcadedb.exception.ForeignKeyException when a key that is immediate now does not hold
    */
   public void setConstraintMode(final Collection<String> names, final boolean deferred) {
-    final ConstraintMark mark = markConstraints();
+    final Boolean allBefore = allConstraintsDeferred;
+    final Map<String, Boolean> modesBefore = constraintModes == null ? null : new HashMap<>(constraintModes);
     if (names == null) {
       allConstraintsDeferred = deferred;
       constraintModes = null;
@@ -7150,8 +7185,10 @@ public class TransactionContext implements Transaction {
       try {
         checks.checkPostponed(this::isDeferred);
       } catch (final RuntimeException e) {
-        // a SET CONSTRAINTS that is refused changes nothing
-        restoreConstraints(mark);
+        // a SET CONSTRAINTS that is refused leaves the modes as they were. What it checked waits for the next check, with what its
+        // referential actions wrote: only the statement that runs it can take both back
+        allConstraintsDeferred = allBefore;
+        constraintModes = modesBefore;
         throw e;
       }
   }

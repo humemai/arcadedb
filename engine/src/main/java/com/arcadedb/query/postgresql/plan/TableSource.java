@@ -345,6 +345,14 @@ public final class TableSource implements RelationSource {
     return table;
   }
 
+  /** The rows of a scan, with its condition, which a lookup does not test. */
+  @Override
+  public RowsOfTable rowsOfTable() {
+    return access != Access.SCAN || scanFilter != null && !scanFilter.isPure() ? null
+        : new RowsOfTable(this, IntStream.range(0, catalogColumns.size()).toArray(),
+            row -> scanFilter == null || Boolean.TRUE.equals(scanFilter.eval(row)) ? row : null);
+  }
+
   public boolean only() {
     return only;
   }

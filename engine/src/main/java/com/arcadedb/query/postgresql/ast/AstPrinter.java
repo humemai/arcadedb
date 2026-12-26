@@ -385,7 +385,7 @@ public final class AstPrinter {
       text.append(print(cte.name()));
       if (!cte.columns().isEmpty())
         text.append(" (").append(cte.columns().stream().map(AstPrinter::print).collect(Collectors.joining(", "))).append(')');
-      text.append(" AS (").append(print(cte.query())).append(')');
+      text.append(cte.materialized() == null ? " AS (" : cte.materialized() ? " AS MATERIALIZED (" : " AS NOT MATERIALIZED (").append(print(cte.query())).append(')');
     }
     return text;
   }

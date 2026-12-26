@@ -45,11 +45,30 @@ public final class Savepoints {
    *                                                one: the block can then only be rolled back
    */
   public static void rollbackTo(final Database database, final String name) {
+    final TransactionContext transaction = existing(database, name);
+    final RuntimeException[] schemaLeft = new RuntimeException[1];
     try {
-      existing(database, name).rollbackToSavepoint(name);
+      transaction.rollbackToSavepoint(name, () -> {
+        try {
+          PostgreSQLQueryEngine.takeBackToSavepoint(database);
+        } catch (final RuntimeException e) {
+          schemaLeft[0] = e;
+        }
+      });
     } catch (final TransactionException e) {
-      throw new PostgreSQLFeatureNotSupportedException(e.getMessage(), "Send ROLLBACK, which takes back the whole transaction");
+      throw refused(e.getMessage());
     }
+    if (schemaLeft[0] != null) {
+      // the records are back and the schema is not: neither a commit nor another rollback to a savepoint may follow
+      final String reason = "Cannot roll back to savepoint '" + name + "': " + schemaLeft[0].getMessage();
+      transaction.setRollbackOnly(reason);
+      transaction.reportSchemaChange();
+      throw refused(reason);
+    }
+  }
+
+  private static PostgreSQLFeatureNotSupportedException refused(final String reason) {
+    return new PostgreSQLFeatureNotSupportedException(reason, "Send ROLLBACK, which takes back the whole transaction");
   }
 
   private static TransactionContext existing(final Database database, final String name) {

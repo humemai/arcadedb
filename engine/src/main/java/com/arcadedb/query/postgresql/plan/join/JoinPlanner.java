@@ -196,6 +196,11 @@ public final class JoinPlanner {
 
     /** The table read through the best access path that the terms (single table conditions) offer, as the single-table plan. */
     TableSource narrow(TableSource table, List<Expression> terms, ExpressionCompiler compiler);
+
+    /** What is no table, with those of the terms on it that its query can take in it ({@code InnerConditions}). */
+    default RelationSource within(final RelationSource source, final List<Expression> terms, final RelationScope scope) {
+      return source;
+    }
   }
 
   /** Some conditions on a table: what a sample is taken for. */
@@ -1218,10 +1223,14 @@ public final class JoinPlanner {
   }
 
   private RelationSource leafSource(final Leaf leaf, final List<Conjunct> pushed) {
+    if (leaf.table == null) {
+      // not a part of an OR, which may raise an error that the rest of the OR guards it from
+      final RelationSource source = tables.within(leaf.source,
+          pushed.stream().filter(term -> !term.derived()).map(Conjunct::expression).toList(), scope(leaf));
+      return pushed.isEmpty() ? source : filtered(leaf, source, pushed);
+    }
     if (pushed.isEmpty())
       return leaf.source;
-    if (leaf.table == null)
-      return filtered(leaf, leaf.source, pushed);
     final List<Expression> terms = new ArrayList<>();
     for (final Conjunct term : pushed)
       terms.add(term.expression());
@@ -1477,7 +1486,9 @@ public final class JoinPlanner {
             + by + ")";
       final Supplier<String> lookup = probe.recordSlot() >= 0 ? probe.table().recordLine()
           : probe.columns() != null ? probe.table().lookupLine(probe.columns()) : probe.table().lookupLine(column);
-      rightLines = withFirstLine(rightRead, () -> lookup.get() + " for each left row");
+      final Supplier<String> each = () -> lookup.get() + " for each left row";
+      // the lines of a derived table say how it is read when it is read whole
+      rightLines = probe.row() == null ? withFirstLine(rightRead, each) : () -> List.of(each.get());
       break;
     }
     case HASH: {
@@ -1679,8 +1690,10 @@ public final class JoinPlanner {
       base = filteredRight.inner();
       filter = filteredRight.condition();
     }
-    if (!(base instanceof TableSource table))
+    final RelationSource.RowsOfTable derived = base instanceof TableSource ? null : base.rowsOfTable();
+    if (derived == null && !(base instanceof TableSource))
       return null;
+    final TableSource table = derived == null ? (TableSource) base : derived.table();
     // the lookup that the terms of the right input alone give it: each probe has its columns, so it reads a part of what that reads
     final Evaluable fixed = table.access() == TableSource.Access.INDEX && filter != null ? table.keyValues() : null;
     if (table.access() != TableSource.Access.SCAN && fixed == null)
@@ -1698,8 +1711,11 @@ public final class JoinPlanner {
       final Candidate candidate = candidates.get(i);
       if (!(candidate.rawRight() instanceof Evaluable.Slot slot))
         continue;
-      final Column column = table.table().columns().get(slot.index());
-      final Located end = edgeEnd(join, candidate);
+      final int number = derived == null ? slot.index() : derived.columns()[slot.index()];
+      if (number < 0)
+        continue;
+      final Column column = table.table().columns().get(number);
+      final Located end = derived == null ? edgeEnd(join, candidate) : null;
       // an end that refers to a key (fork issue #213): the walk that produced the edge rows kept the record at that end
       if (fixed == null && traversalRule && startBound && end != null && refersTo(end.column(), column, table.table())
           && walkOf(left, end.table().relation()) != null) {
@@ -1721,14 +1737,14 @@ public final class JoinPlanner {
       if (!fits)
         continue;
       if (column.kind() == Column.Kind.IDENTITY && columnType.isString() && fixed == null)
-        return new JoinSource.IndexProbe(table, column, i, filter, -1);
+        return of(new JoinSource.IndexProbe(table, column, i, filter, -1), derived);
       if (column.kind() == Column.Kind.PROPERTY && column.property() != null && !keyOf.containsKey(column.property())) {
         keyOf.put(column.property(), i);
         columnOf.put(column.property(), column);
       }
     }
     if (fixed == null)
-      return widest(table, filter, keyOf, columnOf, leftRows <= tableRows / 8);
+      return of(widest(table, filter, keyOf, columnOf, leftRows <= tableRows / 8), derived);
     final List<Column> looked = table.keyColumns();
     for (int i = 0; i < looked.size(); i++)
       // a join key on the same column would take the place of the value, and the probe would no longer read a part of the lookup
@@ -1737,6 +1753,10 @@ public final class JoinPlanner {
       else
         columnOf.put(looked.get(i).property(), looked.get(i));
     return widest(table, filter, keyOf, columnOf, leftRows <= rightRows / 8, fixed, looked);
+  }
+
+  private static JoinSource.IndexProbe of(final JoinSource.IndexProbe probe, final RelationSource.RowsOfTable derived) {
+    return probe == null || derived == null ? probe : probe.of(derived);
   }
 
   /**
@@ -1795,7 +1815,7 @@ public final class JoinPlanner {
     int named = 0;
     while (keys[named] < 0)
       named++;
-    return new JoinSource.IndexProbe(table, columns.get(named), keys[named], filter, -1, List.copyOf(columns), keys, fixed);
+    return new JoinSource.IndexProbe(table, columns.get(named), keys[named], filter, -1, List.copyOf(columns), keys, fixed, null);
   }
 
   /**

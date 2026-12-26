@@ -32,6 +32,7 @@ import com.arcadedb.query.postgresql.ast.DropStatement;
 import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.ast.SequenceOptions;
 import com.arcadedb.query.postgresql.catalog.Column;
+import com.arcadedb.query.postgresql.catalog.Comments;
 import com.arcadedb.query.postgresql.catalog.CommitWitnesses;
 import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
@@ -439,8 +440,13 @@ public final class SequencePlan {
       PostgreSQLQueryEngine.holdName(database, name);
       disown(found.key());
       final String restartMark = Sequences.restartMark(database, found.key());
+      final String comment = Comments.ofSequence(database, found.key());
       Sequences.remove(database, found.key());
-      takeBack.add(() -> Sequences.putBack(database, found, restartMark));
+      takeBack.add(() -> {
+        Sequences.putBack(database, found, restartMark);
+        if (comment != null)
+          Comments.setSequence(database, found.key(), comment);
+      });
       dropped.add(name);
     }
     return answer(dropped.isEmpty() ? "DROP SEQUENCE: no such sequence, nothing to do" : "DROP SEQUENCE " + String.join(", ", dropped));

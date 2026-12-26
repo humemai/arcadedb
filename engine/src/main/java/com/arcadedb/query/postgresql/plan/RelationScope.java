@@ -316,6 +316,11 @@ public final class RelationScope implements ExpressionCompiler.Scope {
     }
   }
 
+  /** The number of the column of this query that a reference reads, -1 for a column of a query around it and for a merged one of two types. */
+  int positionOf(final Expression.ColumnRef reference) {
+    return columnIdentity(reference) instanceof Identity(var scope, var position) && scope == this ? position : -1;
+  }
+
   /** A column of the rows of one scope. */
   private record Identity(RelationScope scope, int position) {
   }

@@ -57,6 +57,16 @@ public record SelectStatement(SourcePosition position, boolean distinct, List<Ex
     return new SelectStatement(position, distinct, distinctOn, items, from, where, groupBy, having, orderBy, limit, offset, others);
   }
 
+  /** The same query with this condition, or {@code null} for none. */
+  public SelectStatement withWhere(final Expression other) {
+    return new SelectStatement(position, distinct, distinctOn, items, from, other, groupBy, having, orderBy, limit, offset, windows);
+  }
+
+  /** The same query with this order and this {@code LIMIT}. */
+  public SelectStatement withFirst(final List<SortItem> order, final Expression most) {
+    return new SelectStatement(position, distinct, distinctOn, items, from, where, groupBy, having, order, most, offset, windows);
+  }
+
   public SelectStatement {
     Objects.requireNonNull(position, "position");
     distinctOn = List.copyOf(distinctOn);

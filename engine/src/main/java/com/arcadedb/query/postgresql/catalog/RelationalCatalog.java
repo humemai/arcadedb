@@ -117,6 +117,10 @@ public final class RelationalCatalog {
   private final Map<String, EnumTypes> enums;
   // see asMade(): the copy, and whether this is it
   private volatile RelationalCatalog made;
+  // see typeNames()
+  private volatile TypeNames         typeNames;
+  /** Told of each build of {@link #typeNames()}, for the tests. */
+  public static volatile Runnable    TEST_TYPE_NAMES_BUILD;
   private boolean                    asMade;
 
   private RelationalCatalog(final String databaseName, final Database database, final List<Table> tables, final List<Views> views,
@@ -369,6 +373,38 @@ public final class RelationalCatalog {
   /** Whether this is the catalog of {@link #asMade}. */
   public boolean isAsMade() {
     return asMade;
+  }
+
+  /**
+   * The names of the types that the relations and the enum types bring, as {@code ::regtype} looks a written name up.
+   *
+   * @param relations   the tables and the views by their own names
+   * @param enums       the names of the enum types
+   * @param byArrayName the element of each array type by the name of that type
+   */
+  public record TypeNames(Map<String, String> relations, Set<String> enums, Map<String, String> byArrayName) {
+  }
+
+  /**
+   * The {@link TypeNames} of this catalog, built at the first use and kept (fork issue #993): a cast reads them for each row, and
+   * to build them reads every relation. Two threads that build them at once build the same.
+   */
+  public TypeNames typeNames() {
+    TypeNames built = typeNames;
+    if (built == null) {
+      final Runnable hook = TEST_TYPE_NAMES_BUILD;
+      if (hook != null)
+        hook.run();
+      final Map<String, String> relations = new HashMap<>();
+      tables.forEach(table -> relations.put(table.name(), table.name()));
+      views.forEach(view -> relations.put(view.name(), view.name()));
+      final List<String> elements = new ArrayList<>(relations.keySet());
+      elements.addAll(enums.keySet());
+      final Map<String, String> byArrayName = new HashMap<>();
+      ArrayTypeNames.of(elements).forEach((element, arrayName) -> byArrayName.put(arrayName, element));
+      typeNames = built = new TypeNames(relations, enums.keySet(), byArrayName);
+    }
+    return built;
   }
 
   /** The enum type of this name, {@code null} when there is none. */

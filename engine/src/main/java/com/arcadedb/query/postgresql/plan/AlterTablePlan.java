@@ -272,6 +272,7 @@ public final class AlterTablePlan {
         reshaped = true;
       } else if (action instanceof AlterTableStatement.RenameConstraint rename) {
         renameConstraint(typeName, rename);
+        renameCommentsBelow(typeName, rename.from().value(), rename.to().value());
         return;
       } else if (action instanceof AlterTableStatement.RenameTable rename) {
         renameTable(found, rename);
@@ -424,8 +425,13 @@ public final class AlterTablePlan {
         }
         if (!set.notNull()) {
           // its comment goes now: a NOT NULL that the statement makes again has the name, and no comment
-          if (column.notNull)
-            setCustomValue(typeName, Comments.constraintKey(notNullName(type, table.name(), column.property)), null);
+          if (column.notNull) {
+            final String constraint = notNullName(type, table.name(), column.property);
+            for (final String name : withTypesBelow(typeName))
+              // a table below keeps the comment where it has a constraint of the name from somewhere else too
+              if (name.equals(typeName) || !keepsWithout(database.getSchema().getType(name), constraint, typeName))
+                setCustomValue(name, Comments.constraintKey(constraint), null);
+          }
           forgetNotNullNames(typeName, column.property);
         }
         column.notNull = set.notNull();
@@ -1650,15 +1656,68 @@ public final class AlterTablePlan {
   }
 
   /** Takes away the comments on constraints that the table no longer has, so that a later one of the name starts without one. */
+  // also below: a child table keeps its own comment on a constraint that it has from this one (fork issue #994)
   private void forgetConstraintComments(final String typeName) {
-    final DocumentType type = database.getSchema().getType(typeName);
-    final List<String> commented = Comments.commentedConstraints(type);
-    if (commented.isEmpty())
-      return;
-    final Set<String> there = constraintNames(current(typeName));
-    for (final String name : commented)
-      if (!there.contains(name))
-        setCustomValue(typeName, Comments.constraintKey(name), null);
+    RelationalCatalog catalog = null;
+    for (final String name : withTypesBelow(typeName)) {
+      final List<String> commented = Comments.commentedConstraints(database.getSchema().getType(name));
+      if (commented.isEmpty())
+        continue;
+      // one for the walk: to build it reads the whole schema, and a comment that goes changes none of its names
+      if (catalog == null)
+        catalog = RelationalCatalog.of(database);
+      final Set<String> there = constraintNamesIn(catalog, name);
+      for (final String constraint : commented)
+        if (!there.contains(constraint))
+          setCustomValue(name, Comments.constraintKey(constraint), null);
+    }
+  }
+
+  /** The comment of a child table on a constraint that it has from the renamed one takes the new name with it. */
+  private void renameCommentsBelow(final String typeName, final String from, final String to) {
+    RelationalCatalog catalog = null;
+    for (final String name : withTypesBelow(typeName)) {
+      final String comment = Comments.ofConstraint(database.getSchema().getType(name), from);
+      if (comment == null)
+        continue;
+      if (catalog == null)
+        catalog = RelationalCatalog.of(database);
+      final Set<String> there = constraintNamesIn(catalog, name);
+      // a table that declares a constraint of the old name itself keeps its comment
+      if (there.contains(from) || !there.contains(to))
+        continue;
+      setCustomValue(name, Comments.constraintKey(from), null);
+      // and one that declares a constraint of the new name itself keeps that one's
+      if (!ownConstraintNames(database.getSchema().getType(name), Set.of()).contains(to))
+        setCustomValue(name, Comments.constraintKey(to), comment);
+    }
+  }
+
+  private Set<String> constraintNamesIn(final RelationalCatalog catalog, final String typeName) {
+    final Table table = catalog.findTable(Identifier.quoted(typeName));
+    return table != null ? constraintNames(table) : constraintNames(database.getSchema().getType(typeName));
+  }
+
+  /** Whether the type has a constraint of the name other than through the type {@code altered}. */
+  private static boolean keepsWithout(final DocumentType type, final String constraint, final String altered) {
+    if (type.getName().equals(altered))
+      return false;
+    return ownConstraintNames(type, Set.of()).contains(constraint)
+        || type.getSuperTypes().stream().anyMatch(parent -> keepsWithout(parent, constraint, altered));
+  }
+
+  /** The type and every type below it, each once. */
+  private Set<String> withTypesBelow(final String typeName) {
+    final Set<String> names = new LinkedHashSet<>();
+    final Deque<DocumentType> left = new ArrayDeque<>();
+    left.add(database.getSchema().getType(typeName));
+    while (!left.isEmpty()) {
+      final DocumentType type = left.pop();
+      // a diamond reaches a child through every path
+      if (names.add(type.getName()))
+        left.addAll(type.getSubTypes());
+    }
+    return names;
   }
 
   private void removeKey(final String declaring, final String name) {
@@ -1666,6 +1725,9 @@ public final class AlterTablePlan {
     final List<ForeignKey> left = foreignKeys(database.getSchema().getType(declaring)).stream()
         .filter(key -> !key.name().equals(name)).toList();
     setCustomValue(declaring, ForeignKey.CUSTOM_KEY, left.isEmpty() ? null : ForeignKey.toJson(left));
+    for (final String below : withTypesBelow(declaring))
+      if (!constraintNames(database.getSchema().getType(below)).contains(name))
+        setCustomValue(below, Comments.constraintKey(name), null);
   }
 
   private static List<IndexSnapshot> indexesOf(final DocumentType type, final String property) {

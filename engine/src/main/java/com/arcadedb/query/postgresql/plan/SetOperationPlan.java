@@ -112,6 +112,14 @@ final class SetOperationPlan implements QueryPlan {
     checkLiterals(right);
   }
 
+  QueryPlan left() {
+    return left;
+  }
+
+  QueryPlan right() {
+    return right;
+  }
+
   @Override
   public List<PostgreSQLResultSet.Column> columns() {
     return columns;
