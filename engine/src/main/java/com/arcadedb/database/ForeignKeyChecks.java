@@ -62,10 +62,31 @@ final class ForeignKeyChecks {
   }
 
   /**
-   * @param value   the key, in the types of the index that changed
-   * @param records for the referenced side, the records that lost the key, else the last record that took it
+   * @param value the key, in the types of the index that changed
+   * @param left  what is left to look at, which the notes of one id share
    */
-  private record Note(ForeignKeys.Resolved key, boolean referencedSide, Object[] value, Set<RID> records) {
+  private record Note(ForeignKeys.Resolved key, boolean referencedSide, Object[] value, Left left) {
+    /** For the referenced side, the records that lost the key, else the last record that took it. */
+    Set<RID> records() {
+      return left.records;
+    }
+
+    /** Whether nothing of it is left: its table can be gone then, with the indexes that the key names. */
+    boolean isTakenBack() {
+      return left.times == 0;
+    }
+  }
+
+  private static final class Left {
+    private final Set<RID> records = new LinkedHashSet<>(1);
+    /** how often the key was noted, but for what was taken back */
+    private       int      times;
+    /** where in {@link #steps} its last step is, -1 for none */
+    private       int      lastStep = -1;
+  }
+
+  /** What was left before a change, to go back to. */
+  private record Step(Left left, List<RID> records, int times) {
   }
 
   /** The records that the changes of this transaction add to a key of an index, and take from it. */
@@ -81,8 +102,9 @@ final class ForeignKeyChecks {
   // what is checked later than the statement that wrote it, its actions run
   private       Map<Id, Note>           postponed = new LinkedHashMap<>();
   private final IntHashSet              files   = new IntHashSet();
-  // the losses of a key that were acted on, to give back to their notes when the actions are taken back
-  private final List<Map.Entry<Note, List<RID>>> acted = new ArrayList<>();
+  // the changes of what is left, the first one of each note since the last mark: a mark is all that is gone back to
+  private final List<Step>              steps  = new ArrayList<>();
+  private       int                     marked;
 
   ForeignKeyChecks(final DatabaseInternal database, final TransactionIndexContext changes) {
     this.database = database;
@@ -96,11 +118,14 @@ final class ForeignKeyChecks {
         return;
     final Id id = new Id(key.type(), key.key().name(), referencedSide, new TransactionIndexContext.ComparableKey(value));
     Note note = all.get(id);
-    if (note == null || !note.key().equals(key)) {
-      // ALTER CONSTRAINT changed the key since the note was made
-      note = new Note(key, referencedSide, value.clone(), note == null ? new LinkedHashSet<>(1) : note.records());
+    if (note == null || note.key() != key) {
+      // The schema changed since the note was made: ALTER CONSTRAINT, or an index of the key that was made again. Not equals(), which
+      // asks the indexes, and those of a table that a rollback to a savepoint took back do not answer any more
+      note = new Note(key, referencedSide, value.clone(), note == null ? new Left() : note.left());
       all.put(id, note);
     }
+    step(note.left());
+    note.left().times++;
     if (!referencedSide)
       note.records().clear();
     if (rid != null)
@@ -109,20 +134,34 @@ final class ForeignKeyChecks {
   }
 
   /** How much waited to be checked, and how much was acted on, when {@link #mark()} was called. */
-  record Mark(Map<Id, Note> postponed, int postponedSize, Map<Id, Note> pending, int pendingSize, int acted) {
+  record Mark(Map<Id, Note> postponed, int postponedSize, Map<Id, Note> pending, int pendingSize, int steps) {
   }
 
   /** The checks that wait now, or null for none: a statement that is taken back leaves no other (fork issue #958). */
   Mark mark() {
-    return postponed.isEmpty() && pending.isEmpty() && acted.isEmpty() ? null
-        : new Mark(postponed, postponed.size(), pending, pending.size(), acted.size());
+    marked = steps.size();
+    return postponed.isEmpty() && pending.isEmpty() && steps.isEmpty() ? null
+        : new Mark(postponed, postponed.size(), pending, pending.size(), steps.size());
+  }
+
+  /** To be called before what is left changes. */
+  private void step(final Left left) {
+    if (left.lastStep >= marked)
+      return;
+    left.lastStep = steps.size();
+    steps.add(new Step(left, List.copyOf(left.records), left.times));
   }
 
   void restore(final Mark mark) {
-    while (acted.size() > (mark == null ? 0 : mark.acted())) {
-      final Map.Entry<Note, List<RID>> last = acted.removeLast();
-      last.getKey().records().addAll(last.getValue());
+    // records that lost a key in what is taken back did not lose it, and their ids can be given to other records
+    while (steps.size() > (mark == null ? 0 : mark.steps())) {
+      final Step last = steps.removeLast();
+      last.left().records.clear();
+      last.left().records.addAll(last.records());
+      last.left().times = last.times();
+      last.left().lastStep = -1;
     }
+    marked = steps.size();
     postponed = mark == null ? new LinkedHashMap<>() : truncate(mark.postponed(), mark.postponedSize());
     pending = mark == null ? new LinkedHashMap<>() : truncate(mark.pending(), mark.pendingSize());
   }
@@ -206,7 +245,7 @@ final class ForeignKeyChecks {
       // each loss of a key is acted on once: a later one finds other records under the key
       final List<RID> removed = List.copyOf(note.records());
       if (!removed.isEmpty())
-        acted.add(Map.entry(note, removed));
+        step(note.left());
       note.records().clear();
       for (final RID rid : removed) {
         final Document row = load(rid);
@@ -297,7 +336,7 @@ final class ForeignKeyChecks {
   IntHashSet referencedFiles() {
     // a record that lost a key was written, so its file is locked already
     for (final Note note : all.values())
-      if (!note.referencedSide() && !changesOf(note.key().referringIndex(), note.value()).added().isEmpty()
+      if (!note.isTakenBack() && !note.referencedSide() && !changesOf(note.key().referringIndex(), note.value()).added().isEmpty()
           && changesOf(note.key().referencedIndex(), note.value()).added().isEmpty())
         for (final RID rid : find(note.key().referencedIndex(), note.value(), Integer.MAX_VALUE))
           files.add(rid.getBucketId());
@@ -310,7 +349,9 @@ final class ForeignKeyChecks {
     database.begin(Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
     try {
       for (final Note note : all.values())
-        if (note.referencedSide())
+        if (note.isTakenBack())
+          continue;
+        else if (note.referencedSide())
           checkRemovedKey(note);
         else
           checkTakenKey(note);

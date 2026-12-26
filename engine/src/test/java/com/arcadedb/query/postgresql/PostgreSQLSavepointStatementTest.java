@@ -367,6 +367,84 @@ class PostgreSQLSavepointStatementTest extends TestHelper {
     assertThat(ids()).containsExactly(7);
   }
 
+  /** What was noted for a foreign key of a table that is taken back does not stand in the way of the same table made again. */
+  @Test
+  void aTableWithAForeignKeyIsMadeAgainAfterRollbackTo() {
+    run("INSERT INTO t VALUES (1)");
+    run("BEGIN");
+    for (int round = 0; round < 3; round++) {
+      run("SAVEPOINT a");
+      run("CREATE TABLE made (id serial PRIMARY KEY, t_id int REFERENCES t)");
+      run("CREATE INDEX made_t ON made (t_id)");
+      run("INSERT INTO made (t_id) VALUES (1)");
+      if (round < 2)
+        run("ROLLBACK TO a");
+    }
+    run("SAVEPOINT b");
+    assertThatThrownBy(() -> run("INSERT INTO made (t_id) VALUES (9)")).hasMessageContaining("violates foreign key constraint");
+    run("ROLLBACK TO b");
+    run("COMMIT");
+    assertThatThrownBy(() -> run("DELETE FROM t WHERE id = 1")).hasMessageContaining("violates foreign key constraint");
+    run("DELETE FROM made");
+    run("DELETE FROM t WHERE id = 1");
+    assertThat(ids()).isEmpty();
+  }
+
+  /** The commit reads the keys of what is left: the table that referred to the deleted row was taken back. */
+  @Test
+  void aRowIsDeletedAfterTheTableThatReferredToItsTableIsTakenBack() {
+    run("INSERT INTO t VALUES (1), (2)");
+    run("BEGIN");
+    run("SAVEPOINT a");
+    run("CREATE TABLE made (id serial PRIMARY KEY, t_id int REFERENCES t)");
+    run("DELETE FROM t WHERE id = 1");
+    run("INSERT INTO made (t_id) VALUES (2)");
+    run("ROLLBACK TO a");
+    run("DELETE FROM t WHERE id = 1");
+    run("COMMIT");
+    assertThat(ids()).containsExactly(2);
+  }
+
+  /** A row that lost its key in what is taken back does not count as deleted when the same tables are made again. */
+  @Test
+  void aDeleteThatIsTakenBackDoesNotCascadeLater() {
+    run("BEGIN");
+    for (int round = 0; round < 2; round++) {
+      run("SAVEPOINT a");
+      run("CREATE TABLE p (id int PRIMARY KEY)");
+      run("CREATE TABLE c (id int PRIMARY KEY, p_id int REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE)");
+      run("INSERT INTO p VALUES (1)");
+      if (round == 0) {
+        run("DELETE FROM p WHERE id = 1");
+        run("ROLLBACK TO a");
+      }
+    }
+    run("INSERT INTO c VALUES (1, 1)");
+    run("UPDATE p SET id = 2");
+    run("COMMIT");
+    assertThat(column("SELECT p_id FROM c", "p_id")).containsExactly(2);
+  }
+
+  /** The record id of a row that is taken back can be given to another row, which then has nothing to do with the key. */
+  @Test
+  void anUpdateThatIsTakenBackDoesNotMoveRowsLater() {
+    run("CREATE TABLE p (id int PRIMARY KEY)");
+    run("CREATE TABLE c (id int PRIMARY KEY, p_id int REFERENCES p ON UPDATE CASCADE)");
+    run("BEGIN");
+    run("SAVEPOINT a");
+    run("INSERT INTO p VALUES (3)");
+    run("UPDATE p SET id = 4 WHERE id = 3");
+    run("ROLLBACK TO a");
+    run("INSERT INTO p VALUES (9)");
+    run("INSERT INTO p VALUES (3)");
+    run("INSERT INTO c VALUES (1, 3)");
+    run("SAVEPOINT b");
+    assertThatThrownBy(() -> run("DELETE FROM p WHERE id = 3")).hasMessageContaining("violates foreign key constraint");
+    run("ROLLBACK TO b");
+    run("COMMIT");
+    assertThat(column("SELECT p_id FROM c", "p_id")).containsExactly(3);
+  }
+
   /** What a deferred foreign key checks at the COMMIT are the writes that are left (fork issue #958). */
   @Test
   void aDeferredForeignKeyChecksWhatIsLeftAfterRollbackTo() {
