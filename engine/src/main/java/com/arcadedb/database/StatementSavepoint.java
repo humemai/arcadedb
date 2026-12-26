@@ -33,7 +33,10 @@ import com.arcadedb.utility.RidHashSet;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Set;
 import java.util.logging.Level;
 
 /**
@@ -102,6 +105,7 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
   private boolean   readQueuedRecord;
   private Throwable nestedFailure;
   private long      beginSequence;
+  private int       indexJournalBreaks;
   private long      epoch;
   private int       limit;
 
@@ -137,6 +141,8 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
   private RidHashSet queuedInStatement;
   // The cached records the statement obtained clean: the ones that are dirty when it fails were changed by it and are reloaded
   private List<Record> obtained = new ArrayList<>();
+  // under a savepoint, which has no limit, the ones already in the list: one object is kept once however often it is read
+  private Set<Record>  obtainedOnce;
   // The records an earlier statement queued for an update and this one read: the object IS the only copy of that update, so what the
   // record held before the statement is kept, to be installed back in place if the statement fails. Three kinds can be kept: a
   // document whose type has no EXTERNAL property, an edge segment and the stripe directory of a super-node; reading a queued record
@@ -184,6 +190,7 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
     commitCheckMarks = tx.markCommitChecks();
     constraintMark = tx.markConstraints();
     indexJournalMark = tx.getIndexChanges().beginStatementJournal(limit);
+    indexJournalBreaks = tx.getIndexChanges().getStatementJournalBreaks();
   }
 
   // ------------------------------------------------------------------------------------------------------------------------------
@@ -349,8 +356,18 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
       if (obtained.size() >= limit)
         markUnrestorable("the statement read more than " + limit + " records the transaction wrote");
       else
-        obtained.add(record);
+        keepObtained(record);
     }
+  }
+
+  private void keepObtained(final Record record) {
+    if (limit == Integer.MAX_VALUE) {
+      if (obtainedOnce == null)
+        obtainedOnce = Collections.newSetFromMap(new IdentityHashMap<>());
+      if (!obtainedOnce.add(record))
+        return;
+    }
+    obtained.add(record);
   }
 
   private void snapshotPending(final RID rid, final Record record) {
@@ -512,7 +529,7 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
       markUnrestorable("the transaction the statement ran in ended while it was running");
       return false;
     }
-    if (!tx.getIndexChanges().isStatementJournalIntact()) {
+    if (!tx.getIndexChanges().isStatementJournalIntact(indexJournalBreaks)) {
       markUnrestorable("the statement queued more than " + limit + " index entries, or an index lane it queued to was dropped or replaced");
       return false;
     }
@@ -664,7 +681,7 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
   /** Whether {@link #rollback()} would take everything back. */
   boolean isRestorable() {
     return active && !rolledBack && unrestorable == null && tx.getStatus() == TransactionContext.STATUS.BEGUN
-        && tx.getBeginSequence() == beginSequence && tx.getIndexChanges().isStatementJournalIntact();
+        && tx.getBeginSequence() == beginSequence && tx.getIndexChanges().isStatementJournalIntact(indexJournalBreaks);
   }
 
   /** Whether an undo stopped halfway: the journals below then describe a transaction that no longer exists. */
@@ -729,7 +746,7 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
     // a clean one stays clean until it is read again
     for (final Record record : newer.obtained)
       if (record instanceof MutableDocument document && document.isDirty())
-        obtained.add(record);
+        keepObtained(record);
   }
 
   private void keepSnapshot(final Record record, final Binary snapshot, final Binary buffer, final boolean dirty,
@@ -783,6 +800,7 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
     }
     queuedInStatement = null;
     snapshotted = null;
+    obtainedOnce = null;
     scannedBuckets = null;
     commitCheckMarks = null;
     constraintMark = null;

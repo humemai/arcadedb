@@ -77,6 +77,8 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
   // #10955: set when the properties were loaded from stored content that did not fully decode, so the map lacks what could not be
   // read. Saving such a record would rewrite it without that data: the update is refused instead. Null when nothing was lost
   private   String              undecodableContent;
+  // queued for the commit when a savepoint was set: the next access shows it to the journal before the caller can change it
+  private   boolean             watchedBySavepoint;
 
   protected MutableDocument(final Database database, final DocumentType type, final RID rid) {
     super(database, type, rid, null);
@@ -195,6 +197,8 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
   }
 
   public MutableDocument fromMap(final Map<String, Object> map) {
+    if (watchedBySavepoint)
+      showToSavepoint();
     this.map = new LinkedHashMap<>(map.size());
     // AN EXPLICIT OVERWRITE OF THE WHOLE CONTENT: WHAT COULD NOT BE READ IS REPLACED ON PURPOSE
     this.undecodableContent = null;
@@ -798,7 +802,19 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
       buffer = readBuffer;
   }
 
+  void watchForSavepoint() {
+    watchedBySavepoint = true;
+  }
+
+  private void showToSavepoint() {
+    final TransactionContext tx = ((DatabaseInternal) database).getTransactionIfExists();
+    if (tx != null)
+      tx.keepForSavepoint(this);
+  }
+
   protected void checkForLazyLoadingProperties() {
+    if (watchedBySavepoint)
+      showToSavepoint();
     if (this.map == null) {
       if (buffer == null) {
         if (this instanceof EmbeddedDocument)

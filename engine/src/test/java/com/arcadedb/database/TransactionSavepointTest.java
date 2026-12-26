@@ -18,7 +18,9 @@
  */
 package com.arcadedb.database;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
+import com.arcadedb.event.BeforeRecordUpdateListener;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.TransactionException;
 import com.arcadedb.graph.Vertex;
@@ -29,6 +31,7 @@ import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Random;
 import java.util.TreeMap;
@@ -428,6 +431,78 @@ class TransactionSavepointTest extends TestHelper {
     assertThat(found).containsExactly("a=3");
   }
 
+  /** The object was saved before the savepoint and is held: changed under it, saved or not, it goes back. */
+  @Test
+  void aHeldObjectChangedUnderASavepointGoesBack() {
+    sql("CREATE DOCUMENT TYPE D");
+    database.transaction(() -> sql("INSERT INTO D SET k = 1, t = 'committed'"));
+    for (final boolean save : new boolean[] { true, false }) {
+      database.begin();
+      final MutableDocument held = database.iterateType("D", false).next().asDocument(true).modify();
+      held.set("t", "before " + save).save();
+      tx().setSavepoint("s");
+      held.set("t", "after");
+      if (save)
+        held.save();
+      tx().rollbackToSavepoint("s");
+      assertThat(held.getString("t")).isEqualTo("before " + save);
+      database.commit();
+      database.transaction(
+          () -> assertThat(database.iterateType("D", false).next().asDocument(true).getString("t")).isEqualTo("before " + save));
+    }
+  }
+
+  /** Index entries lost to a removed lane spoil the savepoints set before, not the ones set after. */
+  @Test
+  void aRemovedIndexLaneDoesNotBlockLaterSavepoints() {
+    sql("CREATE DOCUMENT TYPE D");
+    sql("CREATE PROPERTY D.k INTEGER");
+    database.begin();
+    tx().setSavepoint("a");
+    sql("INSERT INTO D SET k = 1");
+    tx().getIndexChanges().removeIndex("any");
+    tx().setSavepoint("b");
+    sql("INSERT INTO D SET k = 2");
+    tx().rollbackToSavepoint("b");
+    assertThat(keys("SELECT FROM D")).containsExactly(1);
+    assertThatThrownBy(() -> tx().rollbackToSavepoint("a")).isInstanceOf(TransactionException.class);
+    database.rollback();
+  }
+
+  /** A listener refuses the update of a record the transaction had already queued: the savepoint takes it off the object. */
+  @Test
+  void aVetoedUpdateOfAQueuedRecordIsTakenBack() {
+    sql("CREATE DOCUMENT TYPE D");
+    database.transaction(() -> sql("INSERT INTO D SET k = 1, v = 0"));
+    final BeforeRecordUpdateListener veto = record -> ((Document) record).getInteger("v") != 2;
+    database.getEvents().registerListener(veto);
+    try {
+      database.begin();
+      final MutableDocument held = database.iterateType("D", false).next().asDocument(true).modify();
+      held.set("v", 1).save();
+      tx().setSavepoint("s");
+      held.set("v", 2).save();
+      tx().rollbackToSavepoint("s");
+      database.commit();
+      database.transaction(
+          () -> assertThat(database.iterateType("D", false).next().asDocument(true).getInteger("v")).isEqualTo(1));
+    } finally {
+      database.getEvents().unregisterListener(veto);
+    }
+  }
+
+  @Test
+  void noSavepointCallWhileAStatementRuns() {
+    database.getConfiguration().setValue(GlobalConfiguration.TX_STATEMENT_SAVEPOINT_MAX_ENTRIES, 0);
+    database.begin();
+    tx().beginStatement();
+    assertThatThrownBy(() -> tx().setSavepoint("s")).isInstanceOf(TransactionException.class)
+        .hasMessageContaining("while a statement is running");
+    tx().endStatement(null);
+    tx().setSavepoint("s");
+    database.rollback();
+  }
+
   private List<Integer> keys(final String query) {
     try (final ResultSet result = database.query("sql", query)) {
       return result.stream().map(TransactionSavepointTest::key).toList();
@@ -445,7 +520,7 @@ class TransactionSavepointTest extends TestHelper {
       for (final String property : row.getPropertyNames())
         if (property.matches("(?i).*(error|invalid|corrupt|missing|warning).*")) {
           final Object value = row.getProperty(property);
-          assertThat(value instanceof Number n ? n.longValue() : value instanceof java.util.Collection<?> c ? c.size() : 0L)
+          assertThat(value instanceof Number n ? n.longValue() : value instanceof Collection<?> c ? c.size() : 0L)
               .as(property).isZero();
         }
     }

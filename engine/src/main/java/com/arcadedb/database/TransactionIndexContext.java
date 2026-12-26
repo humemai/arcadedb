@@ -167,7 +167,7 @@ public class TransactionIndexContext {
    */
   private       boolean                                                      statementJournal;
   /** A lane the journal points at was dropped or replaced, so taking the statement back would leave the lanes wrong. */
-  private       boolean                                                      statementJournalBroken;
+  private       int                                                          statementJournalBreaks;
   /** The journal is dropped, and the statement can no longer be taken back, past this many entries: a bulk statement must not hold one holder per key. */
   private       int                                                          statementJournalLimit;
   /** Whether a write of a UNIQUE key asks the committed index for the key at once: see {@link #armEarlyUniqueCheck()}. */
@@ -605,7 +605,8 @@ public class TransactionIndexContext {
 
   public void removeIndex(final String indexName) {
     // The lane goes with the entries a statement journal may point at (issue #10346)
-    statementJournalBroken = statementJournal;
+    if (statementJournal)
+      ++statementJournalBreaks;
     final TreeMap<ComparableKey, Map<IndexKey, IndexKey>> ordered = indexEntries.remove(indexName);
     unorderedEntries.remove(indexName);
     final IndexInternal owner = indexPerLane.remove(indexName);
@@ -1004,7 +1005,8 @@ public class TransactionIndexContext {
   }
 
   public void setKeys(final Map<String, TreeMap<ComparableKey, Map<IndexKey, IndexKey>>> keysTx) {
-    statementJournalBroken = statementJournal;
+    if (statementJournal)
+      ++statementJournalBreaks;
     indexEntries = keysTx;
     // These lanes carry no index reference, so they cannot be resolved by identity: getIndexKeyLanes falls back to
     // the by-name walk while any of them is present (issue #7967).
@@ -1295,18 +1297,16 @@ public class TransactionIndexContext {
    * Starts journalling what the statement that begins now queues, so {@link #undoStatementChanges(int)} can take it back (issue
    * #10346). One statement at a time, like the transaction's savepoint it belongs to.
    *
-   * @param limit how many entries the journal may hold: past it the journal is dropped and {@link #isStatementJournalIntact()} turns
+   * @param limit how many entries the journal may hold: past it the journal is dropped and {@link #isStatementJournalIntact} turns
    *              false, so a bulk statement does not hold an entry per key
    * @return the position of the journal to hand back to {@link #undoStatementChanges(int)}
    */
   public int beginStatementJournal(final int limit) {
     statementJournalLimit = limit;
     statementJournal = true;
-    // a journal below this one keeps what it recorded, and whether it can still be used
-    if (recordUndoSize < 0) {
-      statementJournalBroken = false;
+    // a journal below this one keeps what it recorded
+    if (recordUndoSize < 0)
       recordUndoSize = 0;
-    }
     recordUndoMark = recordUndoSize;
     return recordUndoSize;
   }
@@ -1317,8 +1317,13 @@ public class TransactionIndexContext {
   }
 
   /** Whether the statement journal still describes the lanes: false once a lane it points at was dropped or replaced. */
-  public boolean isStatementJournalIntact() {
-    return !statementJournalBroken;
+  /** How often a journal lost entries so far: one that began before the latest time cannot be used. */
+  public int getStatementJournalBreaks() {
+    return statementJournalBreaks;
+  }
+
+  public boolean isStatementJournalIntact(final int breaksAtBegin) {
+    return statementJournalBreaks == breaksAtBegin;
   }
 
   /**
@@ -1332,7 +1337,6 @@ public class TransactionIndexContext {
   /** The statement is over, taken back or not: its journal is dropped, and with it the references to the lanes it held. */
   public void endStatementJournal() {
     statementJournal = false;
-    statementJournalBroken = false;
     if (recordUndoSize > 0)
       for (int i = 0; i < recordUndoSize; i++)
         recordUndo[i].clear();
@@ -1442,7 +1446,7 @@ public class TransactionIndexContext {
       recordUndoMark = 0;
     }
     statementJournal = false;
-    statementJournalBroken = true;
+    ++statementJournalBreaks;
   }
 
   public void reset() {
@@ -1464,7 +1468,6 @@ public class TransactionIndexContext {
     recordUndoSize = -1;
     trimRecordUndo();
     statementJournal = false;
-    statementJournalBroken = false;
   }
 
   /** Looks a lane up by its KEY, with the same caveat as {@link #getTotalEntriesByIndex}. */

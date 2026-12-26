@@ -1315,6 +1315,9 @@ public class TransactionContext implements Transaction {
    * Savepoints stack and a name may repeat, the newest one being meant. There is no limit on their number or on what is changed
    * under them: what it takes to undo the changes is memory of the transaction, like the pages it writes, held until the savepoint
    * is released or the transaction ends.
+   * <p>
+   * A record whose type has EXTERNAL properties and was already updated by the transaction cannot be kept: once it is read or
+   * changed again under a savepoint, that savepoint and the older ones cannot be rolled back to (a failed statement has the same limit).
    *
    * @throws TransactionException when the transaction is not begun, or a statement is running in it
    */
@@ -1328,17 +1331,24 @@ public class TransactionContext implements Transaction {
         new StatementSavepoint(this) :
         spareJournals.removeLast();
     journal.begin(Integer.MAX_VALUE);
+    // the object queued for the commit is the only copy of its update, and the caller may hold it and change it
+    if (updatedRecords != null)
+      for (final Record queued : updatedRecords.values())
+        if (queued instanceof MutableDocument document)
+          document.watchForSavepoint();
     savepoints.add(new Savepoint(name, journal, schemaChanges, rollbackOnlyReason));
     statement = journal;
   }
 
   /**
    * Takes back what the transaction changed in records and index entries since the savepoint, which stays; the ones set after it are
-   * gone. A record object the caller still holds is not promised to hold the old values: read the record again. Work registered
+   * gone. A refusal to commit that arose since the savepoint goes too, one set by {@link #setRollbackOnly} included. A record object
+   * the caller still holds is not promised to hold the old values: read the record again. Work registered
    * to run when the commit starts stays registered (see {@link #addBeforeCommitCallbackIfAbsent}), and events already fired are not taken back.
    *
    * @throws TransactionException when there is no such savepoint, or it cannot be rolled back to exactly (the schema changed after
-   *                              it, for one): nothing is changed then
+   *                              it, for one): nothing is changed then. Also when the undo failed halfway: the transaction is then
+   *                              rollback-only
    */
   public void rollbackToSavepoint(final String name) {
     checkSavepointCall();
@@ -1374,9 +1384,11 @@ public class TransactionContext implements Transaction {
     }
     target.journal.begin(Integer.MAX_VALUE);
     statement = target.journal;
-    if (undoFailed)
+    if (undoFailed) {
       for (final Savepoint savepoint : savepoints)
         savepoint.journal.markUnrestorable("an earlier rollback to a savepoint failed halfway");
+      throw new TransactionException(refusal + "the undo failed halfway, and the transaction can only be rolled back");
+    }
   }
 
   /**
@@ -1400,10 +1412,19 @@ public class TransactionContext implements Transaction {
     statement = savepoints.getLast().journal;
   }
 
+  /** A record that was queued for the commit when a savepoint was set is about to be read or changed through its object. */
+  void keepForSavepoint(final Record record) {
+    if (statement != null && topSavepointJournal() != null && updatedRecords != null) {
+      final RID rid = record.getIdentity();
+      if (updatedRecords.get(rid) == record)
+        statement.recordObtained(rid, record, true);
+    }
+  }
+
   private void checkSavepointCall() {
     if (status != STATUS.BEGUN)
       throw new TransactionException("Transaction not begun");
-    if (running != null)
+    if (running != null || statementDepth > 0)
       throw new TransactionException("A savepoint cannot be set, released or rolled back to while a statement is running");
   }
 
@@ -4434,6 +4455,9 @@ public class TransactionContext implements Transaction {
     if (own == null || isolationLevel == Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ
         || written && !(hasReplayableSlotWrites(pageId) && own.isFullyCoveredBy(MutablePage.COVERAGE_SLOT_MERGE)))
       throw new ConcurrentModificationException("Record " + rid + " was changed by a concurrent transaction. Please retry the operation");
+    // before the attempt: one that fails has already dropped the page
+    if (statement != null)
+      statement.markUnrestorable("a page of the transaction was read again");
     try {
       final MutablePage current;
       if (written)
@@ -4455,8 +4479,6 @@ public class TransactionContext implements Transaction {
       setRollbackOnly("a page of the transaction could not be brought up to date");
       throw e;
     }
-    if (statement != null)
-      statement.markUnrestorable("a page of the transaction was read again");
   }
 
   private boolean isRebasableSlotPage(final MutablePage page) {
