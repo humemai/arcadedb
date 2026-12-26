@@ -555,6 +555,9 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
               .forEach(parent -> linkExportedSuperType(database, docType, parent));
         });
 
+    // fork issue #978: built once the types have their custom values, which say what type a column of a condition is
+    final List<Runnable> partialIndexes = new ArrayList<>();
+
     // Add indexes
     types.keySet()
         .forEach(typeName -> {
@@ -594,9 +597,17 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
                   return;
                 }
 
+                // fork issue #978: a partial index is known by its name, and its condition is part of its definition
+                if (idx.has("where")) {
+                  partialIndexes.add(() -> loadPartialIndex(database, databaseSchema, typeName, idxFields, idx));
+                  return;
+                }
+
                 // fork issue #982: the rule of a unique key over NULLs is part of its definition
                 var typeIndex = idx.getBoolean("nullsDistinct", false) ?
-                    databaseSchema.buildTypeIndex(typeName, idxFields).withNullsDistinct(true).withType(idxType).withUnique(idx.getBoolean("unique"))
+                    databaseSchema.buildTypeIndex(typeName, idxFields)
+                        .withNullsDistinct(database.getWrappedDatabaseInstance().canPublishIndexRules())
+                        .withType(idxType).withUnique(idx.getBoolean("unique"))
                         .withIgnoreIfExists(true).create() :
                     docType.getOrCreateTypeIndex(idxType, idx.getBoolean("unique"), idxFields);
                 typeIndex.setNullStrategy(NULL_STRATEGY.valueOf(idx.getString("nullStrategy")));
@@ -657,6 +668,8 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
                 docType.setCustomValue(key, custom.get(key));
           }
         });
+
+    partialIndexes.forEach(Runnable::run);
 
     // The bucket-selection strategy goes LAST, for the reason LocalSchema's own loader puts it last: a
     // PARTITIONED strategy binds to an index, so it can only be restored once the indexes above exist. Losing it
@@ -1098,6 +1111,19 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
     builder.withFreshCorpusCounters();
     builder.withIgnoreIfExists(true);
     builder.create();
+  }
+
+  /** One entry per bucket describes the same partial index: the first makes it, under its own name. */
+  private void loadPartialIndex(final DatabaseInternal database, final Schema databaseSchema, final String typeName, final String[] fields,
+      final JSONObject idx) {
+    final String name = idx.getString("typeIndexName");
+    if (databaseSchema.existsIndex(name))
+      return;
+    database.getWrappedDatabaseInstance().checkPartialIndexCanBePublished();
+    databaseSchema.buildTypeIndex(typeName, fields)
+        .withNullsDistinct(idx.getBoolean("nullsDistinct", false) && database.getWrappedDatabaseInstance().canPublishIndexRules())
+        .withCondition(idx.getString("where")).withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(true).withIndexName(name)
+        .create().setNullStrategy(NULL_STRATEGY.valueOf(idx.getString("nullStrategy")));
   }
 
   /**

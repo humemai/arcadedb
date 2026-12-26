@@ -49,6 +49,15 @@ public final class WriteErrors {
   }
 
   /**
+   * What a statement threw, as an exception that the handlers of a statement see: a statement that ran out of stack, in a row as
+   * anywhere, is {@code 54001} (fork issue #998). An {@link Error} is what a handler of exceptions does not roll back for.
+   */
+  public static RuntimeException asException(final Throwable thrown) {
+    return thrown instanceof RuntimeException exception ? exception
+        : new PostgreSQLEvaluationException("54001", "stack depth limit exceeded", thrown);
+  }
+
+  /**
    * @param database the database the statement ran on, for the name of the constraint that a duplicate key broke (fork issue #246)
    *
    * @return the exception a client sees for an exception of the engine, see the class comment

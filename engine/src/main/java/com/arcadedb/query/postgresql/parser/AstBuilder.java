@@ -841,7 +841,7 @@ final class AstBuilder {
     final Expression.UnaryOperator collation = Expression.UnaryOperator.collation(parts);
     if (collation == null)
       throw new PostgreSQLFeatureNotSupportedException(
-          "COLLATE with another collation than \"C\", \"POSIX\" or ucs_basic is not supported by the postgresql language ("
+          "COLLATE with another collation than \"C\", \"POSIX\", ucs_basic or \"default\" is not supported by the postgresql language ("
               + position(written.getStart()) + ")", "Leave COLLATE out: text compares as in the C collation");
     return collation;
   }
@@ -1249,12 +1249,13 @@ final class AstBuilder {
     if (context == null)
       return null;
     final List<Name> target = new ArrayList<>();
+    Expression predicate = null;
     Name constraint = null;
     if (context.target instanceof ConflictConstraintContext named)
       constraint = name(named.name);
     if (context.target instanceof ConflictColumnsContext columns) {
       if (columns.predicate != null)
-        throw Diagnostics.notSupported("An index predicate in the target of ON CONFLICT", columns.predicate.getStart());
+        predicate = expression(columns.predicate);
       for (final AExprContext item : columns.items) {
         // PostgreSQL reads an index expression here: only a plain column name is in the subset
         final Expression expression = expression(item);
@@ -1272,7 +1273,7 @@ final class AstBuilder {
       if (target.isEmpty() && constraint == null)
         throw Diagnostics.syntaxError("ON CONFLICT DO UPDATE requires inference specification or constraint name", context.getStart());
     }
-    return new InsertStatement.OnConflict(position(context.getStart()), target, constraint, assignments, where);
+    return new InsertStatement.OnConflict(position(context.getStart()), target, predicate, constraint, assignments, where);
   }
 
   /**
@@ -2010,9 +2011,31 @@ final class AstBuilder {
       return binary(arithmetic(e.op), e.op, expression(e.l), expression(e.r));
     if (context instanceof AdditiveExprContext e)
       return binary(arithmetic(e.op), e.op, expression(e.l), expression(e.r));
-    if (context instanceof OperatorExprContext e)
-      return pathOperator(e.op) != null ? pathCall(e.op, expression(e.l), expression(e.r))
-          : binary(operator(e.op), e.op, expression(e.l), expression(e.r));
+    if (context instanceof OperatorExprContext e) {
+      final QualifiedOperatorContext qualified = e.opr.qualifiedOperator();
+      if (qualified == null)
+        return operatorCall(position(e.getStart()), e.opr.getStart(), expression(e.l), expression(e.r));
+      requireCatalogOperator(e.opr.colId());
+      final Token token = qualified.getStart();
+      if (isComparison(token))
+        return comparisonExpression(token, e.l, e.r);
+      if (token.getType() == PostgreSQLParser.CARET)
+        return binary(BinaryOperator.POWER, token, expression(e.l), expression(e.r));
+      return isArithmetic(token) ? binary(arithmetic(token), token, expression(e.l), expression(e.r))
+          : operatorCall(position(e.getStart()), token, expression(e.l), expression(e.r));
+    }
+    if (context instanceof OperatorQuantifiedExprContext e)
+      return likeQuantified(e);
+    if (context instanceof SchemaQuantifiedArrayExprContext e) {
+      requireCatalogOperator(e.colId());
+      return new Expression.Quantified(position(e.op), comparison(e.op), expression(e.l), expression(e.r),
+          e.quantifier.getType() == PostgreSQLParser.ALL);
+    }
+    if (context instanceof SchemaQuantifiedSubqueryExprContext e) {
+      requireCatalogOperator(e.colId());
+      return quantifiedSubquery(position(e.getStart()), expression(e.l), comparison(e.op),
+          e.quantifier.getType() == PostgreSQLParser.ALL, e.selectStmt());
+    }
     if (context instanceof InListExprContext e) {
       final ImplicitRowExprContext row = row(e.aExpr());
       if (row != null) {
@@ -2060,23 +2083,14 @@ final class AstBuilder {
     if (context instanceof QuantifiedArrayExprContext e)
       return new Expression.Quantified(position(e.op), comparison(e.op), expression(e.l), expression(e.r),
           e.quantifier.getType() == PostgreSQLParser.ALL);
-    if (context instanceof QuantifiedSubqueryExprContext e) {
-      // x = ANY (query) is x IN (query), and x <> ALL (query) is x NOT IN (query); the other comparisons are quantified
-      final boolean all = e.quantifier.getType() == PostgreSQLParser.ALL;
-      final BinaryOperator operator = comparison(e.op);
-      if (operator != (all ? BinaryOperator.NOT_EQUAL : BinaryOperator.EQUAL))
-        return new Expression.InSubquery(position(e.getStart()), expression(e.l), query(e.selectStmt()), false, operator, all);
-      return new Expression.InSubquery(position(e.getStart()), expression(e.l), query(e.selectStmt()), all);
-    }
+    if (context instanceof QuantifiedSubqueryExprContext e)
+      return quantifiedSubquery(position(e.getStart()), expression(e.l), comparison(e.op),
+          e.quantifier.getType() == PostgreSQLParser.ALL, e.selectStmt());
     if (context instanceof ComparisonExprContext e) {
       // the comparison operators do not associate: a < b < c is a syntax error in PostgreSQL
       if (e.l instanceof ComparisonExprContext)
         throw Diagnostics.syntaxError(e.op);
-      final ImplicitRowExprContext left = row(e.l);
-      final ImplicitRowExprContext right = row(e.r);
-      if (left != null && right != null)
-        return RowComparisons.compare(position(e.op), comparison(e.op), expressions(left.items), expressions(right.items), e.op);
-      return binary(comparison(e.op), e.op, expression(e.l), expression(e.r));
+      return comparisonExpression(e.op, e.l, e.r);
     }
     if (context instanceof AtTimeZoneExprContext e) {
       // x AT TIME ZONE z is the call timezone(z, x), as PostgreSQL's grammar makes it (fork issue #480)
@@ -2191,9 +2205,19 @@ final class AstBuilder {
       return binary(arithmetic(e.op), e.op, bExpression(e.l), bExpression(e.r));
     if (context instanceof BAdditiveExprContext e)
       return binary(arithmetic(e.op), e.op, bExpression(e.l), bExpression(e.r));
-    if (context instanceof BOperatorExprContext e)
-      return pathOperator(e.op) != null ? pathCall(e.op, bExpression(e.l), bExpression(e.r))
-          : binary(operator(e.op), e.op, bExpression(e.l), bExpression(e.r));
+    if (context instanceof BOperatorExprContext e) {
+      final QualifiedOperatorContext qualified = e.opr.qualifiedOperator();
+      if (qualified == null)
+        return operatorCall(position(e.getStart()), e.opr.getStart(), bExpression(e.l), bExpression(e.r));
+      requireCatalogOperator(e.opr.colId());
+      final Token token = qualified.getStart();
+      if (isComparison(token))
+        return binary(comparison(token), token, bExpression(e.l), bExpression(e.r));
+      if (token.getType() == PostgreSQLParser.CARET)
+        return binary(BinaryOperator.POWER, token, bExpression(e.l), bExpression(e.r));
+      return isArithmetic(token) ? binary(arithmetic(token), token, bExpression(e.l), bExpression(e.r))
+          : operatorCall(position(e.getStart()), token, bExpression(e.l), bExpression(e.r));
+    }
     if (context instanceof BComparisonExprContext e) {
       if (e.l instanceof BComparisonExprContext)
         throw Diagnostics.syntaxError(e.op);
@@ -2254,6 +2278,73 @@ final class AstBuilder {
     final SourcePosition position = position(token);
     return new Expression.FunctionCall(position, List.of(new Name(position, pathOperator(token), false)), List.of(left, right), false,
         false);
+  }
+
+  /** {@code x = ANY (query)} is {@code x IN (query)}, and {@code x <> ALL (query)} is {@code x NOT IN (query)}; the rest are quantified. */
+  private Expression quantifiedSubquery(final SourcePosition start, final Expression left, final BinaryOperator operator,
+      final boolean all, final SelectStmtContext subquery) {
+    if (operator != (all ? BinaryOperator.NOT_EQUAL : BinaryOperator.EQUAL))
+      return new Expression.InSubquery(start, left, query(subquery), false, operator, all);
+    return new Expression.InSubquery(start, left, query(subquery), all);
+  }
+
+  /** A comparison of two values or of two rows, its operator written plainly or as {@code OPERATOR(pg_catalog.op)}. */
+  private Expression comparisonExpression(final Token op, final AExprContext l, final AExprContext r) {
+    final ImplicitRowExprContext left = row(l);
+    final ImplicitRowExprContext right = row(r);
+    if (left != null && right != null)
+      return RowComparisons.compare(position(op), comparison(op), expressions(left.items), expressions(right.items), op);
+    return binary(comparison(op), op, expression(l), expression(r));
+  }
+
+  private static boolean isArithmetic(final Token token) {
+    return switch (token.getType()) {
+      case PostgreSQLParser.PLUS, PostgreSQLParser.MINUS, PostgreSQLParser.STAR, PostgreSQLParser.SLASH,
+          PostgreSQLParser.PERCENT -> true;
+      default -> false;
+    };
+  }
+
+  /** The operators behind {@code LIKE} and {@code ILIKE}. */
+  private static final Set<String> LIKE_OPERATORS = Set.of("~~", "!~~", "~~*", "!~~*");
+
+  private static boolean isComparison(final Token token) {
+    return switch (token.getType()) {
+      case PostgreSQLParser.EQ, PostgreSQLParser.NE, PostgreSQLParser.LT, PostgreSQLParser.GT, PostgreSQLParser.LE,
+          PostgreSQLParser.GE -> true;
+      default -> false;
+    };
+  }
+
+  /** {@code OPERATOR(schema.op)}: the operators that the language has are those of {@code pg_catalog}. */
+  private void requireCatalogOperator(final ColIdContext schema) {
+    if (schema != null && !"pg_catalog".equals(name(schema).value()))
+      throw Diagnostics.notSupported("An operator of a schema other than pg_catalog", schema.getStart());
+  }
+
+  /** {@code ~~ ANY (array)} and its kin, the spellings of {@code LIKE ANY}; no other operator of these takes a quantifier. */
+  private Expression likeQuantified(final OperatorQuantifiedExprContext e) {
+    final QualifiedOperatorContext qualified = e.opr.qualifiedOperator();
+    if (qualified != null)
+      requireCatalogOperator(e.opr.colId());
+    final Token token = qualified == null ? e.opr.getStart() : qualified.getStart();
+    final String text = token.getText();
+    if (!LIKE_OPERATORS.contains(text))
+      throw new PostgreSQLFeatureNotSupportedException("ANY, SOME or ALL with an operator that is not a comparison is not supported"
+          + " by the postgresql language (" + Diagnostics.position(token) + ")", "Write ANY or ALL after a comparison: =, <>, <, <=, > or >=");
+    return new Expression.Like(position(e.getStart()), expression(e.l), expression(e.r), null, text.startsWith("!"),
+        text.endsWith("*"), true, e.quantifier.getType() == PostgreSQLParser.ALL);
+  }
+
+  /** An operator that is no comparison and no arithmetic; {@code ~~} and its kin are the operators behind {@code LIKE}. */
+  private Expression operatorCall(final SourcePosition start, final Token token, final Expression left, final Expression right) {
+    if (pathOperator(token) != null)
+      return pathCall(token, left, right);
+    return switch (token.getText()) {
+      case "~~", "!~~", "~~*", "!~~*" -> new Expression.Like(start, left, right, null, token.getText().startsWith("!"),
+          token.getText().endsWith("*"));
+      default -> binary(operator(token), token, left, right);
+    };
   }
 
   /** The text of a generic operator ({@code Op}) is mapped here, so a new operator needs no change of the grammar. */

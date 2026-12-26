@@ -1621,7 +1621,10 @@ public class GraphBatch implements AutoCloseable {
     // place that honors Property.isExternal(): an EXTERNAL value written that way is stored INLINE and the paired bucket stays
     // empty, silently breaking the contract of small primary records (issue #9814). Such a type takes the ordinary save() path,
     // the one a multi-type flush already takes.
-    if (singleBucket && (bucketTypeFlags.get(firstBucket) & TYPE_DECLARES_EXTERNAL) == 0) {
+    // a partial index asks its condition of the record, which only the ordinary save() path does
+    if (singleBucket && (bucketTypeFlags.get(firstBucket) & TYPE_DECLARES_EXTERNAL) == 0 && database.getSchema()
+        .getTypeByBucketId(firstBucket).getPolymorphicBucketIndexByBucketId(firstBucket, null).stream()
+        .noneMatch(index -> index.getCondition() != null)) {
       // Asked again before the buffer is serialized: the user bound to the thread when the edges were buffered is not
       // necessarily the one flushing them
       database.checkPermissionsOnFile(firstBucket, SecurityDatabaseUser.ACCESS.CREATE_RECORD);

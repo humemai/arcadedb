@@ -22,6 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.query.postgresql.ast.CreateTableAsStatement;
 import com.arcadedb.query.postgresql.ast.CreateTableStatement;
 import com.arcadedb.query.postgresql.ast.Name;
+import com.arcadedb.query.postgresql.ast.SourcePosition;
 import com.arcadedb.query.postgresql.ast.TableReference;
 import com.arcadedb.query.postgresql.ast.TypeName;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
@@ -29,6 +30,7 @@ import com.arcadedb.query.postgresql.eval.Parameters;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.eval.TemporaryFiles;
+import com.arcadedb.query.postgresql.eval.ValueInput;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 import com.arcadedb.query.postgresql.plan.join.RowStore;
 import com.arcadedb.schema.DocumentType;
@@ -88,7 +90,7 @@ public final class CreateTableAsPlan {
     final List<CreateTableStatement.Column> columns = new ArrayList<>();
     for (int i = 0; i < names.size(); i++) {
       final Name name = new Name(position, names.get(i), true);
-      columns.add(new CreateTableStatement.Column(position, name, typeOf(position, types.get(i)), List.of()));
+      columns.add(new CreateTableStatement.Column(position, name, typeOf(position, types.get(i), plan.outputTypes().get(i)), List.of()));
     }
     final CreateTablePlan make = new CreateTablePlan(database, catalog, new CreateTableStatement(position, statement.table(),
         statement.ifNotExists(), columns, List.of()));
@@ -113,21 +115,21 @@ public final class CreateTableAsPlan {
       created = make.created();
       if (created == null)
         return made;
-      final PgType[] read = new PgType[types.size()];
-      for (int i = 0; i < read.length; i++) {
-        final PgType named = PgType.byName(List.of(types.get(i)));
-        read[i] = named != null ? named : PgType.ARRAY;
-      }
       // the table is there now: the catalog that planned the query does not know it
       return new WritePlanner(database, RelationalCatalog.of(database), parameters).planFill(
-          new TableReference.Table(position, statement.table(), false, null), read, rows).execute(database);
+          new TableReference.Table(position, statement.table(), false, null), plan.outputTypes().toArray(PgType[]::new), rows).execute(database);
     }
   }
 
   /** The column type that the engine writes for the type name of a column of the query. */
-  private static TypeName typeOf(final com.arcadedb.query.postgresql.ast.SourcePosition position, final String name) {
+  private static TypeName typeOf(final SourcePosition position, final String name, final PgType kind) {
+    // the name of an enum type may begin as the one of an array
+    if (kind == PgType.ENUM)
+      return new TypeName(position, List.of("public", name), List.of(), null, 0);
     // a string literal or NULL in the select list has no type until it meets one: PostgreSQL makes it text
     final String type = "unknown".equals(name) ? "text" : name;
+    if (ValueInput.isEnumArray(type))
+      return new TypeName(position, List.of(ValueInput.enumElement(type)), List.of(), null, 1);
     return type.startsWith("_") ? new TypeName(position, List.of(type.substring(1)), List.of(), null, 1)
         : new TypeName(position, List.of(type), List.of(), null, 0);
   }

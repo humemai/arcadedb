@@ -5675,6 +5675,26 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     }
   }
 
+  /** Asked on the node that makes the index, of the peers themselves when the cache is not a full yes (see the module's CLAUDE.md). */
+  @Override
+  public boolean canPublishIndexRules() {
+    final RaftHAServer raft = raftHAServer;
+    return raft == null || raft.peersMissingCapabilityNow(PeerCapabilities.INDEX_KEY_RULES).isEmpty();
+  }
+
+  @Override
+  public void checkPartialIndexCanBePublished() {
+    final RaftHAServer raft = raftHAServer;
+    if (raft == null)
+      return;
+    final List<String> missing = raft.peersMissingCapabilityNow(PeerCapabilities.INDEX_KEY_RULES);
+    if (!missing.isEmpty())
+      throw new ClusterCapabilityNotReadyException("Refusing to create a partial index in database '" + getName() + "': peer(s) "
+          + missing + " have not advertised the '" + PeerCapabilities.INDEX_KEY_RULES + "' capability, so they would take it for "
+          + "an index of every record. Nothing was changed. Finish the rolling upgrade and reissue the request",
+          PeerCapabilities.INDEX_KEY_RULES, missing);
+  }
+
   /** The schema session marker stands for the whole rename, not only for the session that publishes it (issue #14585). */
   @Override
   public void runFileRenames(final Runnable renames) {

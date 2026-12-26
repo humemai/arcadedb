@@ -25,8 +25,10 @@ import com.arcadedb.query.postgresql.ast.SortItem;
 import com.arcadedb.query.postgresql.ast.Statement;
 import com.arcadedb.query.postgresql.ast.TypeName;
 import com.arcadedb.query.postgresql.ast.WithStatement;
+import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
 import com.arcadedb.query.postgresql.eval.PgType;
+import com.arcadedb.query.postgresql.eval.NeverFails;
 import com.arcadedb.query.postgresql.eval.ReadTwice;
 
 import java.util.ArrayList;
@@ -42,8 +44,8 @@ import java.util.function.Predicate;
  * {@code allpaths.c}; {@link SelectPlan#takesConditions} has those that need the plan of the query. A condition goes in after the conditions of
  * the query itself, as in PostgreSQL, so that of two that cost the same the inner one is tested first and may guard the other from an error.
  *
- * <p>One rule is stricter: a condition that can raise an error for the value of a column, as a cast of a text and a division can, stays outside.
- * Inside it could be tested on a row that a join, or a costlier condition of the query, takes away.
+ * <p>One rule is stricter: a condition that can raise an error for the value of a column, as a cast of a text and a division can, stays outside
+ * ({@link NeverFails}). Inside it could be tested on a row that a join, or a costlier condition of the query, takes away.
  *
  * <p>The query around still tests the condition on the rows that come out: what is added here only makes them fewer.
  */
@@ -62,12 +64,14 @@ final class InnerConditions {
      * @param scope the scope of the condition, whose columns are those of the query and no others
      *
      * @param once  whether a subquery is run once, as it reads nothing of the query around it
+     * @param compiled compiles a part of the condition in that scope, for its type
      *
      * @return {@code null} for a condition that has to stay: it calls a volatile function, can raise an error, has a subquery that reads its row, or reads no column of
      *     the query or one of a query around
      */
-    static Condition of(final Expression term, final RelationScope scope, final Predicate<Statement> once) {
-      if (ReadTwice.callsVolatile(term) || ReadTwice.readsSession(term) || !isSafe(term))
+    static Condition of(final Expression term, final RelationScope scope, final Predicate<Statement> once,
+        final Function<Expression, Evaluable> compiled) {
+      if (ReadTwice.callsVolatile(term) || ReadTwice.readsSession(term) || !NeverFails.test(term, compiled))
         return null;
       final Map<Expression.ColumnRef, Integer> columns = new IdentityHashMap<>();
       final Expression known = replace(term, reference -> {
@@ -89,34 +93,6 @@ final class InnerConditions {
         subqueriesOf(child, out);
       return out;
     }
-  }
-
-  /** Whether an expression has a value for every row. What reads no column has one for all of them, which is not looked at. */
-  private static boolean isSafe(final Expression expression) {
-    return switch (expression) {
-      case Expression.BinaryOp op -> switch (op.operator()) {
-        case AND, OR, EQUAL, NOT_EQUAL, LESS, LESS_OR_EQUAL, GREATER, GREATER_OR_EQUAL, IS_DISTINCT_FROM, IS_NOT_DISTINCT_FROM, CONTAINS,
-             CONTAINED_BY, OVERLAPS, JSON_FIELD, JSON_FIELD_TEXT, JSON_PATH, JSON_PATH_TEXT, JSON_EXISTS, JSON_EXISTS_ANY, JSON_EXISTS_ALL ->
-            areSafe(expression);
-        default -> !readsColumn(expression);
-      };
-      case Expression.UnaryOp op -> op.operator() == Expression.UnaryOperator.NOT || op.operator().isCollation() ? areSafe(expression)
-          : !readsColumn(expression);
-      case Expression.SpecialFunction call -> call.kind() == Expression.SpecialFunctionKind.COALESCE ? areSafe(expression) : !readsColumn(expression);
-      // a pattern that ends in its escape character is an error
-      case Expression.Like like -> isSafe(like.operand()) && !readsColumn(like.pattern()) && (like.escape() == null || !readsColumn(like.escape()));
-      case Expression.Cast cast -> !readsColumn(cast);
-      case Expression.FunctionCall call -> !readsColumn(call);
-      default -> areSafe(expression);
-    };
-  }
-
-  private static boolean areSafe(final Expression expression) {
-    return ExpressionCompiler.children(expression).stream().allMatch(InnerConditions::isSafe);
-  }
-
-  private static boolean readsColumn(final Expression expression) {
-    return expression instanceof Expression.ColumnRef || ExpressionCompiler.children(expression).stream().anyMatch(InnerConditions::readsColumn);
   }
 
   /** The first rows of an order that the query around asks for: by output column of the query, with the direction of each. */
@@ -185,7 +161,7 @@ final class InnerConditions {
       case SelectStatement select when plan instanceof SelectPlan planned && SelectListUnnest.rewrite(select) == select -> {
         final Expression value = planned.takesConditions().get(column);
         yield value instanceof Expression.StringLiteral ? type == PgType.TEXT
-            : value != null && isSafe(value) && plan.outputTypes().get(column) == type && plan.columns().get(column).typeName().equals(typeName);
+            : value != null && plan.outputTypes().get(column) == type && plan.columns().get(column).typeName().equals(typeName);
       }
       case SetOperationStatement set when plan instanceof SetOperationPlan planned -> set.kind() != SetOperationStatement.Kind.EXCEPT
           && set.limit() == null && set.offset() == null && takes(set.left(), planned.left(), column, type, typeName)

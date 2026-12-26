@@ -66,7 +66,34 @@ public final class ValueInput {
   public static PgType elementType(final String typeName) {
     if (typeName == null || !typeName.startsWith("_"))
       return null;
-    return PgType.byName(List.of(typeName.substring(1)));
+    // the labels of an enum type are read as texts where nothing asks for the type itself (fork issue #999)
+    return isEnumArray(typeName) ? PgType.TEXT : PgType.byName(List.of(typeName.substring(1)));
+  }
+
+  /**
+   * What the type name of an array of the labels of an enum type starts with (fork issue #999): no other array has it, as no name
+   * of a type of the language starts with a bracket.
+   */
+  private static final String ENUM_ARRAY = "_[]";
+
+  /** The type name of an array of the labels of the enum type {@code enumType}. */
+  public static String enumArrayType(final String enumType) {
+    return ENUM_ARRAY + enumType;
+  }
+
+  /** Whether a type name is one that {@link #enumArrayType} gave. */
+  public static boolean isEnumArray(final String typeName) {
+    return typeName != null && typeName.startsWith(ENUM_ARRAY);
+  }
+
+  /** The enum type of the elements, for a type name that {@link #isEnumArray} takes. */
+  public static String enumElement(final String typeName) {
+    return typeName.substring(ENUM_ARRAY.length());
+  }
+
+  /** A type name as an error message writes it: {@code mood[]} for the array of the labels of {@code mood}. */
+  public static String shownType(final String typeName) {
+    return isEnumArray(typeName) ? enumElement(typeName) + "[]" : typeName;
   }
 
   // ---- jsonb ----
@@ -476,6 +503,9 @@ public final class ValueInput {
       return null;
     if (item instanceof String text)
       return element.isString() ? text : Casts.parse(text, element);
+    // a label of an enum type, in an array of them, is its text (fork issue #999)
+    if (item instanceof EnumValue label && element.isString())
+      return label.label();
     final PgType from = PgType.ofJavaValue(item);
     if (from == PgType.ARRAY || item instanceof Map<?, ?>) {
       if (from == PgType.ARRAY)

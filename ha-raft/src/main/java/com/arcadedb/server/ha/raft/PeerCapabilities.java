@@ -183,6 +183,20 @@ public final class PeerCapabilities {
   public static final String POSTGRESQL_OBJECT_PARAMETERS = "postgresql-object-parameters";
 
   /**
+   * The rules an index can have about its keys that a build before them ignores (fork issues #978 and #982): the condition of a
+   * partial index, and two NULLs held distinct. A peer without this token would read such an index as an ordinary unique one, miss
+   * records in its lookups, and leave entries that name no record. Asked when an index is made, on the leader: without it an index
+   * over several columns keeps the older rule, and a partial index is refused.
+   */
+  public static final String INDEX_KEY_RULES = "index-key-rules";
+
+  /**
+   * As the leader, this node reads the array of an enum type that a follower forwards as one (fork issue #999). A build that
+   * predates it refuses the kind, so a follower sends the text or the labels to a cluster with such a peer.
+   */
+  public static final String POSTGRESQL_ENUM_ARRAY_PARAMETERS = "postgresql-enum-array-parameters";
+
+  /**
    * Everything this build can decode. Immutable, and deliberately a whitelist written out by hand rather than
    * derived from anything: a capability is a promise about the wire format, and the only thing that can make it
    * true is a human having checked that the decoder is present.
@@ -191,7 +205,7 @@ public final class PeerCapabilities {
       SECURITY_API_TOKENS_ENTRY, TX_PREPARED_AT_INDEX, SCHEMA_FILE_RENAMES, DATABASE_CONFIGURATION_ENTRY,
       TX_FULLTEXT_CORPUS_DELTAS, FIXED_WIDTH_FLOAT_ARRAYS, RESTORE_FENCE, TS_DOWNSAMPLED_GRANULARITY,
       SECURITY_BACKUP_PERMISSION,
-      POSTGRESQL_OBJECT_PARAMETERS);
+      POSTGRESQL_OBJECT_PARAMETERS, INDEX_KEY_RULES, POSTGRESQL_ENUM_ARRAY_PARAMETERS);
 
   private PeerCapabilities() {
     // utility class

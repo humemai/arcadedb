@@ -68,6 +68,12 @@ record IndexSnapshot(String name, List<String> properties, Schema.INDEX_TYPE typ
   void dropFrom(final Schema schema, final String typeName) {
     if (!schema.existsType(typeName))
       return;
+    // a partial index is known by its name alone
+    if (metadata != null && metadata.where != null) {
+      if (schema.existsIndex(name))
+        schema.dropIndex(name);
+      return;
+    }
     final TypeIndex made = schema.getType(typeName).getPolymorphicIndexByProperties(properties.toArray(new String[0]));
     if (made != null)
       schema.dropIndex(made.getName());

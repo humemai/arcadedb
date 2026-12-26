@@ -135,7 +135,7 @@ final class PostgresTransactionStatement {
    * @param upperCaseText the statement upper-cased, trimmed and without its trailing {@code ;}
    */
   static PostgresTransactionStatement parseOfLanguage(final String upperCaseText) {
-    return parse(withoutComments(upperCaseText), true);
+    return parse(mayBeOne(upperCaseText) ? PostgresStatementText.withoutComments(upperCaseText) : upperCaseText, true);
   }
 
   /**
@@ -154,7 +154,7 @@ final class PostgresTransactionStatement {
     if (!statement.regionMatches(true, word, "SAVEPOINT", 0, 9) && !statement.regionMatches(true, word, "RELEASE", 0, 7)
         && !statement.regionMatches(true, word, "ROLLBACK", 0, 8))
       return null;
-    final Matcher matcher = SAVEPOINT.matcher(withoutComments(statement));
+    final Matcher matcher = SAVEPOINT.matcher(PostgresStatementText.withoutComments(statement));
     if (!matcher.matches())
       return null;
     final PostgresPortal.TransactionControl control = matcher.group(1) != null ? PostgresPortal.TransactionControl.SAVEPOINT
@@ -171,7 +171,7 @@ final class PostgresTransactionStatement {
   }
 
   /** Where the first word of the text begins, behind white space and comments. */
-  private static int firstWord(final String text) {
+  static int firstWord(final String text) {
     int depth = 0;
     int i = 0;
     while (i < text.length()) {
@@ -197,47 +197,10 @@ final class PostgresTransactionStatement {
     return i;
   }
 
-  /**
-   * The statement with each comment replaced by a space, trimmed and without a trailing {@code ;}. A quoted identifier is kept as
-   * it is. A text with a string quote or a dollar quote outside its comments is given back as it is: no transaction statement
-   * that this class reads has one.
-   */
-  private static String withoutComments(final String text) {
-    if (text.indexOf("--") < 0 && text.indexOf("/*") < 0)
-      return text;
-    final StringBuilder kept = new StringBuilder(text.length());
-    int depth = 0;
-    for (int i = 0; i < text.length(); i++) {
-      final char c = text.charAt(i);
-      final char next = i + 1 < text.length() ? text.charAt(i + 1) : 0;
-      if (c == '/' && next == '*') {
-        // PostgreSQL nests block comments
-        ++depth;
-        ++i;
-      } else if (depth > 0) {
-        if (c == '*' && next == '/') {
-          if (--depth == 0)
-            kept.append(' ');
-          ++i;
-        }
-      } else if (c == '-' && next == '-') {
-        while (i + 1 < text.length() && text.charAt(i + 1) != '\n' && text.charAt(i + 1) != '\r')
-          ++i;
-        kept.append(' ');
-      } else if (c == '"' || c == '`') {
-        final int end = text.indexOf(c, i + 1);
-        if (end < 0)
-          return text;
-        // a doubled quote starts the next quoted part
-        kept.append(text, i, end + 1);
-        i = end;
-      } else if (c == '\'' || c == '$' && (i == 0 || !Character.isLetterOrDigit(text.charAt(i - 1)) && text.charAt(i - 1) != '_'))
-        return text;
-      else
-        kept.append(c);
-    }
-    // an unterminated comment is a syntax error, which the language answers
-    return depth > 0 ? text : PostgresNetworkExecutor.normalizeStatementText(kept.toString());
+  /** Whether the first word starts as a transaction statement does: a statement that does not is not copied to look further. */
+  private static boolean mayBeOne(final String upperCaseText) {
+    final int at = firstWord(upperCaseText);
+    return at < upperCaseText.length() && "ABCERS".indexOf(upperCaseText.charAt(at)) >= 0;
   }
 
   private static PostgresTransactionStatement parse(final String upperCaseText, final boolean readOnlySupported) {

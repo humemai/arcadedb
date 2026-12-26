@@ -29,6 +29,7 @@ import com.arcadedb.index.IndexKeyEquality;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndex;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.postgresql.plan.CheckExpression;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.serializer.BinaryComparator;
@@ -38,6 +39,7 @@ import java.lang.reflect.Array;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -157,6 +159,35 @@ public class DocumentIndexer {
    * Expands a document into the same logical keys used by normal index maintenance without mutating the index.
    */
   public void forEachIndexKey(final Index entry, final Document record, final Consumer<Object[]> keyConsumer) {
+    if (isHeldBy(entry, record))
+      forEachKeyOfValues(entry, record, keyConsumer);
+  }
+
+  /** Whether {@code record} has entries in {@code index}: any record, unless the index is partial and its condition not true. */
+  private boolean isHeldBy(final Index index, final Document record) {
+    if (!(index instanceof IndexInternal internal))
+      return true;
+    final String condition = internal.getCondition();
+    return condition == null || condition(record, condition).isTrueFor(record);
+  }
+
+  private CheckExpression condition(final Document record, final String text) {
+    return database.getSchema().getEmbedded().getCheckConstraints().indexCondition(record.getType(), text);
+  }
+
+  /** The names that the entries of {@code index} depend on: the properties of its key, and those that its condition reads. */
+  private List<String> namesReadBy(final IndexInternal index, final Document record) {
+    final String condition = index.getCondition();
+    if (condition == null)
+      return index.getPropertyNames();
+    final List<String> names = new ArrayList<>(index.getPropertyNames());
+    for (final String column : condition(record, condition).columnNames())
+      if (!names.contains(column))
+        names.add(column);
+    return names;
+  }
+
+  private void forEachKeyOfValues(final Index entry, final Document record, final Consumer<Object[]> keyConsumer) {
     final List<String> keyNames = entry.getPropertyNames();
 
     // Detect a collection modifier ("by item" for LIST, "by key"/"by value" for MAP) on each property.
@@ -681,7 +712,7 @@ public class DocumentIndexer {
     final Map<String, Object> values = new LinkedHashMap<>();
     for (final IndexInternal index : indexes) {
       final Document source = index == built ? pending : baseline;
-      final List<String> keyNames = index.getPropertyNames();
+      final List<String> keyNames = namesReadBy(index, pending);
       final String[] propertyNames = new String[keyNames.size()];
       final KeyExpansion[] expansions = detectExpansions(keyNames, propertyNames);
 
@@ -812,6 +843,16 @@ public class DocumentIndexer {
     return new DetachedDocument(document, values);
   }
 
+  /** Whether one of {@code indexes} reads its key, or its condition, from one of the root properties {@code names}. */
+  boolean isAnyRead(final List<IndexInternal> indexes, final Document record, final Set<String> names) {
+    if (names.isEmpty())
+      return false;
+    for (final IndexInternal index : indexes)
+      if (index.getCondition() != null && !Collections.disjoint(names, namesReadBy(index, record)))
+        return true;
+    return isAnyIndexed(indexes, names);
+  }
+
   /** Whether one of {@code indexes} reads its key from one of the root properties {@code names}. */
   static boolean isAnyIndexed(final List<IndexInternal> indexes, final Set<String> names) {
     if (names.isEmpty())
@@ -880,6 +921,26 @@ public class DocumentIndexer {
       indexPropertyNames[indexPos] = propertyNamesArray;
       indexExpansions[indexPos] = expansions;
 
+      if (index instanceof IndexInternal partial && partial.getCondition() != null) {
+        // A change of anything the index reads is remembered in the snapshot, although no entry changes: a refused save puts the
+        // record back to it, and without one it would take back the value an earlier save of the transaction had set
+        for (final String name : namesReadBy(partial, modifiedRecord))
+          anyIndexModified |= !sameKeyValue(indexKeyValue(originalRecord, name), indexKeyValue(modifiedRecord, name));
+
+        // a partial index holds the record when the condition is true for it: before and after are asked apart
+        final boolean held = isHeldBy(index, originalRecord);
+        if (held != isHeldBy(index, modifiedRecord)) {
+          if (held)
+            forEachKeyOfValues(index, originalRecord, keyValues -> index.remove(keyValues, rid));
+          else
+            forEachKeyOfValues(index, modifiedRecord, keyValues -> index.put(keyValues, new RID[] { rid }));
+          anyIndexModified = true;
+          continue;
+        }
+        if (!held)
+          continue;
+      }
+
       if (isFullText(index) && expanded)
         // Full-text index over expanded properties (issues #5181, #10209): replace the per-field element unions as a whole
         anyIndexModified |= updateFullTextExpandedInIndex(index, rid, originalRecord, modifiedRecord, propertyNamesArray, expansions);
@@ -941,6 +1002,12 @@ public class DocumentIndexer {
               newKeyValues != null ? newKeyValues[i] : getPropertyValue(modifiedRecord, propertyNames[i])));
       }
     }
+    // what a condition reads, so that the next update can ask it about the record as the indexes hold it now
+    for (final IndexInternal index : indexes)
+      if (index.getCondition() != null)
+        for (final String column : condition(modifiedRecord, index.getCondition()).columnNames())
+          if (!values.containsKey(column))
+            values.put(column, copyForSnapshot(getPropertyValue(modifiedRecord, column)));
     if (partitionProperties != null)
       keepPartitionKey(partitionProperties, modifiedRecord, values);
     return new DetachedDocument(modifiedRecord, values);
@@ -1000,7 +1067,7 @@ public class DocumentIndexer {
       }
 
     for (final IndexInternal index : maintained) {
-      final List<String> keyNames = index.getPropertyNames();
+      final List<String> keyNames = namesReadBy(index, document);
       final String[] propertyNames = new String[keyNames.size()];
       final KeyExpansion[] expansions = detectExpansions(keyNames, propertyNames);
 
@@ -1075,10 +1142,11 @@ public class DocumentIndexer {
       updateDocumentInTransaction(tx, document, indexes);
   }
 
-  public void deleteDocument(final Document record) {
+  /** @return whether the removal of an entry was queued in the transaction */
+  public boolean deleteDocument(final Document record) {
     if (record.getIdentity() == null)
       // RECORD IS NOT PERSISTENT
-      return;
+      return false;
 
     final int bucketId = record.getIdentity().getBucketId();
 
@@ -1086,9 +1154,10 @@ public class DocumentIndexer {
     if (type == null)
       // A BUCKET NO TYPE OWNS ANY MORE: THE INDEXES OF THE TYPE IT LEFT DROPPED THEIR SUB-INDEX OF IT, SO THERE IS NOTHING TO REMOVE
       // (ISSUE #11335)
-      return;
+      return false;
 
     final List<IndexInternal> metadata = type.getPolymorphicBucketIndexMaintainedInTransaction(bucketId);
+    final int queuedBefore = database.getTransaction().getIndexChanges().getQueuedOperations();
     if (metadata != null && !metadata.isEmpty()) {
       final List<IndexInternal> allIndexes = new ArrayList(metadata);
       for (final IndexInternal index : metadata) {
@@ -1097,33 +1166,43 @@ public class DocumentIndexer {
           allIndexes.add(assIndex);
       }
 
-      for (final IndexInternal index : allIndexes) {
-        final List<String> keyNames = index.getPropertyNames();
+      try {
+        for (final IndexInternal index : allIndexes) {
+          if (!isHeldBy(index, record))
+            continue;
+          final List<String> keyNames = index.getPropertyNames();
 
-        // Detect a collection modifier ("by item" for LIST, "by key"/"by value" for MAP) on each property.
-        final String[] propertyNamesArray = new String[keyNames.size()];
-        final KeyExpansion[] expansions = detectExpansions(keyNames, propertyNamesArray);
-        final boolean expanded = hasExpansion(expansions);
+          // Detect a collection modifier ("by item" for LIST, "by key"/"by value" for MAP) on each property.
+          final String[] propertyNamesArray = new String[keyNames.size()];
+          final KeyExpansion[] expansions = detectExpansions(keyNames, propertyNamesArray);
+          final boolean expanded = hasExpansion(expansions);
 
-        if (isFullText(index) && expanded)
-          // Remove the per-field element unions of a full-text index over expanded properties (issues #5181, #10209), the one
-          // key the record was put with
-          index.remove(buildFullTextExpandedKey(record, propertyNamesArray, expansions), record.getIdentity());
-        else if (!expanded) {
-          // Standard deletion
-          final Object[] keyValues = new Object[keyNames.size()];
-          for (int i = 0; i < keyNames.size(); ++i)
-            keyValues[i] = indexKeyValue(record, propertyNamesArray[i]);
-          index.remove(keyValues, record.getIdentity());
-        } else
-          // Delete every entry of an index over BY ITEM / BY KEY / BY VALUE properties: the keys the insert put
-          forEachExpandedKey(record, propertyNamesArray, expansions, keyValues -> index.remove(keyValues, record.getIdentity()));
+          if (isFullText(index) && expanded)
+            // Remove the per-field element unions of a full-text index over expanded properties (issues #5181, #10209), the one
+            // key the record was put with
+            index.remove(buildFullTextExpandedKey(record, propertyNamesArray, expansions), record.getIdentity());
+          else if (!expanded) {
+            // Standard deletion
+            final Object[] keyValues = new Object[keyNames.size()];
+            for (int i = 0; i < keyNames.size(); ++i)
+              keyValues[i] = indexKeyValue(record, propertyNamesArray[i]);
+            index.remove(keyValues, record.getIdentity());
+          } else
+            // Delete every entry of an index over BY ITEM / BY KEY / BY VALUE properties: the keys the insert put
+            forEachExpandedKey(record, propertyNamesArray, expansions, keyValues -> index.remove(keyValues, record.getIdentity()));
+        }
+      } catch (final RuntimeException | Error e) {
+        // the entries removed before the failure are gone: a part of the delete is in the transaction
+        if (database.getTransaction().getIndexChanges().getQueuedOperations() != queuedBefore)
+          database.getTransaction().countCompletedRecordWrite();
+        throw e;
       }
 
       // Reset dirty flag AFTER properties have been read for index deletion
       if (record instanceof RecordInternal internal)
         internal.unsetDirty();
     }
+    return database.getTransaction().getIndexChanges().getQueuedOperations() != queuedBefore;
   }
 
   /**

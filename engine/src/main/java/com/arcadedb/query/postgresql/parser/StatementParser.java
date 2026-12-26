@@ -24,6 +24,7 @@ import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.PostgreSQLSyntaxException;
 import com.arcadedb.query.postgresql.ast.Statement;
 import com.arcadedb.query.postgresql.ast.TypeName;
+import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.grammar.PostgreSQLLexer;
 import com.arcadedb.query.postgresql.grammar.PostgreSQLParser;
 import org.antlr.v4.runtime.BailErrorStrategy;
@@ -56,6 +57,9 @@ import java.util.regex.Pattern;
  * <p>The parser takes exactly one statement, with or without the final semicolon, and the empty statement.
  */
 public final class StatementParser {
+  /** The deepest nesting of a statement that is read. */
+  private static final int MAX_NESTING = 1000;
+
   private StatementParser() {
   }
 
@@ -176,6 +180,7 @@ public final class StatementParser {
       lexer.removeErrorListeners();
       lexer.addErrorListener(new BailListener());
       final CommonTokenStream stream = new CommonTokenStream(lexer);
+      requireShallow(stream);
       final PostgreSQLParser parser = new PostgreSQLParser(stream);
       parser.removeErrorListeners();
       parser.setErrorHandler(new BailErrorStrategy());
@@ -218,6 +223,7 @@ public final class StatementParser {
     lexer.addErrorListener(errors);
 
     final CommonTokenStream stream = new CommonTokenStream(lexer);
+    requireShallow(stream);
     final PostgreSQLParser parser = new PostgreSQLParser(stream);
     parser.removeErrorListeners();
     final UnsupportedCollector collector = new UnsupportedCollector(parser.getRuleNames());
@@ -235,6 +241,31 @@ public final class StatementParser {
       throw Diagnostics.refusal(collector.firstName, collector.first);
 
     return new AstBuilder().build(root);
+  }
+
+  /**
+   * Refuses a statement whose parentheses, brackets, and {@code CASE}s are nested more than {@value #MAX_NESTING} deep, or that has
+   * more than that many set operations, with the {@code 54001} of PostgreSQL (fork issue #998). The parser and everything after
+   * it call themselves for each level, and the memory of the parser, or of the plan of a chain of {@code UNION}s, grows faster than
+   * the statement. A chain of the operators of an expression is not nested.
+   */
+  private static void requireShallow(final CommonTokenStream stream) {
+    stream.fill();
+    int depth = 0;
+    int setOperations = 0;
+    for (final Token token : stream.getTokens())
+      switch (token.getType()) {
+        case PostgreSQLLexer.LPAREN, PostgreSQLLexer.LBRACKET, PostgreSQLLexer.CASE -> requireAtMost(++depth);
+        case PostgreSQLLexer.RPAREN, PostgreSQLLexer.RBRACKET, PostgreSQLLexer.END -> depth = Math.max(0, depth - 1);
+        case PostgreSQLLexer.UNION, PostgreSQLLexer.INTERSECT, PostgreSQLLexer.EXCEPT -> requireAtMost(++setOperations);
+        default -> {
+        }
+      }
+  }
+
+  private static void requireAtMost(final int levels) {
+    if (levels > MAX_NESTING)
+      throw new PostgreSQLEvaluationException("54001", "stack depth limit exceeded");
   }
 
   /** What stands before a place where an expression begins: a {@code ?} there is meant as a parameter. */

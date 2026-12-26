@@ -395,7 +395,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       if (!(node instanceof Expression.Cast cast))
         return false;
       final String type = cast.type().name().getLast();
-      return "regclass".equalsIgnoreCase(type) || "regtype".equalsIgnoreCase(type);
+      return "regclass".equalsIgnoreCase(type) || "regtype".equalsIgnoreCase(type) || "regnamespace".equalsIgnoreCase(type);
     });
   }
 
@@ -1142,7 +1142,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       if (readOnly && (statement instanceof TransactionStatement || writes(statement)))
         throw new PostgreSQLEvaluationException("25006", "cannot execute " + statementName(parsed)
             + " in a read-only query: run it with command (" + statement.position() + ")");
-      if ((writes(statement) || statement instanceof LockingSelectStatement) && database.isTransactionActive()
+      if ((writes(statement) || locksRows(statement)) && database.isTransactionActive()
           && Boolean.TRUE.equals(outermostTransaction().getAttachment(READ_ONLY)))
         throw new PostgreSQLEvaluationException("25006", "cannot execute " + statementName(parsed)
             + " in a read-only transaction (" + statement.position() + ")");
@@ -1385,7 +1385,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       if (!(statement instanceof WithStatement with && with.modifiesData()))
         StatementGuard.current().check();
       return answer.outliveStatement();
-    } catch (final RuntimeException e) {
+    } catch (final RuntimeException | StackOverflowError thrown) {
+      final RuntimeException e = WriteErrors.asException(thrown);
       // not for a statement of a nested transaction, which is rolled back by itself, as to a savepoint (fork issue #751). The block
       // is the outermost transaction: BEGIN opens none inside another. A nested one that changed the schema fails the block when
       // it is rolled back, see owed()
@@ -2115,6 +2116,9 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       case CommentStatement ignored -> "COMMENT";
       case TransactionStatement transaction -> transaction.kind().keywords();
       case LockingSelectStatement locking -> "SELECT " + locking.clauses().get(0).mode().clause();
+      // a locking clause below the top level, as in a WITH or a subquery, is named as PostgreSQL names it
+      case Statement nested when locksRows(nested) -> statementName(LockingSelectStatement.placesIn(nested).stream()
+          .filter(LockingSelectStatement.class::isInstance).map(LockingSelectStatement.class::cast).findFirst().orElseThrow());
       default -> throw new IllegalStateException("Not a write: " + statement);
     };
   }
@@ -2349,6 +2353,10 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     final Statement statement;
     try {
       statement = StatementParser.parse(query);
+    } catch (final StackOverflowError tooDeep) {
+      // the tree is built by recursion: a very long expression on a thread with a small stack (fork issue #998). Here and not
+      // in the parser, which also reads the stored expressions of a table, where an error is not to be kept as its state
+      throw new PostgreSQLEvaluationException("54001", "stack depth limit exceeded", tooDeep);
     } catch (final PostgreSQLFeatureNotSupportedException e) {
       if (e.getStatement().isEmpty())
         throw e;

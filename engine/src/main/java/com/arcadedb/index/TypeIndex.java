@@ -1238,10 +1238,11 @@ public class TypeIndex implements RangeIndex, IndexInternal {
       return indexes;
     final boolean columnar = first.getType() == Schema.INDEX_TYPE.COLUMNAR;
     for (int i = 0; i < indexes.size(); i++)
-      if ((indexes.get(i).getType() == Schema.INDEX_TYPE.COLUMNAR) != columnar) {
+      if ((indexes.get(i).getType() == Schema.INDEX_TYPE.COLUMNAR) != columnar
+          || !Objects.equals(indexes.get(i).getCondition(), first.getCondition())) {
         final List<IndexInternal> filtered = new ArrayList<>(indexes.size() - 1);
         for (final IndexInternal index : indexes)
-          if ((index.getType() == Schema.INDEX_TYPE.COLUMNAR) == columnar)
+          if ((index.getType() == Schema.INDEX_TYPE.COLUMNAR) == columnar && Objects.equals(index.getCondition(), first.getCondition()))
             filtered.add(index);
         return filtered;
       }

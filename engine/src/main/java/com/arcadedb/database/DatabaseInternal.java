@@ -605,6 +605,22 @@ public interface DatabaseInternal extends Database {
   }
 
   /**
+   * Whether an index may be made with a rule about its keys that an older build does not read: {@code nullsDistinct} (fork issue
+   * #982). Such a build ignores the rule and answers lookups of the key wrong, so a replicated database answers {@code true}
+   * only once every peer reads it, and the index is made without the rule until then.
+   */
+  default boolean canPublishIndexRules() {
+    return true;
+  }
+
+  /**
+   * Refuses, before anything is made, a partial index (fork issue #978) while a peer would take it for an index of every record:
+   * there is no form of it that an older build reads.
+   */
+  default void checkPartialIndexCanBePublished() {
+  }
+
+  /**
    * Whether a sealed TimeSeries block may record the granularity it was downsampled to, in a record a build before issue #12669
    * cannot read. A replicated database ships the sealed files to its peers, so it answers {@code true} only once every one of them
    * reads the record.

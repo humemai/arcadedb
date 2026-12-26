@@ -627,7 +627,7 @@ public class TruncateTypeStatement extends DDLStatement {
   }
 
   private static void collectIndexDefinitions(final DocumentType type, final Set<String> seen, final List<PendingIndexRebuild> defs) {
-    for (final TypeIndex index : type.getAllIndexes(false))
+    for (final TypeIndex index : type.getMaintainedIndexes(false))
       if (seen.add(index.getName()) && !isCoveredBySuperType(type, index))
         defs.add(PendingIndexRebuild.of(index));
   }
@@ -647,6 +647,9 @@ public class TruncateTypeStatement extends DDLStatement {
    * itself: the index of the sub type stays either way, and the rebuilt one finds it already there as it did before the truncate.
    */
   private static boolean isCoveredBySuperType(final DocumentType type, final TypeIndex index) {
+    // an index with a condition is created again beside any other on its properties
+    if (index.getCondition() != null)
+      return false;
     final List<String> properties = index.getPropertyNames();
     final Schema.INDEX_TYPE family = index.getType();
     return TypeHierarchy.anySuperType(type,

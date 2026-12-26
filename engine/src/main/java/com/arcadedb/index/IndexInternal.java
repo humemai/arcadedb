@@ -517,4 +517,12 @@ public interface IndexInternal extends Index {
   default String getUpgradeWarning() {
     return null;
   }
+  /**
+   * The condition of a partial index, {@code null} for an index of every record. An index with a condition is maintained as any
+   * other and is no index of its type for a lookup: {@link com.arcadedb.schema.DocumentType#getAllIndexes} does not list it.
+   */
+  default String getCondition() {
+    final IndexMetadata metadata = getMetadata();
+    return metadata == null ? null : metadata.where;
+  }
 }

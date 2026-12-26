@@ -19,6 +19,7 @@
 package com.arcadedb.query.postgresql.eval;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.postgresql.PostgreSQLUndefinedSchemaException;
 import com.arcadedb.query.postgresql.PostgreSQLUndefinedTableException;
 import com.arcadedb.query.postgresql.SessionSettings;
@@ -37,6 +38,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -88,6 +90,8 @@ public final class RegClass {
       }
     }
     String found = find(catalog, relation);
+    if (found == null)
+      found = findKey(catalog, relation);
     // a name without a schema finds no relation of a schema that the search_path leaves out (fork issue #720)
     final boolean skipped = found != null && parts.size() == 1 && searchPathSkips(catalog);
     if (skipped)
@@ -177,8 +181,12 @@ public final class RegClass {
         return RelationSizes.ofTable(catalog.database(), function, table.documentType());
       for (final Map.Entry<String, DeclaredIndexes.Index> index : DeclaredIndexes.of(table.documentType()).entrySet())
         if (printed(index.getKey()).equals(printed))
-          return RelationSizes.ofIndex(catalog.database(), function, index.getValue().engine()
-              ? table.documentType().getPolymorphicIndexByProperties(index.getValue().columns().toArray(new String[0])) : null);
+          return RelationSizes.ofIndex(catalog.database(), function, !index.getValue().engine() ? null : index.getValue().partial()
+              ? DeclaredIndexes.partialIndexOf(table.documentType(), index.getValue().columns(), index.getValue().predicate())
+              : table.documentType().getPolymorphicIndexByProperties(index.getValue().columns().toArray(new String[0])));
+      for (final Table.Key key : keys(table))
+        if (printed(key.name()).equals(printed))
+          return RelationSizes.ofIndex(catalog.database(), function, indexOf(table, key));
     }
     return 0;
   }
@@ -254,7 +262,7 @@ public final class RegClass {
     return null;
   }
 
-  private static List<Sequence> sequencesOf(final Table table) {
+  static List<Sequence> sequencesOf(final Table table) {
     final List<Sequence> out = new ArrayList<>();
     for (final Column column : table.listedColumns()) {
       if (column.property() == null || table.documentType().getPropertyIfExists(column.property()) == null)
@@ -290,6 +298,32 @@ public final class RegClass {
       if (matches(view.name(), relation))
         return view.name();
     return null;
+  }
+
+  /** The name of the primary key or of the unique key that {@code relation} names, which its index has, or null. */
+  private static String findKey(final RelationalCatalog catalog, final Identifier relation) {
+    for (final Table table : catalog.tables())
+      for (final Table.Key key : keys(table))
+        if (matches(key.name(), relation))
+          return key.name();
+    return null;
+  }
+
+  /** The index behind a key, {@code null} for a key over the record id, which has none. */
+  private static TypeIndex indexOf(final Table table, final Table.Key key) {
+    // in the order of the key, which is that of the index; the ends of an edge are indexed as what they are stored as
+    final String[] properties = key.columns().stream().map(name -> Column.SOURCE_ID.equals(name) ? "@out"
+        : Column.TARGET_ID.equals(name) ? "@in"
+        : table.listedColumns().stream().filter(column -> column.name().equals(name)).map(Column::property).findFirst().orElse(null))
+        .filter(Objects::nonNull).toArray(String[]::new);
+    return properties.length == key.columns().size() ? table.documentType().getPolymorphicIndexByProperties(properties) : null;
+  }
+
+  static List<Table.Key> keys(final Table table) {
+    final List<Table.Key> keys = new ArrayList<>(table.uniqueKeys());
+    if (table.primaryKey() != null)
+      keys.add(table.primaryKey());
+    return keys;
   }
 
   private static boolean matches(final String name, final Identifier relation) {

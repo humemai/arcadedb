@@ -120,12 +120,7 @@ final class DataModifyingWith implements QueryPlan {
 
     @Override
     public List<PgType> outputTypes() {
-      final List<PgType> types = new ArrayList<>();
-      for (final PostgreSQLResultSet.Column column : plan.columns()) {
-        final PgType type = PgType.byName(List.of(column.typeName()));
-        types.add(type != null ? type : PgType.ARRAY);
-      }
-      return types;
+      return plan.outputTypes();
     }
 
     @Override
@@ -228,7 +223,8 @@ final class DataModifyingWith implements QueryPlan {
       if (own)
         transactions.commit();
       return answer;
-    } catch (final RuntimeException e) {
+    } catch (final RuntimeException | StackOverflowError thrown) {
+      final RuntimeException e = WriteErrors.asException(thrown);
       if (own && database.isTransactionActive()) {
         try {
           transactions.rollback();

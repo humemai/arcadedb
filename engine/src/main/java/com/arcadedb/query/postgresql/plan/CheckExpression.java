@@ -61,6 +61,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /**
@@ -85,11 +86,13 @@ public final class CheckExpression {
       "jsonb_exists_all", "jsonb_extract_path", "jsonb_extract_path_text", "jsonb_build_object", "jsonb_build_array",
       "to_jsonb", "jsonb_strip_nulls", "jsonb_set");
 
+  private static final Pattern MOVING_DAY = Pattern.compile("\\b(now|today|tomorrow|yesterday)\\b", Pattern.CASE_INSENSITIVE);
   private static final Set<String> SYSTEM_COLUMNS = Set.of("tableoid", "xmin", "cmin", "xmax", "cmax", "ctid");
 
   /**
    * What the expression is: the condition of a check constraint, or that of a partial index (fork issue #380), which PostgreSQL
-   * checks the same way with its own words. The condition of an index is never run, because the engine indexes every row.
+   * checks the same way with its own words. That of a unique index is run on every write ({@link #isTrueFor}); that of another index
+   * is never run, because the engine indexes every row.
    */
   enum Purpose {
     CHECK, INDEX, GENERATED
@@ -120,6 +123,11 @@ public final class CheckExpression {
   /** Whether the expression is false for the record: true and unknown meet a check. */
   public boolean isViolatedBy(final Document record) {
     return Boolean.FALSE.equals(condition.eval(row(record)));
+  }
+
+  /** Whether the expression is true for the record, which is what a partial index asks of its condition. */
+  public boolean isTrueFor(final Document record) {
+    return Boolean.TRUE.equals(condition.eval(row(record)));
   }
 
   /** The value that a generated column has in the record, as the record holds it. */
@@ -212,6 +220,44 @@ public final class CheckExpression {
     }
   }
 
+  /**
+   * Whether the text reads {@code now}, {@code today}, {@code tomorrow} or {@code yesterday} as a date or a time. PostgreSQL fixes
+   * such a word when it makes an index; the text that is kept here is read again, so the index would hold the rows of another day.
+   *
+   * @param text the condition, which {@link #of} has compiled
+   */
+  static boolean readsAMovingDay(final DocumentType type, final String text) {
+    final SelectStatement statement = (SelectStatement) StatementParser.parse("SELECT " + text);
+    final Function<String, Column> declared = declared(type, type);
+    final ExpressionCompiler compiler = new ExpressionCompiler(new ExpressionCompiler.Scope() {
+      @Override
+      public Evaluable column(final Expression.ColumnRef reference) {
+        final Column column = declared.apply(reference.column().value());
+        return new Evaluable.Slot(PgType.of(column.type()), column.typeName(), 0);
+      }
+
+      @Override
+      public EnumTypes enumType(final String name) {
+        return EnumTypes.find(type.getSchema(), name);
+      }
+    }, Parameters.NONE);
+    final List<Expression> found = new ArrayList<>();
+    walk(((SelectItem.Projection) statement.items().get(0)).expression(), node -> {
+      // a date or a time where the node or what is directly under it is one: the words of its texts are read as days
+      if (isTime(compiler, node) || children(node).stream().anyMatch(child -> isTime(compiler, child)))
+        walk(node, under -> {
+          if (under instanceof Expression.StringLiteral literal && MOVING_DAY.matcher(literal.value()).find())
+            found.add(under);
+        });
+    });
+    return !found.isEmpty();
+  }
+
+  private static boolean isTime(final ExpressionCompiler compiler, final Expression node) {
+    final String type = compiler.compile(node).type().name();
+    return type.startsWith("DATE") || type.startsWith("TIMESTAMP");
+  }
+
   /** The text of a check with every reference to the column {@code from} naming {@code to}, as a rename of the column leaves it. */
   static String renamed(final String text, final String from, final String to) {
     return rewritten(text, reference -> reference.column().value().equals(from) ? reference.column() : null, to);
@@ -225,11 +271,22 @@ public final class CheckExpression {
   }
 
   /** Whether the text reads the column {@code column}. */
-  static boolean reads(final String text, final String column) {
+  public static boolean reads(final String text, final String column) {
     final SelectStatement statement = (SelectStatement) StatementParser.parse("SELECT " + text);
     final List<Expression> found = new ArrayList<>();
     walk(((SelectItem.Projection) statement.items().get(0)).expression(), node -> {
       if (node instanceof Expression.ColumnRef reference && reference.column().value().equals(column))
+        found.add(node);
+    });
+    return !found.isEmpty();
+  }
+
+  /** Whether the text writes a table before a column. */
+  static boolean qualifies(final String text) {
+    final SelectStatement statement = (SelectStatement) StatementParser.parse("SELECT " + text);
+    final List<Expression> found = new ArrayList<>();
+    walk(((SelectItem.Projection) statement.items().get(0)).expression(), node -> {
+      if (node instanceof Expression.ColumnRef reference && !reference.qualifier().isEmpty())
         found.add(node);
     });
     return !found.isEmpty();

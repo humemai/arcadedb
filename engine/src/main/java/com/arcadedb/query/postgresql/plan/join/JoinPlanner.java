@@ -68,6 +68,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.StringJoiner;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
 
@@ -475,11 +476,22 @@ public final class JoinPlanner {
    * @param gates whether the caller takes the terms that are tested once; else they stay where the statement writes them
    */
   public Result plan(final List<TableReference> from, final Expression where, final boolean gates) {
+    return plan(from, where, scope -> List.of(), gates);
+  }
+
+  /**
+   * {@link #plan(List, Expression, boolean)} with more terms.
+   *
+   * @param more gives them for the scope of the joins, of which they read columns; they are not tested once
+   */
+  public Result plan(final List<TableReference> from, final Expression written, final Function<RelationScope, List<Expression>> more,
+      final boolean gates) {
     TableReference root = from.get(0);
     for (int i = 1; i < from.size(); i++)
       root = new TableReference.Join(from.get(i).position(), root, TableReference.JoinType.INNER, from.get(i),
           new Expression.BooleanLiteral(from.get(i).position(), true));
     final Node tree = analyze(root, null);
+    final Expression where = ExpressionCompiler.and(written, more.apply(scope(tree)));
     // the type of a parameter is that of its first place in the text, and the terms are compiled where they are tested
     if (where != null && parameters.isDescribing())
       compiler(tree).compileFilter(where, "WHERE");
@@ -1610,7 +1622,7 @@ public final class JoinPlanner {
     final Evaluable y = rightCompiler.compile(rightExpression);
     nodeCompiler.comparison(Expression.BinaryOperator.EQUAL, leftExpression, x, rightExpression, y);
     final PgType common = commonType(x.type(), y.type());
-    if (common == null)
+    if (common == null || !ExpressionCompiler.sameHashDomain(x, y))
       return null;
     final Evaluable castLeft = leftCompiler.coerce(x, common);
     final Evaluable castRight = rightCompiler.coerce(y, common);
@@ -1680,7 +1692,8 @@ public final class JoinPlanner {
    * two strings, and the left input is not larger than the right table, or than an eighth of it for an inner join when
    * several threads would scan a large one to its end. A right input that its own terms already look up in an index is read for
    * each left row too, when an index has the columns of that lookup and a join key ({@code s_w_id = 1 AND s_i_id = ol_i_id} on an
-   * index on {@code (s_w_id, s_i_id)}), and the left input is at most an eighth of the rows that the lookup finds.
+   * index on {@code (s_w_id, s_i_id)}), and the left input is at most an eighth of the rows that the lookup finds. With no such index
+   * a unique index on the join keys alone is read in the place of that lookup (fork issue #997): it finds one row for a left row.
    */
   private JoinSource.IndexProbe indexProbe(final JoinNode join, final RelationSource left, final RelationSource right,
       final List<Candidate> candidates, final long leftRows, final boolean startBound) {
@@ -1695,16 +1708,18 @@ public final class JoinPlanner {
       return null;
     final TableSource table = derived == null ? (TableSource) base : derived.table();
     // the lookup that the terms of the right input alone give it: each probe has its columns, so it reads a part of what that reads
-    final Evaluable fixed = table.access() == TableSource.Access.INDEX && filter != null ? table.keyValues() : null;
-    if (table.access() != TableSource.Access.SCAN && fixed == null)
+    // the terms are tested on the rows of a probe too: in the filter, or where the derived table makes a row
+    final boolean looksUp = table.access() == TableSource.Access.INDEX && (filter != null || derived != null);
+    final Evaluable fixed = looksUp ? table.keyValues() : null;
+    if (table.access() != TableSource.Access.SCAN && !looksUp)
       return null;
     // A lookup reads one record at a random place: the threads that scan a large table read many in that time. A LIMIT may need only a
     // few lookups, and no table to be read to its end before the first row. An outer join would keep the large table in memory
     final long tableRows = Math.max(1L, tableRows(table));
     final boolean scansFast = join.type == TableReference.JoinType.INNER && tableRows >= SAMPLED_FROM && !tables.stopsEarly()
         && table.hasWorkers();
-    final long rightRows = fixed == null ? tableRows : estimate(table);
-    final boolean smaller = fixed != null ? leftRows <= rightRows / 8 : leftRows <= (scansFast ? tableRows / 8 : tableRows);
+    final long rightRows = looksUp ? estimate(table) : tableRows;
+    final boolean smaller = looksUp ? leftRows <= rightRows / 8 : leftRows <= (scansFast ? tableRows / 8 : tableRows);
     final Map<String, Integer> keyOf = new java.util.LinkedHashMap<>();
     final Map<String, Column> columnOf = new java.util.HashMap<>();
     for (int i = 0; i < candidates.size(); i++) {
@@ -1717,7 +1732,7 @@ public final class JoinPlanner {
       final Column column = table.table().columns().get(number);
       final Located end = derived == null ? edgeEnd(join, candidate) : null;
       // an end that refers to a key (fork issue #213): the walk that produced the edge rows kept the record at that end
-      if (fixed == null && traversalRule && startBound && end != null && refersTo(end.column(), column, table.table())
+      if (!looksUp && traversalRule && startBound && end != null && refersTo(end.column(), column, table.table())
           && walkOf(left, end.table().relation()) != null) {
         final int endSlot = ((Evaluable.Slot) candidate.rawLeft()).index();
         final int recordSlot = endSlot - end.table().table().columns().indexOf(end.column()) + end.table().endRecordSlot(end.column());
@@ -1736,15 +1751,23 @@ public final class JoinPlanner {
           || columnType == keyType && columnType.hasOwnKeys();
       if (!fits)
         continue;
-      if (column.kind() == Column.Kind.IDENTITY && columnType.isString() && fixed == null)
+      if (column.kind() == Column.Kind.IDENTITY && columnType.isString() && !looksUp)
         return of(new JoinSource.IndexProbe(table, column, i, filter, -1), derived);
       if (column.kind() == Column.Kind.PROPERTY && column.property() != null && !keyOf.containsKey(column.property())) {
         keyOf.put(column.property(), i);
         columnOf.put(column.property(), column);
       }
     }
-    if (fixed == null)
+    if (!looksUp)
       return of(widest(table, filter, keyOf, columnOf, leftRows <= tableRows / 8), derived);
+    final JoinSource.IndexProbe narrower = fixed == null ? null
+        : withLookedUp(table, filter, new HashMap<>(keyOf), columnOf, leftRows <= rightRows / 8, fixed);
+    return of(narrower != null ? narrower : widest(table, filter, keyOf, columnOf, false, true, null, List.of()), derived);
+  }
+
+  /** {@link #widest} for a key of the join after the columns that the table is looked up by already. */
+  private static JoinSource.IndexProbe withLookedUp(final TableSource table, final Evaluable filter, final Map<String, Integer> keyOf,
+      final Map<String, Column> columnOf, final boolean prefixes, final Evaluable fixed) {
     final List<Column> looked = table.keyColumns();
     for (int i = 0; i < looked.size(); i++)
       // a join key on the same column would take the place of the value, and the probe would no longer read a part of the lookup
@@ -1752,7 +1775,7 @@ public final class JoinPlanner {
         return null;
       else
         columnOf.put(looked.get(i).property(), looked.get(i));
-    return widest(table, filter, keyOf, columnOf, leftRows <= rightRows / 8, fixed, looked);
+    return widest(table, filter, keyOf, columnOf, prefixes, false, fixed, looked);
   }
 
   private static JoinSource.IndexProbe of(final JoinSource.IndexProbe probe, final RelationSource.RowsOfTable derived) {
@@ -1767,15 +1790,17 @@ public final class JoinPlanner {
    */
   private static JoinSource.IndexProbe widest(final TableSource table, final Evaluable filter, final Map<String, Integer> keyOf,
       final Map<String, Column> columnOf, final boolean prefixes) {
-    return widest(table, filter, keyOf, columnOf, prefixes, null, List.of());
+    return widest(table, filter, keyOf, columnOf, prefixes, false, null, List.of());
   }
 
   /**
    * {@link #widest} where {@code fixed} gives the values of the columns {@code looked}, which have a negative position in
    * {@code keyOf}: the index has all of them, and at least one column of a join key.
+   *
+   * @param unique whether only a unique index will do
    */
   private static JoinSource.IndexProbe widest(final TableSource table, final Evaluable filter, final Map<String, Integer> keyOf,
-      final Map<String, Column> columnOf, final boolean prefixes, final Evaluable fixed, final List<Column> looked) {
+      final Map<String, Column> columnOf, final boolean prefixes, final boolean unique, final Evaluable fixed, final List<Column> looked) {
     List<String> best = null;
     boolean bestUnique = false;
     int bestCovered = 0;
@@ -1784,7 +1809,7 @@ public final class JoinPlanner {
       int covered = 0;
       while (covered < properties.size() && keyOf.containsKey(properties.get(covered)))
         covered++;
-      if (covered == 0 || (covered < properties.size() && !prefixes))
+      if (covered == 0 || (covered < properties.size() && !prefixes) || unique && !index.unique())
         continue;
       if (fixed != null) {
         final List<String> read = properties.subList(0, covered);

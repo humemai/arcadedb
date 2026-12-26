@@ -478,7 +478,8 @@ public final class RecordPredicateRidSet extends AbstractSet<RID> implements Pre
     // built once for the call, not once per index
     final Map<String, Object> binding = equalitiesToLookUp.binding();
     for (final IndexInternal index : type.getPolymorphicBucketIndexByBucketId(bucketId, null))
-      if (bindsEveryKey(db, type, index, binding) && storesEveryInValue(db, type, index, equalitiesToLookUp) && (best == null
+      // a partial index does not list every record of the key
+      if (index.getCondition() == null && bindsEveryKey(db, type, index, binding) && storesEveryInValue(db, type, index, equalitiesToLookUp) && (best == null
           || index.getPropertyNames().size() > best.getPropertyNames().size()
           || (index.getPropertyNames().size() == best.getPropertyNames().size() && index.isUnique() && !best.isUnique())))
         best = index;

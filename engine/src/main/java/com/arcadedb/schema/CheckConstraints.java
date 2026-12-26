@@ -60,6 +60,9 @@ public final class CheckConstraints {
   private final boolean                     empty;
   private final Map<String, List<Compiled>> byType = new ConcurrentHashMap<>();
 
+  /** The conditions of the partial indexes, compiled when a record is first asked about one, by type and text. */
+  private final Map<String, CheckExpression> conditions = new ConcurrentHashMap<>();
+
   private CheckConstraints(final long serial, final Schema schema, final boolean empty, final boolean nothingGenerated) {
     this.serial = serial;
     this.schema = schema;
@@ -202,6 +205,26 @@ public final class CheckConstraints {
         throw new CheckConstraintException("23514",
             "new row for relation \"" + typeName + "\" violates check constraint \"" + each.name() + "\"");
     }
+  }
+
+  /**
+   * The condition of a partial index (fork issue #978) as the records of {@code type} have to be asked about it.
+   *
+   * @throws CheckConstraintException when it cannot be compiled, because what it reads is gone or has changed
+   */
+  public CheckExpression indexCondition(final DocumentType type, final String text) {
+    final String key = type.getName() + '\n' + text;
+    CheckExpression compiled = conditions.get(key);
+    if (compiled == null) {
+      try {
+        compiled = CheckExpression.of(type, type, text);
+      } catch (final RuntimeException e) {
+        throw new CheckConstraintException("55000", "The condition '" + text + "' of a partial index of type '" + type.getName()
+            + "' cannot be evaluated: " + e.getMessage() + ". Restore what it reads, or drop the index");
+      }
+      conditions.put(key, compiled);
+    }
+    return compiled;
   }
 
   private static List<Compiled> compile(final DocumentType type) {

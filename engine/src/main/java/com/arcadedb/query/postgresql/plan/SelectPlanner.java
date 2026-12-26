@@ -23,6 +23,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.query.postgresql.PostgreSQLAmbiguousIdentifierException;
 import com.arcadedb.query.postgresql.PostgreSQLCatalogException;
 import com.arcadedb.query.postgresql.PostgreSQLErrors;
+import com.arcadedb.query.postgresql.PostgreSQLError;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.PostgreSQLReferenceException;
 import com.arcadedb.query.postgresql.PostgreSQLSyntaxException;
@@ -59,6 +60,7 @@ import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
 import com.arcadedb.query.postgresql.eval.Json;
 import com.arcadedb.query.postgresql.eval.Numbers;
 import com.arcadedb.query.postgresql.eval.PaddedText;
+import com.arcadedb.query.postgresql.eval.NeverFails;
 import com.arcadedb.query.postgresql.eval.Parameters;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.Subquery;
@@ -774,17 +776,18 @@ public class SelectPlanner {
   private SelectPlan planSelect(final SelectStatement select, final boolean keepUnknown) {
     // PostgreSQL takes the terms that every branch of an OR has in common out of it before it plans
     // (prepqual.c); a statement that is only described stays as written, as the first place of a parameter in the text gives its type
-    final Expression whereClause = parameters.isDescribing() ? select.where() : OrFactoring.factor(select.where());
+    final Expression written = parameters.isDescribing() ? select.where() : OrFactoring.factor(select.where());
     final boolean grouping = !select.groupBy().isEmpty() || select.having() != null || hasAggregate(select);
 
     RelationSource source;
     JoinPlanner.Result joined = null;
     if (hasJoin(select.from())) {
-      joined = joinPlanner().plan(select.from(), whereClause, true);
+      joined = joinPlanner().plan(select.from(), written, joins -> testedBeforeGrouping(select, joins), true);
       source = joined.source();
     } else
       source = planFrom(select.from());
     final RelationScope scope = new RelationScope(source.columns(), catalog, subqueryPlanner(), source.outputs(), outerScope);
+    final Expression whereClause = ExpressionCompiler.and(written, testedBeforeGrouping(select, scope));
     final ExpressionCompiler compiler = new ExpressionCompiler(scope, parameters);
     final SameExpressions same = new SameExpressions(
         new RelationScope(source.columns(), catalog, subqueryPlanner(), source.outputs(), outerScope));
@@ -866,6 +869,8 @@ public class SelectPlanner {
           outputs.add(listCompiler.compile(reference));
           names.add(reference.column().value());
           asts.add(reference);
+          if (scope.sharesItsName(reference))
+            same.keepApart(reference);
         }
       } else if (item instanceof SelectItem.Projection projection) {
         if (groupingScope != null)
@@ -1032,7 +1037,8 @@ public class SelectPlanner {
     return new SelectPlan(source, gate, filter, group, having, outputs.toArray(new Evaluable[0]), extras.toArray(new Evaluable[0]),
         columns,
         select.distinct(), sortKeys, distinctKeys, indexOrder, limit, offset, steps, warnings, windows, recordIds, parameters.temporaryFiles(),
-        scans, joinMemoryCap, () -> takesConditions(select, asts, groups, windowScope, distinctKeys, targets));
+        scans, joinMemoryCap, () -> takesConditions(select, asts, groups, windowScope, distinctKeys, targets,
+            new ExpressionCompiler(scope.unused(), parameters)));
   }
 
   // ---- conditions from outside ----
@@ -1044,17 +1050,19 @@ public class SelectPlanner {
    * volatile value is computed once for each row, in the select list.
    */
   private static List<Expression> takesConditions(final SelectStatement select, final List<Expression> asts, final GroupBy groupBy,
-      final WindowScope windows, final int[] distinctKeys, final KeyTargets targets) {
+      final WindowScope windows, final int[] distinctKeys, final KeyTargets targets, final ExpressionCompiler input) {
     final List<Expression> out = new ArrayList<>(Collections.nCopies(asts.size(), null));
     // a query that groups without a key has a row from no row, and one with grouping sets has rows without their keys
     if (select.limit() != null || select.offset() != null || groupBy != null && (groupBy.keys().isEmpty() || groupBy.sets() != null))
       return out;
     for (int i = 0; i < asts.size(); i++) {
       final Expression value = asts.get(i);
-      if (!ReadTwice.callsVolatile(value) && !ReadTwice.mayChange(value) && !ExpressionCompiler.containsAggregate(value) && !hasWindow(value)
+      // a condition is planned anew by name, which does not tell two columns of one name apart
+      if (!targets.same().isApart(value) && !ReadTwice.callsVolatile(value) && !ReadTwice.mayChange(value)
+          && !ExpressionCompiler.containsAggregate(value) && !hasWindow(value)
           // these have no type of their own
           && !(value instanceof Expression.ParameterRef) && !(value instanceof Expression.NullLiteral)
-          && windows.arePartitionedBy(value) && (distinctKeys.length == 0 || isKey(i, distinctKeys, targets)))
+          && NeverFails.test(value, input::compile) && windows.arePartitionedBy(value) && (distinctKeys.length == 0 || isKey(i, distinctKeys, targets)))
         out.set(i, value);
     }
     return out;
@@ -1102,8 +1110,9 @@ public class SelectPlanner {
     if (!(source instanceof MaterializedSource kept) || kept.inner() == null || parameters.isDescribing())
       return source;
     final MaterializedSource.Inner inner = kept.inner();
+    final ExpressionCompiler compiler = new ExpressionCompiler(scope.unused(), parameters);
     final List<InnerConditions.Condition> conditions = terms.stream().map(term -> InnerConditions.Condition.of(term, scope,
-        subquery -> planned().containsKey(subquery) && !dependsOnItsTime(subquery))).filter(Objects::nonNull).toList();
+        subquery -> planned().containsKey(subquery) && !dependsOnItsTime(subquery), compiler::compile)).filter(Objects::nonNull).toList();
     final Statement query = InnerConditions.into(inner.query(), kept.plan(), conditions, conditions.size() == terms.size() ? first : null);
     if (query == inner.query() && !inner.unfinished())
       return source;
@@ -1970,6 +1979,16 @@ public class SelectPlanner {
       // "inner = outer" is typed as PostgreSQL types it
       outer.comparison(Expression.BinaryOperator.EQUAL, new Evaluable.Slot(innerType, plan.columns().get(i).typeName(), 0),
           new Evaluable.Slot(outerType, key.typeName(), 1));
+      // two object types that are held as names meet in their OIDs, as "=" compares them
+      final Evaluable innerSide = new Evaluable.Slot(innerType, plan.columns().get(i).typeName(), 0);
+      if (!ExpressionCompiler.sameHashDomain(innerSide, key)) {
+        final Function<Object, Object> inner = outer.oidKey(innerSide);
+        final Function<Object, Object> other = outer.oidKey(key);
+        values[i] = key;
+        innerToCommon.add(inner != null ? inner : toCommon(innerType, PgType.INT8));
+        outerToCommon.add(other != null ? other : toCommon(outerType, PgType.INT8));
+        continue;
+      }
       // numbers meet where "=" compares them: an integer or a numeric with a real is double precision, not real
       final PgType common = innerType.isNumber() && outerType.isNumber() ? Numbers.common(innerType, outerType)
           : SetTypes.resolve(innerType, outerType, context);
@@ -2977,14 +2996,20 @@ public class SelectPlanner {
       return null;
     final PgType left = ValueInput.elementType(leftName);
     final PgType right = ValueInput.elementType(rightName);
-    if (left != null && right != null) {
+    // an array of an enum type goes with its own kind only, which the names have told
+    if (left != null && right != null && !ValueInput.isEnumArray(leftName) && !ValueInput.isEnumArray(rightName)) {
       if (left == right || left.isString() && right.isString())
         return null;
       if (left.isNumber() && right.isNumber() || left.isDateTime() && right.isDateTime())
         return SetTypes.resolve(left, right, operation);
     }
     throw new PostgreSQLEvaluationException("42846",
-        operation + " could not convert type " + rightName.substring(1) + "[] to " + leftName.substring(1) + "[]");
+        operation + " could not convert type " + shownElement(rightName) + "[] to " + shownElement(leftName) + "[]");
+  }
+
+  /** The element type in the name of an array type, as an error message writes it. */
+  private static String shownElement(final String arrayName) {
+    return ValueInput.isEnumArray(arrayName) ? ValueInput.enumElement(arrayName) : arrayName.substring(1);
   }
 
   /**
@@ -3094,6 +3119,29 @@ public class SelectPlanner {
   private static boolean hasSubPlan(final Expression expression) {
     return expression instanceof Expression.InSubquery
         || ExpressionCompiler.children(expression).stream().anyMatch(SelectPlanner::hasSubPlan);
+  }
+
+  /**
+   * The terms of {@code HAVING} that are tested in {@code WHERE} too, as PostgreSQL does (fork issue #997): they read keys of {@code GROUP BY}, so
+   * all rows of a group meet them or none does. A term that reads a column that is no key is refused later, where {@code HAVING} is compiled.
+   */
+  private List<Expression> testedBeforeGrouping(final SelectStatement select, final RelationScope scope) {
+    if (select.having() == null || select.groupBy().isEmpty() || parameters.isDescribing()
+        || select.groupBy().stream().anyMatch(SelectPlanner::isGroupingMarker))
+      return List.of();
+    final ExpressionCompiler compiler = new ExpressionCompiler(scope.unused(), parameters);
+    return conjuncts(select.having()).stream().filter(term -> {
+      if (ReadTwice.hasSubquery(term) || ExpressionCompiler.containsAggregate(term) || hasWindow(term))
+        return false;
+      try {
+        return InnerConditions.Condition.of(term, scope, subquery -> false, compiler::compile) != null && compiler.compile(term).type() == PgType.BOOL;
+      } catch (final RuntimeException e) {
+        // the same error comes in its place, after those of the select list
+        if (e instanceof PostgreSQLError)
+          return false;
+        throw e;
+      }
+    }).toList();
   }
 
   /** The {@code AND} terms of a {@code HAVING}; one that is a key of {@code GROUP BY} stays whole, to be found as that key. */
@@ -3366,6 +3414,8 @@ public class SelectPlanner {
         termOf.putIfAbsent(keyed.property(), conjunct);
     }
     TableSource best = uniqueLookup(table, byOneColumn, columnOf, valueOf);
+    if (best == null)
+      best = partialLookup(table, terms, columnOf, valueOf, compiler);
     if (best == null) {
       best = table;
       for (final TableSource candidate : byOneColumn)
@@ -3679,6 +3729,35 @@ public class SelectPlanner {
   }
 
   /**
+   * The lookup by all columns of a unique index with a condition (fork issue #978), {@code null} when there is none. The
+   * {@code WHERE} has to prove the condition: each term of the condition's {@code AND} is written in it too, over columns of this
+   * table. A parameter proves nothing, and nothing else is derived, which PostgreSQL does for more.
+   */
+  private static TableSource partialLookup(final TableSource table, final List<Expression> terms, final Map<String, Column> columnOf,
+      final Map<String, Evaluable> valueOf, final ExpressionCompiler compiler) {
+    if (columnOf.isEmpty())
+      return null;
+    Set<String> written = null;
+    for (final TableSource.PartialKey key : table.partialKeys()) {
+      if (!columnOf.keySet().containsAll(key.properties()))
+        continue;
+      if (written == null)
+        written = terms.stream().filter(term -> !ReadTwice.hasSubquery(term) && readsOnly(table, term, compiler))
+            .map(AstPrinter::bare).collect(Collectors.toSet());
+      if (written.containsAll(WritePlanner.conditionConjuncts(key.condition())))
+        return table.withPartialLookup(key.properties().stream().map(columnOf::get).toList(),
+            keyOf(key.properties(), valueOf), key.condition());
+    }
+    return null;
+  }
+
+  /** Whether every column that the term names is one of this table, and not of a query around it. */
+  private static boolean readsOnly(final TableSource table, final Expression term, final ExpressionCompiler compiler) {
+    return !Node.any(term, node -> node instanceof Expression.ColumnRef reference
+        && !(compiler.compile(reference) instanceof Evaluable.Slot slot && slot.index() < table.table().columns().size()));
+  }
+
+  /**
    * The best lookup by an index that starts with columns of the equalities (fork issue #683): {@code a = 1 AND b = 2} reads an index on
    * {@code (a, b)} by both, and {@code a = 1} reads it by the first when no index on {@code a} alone is there. {@code best} is the
    * lookup by one column, or the scan. A lookup by more columns is taken unless the other one finds fewer rows, and a lookup by as many
@@ -3718,13 +3797,18 @@ public class SelectPlanner {
   /** The lookup by these properties, which have a value each. */
   private static TableSource lookupBy(final TableSource table, final List<String> properties, final Map<String, Column> columnOf,
       final Map<String, Evaluable> valueOf) {
+    return table.withIndexPrefixLookup(properties.stream().map(columnOf::get).toList(), keyOf(properties, valueOf));
+  }
+
+  /** The values of these properties as an array, which is the key of a lookup by several columns. */
+  private static Evaluable keyOf(final List<String> properties, final Map<String, Evaluable> valueOf) {
     final Evaluable[] values = properties.stream().map(valueOf::get).toArray(Evaluable[]::new);
-    return table.withIndexPrefixLookup(properties.stream().map(columnOf::get).toList(), new Evaluable.Node(values[0].type(), row -> {
+    return new Evaluable.Node(values[0].type(), row -> {
       final Object[] keys = new Object[values.length];
       for (int i = 0; i < keys.length; i++)
         keys[i] = values[i].eval(row);
       return keys;
-    }, values));
+    }, values);
   }
 
   /**

@@ -38,6 +38,7 @@ final class PostgresObjectIds {
   private final BooleanSupplier                searchPathSkips;
   private       Objects                        relations;
   private       Objects                        types;
+  private       Objects                        namespaces;
 
   /** A row of {@code pg_class} or {@code pg_type}; {@code element} is the OID of the element of an array type, else 0. */
   private record Row(String name, boolean builtIn, long element) {
@@ -56,7 +57,7 @@ final class PostgresObjectIds {
   }
 
   static boolean is(final PostgresType type) {
-    return type == PostgresType.REGCLASS || type == PostgresType.REGTYPE;
+    return type == PostgresType.REGCLASS || type == PostgresType.REGTYPE || type == PostgresType.REGNAMESPACE;
   }
 
   /**
@@ -159,6 +160,11 @@ final class PostgresObjectIds {
       if (relations == null)
         relations = read("SELECT oid, relname FROM pg_catalog.pg_class", "relname");
       return relations;
+    }
+    if (type == PostgresType.REGNAMESPACE) {
+      if (namespaces == null)
+        namespaces = read("SELECT oid, nspname FROM pg_catalog.pg_namespace", "nspname");
+      return namespaces;
     }
     if (types == null) {
       types = read("SELECT oid, typname, typnamespace, typcategory, typelem FROM pg_catalog.pg_type", "typname");

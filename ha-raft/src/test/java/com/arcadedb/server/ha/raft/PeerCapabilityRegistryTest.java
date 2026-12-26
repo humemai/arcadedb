@@ -629,7 +629,8 @@ class PeerCapabilityRegistryTest {
   class PostgresqlObjectParametersCapability {
     @Test
     void thisBuildAdvertisesTheForm() {
-      assertThat(PeerCapabilities.LOCAL).contains(PeerCapabilities.POSTGRESQL_OBJECT_PARAMETERS);
+      assertThat(PeerCapabilities.LOCAL).contains(PeerCapabilities.POSTGRESQL_OBJECT_PARAMETERS,
+          PeerCapabilities.POSTGRESQL_ENUM_ARRAY_PARAMETERS);
     }
 
     @Test
@@ -643,6 +644,9 @@ class PeerCapabilityRegistryTest {
       raft.returns("peersMissingCapability", List.of());
       raft.invalidatePostgresqlObjectParametersCapability();
       assertThat(raft.canForwardPostgresqlObjectParameters()).isTrue();
+      // the same form carries the array of an enum type, so every peer has to read that too
+      assertThat(raft.calls("peersMissingCapability")).extracting(call -> call.getFirst())
+          .contains(PeerCapabilities.POSTGRESQL_ENUM_ARRAY_PARAMETERS);
 
       raft.returns("peersMissingCapability", List.of("joined-peer"));
       raft.invalidatePostgresqlObjectParametersCapability();

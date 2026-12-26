@@ -280,7 +280,7 @@ public final class PostgreSQLResultSet extends InternalResultSet {
    * The value as a caller outside the PostgreSQL protocol gets it: the classes the evaluator computes with are no part of the
    * API. A {@code char(n)} is a string with its spaces, an {@code interval} and a {@code json} value their text, an enum its label,
    * and a {@code jsonb} string, number, boolean or {@code null} the value itself. What a {@code jsonb} object or array holds, and
-   * the elements of an array, are plain already.
+   * the elements of an array, are plain already, but for the labels of an enum type.
    */
   private static Object plain(final Object value) {
     return switch (value) {
@@ -288,6 +288,8 @@ public final class PostgreSQLResultSet extends InternalResultSet {
       case PgInterval interval -> interval.toText();
       case Json.Value json -> json.text();
       case EnumValue label -> label.label();
+      // the array of an enum type holds its values (fork issue #999)
+      case List<?> items when items.stream().anyMatch(EnumValue.class::isInstance) -> items.stream().map(PostgreSQLResultSet::plain).toList();
       case Jsonb.Scalar scalar -> scalar.value() == JSONObject.NULL ? null : scalar.value();
       case null, default -> value;
     };

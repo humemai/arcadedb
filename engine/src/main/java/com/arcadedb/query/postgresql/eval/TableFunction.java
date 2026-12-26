@@ -300,12 +300,14 @@ public final class TableFunction {
             + " unnest($1::text[])");
       if (args[i].type() != PgType.ARRAY)
         throw PostgreSQLEvaluationException.noFunction(name, types(args));
-      final PgType element = ExpressionCompiler.declaredElement(args[i]);
-      if (element == null || !ValueInput.isElementType(element))
+      // the labels of an enum type, in a column of that type
+      final boolean labels = ValueInput.isEnumArray(args[i].typeName());
+      final PgType element = labels ? PgType.ENUM : ExpressionCompiler.declaredElement(args[i]);
+      if (element == null || !labels && !ValueInput.isElementType(element))
         throw PostgreSQLEvaluationException.unsupported(
             "The element type of this array is not known to the language: cast it, as in x::text[]");
       elements[i] = element;
-      columns.add(new Column(name, element, element.typeName()));
+      columns.add(new Column(name, element, labels ? ValueInput.enumElement(args[i].typeName()) : element.typeName()));
     }
     return new TableFunction(columns, args.length == 1, row -> {
       final List<List<Object>> values = new ArrayList<>(args.length);

@@ -222,8 +222,6 @@ class WriteStatementParserTest {
     return Stream.of(
         new String[] { "INSERT INTO t VALUES (1) ON CONFLICT (lower(a)) DO NOTHING", "An expression in the target of ON CONFLICT is not supported",
             "lower(a)" },
-        new String[] { "INSERT INTO t VALUES (1) ON CONFLICT (a) WHERE a > 0 DO NOTHING",
-            "An index predicate in the target of ON CONFLICT is not supported", "a > 0" },
         new String[] { "INSERT INTO t VALUES (1) ON CONFLICT (a) DO UPDATE SET (a, b) = (SELECT 1, 2)", "A multiple-column assignment is not supported",
             "(a, b)" },
         new String[] { "INSERT INTO t (a.b) VALUES (1)", "A field selection or a subscript is not supported", ".b" },

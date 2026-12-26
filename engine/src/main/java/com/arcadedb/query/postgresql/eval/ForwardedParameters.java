@@ -37,6 +37,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
@@ -82,8 +83,9 @@ public final class ForwardedParameters {
   }
 
   /**
-   * {@link #encode(Map, Object[])} for a leader that may read an {@link ObjectText} as one, which is asked only when a parameter is
-   * one. Otherwise its name travels as a plain string, which every version reads (fork issue #842).
+   * {@link #encode(Map, Object[])} for a leader that may read an {@link ObjectText} or an {@link EnumArray} as one, which is asked
+   * only when a parameter is one. Otherwise a name travels as a plain string, and an enum array as its text or its labels, which
+   * every version reads (fork issues #842 and #999).
    */
   public static String encode(final Map<String, Object> named, final Object[] positional, final BooleanSupplier leaderReadsObjects) {
     final Map<String, Object> byName = named != null && !named.isEmpty() ? named : null;
@@ -110,6 +112,14 @@ public final class ForwardedParameters {
     // a regclass or a regtype is a parameter itself, never an element of one
     if (value instanceof ObjectText object && leaderReadsObjects.getAsBoolean())
       return tagged("object", object.name()).put(object.typeName());
+    // to a leader that does not read the array of an enum type, what every version reads: the text, or the list of the labels
+    if (value instanceof EnumArray array && !leaderReadsObjects.getAsBoolean()) {
+      // with no label that says it, the Java type of the array does: text[], as an earlier version sends it
+      final Object old = array.value() instanceof String text ? new UnknownText(text)
+          : array.value() instanceof List<?> items && items.stream().allMatch(Objects::isNull) ? new String[items.size()]
+          : array.value();
+      return encodeValue(old, parameter, 0);
+    }
     return encodeValue(value, parameter, 0);
   }
 
@@ -136,6 +146,7 @@ public final class ForwardedParameters {
       case Character character -> tagged("character", character.toString());
       case Boolean bool -> tagged("boolean", bool.toString());
       case EnumValue label -> tagged("enum", label.type()).put(label.label()).put(label.position());
+      case EnumArray labels -> tagged("enumArray", labels.type()).put((Object) encodeValue(labels.value(), parameter, depth + 1));
       case Byte number -> tagged("byte", number.toString());
       case Short number -> tagged("short", number.toString());
       case Integer number -> tagged("integer", number.toString());
@@ -197,6 +208,7 @@ public final class ForwardedParameters {
     return switch (kind) {
       case "null" -> null;
       case "enum" -> new EnumValue(value.getString(1), value.getString(2), value.getInt(3));
+      case "enumArray" -> new EnumArray(value.getString(1), decodeValue(value.getJSONArray(2), depth + 1));
       case "jsonb" -> ValueInput.parseJson(value.getString(1));
       case "unknown" -> new UnknownText(value.getString(1));
       case "varchar" -> new VarcharText(value.getString(1));

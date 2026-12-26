@@ -132,7 +132,8 @@ public final class TruncatePlan {
       StatementGuard.current().check();
       if (own)
         transactions.commit();
-    } catch (final RuntimeException e) {
+    } catch (final RuntimeException | StackOverflowError thrown) {
+      final RuntimeException e = WriteErrors.asException(thrown);
       if (own && database.isTransactionActive())
         try {
           transactions.rollback();

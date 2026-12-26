@@ -318,7 +318,8 @@ final class PostgresLanguageAnswer {
   /** {@code regclass} or {@code regtype} for their OID, else {@code null}. */
   static String objectTypeName(final long oid) {
     return oid == PostgresType.REGCLASS.code ? PostgresType.REGCLASS.typeName
-        : oid == PostgresType.REGTYPE.code ? PostgresType.REGTYPE.typeName : null;
+        : oid == PostgresType.REGTYPE.code ? PostgresType.REGTYPE.typeName
+        : oid == PostgresType.REGNAMESPACE.code ? PostgresType.REGNAMESPACE.typeName : null;
   }
 
   /** Whether {@code oid} is the type {@code timestamptz} or {@code timestamptz[]}. */
@@ -387,14 +388,15 @@ final class PostgresLanguageAnswer {
    * @param typeName the name of the type, which for an array carries the element type ({@code _text})
    */
   static long parameterOid(final PgType type, final String typeName) {
-    if ("regclass".equals(typeName) || "regtype".equals(typeName))
+    if ("regclass".equals(typeName) || "regtype".equals(typeName) || "regnamespace".equals(typeName) || "oid".equals(typeName))
       return PostgresType.byName(typeName).code;
     return switch (type) {
       case BOOL, INT2, INT4, INT8, NUMERIC, FLOAT4, FLOAT8, TEXT, VARCHAR, BPCHAR, DATE, TIME, TIMESTAMP, TIMESTAMPTZ, JSONB, JSON,
           BYTEA, UUID, INTERVAL ->
           PostgresType.byName(type.typeName()).code;
       case VECTOR -> wireType(type.typeName()).code;
-      case ARRAY -> typeName.startsWith("_") ? wireType(typeName).code : 0L;
+      // none for the array of an enum type, which has no wire type: the client sends its text
+      case ARRAY -> typeName.startsWith("_") && !ValueInput.isEnumArray(typeName) ? wireType(typeName).code : 0L;
       default -> 0L;
     };
   }

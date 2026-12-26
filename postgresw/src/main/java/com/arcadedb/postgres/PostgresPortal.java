@@ -27,7 +27,6 @@ import com.arcadedb.query.sql.parser.Statement;
 import com.arcadedb.schema.DocumentType;
 
 import java.util.ArrayList;
-import java.util.BitSet;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -56,10 +55,14 @@ public class PostgresPortal {
   public Statement                 sqlStatement;
   public List<Long>                parameterTypes;
   /**
-   * On a prepared-statement template: the parameters declared as the array of an enum type, whose entry in {@link #parameterTypes}
-   * is 0, {@code null} for none. One sent in the binary format is an array of texts (fork issue #994).
+   * On a prepared-statement template: by their index, the parameters declared as the array of an enum type, whose entry in
+   * {@link #parameterTypes} is 0, {@code null} for none (fork issues #994 and #999).
    */
-  public BitSet                    enumArrayParameters;
+  public Map<Integer, EnumArrayParameter> enumArrayParameters;
+
+  /** The enum type of the elements of a parameter, and the OID of the array type that the client declared. */
+  public record EnumArrayParameter(String type, long oid) {
+  }
   /**
    * On a prepared-statement template of the {@code postgresql} language: for each parameter the type OID the language inferred, 0
    * where it inferred none the wire can announce (fork issue #67). It stands in only for a parameter whose entry in
@@ -288,6 +291,7 @@ public class PostgresPortal {
     portal.queryOffset = template.queryOffset;
     portal.sqlStatement = template.sqlStatement;
     portal.parameterTypes = template.parameterTypes;
+    portal.enumArrayParameters = template.enumArrayParameters;
     portal.ignoreExecution = template.ignoreExecution;
     portal.transactionReadOnly = template.transactionReadOnly;
     portal.emptyQuery = template.emptyQuery;

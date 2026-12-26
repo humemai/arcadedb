@@ -95,6 +95,17 @@ class ForwardedParametersTest {
   }
 
   @Test
+  void anEnumArrayArrivesAsOneAtALeaderThatReadsItAndAsAnEarlierVersionSendsItOtherwise() {
+    final Object[] values = { new EnumArray("mood", "{sad,ok}"), new EnumArray("mood", List.of("sad")) };
+    final Map<String, Object> read = ForwardedParameters.decode(ForwardedParameters.encode(null, values, () -> true));
+    assertThat(read.get("0")).isEqualTo(values[0]);
+    assertThat(read.get("1")).isEqualTo(values[1]);
+    final Map<String, Object> old = ForwardedParameters.decode(ForwardedParameters.encode(null, values, () -> false));
+    assertThat(old.get("0")).isEqualTo(new UnknownText("{sad,ok}"));
+    assertThat(old.get("1")).isEqualTo(List.of("sad"));
+  }
+
+  @Test
   void jsonValuesAndNamedParametersArrive() {
     final Map<String, Object> named = new LinkedHashMap<>();
     named.put("object", new JSONObject("{\"k\": [1, null]}"));

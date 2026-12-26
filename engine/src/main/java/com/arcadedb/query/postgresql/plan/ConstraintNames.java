@@ -20,6 +20,7 @@ package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.index.Index;
+import com.arcadedb.index.IndexInternal;
 import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.DeclaredIndexes;
 import com.arcadedb.query.postgresql.catalog.Identifier;
@@ -56,6 +57,12 @@ public final class ConstraintNames {
       final Table table = typeName == null ? null : RelationalCatalog.of(database).findTable(Identifier.quoted(typeName));
       if (table == null)
         return indexName;
+      // a partial index is no constraint: it is known by the name that CREATE UNIQUE INDEX gave it
+      if (index instanceof IndexInternal internal && internal.getCondition() != null)
+        return DeclaredIndexes.of(database.getSchema().getType(table.name())).entrySet().stream()
+            .filter(each -> each.getValue().partial() && internal.getCondition().equals(each.getValue().predicate())
+                && each.getValue().columns().equals(index.getPropertyNames()))
+            .map(Map.Entry::getKey).findFirst().orElse(indexName);
       final List<String> shown = new ArrayList<>();
       for (final String property : index.getPropertyNames()) {
         final String column = shownName(table, property);
@@ -68,7 +75,7 @@ public final class ConstraintNames {
         return key.name();
       final DocumentType type = database.getSchema().getType(table.name());
       for (final Map.Entry<String, DeclaredIndexes.Index> declared : DeclaredIndexes.of(type).entrySet())
-        if (declared.getValue().unique() && sameColumns(declared.getValue().columns(), shown))
+        if (declared.getValue().unique() && !declared.getValue().partial() && sameColumns(declared.getValue().columns(), shown))
           return declared.getKey();
     } catch (final RuntimeException e) {
       // the name of the engine is a true answer too

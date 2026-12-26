@@ -18,6 +18,7 @@
  */
 package com.arcadedb.postgres;
 
+import com.arcadedb.query.postgresql.catalog.CatalogOids.Types;
 import com.arcadedb.database.Binary;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
@@ -96,93 +97,96 @@ public enum PostgresType {
   // answer this protocol gives a client that enumerates or looks up pg_type (issue #5290), so they hold
   // PostgreSQL's real names and OIDs rather than anything ArcadeDB-specific: a client resolves the OID it
   // was handed in RowDescription against them, and a name that is not Postgres' name resolves to nothing.
-  SMALLINT(21, "int2", 0, 1005, Short.class, 2, value -> Short.parseShort(value)),
-  INTEGER(23, "int4", 0, 1007, Integer.class, 4, value -> Integer.parseInt(value)),
-  LONG(20, "int8", 0, 1016, Long.class, 8, value -> Long.parseLong(value)),
-  REAL(700, "float4", 0, 1021, Float.class, 4, value -> Float.parseFloat(value)),
-  DOUBLE(701, "float8", 0, 1022, Double.class, 8, value -> Double.parseDouble(value)),
+  SMALLINT(Types.INT2, "int2", 0, Types.INT2_ARRAY, Short.class, 2, value -> Short.parseShort(value)),
+  INTEGER(Types.INT4, "int4", 0, Types.INT4_ARRAY, Integer.class, 4, value -> Integer.parseInt(value)),
+  LONG(Types.INT8, "int8", 0, Types.INT8_ARRAY, Long.class, 8, value -> Long.parseLong(value)),
+  REAL(Types.FLOAT4, "float4", 0, Types.FLOAT4_ARRAY, Float.class, 4, value -> Float.parseFloat(value)),
+  DOUBLE(Types.FLOAT8, "float8", 0, Types.FLOAT8_ARRAY, Double.class, 8, value -> Double.parseDouble(value)),
   CHAR(18, "char", 0, 1002, Character.class, 1, value -> value.charAt(0)),
-  BOOLEAN(16, "bool", 0, 1000, Boolean.class, 1, value -> parseBooleanText(value)),
-  DATE(1082, "date", 0, 1182, LocalDate.class, 4, value -> parseDateText(value)),
-  TIMESTAMP(1114, "timestamp", 0, 1115, LocalDateTime.class, 8, value -> parseTimestampText(value)),
-  VARCHAR(1043, "varchar", 0, 1015, String.class, -1, value -> value),
-  TEXT(25, "text", 0, 1009, String.class, -1, value -> value),
-  BPCHAR(1042, "bpchar", 0, 1014, String.class, -1, value -> value),
-  JSON(114, "json", 0, 199, JSONObject.class, -1, PostgresType::parseJsonText),
+  BOOLEAN(Types.BOOL, "bool", 0, Types.BOOL_ARRAY, Boolean.class, 1, value -> parseBooleanText(value)),
+  DATE(Types.DATE, "date", 0, Types.DATE_ARRAY, LocalDate.class, 4, value -> parseDateText(value)),
+  TIMESTAMP(Types.TIMESTAMP, "timestamp", 0, Types.TIMESTAMP_ARRAY, LocalDateTime.class, 8, value -> parseTimestampText(value)),
+  VARCHAR(Types.VARCHAR, "varchar", 0, Types.VARCHAR_ARRAY, String.class, -1, value -> value),
+  TEXT(Types.TEXT, "text", 0, Types.TEXT_ARRAY, String.class, -1, value -> value),
+  BPCHAR(Types.BPCHAR, "bpchar", 0, Types.BPCHAR_ARRAY, String.class, -1, value -> value),
+  JSON(Types.JSON, "json", 0, Types.JSON_ARRAY, JSONObject.class, -1, PostgresType::parseJsonText),
   // The types a driver binds a zoned datetime, a time of day, a duration or a Jsonb wrapper as (issue #11960): each one used to
   // fail the Bind with "not supported for deserializing". They are read as parameters only, into the engine's ZONED_DATETIME,
   // LOCAL_TIME, OFFSET_TIME, DURATION and the json value; this protocol never announces a column under them. typarray names the
   // array type PostgreSQL builds on each, which is a row of pg_type too (issue #12449).
-  TIMESTAMPTZ(1184, "timestamptz", 0, 1185, ZonedDateTime.class, 8, value -> parseTimestampTzText(value)),
-  TIME(1083, "time", 0, 1183, LocalTime.class, 8, value -> parseTimeText(value)),
+  TIMESTAMPTZ(Types.TIMESTAMPTZ, "timestamptz", 0, Types.TIMESTAMPTZ_ARRAY, ZonedDateTime.class, 8, value -> parseTimestampTzText(value)),
+  TIME(Types.TIME, "time", 0, Types.TIME_ARRAY, LocalTime.class, 8, value -> parseTimeText(value)),
   TIMETZ(1266, "timetz", 0, 1270, OffsetTime.class, 12, value -> parseTimeTzText(value)),
-  INTERVAL(1186, "interval", 0, 1187, CypherDuration.class, 16, value -> parseIntervalText(value)),
-  JSONB(3802, "jsonb", 0, 3807, JSONObject.class, -1, PostgresType::parseJsonText),
+  INTERVAL(Types.INTERVAL, "interval", 0, Types.INTERVAL_ARRAY, CypherDuration.class, 16, value -> parseIntervalText(value)),
+  JSONB(Types.JSONB, "jsonb", 0, Types.JSONB_ARRAY, JSONObject.class, -1, PostgresType::parseJsonText),
   // The type PostgreSQL has for a blob, and the only honest answer for a byte[] (issue #6411). A byte[] used
   // to be typed as "char"[] (OID 1002) by getTypeForValue and as varchar (OID 1043) by getTypeFromArcade, so
   // a BINARY column's OID depended on whether the result set happened to be empty - and neither answer was
   // right: an array of one-byte characters makes the client decode arbitrary bytes as text, which for any
   // non-UTF-8 payload loses data rather than merely looking odd.
-  BYTEA(17, "bytea", 0, 1001, byte[].class, -1, PostgresType::parseByteaText),
+  BYTEA(Types.BYTEA, "bytea", 0, Types.BYTEA_ARRAY, byte[].class, -1, PostgresType::parseByteaText),
   // PostgreSQL's arbitrary-precision decimal (issue #6447). DECIMAL used to be typed as DOUBLE by the schema
   // path (lossy for a BigDecimal outside float64's range/precision) and as VARCHAR by the value path (forces a
   // client to treat the column as text) - neither was right, and the two disagreeing meant a column's OID also
   // depended on whether the result set was empty. NUMERIC is the honest answer PostgreSQL already has for this.
-  NUMERIC(1700, "numeric", 0, 1231, BigDecimal.class, -1, NumberUtils::parseBoundedDecimal),
+  NUMERIC(Types.NUMERIC, "numeric", 0, Types.NUMERIC_ARRAY, BigDecimal.class, -1, NumberUtils::parseBoundedDecimal),
   // Adding array types with PostgreSQL array type codes
-  ARRAY_INT(1007, "_int4", 23, 0, Collection.class, -1, value -> parseArrayFromString(value, Integer::parseInt)),
+  ARRAY_INT(Types.INT4_ARRAY, "_int4", Types.INT4, 0, Collection.class, -1, value -> parseArrayFromString(value, Integer::parseInt)),
   // 1002 is "char"[], the array of the single-byte CHAR (OID 18) this enum pairs it with. It used to be
   // declared as 1003, which in PostgreSQL is name[] - an unrelated type - so a client resolving the OID
   // this protocol announced for a list of characters was told a type ArcadeDB never produces (issue #5290).
   ARRAY_CHAR(1002, "_char", 18, 0, Collection.class, -1, value -> parseArrayFromString(value, s -> s.charAt(0))),
-  ARRAY_LONG(1016, "_int8", 20, 0, Collection.class, -1, value -> parseArrayFromString(value, Long::parseLong)),
-  ARRAY_REAL(1021, "_float4", 700, 0, Collection.class, -1, value -> parseArrayFromString(value, Float::parseFloat)),
-  ARRAY_DOUBLE(1022, "_float8", 701, 0, Collection.class, -1, value -> parseArrayFromString(value, Double::parseDouble)),
-  ARRAY_TEXT(1009, "_text", 25, 0, Collection.class, -1, value -> parseArrayFromString(value, s -> s)),
-  ARRAY_JSON(199, "_json", 114, 0, Collection.class, -1, value -> parseArrayFromString(value, s -> s)),
-  ARRAY_BOOLEAN(1000, "_bool", 16, 0, Collection.class, -1, value -> parseArrayFromString(value, PostgresType::parseBooleanText)),
+  ARRAY_LONG(Types.INT8_ARRAY, "_int8", Types.INT8, 0, Collection.class, -1, value -> parseArrayFromString(value, Long::parseLong)),
+  ARRAY_REAL(Types.FLOAT4_ARRAY, "_float4", Types.FLOAT4, 0, Collection.class, -1, value -> parseArrayFromString(value, Float::parseFloat)),
+  ARRAY_DOUBLE(Types.FLOAT8_ARRAY, "_float8", Types.FLOAT8, 0, Collection.class, -1, value -> parseArrayFromString(value, Double::parseDouble)),
+  ARRAY_TEXT(Types.TEXT_ARRAY, "_text", Types.TEXT, 0, Collection.class, -1, value -> parseArrayFromString(value, s -> s)),
+  ARRAY_JSON(Types.JSON_ARRAY, "_json", Types.JSON, 0, Collection.class, -1, value -> parseArrayFromString(value, s -> s)),
+  ARRAY_BOOLEAN(Types.BOOL_ARRAY, "_bool", Types.BOOL, 0, Collection.class, -1, value -> parseArrayFromString(value, PostgresType::parseBooleanText)),
   // numeric[]: the one array type that holds every integer, long, float, double and BigDecimal exactly (issue #9008)
-  ARRAY_NUMERIC(1231, "_numeric", 1700, 0, Collection.class, -1, value -> parseArrayFromString(value, NumberUtils::parseBoundedDecimal)),
+  ARRAY_NUMERIC(Types.NUMERIC_ARRAY, "_numeric", Types.NUMERIC, 0, Collection.class, -1,
+      value -> parseArrayFromString(value, NumberUtils::parseBoundedDecimal)),
   // The array types of the scalars above that had none (issue #10592): each scalar's typarray named one of these OIDs, and a client
   // resolving it - pgjdbc's createArrayOf("varchar", ...) binds a parameter of type 1015 - found no type behind it. This protocol
   // never announces them for a column, it reads them as parameters and lists them in pg_type.
-  ARRAY_SMALLINT(1005, "_int2", 21, 0, Collection.class, -1, value -> parseArrayFromString(value, Short::parseShort)),
-  ARRAY_BYTEA(1001, "_bytea", 17, 0, Collection.class, -1, value -> parseArrayFromString(value, PostgresType::parseByteaText)),
-  ARRAY_BPCHAR(1014, "_bpchar", 1042, 0, Collection.class, -1, value -> parseArrayFromString(value, s -> s)),
-  ARRAY_VARCHAR(1015, "_varchar", 1043, 0, Collection.class, -1, value -> parseArrayFromString(value, s -> s)),
-  ARRAY_DATE(1182, "_date", 1082, 0, Collection.class, -1, value -> parseArrayFromString(value, PostgresType::parseDateText)),
-  ARRAY_TIMESTAMP(1115, "_timestamp", 1114, 0, Collection.class, -1,
+  ARRAY_SMALLINT(Types.INT2_ARRAY, "_int2", Types.INT2, 0, Collection.class, -1, value -> parseArrayFromString(value, Short::parseShort)),
+  ARRAY_BYTEA(Types.BYTEA_ARRAY, "_bytea", Types.BYTEA, 0, Collection.class, -1, value -> parseArrayFromString(value, PostgresType::parseByteaText)),
+  ARRAY_BPCHAR(Types.BPCHAR_ARRAY, "_bpchar", Types.BPCHAR, 0, Collection.class, -1, value -> parseArrayFromString(value, s -> s)),
+  ARRAY_VARCHAR(Types.VARCHAR_ARRAY, "_varchar", Types.VARCHAR, 0, Collection.class, -1, value -> parseArrayFromString(value, s -> s)),
+  ARRAY_DATE(Types.DATE_ARRAY, "_date", Types.DATE, 0, Collection.class, -1, value -> parseArrayFromString(value, PostgresType::parseDateText)),
+  ARRAY_TIMESTAMP(Types.TIMESTAMP_ARRAY, "_timestamp", Types.TIMESTAMP, 0, Collection.class, -1,
       value -> parseArrayFromString(value, PostgresType::parseTimestampText)),
   // The types a client looks up in pg_type by name while it sets up a connection or reads metadata, though this protocol never announces
   // a column under them (issue #11027): every identifier column of the real catalog is name, and pgjdbc answers getMax*NameLength()
   // and getClientInfoProperties() from the typlen of the row called "name"; the announced OID of an identifier column stays varchar.
   // name and int2vector carry the typelem PostgreSQL gives them, "char" and int2 (issue #12449), without being arrays of this protocol:
   // name is a fixed-length string, int2vector a vector with a text format of its own, so neither is read or written as one.
-  NAME(19, "name", 18, 1003, String.class, 64, value -> value, false),
-  OID(26, "oid", 0, 1028, Long.class, 4, value -> Long.parseLong(value)),
+  NAME(Types.NAME, "name", 18, Types.NAME_ARRAY, String.class, 64, value -> value, false),
+  OID(Types.OID, "oid", 0, Types.OID_ARRAY, Long.class, 4, value -> Long.parseLong(value)),
   // regclass and regtype (fork issue #560): the language answers them as the name that PostgreSQL prints, with no OIDs behind it
   // jsonpath (fork issue #564): the text of the path; the binary form is a version byte 1 and the text
-  JSONPATH(4072, "jsonpath", 0, 0, String.class, -1, value -> value, false),
-  REGCLASS(2205, "regclass", 0, 0, String.class, 4, value -> value, false),
-  REGTYPE(2206, "regtype", 0, 0, String.class, 4, value -> value, false),
+  JSONPATH(Types.JSONPATH, "jsonpath", 0, 0, String.class, -1, value -> value, false),
+  REGCLASS(Types.REGCLASS, "regclass", 0, 0, String.class, 4, value -> value, false),
+  REGTYPE(Types.REGTYPE, "regtype", 0, 0, String.class, 4, value -> value, false),
   INT2VECTOR(22, "int2vector", 21, 1006, String.class, -1, value -> value, false),
   // The array types of the scalars above that had none (issue #12449), each named by its scalar's typarray. As the ones of #10592,
   // this protocol never announces them for a column: it reads them as parameters and lists them in pg_type.
-  ARRAY_TIMESTAMPTZ(1185, "_timestamptz", 1184, 0, Collection.class, -1,
+  ARRAY_TIMESTAMPTZ(Types.TIMESTAMPTZ_ARRAY, "_timestamptz", Types.TIMESTAMPTZ, 0, Collection.class, -1,
       value -> parseArrayFromString(value, PostgresType::parseTimestampTzText)),
-  ARRAY_TIME(1183, "_time", 1083, 0, Collection.class, -1, value -> parseArrayFromString(value, PostgresType::parseTimeText)),
+  ARRAY_TIME(Types.TIME_ARRAY, "_time", Types.TIME, 0, Collection.class, -1, value -> parseArrayFromString(value, PostgresType::parseTimeText)),
   ARRAY_TIMETZ(1270, "_timetz", 1266, 0, Collection.class, -1, value -> parseArrayFromString(value, PostgresType::parseTimeTzText)),
-  ARRAY_INTERVAL(1187, "_interval", 1186, 0, Collection.class, -1, value -> parseArrayFromString(value, PostgresType::parseIntervalText)),
-  ARRAY_JSONB(3807, "_jsonb", 3802, 0, Collection.class, -1, value -> parseArrayFromString(value, s -> s)),
-  ARRAY_NAME(1003, "_name", 19, 0, Collection.class, -1, value -> parseArrayFromString(value, s -> s)),
-  ARRAY_OID(1028, "_oid", 26, 0, Collection.class, -1, value -> parseArrayFromString(value, Long::parseLong)),
+  ARRAY_INTERVAL(Types.INTERVAL_ARRAY, "_interval", Types.INTERVAL, 0, Collection.class, -1,
+      value -> parseArrayFromString(value, PostgresType::parseIntervalText)),
+  ARRAY_JSONB(Types.JSONB_ARRAY, "_jsonb", Types.JSONB, 0, Collection.class, -1, value -> parseArrayFromString(value, s -> s)),
+  ARRAY_NAME(Types.NAME_ARRAY, "_name", Types.NAME, 0, Collection.class, -1, value -> parseArrayFromString(value, s -> s)),
+  ARRAY_OID(Types.OID_ARRAY, "_oid", Types.OID, 0, Collection.class, -1, value -> parseArrayFromString(value, Long::parseLong)),
   ARRAY_INT2VECTOR(1006, "_int2vector", 22, 0, Collection.class, -1, value -> parseArrayFromString(value, s -> s)),
   // uuid (fork issue #225): a column of the postgresql language. A parameter is read as its canonical text (issue #11838), which
   // the postgresql language gets as a java.util.UUID (PostgresNetworkExecutor.getParams)
-  UUID(2950, "uuid", 0, 2951, java.util.UUID.class, 16, PostgresType::parseUuidText),
-  ARRAY_UUID(2951, "_uuid", 2950, 0, Collection.class, -1, value -> parseArrayFromString(value, PostgresType::parseUuidText)),
+  UUID(Types.UUID, "uuid", 0, Types.UUID_ARRAY, java.util.UUID.class, 16, PostgresType::parseUuidText),
+  ARRAY_UUID(Types.UUID_ARRAY, "_uuid", Types.UUID, 0, Collection.class, -1, value -> parseArrayFromString(value, PostgresType::parseUuidText)),
   // the pseudo-type of a function that answers nothing (fork issue #422): the empty text, and no bytes in binary
-  VOID(2278, "void", 0, 0, String.class, 4, value -> value),
+  REGNAMESPACE(Types.REGNAMESPACE, "regnamespace", 0, 0, String.class, 4, value -> value, false),
+  VOID(Types.VOID, "void", 0, 0, String.class, 4, value -> value),
   // the bit string, which this protocol never produces: pgvector-python looks the type up by name when it registers its loaders
   // (fork issue #463)
   BIT(1560, "bit", 0, 1561, String.class, -1, value -> value),
@@ -190,7 +194,7 @@ public enum PostgresType {
   // pgvector's type (fork issue #463). An extension gets an OID when it is made and a client finds it by the name in pg_type, so
   // the language, which has the type built in, gives it a fixed one, outside the range that PostgresCatalog derives for the
   // relations of a database. Text is [1,2,3], binary is pgvector's: the dimension and two unused bytes, then one float4 each.
-  VECTOR(1_100_001, "vector", 0, 0, Collection.class, -1, PostgresType::parseVectorText);
+  VECTOR(Types.VECTOR, "vector", 0, 0, Collection.class, -1, PostgresType::parseVectorText);
 
   private static final Map<Integer, PostgresType> CODE_MAP = Arrays.stream(values())
       .collect(Collectors.toMap(type -> type.code, type -> type));
@@ -2448,7 +2452,7 @@ public enum PostgresType {
            ARRAY_TIMETZ, ARRAY_INTERVAL, ARRAY_JSONB, ARRAY_NAME, ARRAY_OID, ARRAY_INT2VECTOR, ARRAY_UUID ->
           deserializeBinaryArray(buffer);
       // namesend writes the bytes of the name, as text does
-      case NAME, REGCLASS, REGTYPE -> new String(valueAsBytes, DatabaseFactory.getDefaultCharset());
+      case NAME, REGCLASS, REGTYPE, REGNAMESPACE -> new String(valueAsBytes, DatabaseFactory.getDefaultCharset());
       case JSONPATH -> new String(valueAsBytes, 1, valueAsBytes.length - 1, DatabaseFactory.getDefaultCharset());
       // void_recv reads nothing (fork issue #422)
       case VOID -> "";

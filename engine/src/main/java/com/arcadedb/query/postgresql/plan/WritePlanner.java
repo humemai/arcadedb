@@ -40,6 +40,7 @@ import com.arcadedb.query.postgresql.PostgreSQLErrors;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.PostgreSQLReferenceException;
 import com.arcadedb.query.postgresql.StatementGuard;
+import com.arcadedb.query.postgresql.ast.AstPrinter;
 import com.arcadedb.query.postgresql.ast.DeleteStatement;
 import com.arcadedb.query.postgresql.ast.Expression;
 import com.arcadedb.query.postgresql.ast.InsertStatement;
@@ -66,6 +67,8 @@ import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.TransactionClock;
 import com.arcadedb.query.postgresql.catalog.ClockDefault;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.postgresql.eval.ValueInput;
+import com.arcadedb.query.postgresql.parser.StatementParser;
 import com.arcadedb.query.postgresql.plan.infoschema.InformationSchema;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 import com.arcadedb.query.postgresql.plan.join.RowStore;
@@ -82,6 +85,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -143,6 +147,10 @@ public final class WritePlanner {
 
     boolean present() {
       return !outputs.isEmpty();
+    }
+
+    List<PgType> types() {
+      return outputs.stream().map(Evaluable::type).toList();
     }
   }
 
@@ -259,7 +267,7 @@ public final class WritePlanner {
     }
     if (statement instanceof WithWriteStatement with) {
       final DataModifyingWith plan = selectPlanner.planWithWrite(with);
-      return new WritePlan(plan.steps(), plan.columns(), plan::execute);
+      return new WritePlan(plan.steps(), plan.columns(), plan.outputTypes(), plan::execute);
     }
     if (statement instanceof UpdateStatement update)
       return update(update);
@@ -315,7 +323,7 @@ public final class WritePlanner {
     final Table table = resolveTable(reference, "INSERT");
     final List<Column> targets = table.insertColumns();
     final Returning nothing = returning(List.of(), new TableSource(database, table, table.name(), false));
-    return new WritePlan(List.of("INSERT INTO " + table.name()), List.of(), db -> {
+    return new WritePlan(List.of("INSERT INTO " + table.name()), List.of(), List.of(), db -> {
       long written = 0;
       for (final Iterator<Object[]> each = StatementGuard.over(rows.read()); each.hasNext(); written++)
         newRecord(db, table, targets, converted(each.next(), types, targets, new boolean[types.length])).save();
@@ -381,12 +389,12 @@ public final class WritePlanner {
       final InsertStatement.Query query = (InsertStatement.Query) insert.source();
       selectPlan = selectPlanner.planForInsert(query.query(), query.untypedLiterals());
       width = selectPlan.columns().size();
-      selectTypes = new PgType[width];
-      for (int i = 0; i < width; i++) {
-        final PgType named = PgType.byName(List.of(selectPlan.columns().get(i).typeName()));
-        // an unknown output (a string literal or NULL) takes the type of the column it goes into
-        selectTypes[i] = selectPlan.outputTypes().get(i) == PgType.UNKNOWN ? PgType.UNKNOWN : named != null ? named : PgType.ARRAY;
-      }
+      // the types of the plan and not the names of them: the name of an enum type is no type of the language (fork issue #1015). An
+      // unknown output (a string literal or NULL) takes the type of the column it goes into
+      selectTypes = selectPlan.outputTypes().toArray(PgType[]::new);
+      for (int i = 0; i < width; i++)
+        if (isDescribedEnum(selectTypes[i], selectPlan.columns().get(i).typeName()))
+          selectTypes[i] = PgType.UNKNOWN;
       steps.add("INSERT INTO " + table.name() + " FROM");
       for (final String line : selectPlan.steps())
         steps.add("  " + line);
@@ -445,7 +453,7 @@ public final class WritePlanner {
     final List<Slot[]> plannedRows = valueRows;
     final QueryPlan plannedSelect = selectPlan;
     final PgType[] plannedTypes = selectTypes;
-    return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
+    return new WritePlan(steps, returning.columns(), returning.types(), db -> {
       final StatementGuard guard = StatementGuard.current();
       // the rows are all found before the first is written, so INSERT INTO t SELECT ... FROM t sees the table as it was
       final List<Object[]> rows = new ArrayList<>();
@@ -588,6 +596,8 @@ public final class WritePlanner {
    */
   private final class Upsert {
     private final List<Column>     target;
+    /** The {@code WHERE} of the target, which lets a partial index be inferred; {@code null} when there is none. */
+    private final Expression       predicate;
     /** How {@code DO UPDATE} locks its row, {@code null} before the first. */
     private RowMode                mode;
     private final TableSource      existing;
@@ -606,6 +616,10 @@ public final class WritePlanner {
         throw new PostgreSQLFeatureNotSupportedException("ON CONFLICT on the lightweight edge table " + table.name()
             + " is not supported: its edges have no record, so no index holds their key (" + clause.position() + ")");
       target = new ArrayList<>();
+      predicate = clause.predicate();
+      if (predicate != null)
+        CheckExpression.checkIndexCondition(table.name(), predicate,
+            column -> table.findColumn(new Identifier(column, true)), database.getSchema());
       if (clause.constraint() != null) {
         // ON CONSTRAINT names a primary key or a unique key, which stands for its columns (fork issue #246)
         final Table.Key key = ConstraintNames.key(table, identifier(clause.constraint()).text());
@@ -654,6 +668,14 @@ public final class WritePlanner {
       return set == null;
     }
 
+    /**
+     * Whether the condition of a partial index follows from the {@code WHERE} of the target: each term of its {@code AND} is
+     * written in that too. PostgreSQL proves more implications (fork issue #978).
+     */
+    private boolean implied(final String condition) {
+      return condition == null || predicate != null && conjuncts(predicate).containsAll(conditionConjuncts(condition));
+    }
+
     /** The unique indexes whose key is the target, or every unique index when the clause has no target. */
     private List<TypeIndex> matching(final Table table) {
       final List<TypeIndex> found = new ArrayList<>();
@@ -663,8 +685,9 @@ public final class WritePlanner {
         wanted.add(column.kind() == Column.Kind.PROPERTY ? column.property()
             : column.kind() == Column.Kind.SOURCE ? Property.OUT_PROPERTY
             : column.kind() == Column.Kind.TARGET ? Property.IN_PROPERTY : "#" + column.name());
-      for (final TypeIndex index : database.getSchema().getType(table.name()).getAllIndexes(true))
-        if (index.isUnique() && (target.isEmpty() || new HashSet<>(index.getPropertyNames()).equals(wanted)))
+      for (final TypeIndex index : database.getSchema().getType(table.name()).getMaintainedIndexes(true))
+        if (index.isUnique() && (target.isEmpty() || new HashSet<>(index.getPropertyNames()).equals(wanted)
+            && implied(index.getCondition())))
           found.add(index);
       return found;
     }
@@ -699,6 +722,9 @@ public final class WritePlanner {
     /** The row that holds the key of the proposed one, {@code null} when there is none. */
     Document find(final Database db, final Table table, final MutableDocument record) {
       for (final TypeIndex index : matching(table)) {
+        // a row outside the condition of a partial index conflicts with none in it
+        if (!held(db, index, record))
+          continue;
         final List<String> properties = index.getPropertyNames();
         final Object[] keys = new Object[properties.size()];
         boolean complete = true;
@@ -729,6 +755,8 @@ public final class WritePlanner {
     /** Remembers a row that the statement inserted, under the key of every unique index it can conflict on. */
     void inserted(final Table table, final Database db, final Document record) {
       for (final TypeIndex index : matching(table)) {
+        if (!held(db, index, record))
+          continue;
         final List<String> properties = index.getPropertyNames();
         final List<Object> keys = new ArrayList<>();
         for (final String property : properties)
@@ -852,7 +880,8 @@ public final class WritePlanner {
 
   /** The type a slot counts as: a text parameter is {@code unknown} as it is in PostgreSQL, which gives it the type of its column. */
   private static PgType effectiveType(final Expression expression, final Evaluable value) {
-    if (expression instanceof Expression.ParameterRef && takesColumnType(value.type()))
+    // the array of an enum type says what it is (fork issue #999)
+    if (expression instanceof Expression.ParameterRef && takesColumnType(value.type()) && !ValueInput.isEnumArray(value.typeName()))
       return PgType.UNKNOWN;
     return value.type();
   }
@@ -874,6 +903,11 @@ public final class WritePlanner {
   /** The types of a bound value that the column decides: text, and the Java values of the types that have no Java class of their own. */
   private static boolean takesColumnType(final PgType type) {
     return type.isText() || type.isOpaque() || type == PgType.VECTOR;
+  }
+
+  /** A parameter of a described statement that took the type of an enum column: it knows that it is an enum, and not which one. */
+  private boolean isDescribedEnum(final PgType type, final String typeName) {
+    return parameters.isDescribing() && type == PgType.ENUM && PgType.ENUM.typeName().equals(typeName);
   }
 
   /** The checks of one value against its column that need no row: {@code id}, the types the language does not write yet, the cast. */
@@ -949,8 +983,11 @@ public final class WritePlanner {
    */
   private static void checkEdgeKeys(final Database db, final Table table, final Vertex from, final Vertex to, final NewEdge edge) {
     final DocumentType type = db.getSchema().getType(table.name());
-    for (final TypeIndex index : type.getAllIndexes(true)) {
+    for (final TypeIndex index : type.getMaintainedIndexes(true)) {
       if (!index.isUnique())
+        continue;
+      if (index.getCondition() != null && !held(db, index,
+          new MutableEdge(db, (EdgeType) type, from.getIdentity(), to.getIdentity()).set(edge.properties())))
         continue;
       final List<String> properties = index.getPropertyNames();
       final Object[] keys = new Object[properties.size()];
@@ -1099,15 +1136,15 @@ public final class WritePlanner {
     rejectTargetInFrom(update.from(), relation, position);
 
     final PgType[] types = new PgType[columns.size()];
+    final List<PgType> given = selectPlan.outputTypes();
     int next = 1;
     for (int i = 0; i < types.length; i++) {
       if (defaults.get(i))
         continue;
-      final String typeName = selectPlan.columns().get(next++).typeName();
-      final PgType type = PgType.byName(List.of(typeName));
-      types[i] = type != null ? type : PgType.ARRAY;
+      final String typeName = selectPlan.columns().get(next).typeName();
+      types[i] = given.get(next++);
       // a bare parameter, NULL or string literal takes the type of its column, as in the SET list of a plain UPDATE
-      if (parameterColumns.contains(i) && takesColumnType(types[i]))
+      if (parameterColumns.contains(i) && (takesColumnType(types[i]) || isDescribedEnum(types[i], typeName)))
         types[i] = PgType.UNKNOWN;
       Assignments.check(types[i], typeName, columns.get(i));
     }
@@ -1118,7 +1155,7 @@ public final class WritePlanner {
     if (returning.present())
       steps.add("RETURNING " + returning.columns().size() + " column(s)");
 
-    return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
+    return new WritePlan(steps, returning.columns(), returning.types(), db -> {
       final Map<RID, Object[]> chosen = new LinkedHashMap<>();
       final Map<RID, Long> contents = new HashMap<>();
       final RowMode mode = updateMode(table.documentType(), columns);
@@ -1204,7 +1241,7 @@ public final class WritePlanner {
     if (returning.present())
       steps.add("RETURNING " + returning.columns().size() + " column(s)");
 
-    return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
+    return new WritePlan(steps, returning.columns(), returning.types(), db -> {
       // find the rows first and compute what each is set to from the row as it is now, so no row sees another's change
       final List<Match> matches = new ArrayList<>();
       final RowMode mode = updateMode(table.documentType(), columns);
@@ -1423,7 +1460,7 @@ public final class WritePlanner {
     if (returning.present())
       steps.add("RETURNING " + returning.columns().size() + " column(s)");
 
-    return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
+    return new WritePlan(steps, returning.columns(), returning.types(), db -> {
       final List<Document> matched = new ArrayList<>();
       final List<Object[]> returned = new ArrayList<>();
       lockSubqueries(where);
@@ -1500,7 +1537,7 @@ public final class WritePlanner {
     if (returning.present())
       steps.add("RETURNING " + returning.columns().size() + " column(s)");
 
-    return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
+    return new WritePlan(steps, returning.columns(), returning.types(), db -> {
       final Map<RID, Long> chosen = new LinkedHashMap<>();
       final MatchedRows kept = findAndLock(rows -> {
         chosen.clear();
@@ -1807,14 +1844,14 @@ public final class WritePlanner {
     for (final Branch branch : branches) {
       final SelectPlan plan = branch.when.match() == MergeStatement.Match.NOT_MATCHED_BY_SOURCE ? orphanPlan : joinedPlan;
       branch.types = new PgType[branch.columns.size()];
+      final List<PgType> given = plan == null ? List.of() : plan.outputTypes();
       for (int i = 0; i < branch.types.length; i++) {
         if (branch.slots[i] < 0)
           continue;
         final String typeName = plan.columns().get(branch.slots[i]).typeName();
-        final PgType type = PgType.byName(List.of(typeName));
-        branch.types[i] = type != null ? type : PgType.ARRAY;
+        branch.types[i] = given.get(branch.slots[i]);
         // a bare parameter, NULL or string literal takes the type of its column, as in the SET list of a plain UPDATE
-        if (branch.parameterColumns.contains(i) && takesColumnType(branch.types[i]))
+        if (branch.parameterColumns.contains(i) && (takesColumnType(branch.types[i]) || isDescribedEnum(branch.types[i], typeName)))
           branch.types[i] = PgType.UNKNOWN;
         Assignments.check(branch.types[i], typeName, branch.columns.get(i));
       }
@@ -1834,7 +1871,7 @@ public final class WritePlanner {
     final SelectPlan readJoined = joinedPlan;
     final SelectPlan readOrphans = orphanPlan;
 
-    return new WritePlan(steps, List.of(), db -> {
+    return new WritePlan(steps, List.of(), List.of(), db -> {
       // every row is read before the first change, so the clauses see the table and the source as the statement found them
       final List<Object[]> joinedRows = new ArrayList<>();
       final List<Object[]> orphanRows = new ArrayList<>();
@@ -2113,6 +2150,34 @@ public final class WritePlanner {
     }
   }
 
+  /** Whether the record has an entry in the index: any record, unless the index is partial and its condition not true. */
+  private static boolean held(final Database db, final TypeIndex index, final Document record) {
+    final String condition = index.getCondition();
+    return condition == null || db.getSchema().getEmbedded().getCheckConstraints().indexCondition(record.getType(), condition)
+        .isTrueFor(record);
+  }
+
+  /** {@link #conjuncts} of the condition of a partial index, as the index keeps it. */
+  static Set<String> conditionConjuncts(final String condition) {
+    return conjuncts(((SelectItem.Projection) ((SelectStatement) StatementParser.parse("SELECT " + condition)).items().get(0)).expression());
+  }
+
+  /** The terms of an {@code AND}, each as text that does not say how it wrote its names, see {@link AstPrinter#bare}. */
+  private static Set<String> conjuncts(final Expression expression) {
+    final Set<String> found = new HashSet<>();
+    final Deque<Expression> left = new ArrayDeque<>();
+    left.push(expression);
+    while (!left.isEmpty()) {
+      final Expression each = left.pop();
+      if (each instanceof Expression.BinaryOp operation && operation.operator() == Expression.BinaryOperator.AND) {
+        left.push(operation.left());
+        left.push(operation.right());
+      } else
+        found.add(AstPrinter.bare(each));
+    }
+    return found;
+  }
+
   /**
    * A unique index that already holds the key of the record: {@code 23505} now, so that a statement inside a transaction fails
    * where PostgreSQL fails it and not at the commit. The engine checks again at the commit, which finds what two statements wrote
@@ -2122,12 +2187,13 @@ public final class WritePlanner {
    */
   private static void checkUnique(final Database db, final MutableDocument record, final Set<String> changed) {
     final DocumentType type = db.getSchema().getType(record.getTypeName());
-    for (final TypeIndex index : type.getAllIndexes(true)) {
-      if (!index.isUnique())
+    for (final TypeIndex index : type.getMaintainedIndexes(true)) {
+      if (!index.isUnique() || !held(db, index, record))
         continue;
       final List<String> properties = index.getPropertyNames();
-      // a generated column changes with the columns it reads
-      if (changed != null && properties.stream().noneMatch(changed::contains)
+      // a generated column changes with the columns it reads, and a partial index is looked at after any change, which can bring the
+      // row into it
+      if (changed != null && index.getCondition() == null && properties.stream().noneMatch(changed::contains)
           && Collections.disjoint(properties,
           db.getSchema().getEmbedded().getCheckConstraints().generatedColumns(type.getName())))
         continue;

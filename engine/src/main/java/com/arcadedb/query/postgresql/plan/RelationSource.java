@@ -130,7 +130,7 @@ public interface RelationSource {
   }
 
   /**
-   * @param table   the table, read by a scan
+   * @param table   the table, read by a scan or by an index for a condition that {@code row} tests
    * @param columns by column of the source, the number of the column of the table that it is, -1 for one that is computed
    * @param row     the row for a row of the table, {@code null} when it has none
    */

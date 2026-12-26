@@ -53,11 +53,13 @@ public record InsertStatement(SourcePosition position, TableReference.Table tabl
    * @param assignments the {@code SET} items of {@code DO UPDATE}; empty for {@code DO NOTHING}
    * @param where       the condition of {@code DO UPDATE}, or {@code null}
    */
-  public record OnConflict(SourcePosition position, List<Name> target, Name constraint, List<UpdateStatement.Assignment> assignments,
-                           Expression where) implements Node {
+  public record OnConflict(SourcePosition position, List<Name> target, Expression predicate, Name constraint,
+                           List<UpdateStatement.Assignment> assignments, Expression where) implements Node {
     public OnConflict {
       Objects.requireNonNull(position, "position");
       target = List.copyOf(target);
+      if (predicate != null && target.isEmpty())
+        throw new IllegalArgumentException("an index predicate goes with a column list");
       if (constraint != null && !target.isEmpty())
         throw new IllegalArgumentException("ON CONSTRAINT has no column list");
       assignments = List.copyOf(assignments);

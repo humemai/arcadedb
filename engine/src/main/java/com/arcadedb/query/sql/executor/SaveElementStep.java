@@ -38,10 +38,13 @@ import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.parser.Identifier;
+import com.arcadedb.schema.CheckConstraints;
 import com.arcadedb.schema.ContinuousAggregateRefresher;
+import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.schema.Type;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 
 import java.io.IOException;
 import java.time.Instant;
@@ -49,8 +52,10 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.logging.Level;
@@ -120,6 +125,7 @@ public class SaveElementStep extends AbstractExecutionStep {
       // resolved once per distinct type name seen rather than on every single row of a CONTENT [...] batch.
       private String          cachedTypeName;
       private List<TypeIndex> cachedUniqueIndexes;
+      private Set<String>     cachedNamesReadByUnique;
 
       /**
        * @return the row to pass on, {@code null} when a listener vetoed the write
@@ -162,8 +168,15 @@ public class SaveElementStep extends AbstractExecutionStep {
           if (skipDuplicateKey) {
             if (!docType.getName().equals(cachedTypeName)) {
               cachedTypeName = docType.getName();
-              cachedUniqueIndexes = docType.getAllIndexes(true).stream().filter(TypeIndex::isUniqueIfPresent).toList();
+              cachedUniqueIndexes = docType.getMaintainedIndexes(true).stream().filter(TypeIndex::isUniqueIfPresent).toList();
+              final Set<String> names = new LinkedHashSet<>();
+              for (final TypeIndex index : cachedUniqueIndexes)
+                names.addAll(LocalDocumentType.namesReadBy(docType, index));
+              cachedNamesReadByUnique = names;
             }
+            // a new record is asked about as it is going to be saved
+            if (modifiableDoc.getIdentity() == null && isReadBeforeSave(context, modifiableDoc, cachedNamesReadByUnique))
+              completeForTheProbe(context, modifiableDoc);
             final DuplicateKeyConflict conflict = findDuplicateKeyConflict(modifiableDoc, cachedUniqueIndexes);
             if (conflict != null)
               return skippedResult(modifiableDoc, conflict);
@@ -176,6 +189,35 @@ public class SaveElementStep extends AbstractExecutionStep {
         return result;
       }
     };
+  }
+
+  /**
+   * Whether the probe of the unique indexes reads something of a new record that only the save gives it: a key, or a column of the
+   * condition of a partial index, that is left out and has a default, or that is a generated column. For any other record the probe
+   * needs no default, and a skipped record evaluates none.
+   */
+  private static boolean isReadBeforeSave(final CommandContext context, final MutableDocument doc, final Set<String> read) {
+    if (read.isEmpty())
+      return false;
+    final Set<String> withDefault = doc.getType().getPolymorphicPropertiesWithDefaultDefined();
+    for (final String name : read)
+      if (withDefault.contains(name) && !doc.has(name))
+        return true;
+    final CheckConstraints checks = ((DatabaseInternal) context.getDatabase()).getSchema().getEmbedded().getCheckConstraints();
+    return !checks.hasNoGeneratedColumn() && !Collections.disjoint(checks.generatedColumns(doc.getTypeName()), read);
+  }
+
+  /**
+   * Gives a new record its defaults and generated values ahead of the save, which then finds them there: no default is evaluated
+   * twice. The grant to create is asked first, as the save asks it before it evaluates anything (issue #9305).
+   */
+  private static void completeForTheProbe(final CommandContext context, final MutableDocument doc) {
+    final DatabaseInternal database = (DatabaseInternal) context.getDatabase();
+    SecurityHelper.checkAccessOnType(database, doc.getType(), SecurityDatabaseUser.ACCESS.CREATE_RECORD);
+    doc.getType().applyDefaultValues(doc);
+    final CheckConstraints checks = database.getSchema().getEmbedded().getCheckConstraints();
+    if (!checks.hasNoGeneratedColumn())
+      checks.generate(doc);
   }
 
   /**
@@ -202,6 +244,12 @@ public class SaveElementStep extends AbstractExecutionStep {
         continue;
 
       try {
+        // a partial index holds no key of a record that its condition is not true for (fork issue #978)
+        final String condition = index.getCondition();
+        if (condition != null && !doc.getDatabase().getSchema().getEmbedded().getCheckConstraints()
+            .indexCondition(doc.getType(), condition).isTrueFor(doc))
+          continue;
+
         final List<String> keyProperties = index.getPropertyNames();
         final Object[] keyValues = new Object[keyProperties.size()];
         for (int i = 0; i < keyProperties.size(); i++)

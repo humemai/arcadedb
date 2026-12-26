@@ -2550,7 +2550,7 @@ public class DatabaseChecker {
     for (final DocumentType type : database.getSchema().getTypes()) {
       if (types != null && !types.isEmpty() && !types.contains(type.getName()))
         continue;
-      for (final TypeIndex typeIndex : type.getAllIndexes(false)) {
+      for (final TypeIndex typeIndex : type.getMaintainedIndexes(false)) {
         if (typeIndex.isDropped() || !type.getName().equals(typeIndex.getTypeName()))
           continue;
         final List<Bucket> missing = typeIndex.getBucketsWithoutIndex();

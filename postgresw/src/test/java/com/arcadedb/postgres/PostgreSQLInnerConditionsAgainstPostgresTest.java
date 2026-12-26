@@ -79,6 +79,12 @@ class PostgreSQLInnerConditionsAgainstPostgresTest extends PostgreSQLSessionAgai
       case 20 -> q + ".id = (SELECT min(id) + " + n + " FROM b)";
       case 21 -> q + ".g IN (SELECT g FROM b WHERE id < " + n + ")";
       case 22 -> "random() >= 0";
+      case 24 -> "lower(" + q + ".s) = '" + (n < 4 ? "no" : n) + "'";
+      case 25 -> "length(btrim(" + q + ".s, 'n')) = 1";
+      case 26 -> "nullif(" + q + ".x, " + n + ") IS " + (n % 2 == 0 ? "NULL" : "NOT NULL");
+      case 27 -> "(" + q + ".id::text || " + q + ".s) = '" + n + n + "'";
+      case 28 -> "abs(" + q + ".x::numeric) > " + n % 5;
+      case 29 -> "upper(coalesce(" + q + ".s, 'no')) <> 'NO'";
       default -> "NOT (" + q + ".g < " + n + ")";
     };
   }
@@ -90,7 +96,7 @@ class PostgreSQLInnerConditionsAgainstPostgresTest extends PostgreSQLSessionAgai
   private static String conditions(final String q, final Random random, final Set<Integer> used) {
     final StringBuilder text = new StringBuilder();
     for (int i = random.nextInt(3); i >= 0 || text.isEmpty(); i--) {
-      final int kind = random.nextInt(24);
+      final int kind = random.nextInt(30);
       final int compared = switch (kind) {
         case 0, 1, 2, 3, 15, 20 -> 0;
         case 4, 5, 6, 21 -> 4;
@@ -122,14 +128,16 @@ class PostgreSQLInnerConditionsAgainstPostgresTest extends PostgreSQLSessionAgai
       String query = QUERIES.get(number);
       final Set<Integer> used = new HashSet<>();
       if (random.nextInt(4) == 0)
-        query = "SELECT * FROM (" + closed(query, closed) + ") p WHERE " + conditions("p", random, used);
+        query = random.nextInt(3) == 0
+            ? "SELECT id, g, x, s FROM (" + closed(query, closed) + ") p GROUP BY id, g, x, s HAVING " + conditions("p", random, used)
+            : "SELECT * FROM (" + closed(query, closed) + ") p WHERE " + conditions("p", random, used);
       final boolean isView = random.nextInt(3) == 0;
       query = closed(isView ? "SELECT * FROM v" + number : query, closed);
       final String derived = isView && !closed ? "v" + number + " q" : "(" + query + ") q";
       final String where = " WHERE " + conditions("q", random, used);
       final String all = "SELECT q.id, q.g, q.x, q.s";
       final String sorted = " ORDER BY 1, 2, 3, 4";
-      steps.add(switch (random.nextInt(12)) {
+      steps.add(switch (random.nextInt(16)) {
         case 0 -> "WITH q AS (" + query + ") " + all + " FROM q" + where + sorted;
         case 1 -> "WITH q AS MATERIALIZED (" + query + ") " + all + " FROM q" + where + sorted;
         case 2 -> "WITH p AS (" + query + "), q AS (" + closed("SELECT * FROM p WHERE " + conditions("p", random, used), closed) + ") " + all + " FROM q" + where + sorted;
@@ -139,8 +147,32 @@ class PostgreSQLInnerConditionsAgainstPostgresTest extends PostgreSQLSessionAgai
         case 6 -> all + ", o.s FROM b o LEFT JOIN " + derived + " ON o.id = q.id" + where + sorted + ", 5";
         case 7 -> all + ", o.s FROM " + derived + " LEFT JOIN b o ON o.id = q.id" + where + sorted + ", 5";
         case 8 -> "SELECT count(*), sum(q.id) FROM " + derived + where;
+        case 9, 10 -> all + ", count(*) FROM " + derived + (random.nextBoolean() ? where : "") + " GROUP BY 1, 2, 3, 4 HAVING " + conditions("q", random, used)
+            + sorted;
+        case 11 -> all + ", count(*) FROM " + derived + " JOIN b o ON o.id = q.id GROUP BY 1, 2, 3, 4 HAVING " + conditions("q", random, used) + sorted;
+        case 12 -> all + ", o.s FROM b o JOIN " + derived + " ON o.id = q.id WHERE o.id = " + (30 + random.nextInt(30)) + sorted + ", 5";
         default -> all + " FROM " + derived + where + sorted;
       });
+    }
+    steps.addAll(List.of("DROP VIEW IF EXISTS dated", "DROP TABLE IF EXISTS d", "CREATE TABLE d (id int PRIMARY KEY, day date, t timestamp, z timestamptz)",
+        "INSERT INTO d SELECT i, date '2024-02-26' + i, timestamp '2024-02-26' + i * interval '7 hours', "
+            + "timestamptz '2024-02-26 00:00+00' + i * interval '7 hours'"
+            + " FROM generate_series(0, 99) i",
+        "INSERT INTO d VALUES (100, 'infinity', 'infinity', 'infinity'), (101, '-infinity', '-infinity', '-infinity'), (102, NULL, NULL, NULL)",
+        "CREATE VIEW dated AS SELECT d.id, d.day, d.t, d.z, a.g FROM d LEFT JOIN a ON a.id = d.id"));
+    for (int i = 0; i < 300; i++) {
+      final String column = List.of("day", "t", "z").get(random.nextInt(3));
+      final String condition = switch (random.nextInt(5)) {
+        case 0 -> column + "::date = '2024-03-0" + (1 + random.nextInt(9)) + "'";
+        case 1 -> "date_trunc('" + List.of("day", "week", "month", "year").get(random.nextInt(4)) + "', " + column + ") = '2024-03-01'";
+        case 2 -> "date_part('" + List.of("year", "month", "hour", "epoch").get(random.nextInt(4)) + "', " + column + ") > " + random.nextInt(20);
+        case 3 -> "extract(" + List.of("month", "day", "dow", "week").get(random.nextInt(4)) + " FROM " + column + ") = " + random.nextInt(7);
+        default -> column + "::text LIKE '%-0" + random.nextInt(10) + "%'";
+      };
+      final String from = closed ? "(SELECT * FROM dated OFFSET 0) q" : "dated q";
+      steps.add(random.nextInt(3) == 0
+          ? "SELECT " + column + "::date, count(*) FROM " + from + " GROUP BY " + column + " HAVING " + condition + " ORDER BY 1, 2"
+          : "SELECT id, g FROM " + from + " WHERE " + condition + " AND id > " + random.nextInt(50) + " ORDER BY id");
     }
     return steps;
   }

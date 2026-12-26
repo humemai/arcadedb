@@ -124,7 +124,9 @@ public sealed interface Expression extends Node {
      * the operand. The node stays in the tree, because it is not the bare column or number that {@code ORDER BY} reads as a name or
      * a place of the select list, and because two of them on the sides of one operator are an error.
      */
-    COLLATE_C("COLLATE \"C\""), COLLATE_POSIX("COLLATE \"POSIX\""), COLLATE_UCS_BASIC("COLLATE ucs_basic");
+    COLLATE_C("COLLATE \"C\""), COLLATE_POSIX("COLLATE \"POSIX\""), COLLATE_UCS_BASIC("COLLATE ucs_basic"),
+    /** The default collation of the database, which is that order too (fork issue #995). */
+    COLLATE_DEFAULT("COLLATE \"default\"");
 
     private final String symbol;
 
@@ -138,12 +140,12 @@ public sealed interface Expression extends Node {
     }
 
     public boolean isCollation() {
-      return this == COLLATE_C || this == COLLATE_POSIX || this == COLLATE_UCS_BASIC;
+      return this == COLLATE_C || this == COLLATE_POSIX || this == COLLATE_UCS_BASIC || this == COLLATE_DEFAULT;
     }
 
     /**
      * The operator for the name of a {@code COLLATE} clause, {@code null} for a collation that this language does not order by: the
-     * name of {@code "C"}, {@code "POSIX"} or {@code ucs_basic}, with or without {@code pg_catalog}.
+     * name of {@code "C"}, {@code "POSIX"}, {@code ucs_basic} or {@code "default"}, with or without {@code pg_catalog}.
      */
     public static UnaryOperator collation(final List<Name> name) {
       if (name.size() > 2 || name.size() == 2 && !"pg_catalog".equals(name.get(0).value()))
@@ -152,6 +154,7 @@ public sealed interface Expression extends Node {
         case "C" -> COLLATE_C;
         case "POSIX" -> COLLATE_POSIX;
         case "ucs_basic" -> COLLATE_UCS_BASIC;
+        case "default" -> COLLATE_DEFAULT;
         default -> null;
       };
     }

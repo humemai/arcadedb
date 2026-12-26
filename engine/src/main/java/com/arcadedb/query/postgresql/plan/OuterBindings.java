@@ -153,7 +153,9 @@ final class OuterBindings implements ExpressionCompiler.Scope {
     // an array keeps the name of its type, which says what it holds, as unnest of an outer column needs (fork issue #243)
     if (read.type() == PgType.ARRAY)
       return new Evaluable.Node(PgType.ARRAY, read.typeName(), row -> value);
-    return new Evaluable.Constant(read.type(), value);
+    // an enum too: a value of one enum type is none of another (fork issue #1015)
+    return read.type() == PgType.ENUM ? new Evaluable.Constant(PgType.ENUM, value, null, read.typeName())
+        : new Evaluable.Constant(read.type(), value);
   }
 
   private Evaluable reader(final Expression.ColumnRef reference) {

@@ -473,14 +473,17 @@ public final class DropPlan {
       if (each.declared() == null)
         index = type.getAllIndexes(false).stream().filter(one -> one.getName().equals(each.name())).findFirst().orElse(null);
       else
-        index = each.declared().engine() ?
-            CreateIndexPlan.treeIndexOf(type, each.declared().columns().toArray(new String[0])) : null;
+        index = !each.declared().engine() ? null : each.declared().partial()
+            ? DeclaredIndexes.partialIndexOf(type, each.declared().columns(), each.declared().predicate())
+            : CreateIndexPlan.treeIndexOf(type, each.declared().columns().toArray(new String[0]));
       // an index that a supertype passes down stays with it: only the name goes
       if (index == null || !index.getTypeName().equals(type.getName()) || engine.contains(index.getName()))
         continue;
       final List<String> properties = index.getPropertyNames();
       final TableDefinition definition = TableDefinition.of(type);
-      final boolean ofKey = definition != null && (definition.primaryKey() != null
+      // a partial index is no constraint, and no foreign key reads it
+      final boolean partial = index.getCondition() != null;
+      final boolean ofKey = !partial && definition != null && (definition.primaryKey() != null
           && definition.primaryKey().columns().equals(properties)
           || definition.uniqueKeys().stream().anyMatch(key -> key.columns().equals(properties)));
       if (each.declared() == null) {
@@ -491,16 +494,17 @@ public final class DropPlan {
           throw keyIndex(each.name(), type.getName(), type);
       } else if (ofKey || DeclaredIndexes.of(type).entrySet().stream()
           .anyMatch(other -> !names.get(type).contains(other.getKey()) && other.getValue().engine()
-              && other.getValue().columns().equals(each.declared().columns())))
+              && other.getValue().columns().equals(each.declared().columns()) && other.getValue().partial() == partial
+              && (!partial || other.getValue().predicate().equals(each.declared().predicate()))))
         // a constraint or another name still stands for the index
         continue;
-      final ForeignKey holder = holder(type, properties);
+      final ForeignKey holder = partial ? null : holder(type, properties);
       if (holder != null) {
         if (each.declared() == null)
           throw refused("DROP INDEX of the index that the foreign key " + holder.name() + " reads", "Leave the index in place");
         continue;
       }
-      if (index.isUnique())
+      if (index.isUnique() && !partial)
         for (final Dependency dependency : referring(type, properties)) {
           if (!statement.cascade())
             throw new PostgreSQLEvaluationException("2BP01", "cannot drop index " + each.name()

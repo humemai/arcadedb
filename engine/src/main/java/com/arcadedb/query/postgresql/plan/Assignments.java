@@ -33,6 +33,8 @@ import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.eval.ValueInput;
 
+import java.util.List;
+
 /**
  * The rule that decides which value a column takes, as PostgreSQL's assignment casts have it: a string literal (and a text
  * parameter) is read with the input function of the type of the column ({@code 22P02} for a bad text, {@code 22003} out of
@@ -77,15 +79,13 @@ final class Assignments {
       if (from == PgType.UNKNOWN || from == PgType.ENUM && column.typeName().equals(fromTypeName))
         return;
       throw PostgreSQLEvaluationException.mismatch("column \"" + column.name() + "\" is of type " + column.typeName()
-          + " but expression is of type " + (from == PgType.ENUM ? fromTypeName : from.displayName()));
+          + " but expression is of type " + nameOf(from, fromTypeName));
     }
     if (to == PgType.ARRAY || to == PgType.VECTOR) {
       if (from == PgType.UNKNOWN || (from == to && to == PgType.VECTOR) || assignableArray(from, fromTypeName, column))
         return;
-      final String source = from == PgType.ARRAY && ValueInput.elementType(fromTypeName) != null
-          ? ValueInput.elementType(fromTypeName).displayName() + "[]" : from.displayName();
       throw PostgreSQLEvaluationException.mismatch(
-          "column \"" + column.name() + "\" is of type " + column.type() + " but expression is of type " + source);
+          "column \"" + column.name() + "\" is of type " + column.type() + " but expression is of type " + nameOf(from, fromTypeName));
     }
     if (from == to || from == PgType.UNKNOWN || to.isText())
       return;
@@ -100,7 +100,20 @@ final class Assignments {
     if ((from == PgType.JSON && to == PgType.JSONB) || (from == PgType.JSONB && to == PgType.JSON))
       return;
     throw PostgreSQLEvaluationException.mismatch(
-        "column \"" + column.name() + "\" is of type " + to.displayName() + " but expression is of type " + from.displayName());
+        "column \"" + column.name() + "\" is of type " + to.displayName() + " but expression is of type "
+            + nameOf(from, fromTypeName));
+  }
+
+  /** The type of a value as a message names it: an enum type by its own name, an array by the type of its elements. */
+  private static String nameOf(final PgType type, final String typeName) {
+    if (type == PgType.ENUM)
+      return typeName;
+    if (type != PgType.ARRAY || !typeName.startsWith("_"))
+      return type.displayName();
+    if (ValueInput.isEnumArray(typeName))
+      return ValueInput.shownType(typeName);
+    final PgType element = ValueInput.elementType(typeName);
+    return (element == null ? typeName.substring(1) : element.displayName()) + "[]";
   }
 
   private static boolean assignableArray(final PgType from, final String fromTypeName, final Column column) {
@@ -142,6 +155,10 @@ final class Assignments {
     if (value == null)
       return null;
     final PgType to = typeOf(column);
+    // an array of the labels of an enum type is written to a text column as array_out writes it (fork issue #999)
+    if (from == PgType.ARRAY && to.isText() && value instanceof List<?> items
+        && items.stream().allMatch(item -> item == null || item instanceof EnumValue))
+      return ExpressionCompiler.arrayText(items, PgType.ENUM);
     switch (to) {
     case JSONB:
       return ValueInput.toJson(value);

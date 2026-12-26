@@ -25,6 +25,7 @@ import com.arcadedb.postgres.PostgresCatalogSyntax.FromEntry;
 import com.arcadedb.postgres.PostgresCatalogSyntax.Join;
 import com.arcadedb.postgres.PostgresCatalogSyntax.SetOperation;
 import com.arcadedb.postgres.PostgresCatalogSyntax.Statement;
+import com.arcadedb.query.postgresql.catalog.CatalogOids;
 import com.arcadedb.query.postgresql.ast.TypeName;
 import com.arcadedb.query.postgresql.eval.ObjectText;
 import com.arcadedb.query.postgresql.parser.StatementParser;
@@ -36,6 +37,7 @@ import com.arcadedb.query.postgresql.PostgreSQLUndefinedDatabaseException;
 import com.arcadedb.query.postgresql.catalog.ArrayTypeNames;
 import com.arcadedb.query.postgresql.catalog.Comments;
 import com.arcadedb.query.postgresql.catalog.EnumTypes;
+import com.arcadedb.query.postgresql.catalog.Sequences;
 import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.query.postgresql.catalog.RelationSizes;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
@@ -158,12 +160,12 @@ import static com.arcadedb.postgres.PostgresCatalogSyntax.unwrapParentheses;
  */
 public class PostgresCatalog {
   /** The OID PostgreSQL gives the {@code public} schema, reused for the one schema this catalog emulates. */
-  private static final int SCHEMA_OID = 2200;
+  private static final int SCHEMA_OID = CatalogOids.PUBLIC_NAMESPACE;
   /** The OID of {@code information_schema} in PostgreSQL 18.7, the schema the language lists beside the two others (fork issue #247). */
-  private static final int INFORMATION_SCHEMA_OID = 13293;
+  private static final int INFORMATION_SCHEMA_OID = CatalogOids.INFORMATION_NAMESPACE;
   /** PostgreSQL's own first user OID: everything below it is a system object. */
-  private static final int FIRST_USER_OID = 16384;
-  private static final int OID_SPACE      = 1_000_000;
+  private static final int FIRST_USER_OID = CatalogOids.FIRST_USER_OID;
+  private static final int OID_SPACE      = CatalogOids.SPACE;
   /** Told of each build of the array type names of a statement, for the tests. */
   static volatile Runnable TEST_ARRAY_NAMES_BUILD;
   /** Told of each walk of the schema by {@link #schemaArrayOids}, for the tests. */
@@ -2643,14 +2645,13 @@ public class PostgresCatalog {
         if (relational) {
           // the keys of the relational view: the primary key and the unique keys as indexes, the foreign keys beside them
           final PostgresCatalogIndexes.Keys keys = PostgresCatalogIndexes.ofRelational(types, tables(),
-              type -> oidOf(type.getName()), typeOids, FIRST_USER_OID, OID_SPACE);
+              type -> oidOf(type.getName()), typeOids);
           indexes = keys.indexes();
           references = keys.references();
           checks = keys.checks();
           notNulls = keys.notNulls();
         } else
-          indexes = PostgresCatalogIndexes.of(types, type -> oidOf(type.getName()), this::columnNames, typeOids, FIRST_USER_OID,
-              OID_SPACE);
+          indexes = PostgresCatalogIndexes.of(types, type -> oidOf(type.getName()), this::columnNames, typeOids);
 
         indexedTypes = new HashSet<>();
         indexesByOid = new HashMap<>();
@@ -2999,22 +3000,26 @@ public class PostgresCatalog {
             int attnum = 0;
             for (final Column column : columnsOf(type)) {
               ++attnum;
-              final String name = sequenceOf(column.defaultValue());
-              if (name != null)
-                list.add(new Sequence(name, sequenceOidOf(name), oidOf(type.getName()), attnum));
               final Property property = type.getPropertyIfExists(column.name());
+              String name = sequenceOf(column.defaultValue());
+              final boolean identity = name == null && property != null
+                  && Sequences.keyOf(property.getDefaultValueDefinition()) != null;
+              if (identity)
+                name = Sequences.identityName(property, type.getName(), column.name());
+              if (name != null)
+                list.add(new Sequence(name, sequenceOidOf(name), oidOf(type.getName()), attnum, identity));
               if (property != null)
-                owners.put(property.getCustomValue(com.arcadedb.query.postgresql.catalog.Sequences.OWNED_KEY),
+                owners.put(property.getCustomValue(Sequences.OWNED_KEY),
                     new int[] { oidOf(type.getName()), attnum });
             }
           }
         // the sequences that CREATE SEQUENCE made (fork issue #477): in the schema, owned by no column unless
         // OWNED BY names one
         if (relational)
-          for (final com.arcadedb.query.postgresql.catalog.Sequences.Named named
-              : com.arcadedb.query.postgresql.catalog.Sequences.named(database())) {
+          for (final Sequences.Named named
+              : Sequences.named(database())) {
             final int[] owner = owners.getOrDefault(named.key(), new int[2]);
-            list.add(new Sequence(named.name(), sequenceOidOf(named.name()), owner[0], owner[1]));
+            list.add(new Sequence(named.name(), sequenceOidOf(named.name()), owner[0], owner[1], false));
           }
         sequences = list;
       }
@@ -3869,7 +3874,8 @@ public class PostgresCatalog {
     for (final Sequence sequence : context.sequences()) {
       rows.add(dependRow(PG_CLASS_RELATION_OID, sequence.oid(), PG_NAMESPACE_RELATION_OID, SCHEMA_OID, 0, "n"));
       if (sequence.tableOid() != 0)
-        rows.add(dependRow(PG_CLASS_RELATION_OID, sequence.oid(), PG_CLASS_RELATION_OID, sequence.tableOid(), sequence.attnum(), "a"));
+        rows.add(dependRow(PG_CLASS_RELATION_OID, sequence.oid(), PG_CLASS_RELATION_OID, sequence.tableOid(), sequence.attnum(),
+            sequence.identity() ? "i" : "a"));
     }
     for (final PostgresCatalogIndexes.Info index : context.indexes()) {
       final int dependentClass = index.hasConstraint() ? PG_CONSTRAINT_RELATION_OID : PG_CLASS_RELATION_OID;
@@ -4168,7 +4174,7 @@ public class PostgresCatalog {
    * Deriving it from the name rather than from a position keeps it stable when another type is created.
    */
   static int oidOf(final String typeName) {
-    return FIRST_USER_OID + Math.floorMod(typeName.hashCode(), OID_SPACE);
+    return CatalogOids.relation(typeName);
   }
 
   /**
@@ -4177,7 +4183,7 @@ public class PostgresCatalog {
    * to match.
    */
   private static int rowTypeOidOf(final String typeName) {
-    return FIRST_USER_OID + Math.floorMod(("pg_type:" + typeName).hashCode(), OID_SPACE);
+    return CatalogOids.rowType(typeName);
   }
 
   /**
@@ -4206,7 +4212,7 @@ public class PostgresCatalog {
    * {@link #oidOf} is, and drawn apart from the view's own OID and its row type's.
    */
   private static int ruleOidOf(final String typeName) {
-    return FIRST_USER_OID + Math.floorMod(("pg_rewrite:" + typeName).hashCode(), OID_SPACE);
+    return CatalogOids.rule(typeName);
   }
 
   /**
@@ -4214,7 +4220,7 @@ public class PostgresCatalog {
    * that PostgreSQL makes for the column, under the name its {@code column_default} shows, and the column it belongs to. The engine
    * has no sequence (a counter record holds the value), so this is only what the catalog lists.
    */
-  private record Sequence(String name, int oid, int tableOid, int attnum) {
+  private record Sequence(String name, int oid, int tableOid, int attnum, boolean identity) {
   }
 
   /** The default PostgreSQL shows for a {@code serial} column, {@code nextval('tags_t_id_seq'::regclass)}. */
@@ -4234,7 +4240,7 @@ public class PostgresCatalog {
 
   /** The OID of a sequence: stable for the same reason {@link #oidOf} is, and drawn apart from the OIDs of the relations. */
   private static int sequenceOidOf(final String name) {
-    return FIRST_USER_OID + Math.floorMod(("pg_sequence:" + name).hashCode(), OID_SPACE);
+    return CatalogOids.sequence(name);
   }
 
   /** The catalog names ({@code pg_type.typname}) of the built-in types of PostgreSQL 18. */
@@ -4260,12 +4266,12 @@ public class PostgresCatalog {
 
   /** The OID of an enum type: stable for the same reason {@link #oidOf} is, and drawn apart from the OIDs of the relations. */
   private static int enumTypeOidOf(final String name) {
-    return FIRST_USER_OID + Math.floorMod(("pg_type:enum:" + name).hashCode(), OID_SPACE);
+    return CatalogOids.enumType(name);
   }
 
   /** The OID of the label of an enum type, its {@code pg_enum.oid}. */
   private static int enumLabelOidOf(final String type, final String label) {
-    return FIRST_USER_OID + Math.floorMod(("pg_enum:" + type + ":" + label).hashCode(), OID_SPACE);
+    return CatalogOids.enumLabel(type, label);
   }
 
   /** The {@code pg_type} columns of an enum type (fork issue #492), the one answer of every path that reads it. */
@@ -4277,8 +4283,8 @@ public class PostgresCatalog {
   private static List<Map<String, Object>> sequenceRows(final Context context) {
     final List<Map<String, Object>> rows = new ArrayList<>();
     if (context.relational)
-      for (final com.arcadedb.query.postgresql.catalog.Sequences.Named named
-          : com.arcadedb.query.postgresql.catalog.Sequences.named(context.database()))
+      for (final Sequences.Named named
+          : Sequences.named(context.database()))
         rows.add(completeMap("pg_sequence", "seqrelid", sequenceOidOf(named.name()), "seqtypid",
             "smallint".equals(named.type()) ? 21 : "integer".equals(named.type()) ? 23 : 20, "seqstart", named.start(),
             "seqincrement", named.increment(), "seqmax", named.maximum(), "seqmin", named.minimum(), "seqcache", 1L,
@@ -4319,7 +4325,7 @@ public class PostgresCatalog {
 
   /** The OID of the array type of the row type or enum type with {@code elementOid}. */
   private static int arrayTypeOidOf(final int elementOid) {
-    return FIRST_USER_OID + Math.floorMod(("pg_type:array:" + elementOid).hashCode(), OID_SPACE);
+    return CatalogOids.arrayType(elementOid);
   }
 
   private static Map<String, Object> arrayTypeColumns(final Map<String, Object> element, final Map<String, String> names) {
@@ -4332,21 +4338,21 @@ public class PostgresCatalog {
   }
 
   /**
-   * The array types of the enum types, tables, and views of {@code database} by their OID, each with whether it is the array of an
-   * enum type. It walks the whole schema, so a statement asks once (fork issue #993).
+   * The array types of the enum types, tables, and views of {@code database} by their OID, each with the name of its enum type, or
+   * an empty text for that of a table or view. It walks the whole schema, so a statement asks once (fork issue #993).
    */
-  static Map<Long, Boolean> schemaArrayOids(final Database database) {
+  static Map<Long, String> schemaArrayOids(final Database database) {
     final Runnable hook = TEST_SCHEMA_ARRAY_OIDS_BUILD;
     if (hook != null)
       hook.run();
-    final Set<Integer> enums = new HashSet<>();
+    final Map<Integer, String> enums = new HashMap<>();
     for (final EnumTypes type : EnumTypes.all(database))
-      enums.add(enumTypeOidOf(type.name()));
-    final Map<Long, Boolean> oids = new HashMap<>();
+      enums.put(enumTypeOidOf(type.name()), type.name());
+    final Map<Long, String> oids = new HashMap<>();
     for (final Map<String, Object> type : rowTypes(database)) {
       final int element = (Integer) type.get("typelem");
       if (element != 0)
-        oids.put(((Integer) type.get("oid")).longValue(), enums.contains(element));
+        oids.put(((Integer) type.get("oid")).longValue(), enums.getOrDefault(element, ""));
     }
     return oids;
   }
@@ -5481,6 +5487,7 @@ public class PostgresCatalog {
         case "regtype" -> regType(arguments, context, true);
         case "to_regtype" -> regType(arguments, context, false);
         case "regproc" -> regProc(arguments);
+        case "regnamespace" -> regNamespace(arguments, context);
         // The expressions this catalog stores are a column default, whose text pg_attrdef.adbin holds (issue #10228), and a
         // check constraint of the postgresql language (pg_constraint.conbin, fork issue #297), and the condition of a partial
         // index (pg_index.indpred, fork issue #413). Anything else - a partition bound, a policy - has no ArcadeDB equivalent,
@@ -5623,7 +5630,13 @@ public class PostgresCatalog {
         name = regClass(List.of(text), context, false) instanceof Integer oid ? context.relationNamed(oid) : null;
       else
         return null;
-      return name == null ? null : context.definitionOf(name);
+      if (name == null)
+        return null;
+      for (final Views view : relationalViews(context))
+        if (view.name().equals(name))
+          // as pg_views answers it
+          return view.query() + ";";
+      return context.definitionOf(name);
     }
 
     /**
@@ -5849,6 +5862,41 @@ public class PostgresCatalog {
           yield relation != null && context.searchPathSkips() ? context.schema() + "." + ObjectText.printed(relation) : relation;
         }
       };
+    }
+
+    /** {@code regnamespace}: the OID of the schema of a name, and the name of an OID, as {@link #regClass} reads either. */
+    private static Object regNamespace(final List<Object> arguments, final Context context) {
+      if (arguments.size() != 1)
+        return PostgresCatalogExpression.UNKNOWN;
+      final Object value = arguments.get(0);
+      if (value == null || value == PostgresCatalogExpression.UNKNOWN)
+        return value;
+      if (value instanceof Number oid)
+        return switch (oid.intValue()) {
+          case SCHEMA_OID -> context.schema();
+          case INFORMATION_SCHEMA_OID -> "information_schema";
+          case PostgresTypeCatalog.PG_CATALOG_OID -> "pg_catalog";
+          default -> Integer.toString(oid.intValue());
+        };
+      final String written = PostgresCatalogExpression.asString(value).trim();
+      // the OID 0 and a number, as regclass reads them
+      if ("-".equals(written))
+        return 0;
+      if (isDigits(written))
+        try {
+          return Integer.valueOf(written);
+        } catch (final NumberFormatException e) {
+          return null;
+        }
+      final String name = written.length() > 1 && written.startsWith("\"") && written.endsWith("\"") ?
+          written.substring(1, written.length() - 1) : written.toLowerCase(Locale.ENGLISH);
+      if ("pg_catalog".equals(name))
+        return PostgresTypeCatalog.PG_CATALOG_OID;
+      if ("information_schema".equals(name))
+        return INFORMATION_SCHEMA_OID;
+      if (name.equals(context.schema()))
+        return SCHEMA_OID;
+      throw new PostgreSQLEvaluationException("3F000", "schema \"" + name + "\" does not exist");
     }
 
     /**

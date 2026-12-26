@@ -48,6 +48,11 @@ public class IndexMetadata {
    * in every column is not. Set by the {@code postgresql} language for the keys it makes, and read by {@code LSM_TREE} indexes.
    */
   public boolean      nullsDistinct;
+  /**
+   * The condition of a partial index (fork issue #978), as the {@code postgresql} language writes it: only the records for which
+   * it is true have an entry. {@code null} for an index of every record. Only a unique {@code LSM_TREE} index has one.
+   */
+  public String       where;
 
   /**
    * User-supplied name of the {@link com.arcadedb.index.TypeIndex} aggregating this bucket-level
@@ -94,6 +99,7 @@ public class IndexMetadata {
   protected final <T extends IndexMetadata> T copyCommonTo(final T copy) {
     copy.collations = collations;
     copy.nullsDistinct = nullsDistinct;
+    copy.where = where;
     copy.typeIndexName = typeIndexName;
     return copy;
   }
@@ -118,6 +124,7 @@ public class IndexMetadata {
       return;
     collations = source.collations;
     nullsDistinct = source.nullsDistinct;
+    where = source.where;
     typeIndexName = source.typeIndexName;
   }
 
@@ -129,6 +136,7 @@ public class IndexMetadata {
     if (collationsJSON != null)
       collations = collationsJSON.toListOfStrings();
     nullsDistinct = metadata.getBoolean("nullsDistinct", false);
+    where = metadata.getString("where", null);
     typeIndexName = metadata.getString("typeIndexName", null);
   }
 

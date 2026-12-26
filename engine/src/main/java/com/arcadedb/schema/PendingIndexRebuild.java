@@ -113,6 +113,11 @@ public final class PendingIndexRebuild {
     metadata.fromJSON(json);
   }
 
+  /** Whether the index has a condition: it is then known by its name alone, not by its properties. */
+  public boolean isPartial() {
+    return metadata.where != null;
+  }
+
   /**
    * The definition of a live index, to create it again once it is dropped.
    * <p>

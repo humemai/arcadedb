@@ -638,7 +638,7 @@ public final class RelationalCatalog {
       // the declared keys that still have their unique index; the record id is added when a foreign key refers to the table. A
       // unique index that CREATE UNIQUE INDEX made is an index and no constraint, as in PostgreSQL
       primaryKey = null;
-      final List<List<String>> indexed = DeclaredIndexes.of(type).values().stream().filter(DeclaredIndexes.Index::unique)
+      final List<List<String>> indexed = DeclaredIndexes.of(type).values().stream().filter(each -> each.unique() && !each.partial())
           .map(DeclaredIndexes.Index::columns).toList();
       final List<Table.Key> others = new ArrayList<>(uniqueKeys.size());
       for (final Table.Key key : uniqueKeys)

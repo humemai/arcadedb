@@ -18,6 +18,8 @@
  */
 package com.arcadedb.server.ha.raft;
 
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.RID;
 import com.arcadedb.index.fulltext.LSMTreeFullTextIndex;
@@ -32,6 +34,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -160,6 +163,51 @@ class HaMixedVersionIT extends SharedClusterRaftHATest {
     });
     for (int i = 0; i < getServerCount(); i++)
       waitForReplicationIsCompleted(i);
+  }
+
+  // ------------------------------------------------------------------ the rules of an index key (fork issues #982, #978)
+
+  @Test
+  void anIndexRuleThatAnOlderNodeWouldDropIsWrittenOnceEveryPeerReadsIt() {
+    final String older = uniqueName("older");
+    final String newer = uniqueName("newer");
+    final int leaderIndex = findLeaderIndex();
+    assertThat(leaderIndex).as("A Raft leader must be elected").isGreaterThanOrEqualTo(0);
+    final int replicaIndex = leaderIndex == 0 ? 1 : 0;
+    final Database leader = getServerDatabase(leaderIndex, getDatabaseName());
+
+    leader.command("postgresql", "CREATE TABLE " + older + " (a int, b int)");
+
+    // The replica now behaves like a node whose build has neither rule
+    raftServerOf(replicaIndex).setAdvertisedCapabilities(Set.of());
+    final RaftHAServer leaderRaft = raftServerOf(leaderIndex);
+    Awaitility.await().atMost(60, TimeUnit.SECONDS).pollInterval(250, TimeUnit.MILLISECONDS)
+        .until(() -> !leaderRaft.peersMissingCapabilityNow(PeerCapabilities.INDEX_KEY_RULES).isEmpty());
+
+    // a key over several columns keeps the older rule, which refuses the second row with a NULL
+    leader.command("postgresql", "CREATE UNIQUE INDEX " + older + "_key ON " + older + " (a, b)");
+    leader.command("postgresql", "INSERT INTO " + older + " VALUES (1, NULL)");
+    assertThatThrownBy(() -> leader.command("postgresql", "INSERT INTO " + older + " VALUES (1, NULL)"))
+        .rootCause().isInstanceOf(DuplicatedKeyException.class);
+    assertThatThrownBy(() -> leader.command("postgresql", "CREATE UNIQUE INDEX " + older + "_live ON " + older + " (a) WHERE b > 0"))
+        .hasStackTraceContaining(PeerCapabilities.INDEX_KEY_RULES);
+
+    // The rolling upgrade finishes: no restart, no setting
+    raftServerOf(replicaIndex).setAdvertisedCapabilities(PeerCapabilities.LOCAL);
+    Awaitility.await().atMost(60, TimeUnit.SECONDS).pollInterval(250, TimeUnit.MILLISECONDS)
+        .until(() -> leaderRaft.peersMissingCapabilityNow(PeerCapabilities.INDEX_KEY_RULES).isEmpty());
+
+    leader.command("postgresql", "CREATE TABLE " + newer + " (a int, b int)");
+    leader.command("postgresql", "CREATE UNIQUE INDEX " + newer + "_key ON " + newer + " (a, b)");
+    leader.command("postgresql", "CREATE UNIQUE INDEX " + newer + "_live ON " + newer + " (a) WHERE b > 0");
+    leader.command("postgresql", "INSERT INTO " + newer + " VALUES (1, NULL), (1, NULL), (1, 1)");
+    for (int i = 0; i < getServerCount(); i++)
+      waitForReplicationIsCompleted(i);
+
+    final DocumentType replicated = getServerDatabase(replicaIndex, getDatabaseName()).getSchema().getType(newer);
+    assertThat(replicated.getMaintainedIndexes(false)).filteredOn(index -> index.getCondition() != null).hasSize(1);
+    assertThatThrownBy(() -> leader.command("postgresql", "INSERT INTO " + newer + " VALUES (1, 2)"))
+        .rootCause().isInstanceOf(DuplicatedKeyException.class);
   }
 
   // ------------------------------------------------------------------ fixed-width float arrays (#10856)

@@ -1714,7 +1714,7 @@ public class LocalSchema implements Schema {
    */
   private void reportIncompleteTypeIndexes(final Map<String, LocalDocumentType> graph) {
     for (final LocalDocumentType type : graph.values())
-      for (final TypeIndex typeIndex : type.getAllIndexes(false)) {
+      for (final TypeIndex typeIndex : type.getMaintainedIndexes(false)) {
         if (typeIndex.isDropped() || !typeIndex.getTypeName().equals(type.getName()))
           continue;
         final List<Bucket> missing = typeIndex.getBucketsWithoutIndex();
@@ -2464,7 +2464,7 @@ public class LocalSchema implements Schema {
       return;
     final Thread current = Thread.currentThread();
     for (final PendingIndexRebuild definition : getPendingIndexRebuilds()) {
-      if (!definition.typeName().equals(type.getName()) || !definition.propertyNames().equals(propertyNames)
+      if (definition.isPartial() || !definition.typeName().equals(type.getName()) || !definition.propertyNames().equals(propertyNames)
           || !sameIndexFamily(definition.indexType(), indexType))
         continue;
       final Thread holder = runningTruncates.get(definition.name());
@@ -2826,6 +2826,8 @@ public class LocalSchema implements Schema {
     }
     // replaced: a definition of the same type and properties whose family the type now answers with this index
     changePendingIndexRebuilds(pending -> pending.removeReplacedBy(definition -> {
+      if (definition.isPartial())
+        return definition.name().equals(index.getName());
       if (!definition.typeName().equals(index.getTypeName()) || !definition.propertyNames().equals(index.getPropertyNames()))
         return false;
       final LocalDocumentType type = getTypeOrNull(definition.typeName());
@@ -2846,7 +2848,8 @@ public class LocalSchema implements Schema {
   /** The index of the family of {@code definition} its type holds on its properties, the one a create would be refused for, or null. */
   private TypeIndex replacingIndex(final PendingIndexRebuild definition) {
     final LocalDocumentType type = getTypeOrNull(definition.typeName());
-    return type != null ? type.getIndexByProperties(definition.propertyNames(), definition.indexType()) : null;
+    return type != null && !definition.isPartial() ? type.getIndexByProperties(definition.propertyNames(), definition.indexType())
+        : null;
   }
 
   private boolean isRetryableRebuildFailure(final Throwable failure) {
@@ -3407,7 +3410,7 @@ public class LocalSchema implements Schema {
       // (TypeIndexBuilder.create wraps every bucket's build in a database.transaction(..., joinCurrent=false, ...)) and
       // has to both see the copied records and commit its own entries. Run from inside an enclosing transaction it did
       // neither, so every index on the copy came out EMPTY - a copy whose indexed queries silently answer nothing.
-      for (final Index index : oldType.getAllIndexes(false))
+      for (final Index index : oldType.getMaintainedIndexes(false))
         copyIndexDefinition((IndexInternal) index, newTypeName);
 
     } catch (final Exception e) {
@@ -3461,7 +3464,8 @@ public class LocalSchema implements Schema {
     if (sourceMetadata != null) {
       // bucketId -1: the per-bucket builder binds each sub-index during create().
       final IndexMetadata metadata = sourceMetadata.copy(newTypeName, properties, -1);
-      metadata.typeIndexName = null;
+      // an index with a condition cannot go without a name, and two indexes cannot share one
+      metadata.typeIndexName = metadata.where == null ? null : index.getName() + "_" + newTypeName;
       builder.withMetadata(metadata);
     }
 
@@ -4743,8 +4747,8 @@ public class LocalSchema implements Schema {
       toVisit.addAll(sub.subTypes);
 
       final Set<String> before = sub.getPolymorphicPropertyNames();
-      for (final TypeIndex index : sub.getAllIndexes(false))
-        for (final String indexProperty : index.getPropertyNames()) {
+      for (final TypeIndex index : sub.getMaintainedIndexes(false))
+        for (final String indexProperty : LocalDocumentType.namesReadBy(sub, index)) {
           final String property = Index.basePropertyName(indexProperty);
           if (before.contains(property) && !propertyNamesWithout(sub, type, memo).contains(property))
             throw new SchemaException(
@@ -4800,7 +4804,7 @@ public class LocalSchema implements Schema {
     // calls TypeIndex.drop() makes back into dropIndex() for each bucket sub-index. Reporting here would
     // describe a type that no longer exists by the time anyone reads it (issue #5646 review follow-up on
     // PR #5946).
-    for (final Index m : new ArrayList<>(type.getAllIndexes(true)))
+    for (final Index m : new ArrayList<>(type.getMaintainedIndexes(true)))
       dropIndexInternal(m.getName());
 
     if (type instanceof LocalVertexType vertexType)
@@ -4881,8 +4885,8 @@ public class LocalSchema implements Schema {
   private void collectFilesOfTheDrop(final LocalDocumentType type, final List<Integer> files, final List<Integer> indexFiles,
       final List<IndexInternal> subIndexes) {
     final Set<Integer> ownBucketIds = new HashSet<>(type.getBucketIds(false));
-    final Collection<TypeIndex> declared = type.getAllIndexes(false);
-    for (final TypeIndex index : type.getAllIndexes(true)) {
+    final Collection<TypeIndex> declared = type.getMaintainedIndexes(false);
+    for (final TypeIndex index : type.getMaintainedIndexes(true)) {
       boolean declaredHere = false;
       for (final TypeIndex candidate : declared)
         // BY IDENTITY: TypeIndex.equals() is content-based and asks the wrapper for its property names
@@ -9351,6 +9355,8 @@ public class LocalSchema implements Schema {
       index.getMetadata().collations = metadata.collations;
     if (metadata != null && metadata.nullsDistinct)
       index.getMetadata().nullsDistinct = true;
+    if (metadata != null)
+      index.getMetadata().where = metadata.where;
     // Copy the user-supplied TypeIndex name through to the bucket-level metadata so the
     // upcoming addIndexInternal mints the TypeIndex under the manual name (issue #4139).
     if (metadata != null && metadata.typeIndexName != null)

@@ -21,6 +21,8 @@ package com.arcadedb.query.postgresql.plan;
 import com.arcadedb.query.postgresql.ast.Expression;
 import com.arcadedb.query.postgresql.ast.SortItem;
 
+import java.util.Set;
+import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
@@ -36,6 +38,7 @@ final class SameExpressions {
   private final RelationScope columns;
   /** The column that a reference reads, by the reference: a wide GROUP BY asks for each one many times. */
   private final Map<Expression.ColumnRef, Object> identities = new IdentityHashMap<>();
+  private final Set<Expression> apart = Collections.newSetFromMap(new IdentityHashMap<>());
 
   /**
    * @param columns the columns of the query and of the queries around it, apart from the scope that records which columns the
@@ -53,7 +56,19 @@ final class SameExpressions {
     return -1;
   }
 
+  /** A reference that is the same key as no other one, though it is equal to another: two columns of one name stand behind them. */
+  void keepApart(final Expression reference) {
+    apart.add(reference);
+  }
+
+  /** Whether {@link #keepApart} was told of this very reference. */
+  boolean isApart(final Expression reference) {
+    return apart.contains(reference);
+  }
+
   boolean same(final Expression left, final Expression right) {
+    if (left != right && (apart.contains(left) || apart.contains(right)))
+      return false;
     if (Objects.equals(left, right))
       return true;
     if (left == null || right == null || left.getClass() != right.getClass())
