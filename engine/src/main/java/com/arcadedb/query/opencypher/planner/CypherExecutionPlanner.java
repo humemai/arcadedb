@@ -65,6 +65,11 @@ public class CypherExecutionPlanner {
   private final String              queryText;
   /** Why the optimizer had no plan, for the {@link CypherPlanningObserver}; null after a plan or when optimize() is overridden. */
   private       OptimizerDecline decline;
+  /**
+   * False for a branch of a UNION another branch of which writes: no hop of it is planned over a Graph Analytical View (#15961), and
+   * the steps of its plan take no node from one when they run (#15997).
+   */
+  private       boolean          readsViews = true;
 
   public CypherExecutionPlanner(final DatabaseInternal database, final CypherStatement statement,
                                 final Map<String, Object> parameters, final ExpressionEvaluator expressionEvaluator) {
@@ -149,7 +154,7 @@ public class CypherExecutionPlanner {
           physicalPlan == null ? decline : null, optimizerFailure != null, physicalPlan);
 
     return new CypherExecutionPlan(database, statement, parameters, configuration, physicalPlan, expressionEvaluator,
-        optimizerFailure);
+        optimizerFailure).withViewNodes(readsViews);
   }
 
   /**
@@ -167,7 +172,7 @@ public class CypherExecutionPlanner {
 
   /** Runs the optimizer: null when it has no plan for the statement. A test overrides it to make the optimizer fail. */
   protected PhysicalPlan optimize() {
-    final CypherOptimizer optimizer = new CypherOptimizer(database, statement, parameters);
+    final CypherOptimizer optimizer = new CypherOptimizer(database, statement, parameters, readsViews);
     final PhysicalPlan plan = optimizer.optimize();
     decline = optimizer.getDecline();
     return plan;
@@ -205,7 +210,7 @@ public class CypherExecutionPlanner {
    * fail.
    */
   protected PhysicalPlan optimizeSegment(final MatchSegment segment) {
-    final CypherOptimizer optimizer = CypherOptimizer.forSegment(database, statement, segment, parameters);
+    final CypherOptimizer optimizer = CypherOptimizer.forSegment(database, statement, segment, parameters, readsViews);
     final PhysicalPlan plan = optimizer.optimize();
     decline = optimizer.getDecline();
     return plan;
@@ -393,7 +398,9 @@ public class CypherExecutionPlanner {
     // Create execution plans for each subquery
     final List<CypherExecutionPlan> subqueryPlans = new ArrayList<>();
     for (final CypherStatement subquery : unionStatement.getQueries()) {
-      subqueryPlans.add(branchPlanner(subquery).buildExecutionPlan(configuration));
+      final CypherExecutionPlanner branch = branchPlanner(subquery);
+      branch.readsViews = readsViews && !unionStatement.anotherBranchWrites(subquery);
+      subqueryPlans.add(branch.buildExecutionPlan(configuration));
     }
 
     // Determine if all unions are UNION ALL (no deduplication needed)
@@ -401,7 +408,7 @@ public class CypherExecutionPlanner {
 
     // Return a special execution plan for UNION
     return new CypherExecutionPlan(database, unionStatement, parameters, configuration, null, expressionEvaluator,
-        subqueryPlans, removeDuplicates);
+        subqueryPlans, removeDuplicates).withViewNodes(readsViews);
   }
 
   /** The planner of one branch of a UNION. */
