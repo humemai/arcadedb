@@ -22,6 +22,7 @@ import com.arcadedb.serializer.json.JSONObject;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.UUID;
 
 /**
  * What {@code currval} and {@code lastval} answer (fork issue #477): the value that {@code nextval} gave last in this session, for
@@ -87,6 +88,14 @@ public final class SessionSequences {
       bySequence.forEach((key, value) -> values.bySequence.put(String.valueOf(key), ((Number) value).longValue()));
     values.lastKey = sent.get("last") instanceof String key ? key : null;
     SessionState.current().sequences = values;
+  }
+
+  /** The text that tells this session apart, under which its {@code setval} is noted on the counter. */
+  public static String token() {
+    final SessionState session = SessionState.current();
+    if (session.token == null)
+      session.token = UUID.randomUUID().toString();
+    return session.token;
   }
 
   /** Forgets the values: the session ended. */

@@ -38,6 +38,8 @@ public final class SessionState {
 
   SessionSequences.Values                                         sequences;
   SessionRandom.State                                             random;
+  /** What tells this session apart in what it writes to the database, made when first asked for. */
+  String                                                          token;
   /** A server named the session, and closes it. */
   private boolean                                                 entered;
   private final Map<PostgreSQLQueryEngine, PostgreSQLQueryEngine.Block> blocks = new WeakHashMap<>(4);
