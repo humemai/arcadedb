@@ -91,6 +91,27 @@ impl G {
         ids
     }
 
+    fn nearest_among(&self, q: &[f32], among: &[u64], k: usize) -> Vec<u64> {
+        let (mut ids, mut d, mut n) = (vec![0u64; k], vec![0f32; k], 0u32);
+        // SAFETY: a live handle, a query of DIM floats, a list with its length, outputs of k entries
+        let code = unsafe {
+            dg_nearest_among(
+                self.0,
+                q.as_ptr(),
+                among.len() as u64,
+                among.as_ptr(),
+                k as u32,
+                ids.as_mut_ptr(),
+                d.as_mut_ptr(),
+                &mut n,
+            )
+        };
+        assert_eq!(code, DG_OK);
+        assert!(d[..n as usize].is_sorted());
+        ids.truncate(n as usize);
+        ids
+    }
+
     fn walk(&self) -> (u64, u64) {
         let (mut live, mut unreached) = (0, 0);
         // SAFETY: a live handle and two places
@@ -617,5 +638,40 @@ fn moving_data() {
             };
             println!("RES {bits} bit | {m} | {mode} |{line}");
         }
+    }
+}
+
+#[test]
+fn the_nearest_among_some_rows_are_found_without_the_graph() {
+    let data = rows(2_000, 11);
+    for bits in [8, 4, 2, 1] {
+        let g = G::with_bits(&data, DG_METRIC_COSINE, bits);
+        for (i, v) in data.iter().enumerate() {
+            assert_eq!(g.insert(i as u64, v), DG_OK);
+        }
+        assert_eq!(g.delete(30), DG_OK);
+        // one row in ten, one of them twice, one that is deleted, and one that never was
+        let mut among: Vec<u64> = (0..2_000).step_by(10).collect();
+        among.extend([40, 1_000_000]);
+        let (mut hits, mut wanted) = (0, 0);
+        for q in rows(20, 12) {
+            let mut exact: Vec<u64> = among[..200].iter().copied().filter(|i| *i != 30).collect();
+            exact.sort_by(|a, b| {
+                cosine(&data[*a as usize], &q).total_cmp(&cosine(&data[*b as usize], &q))
+            });
+            let found = g.nearest_among(&q, &among, 30);
+            assert_eq!(found.iter().collect::<HashSet<_>>().len(), 30);
+            assert!(found.iter().all(|i| *i != 30 && among.contains(i)));
+            hits += exact[..10].iter().filter(|i| found.contains(i)).count();
+            wanted += 10;
+        }
+        // at 48 dimensions a narrow code tells little
+        let least = if bits < 4 { 80 } else { 95 };
+        assert!(
+            hits * 100 >= wanted * least,
+            "{bits} bits: {hits} of {wanted}"
+        );
+        assert_eq!(g.nearest_among(&data[0], &among, 1_000).len(), 199);
+        assert!(g.nearest_among(&data[0], &[], 5).is_empty());
     }
 }

@@ -399,6 +399,43 @@ pub unsafe extern "C" fn dg_search(
     }
 }
 
+/// The nearest of the `count` rows `among` by their codes, nearest first, each compared: at most `k`, and `*n` of them. For a filter that few rows
+/// pass, where a walk of the graph would meet hardly any.
+///
+/// # Safety
+/// As [`dg_search`]; `among` holds `count` ids.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dg_nearest_among(
+    h: *const Handle,
+    query: *const f32,
+    count: u64,
+    among: *const u64,
+    k: u32,
+    ids: *mut u64,
+    distances: *mut f32,
+    n: *mut u32,
+) -> c_int {
+    // SAFETY: by this function's contract
+    unsafe {
+        with(h, |h| {
+            if k == 0 || ids.is_null() || distances.is_null() || n.is_null() {
+                return arg("dg_nearest_among: k or an output is missing");
+            }
+            let q = h.prepared(slice(query, h.graph.coder.dim())?)?;
+            let among = slice(among, count as usize)?;
+            let k = (k as usize).min(among.len());
+            let ids = std::slice::from_raw_parts_mut(ids, k);
+            let distances = std::slice::from_raw_parts_mut(distances, k);
+            let found = h
+                .graph
+                .nearest_among(&q, among, ids, distances)
+                .map_err(internal)?;
+            n.write(found as u32);
+            Ok(())
+        })
+    }
+}
+
 /// # Safety
 /// `h` is a live handle; `old` and `new` hold `count` ids each.
 #[unsafe(no_mangle)]

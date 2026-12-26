@@ -76,7 +76,7 @@ public final class DiskAnnGraph implements AutoCloseable {
 
   /** The library's exports, bound once. */
   public static final class Library {
-    private final MethodHandle lastError, create, insert, delete, search, remap, walk, stats, save, load, payload, close;
+    private final MethodHandle lastError, create, insert, delete, search, nearestAmong, remap, walk, stats, save, load, payload, close;
 
     public Library(final Path file) {
       checkPlatform();
@@ -98,6 +98,8 @@ public final class DiskAnnGraph implements AutoCloseable {
       delete = bind(linker, symbols, "dg_delete", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_LONG));
       search = bind(linker, symbols, "dg_search",
           FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_INT, JAVA_INT, ADDRESS, ADDRESS, ADDRESS));
+      nearestAmong = bind(linker, symbols, "dg_nearest_among",
+          FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_LONG, ADDRESS, JAVA_INT, ADDRESS, ADDRESS, ADDRESS));
       remap = bind(linker, symbols, "dg_remap", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_LONG, ADDRESS, ADDRESS));
       walk = bind(linker, symbols, "dg_walk", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, ADDRESS));
       stats = bind(linker, symbols, "dg_stats", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, ADDRESS));
@@ -192,6 +194,20 @@ public final class DiskAnnGraph implements AutoCloseable {
       final MemorySegment distances = arena.allocate(JAVA_FLOAT, k);
       final MemorySegment n = arena.allocate(JAVA_INT);
       library.check((int) library.search.invokeExact(graph, floats(arena, query), k, effort, ids, distances, n));
+      found[0] = ids.asSlice(0, (long) n.get(JAVA_INT, 0) * Long.BYTES).toArray(JAVA_LONG);
+    });
+    return found[0];
+  }
+
+  /** The nearest of the rows {@code among} by their codes, every one compared: at most {@code k} ids, nearest first. */
+  public long[] nearestAmong(final float[] query, final long[] among, final int k) {
+    final long[][] found = new long[1][];
+    run((arena, graph) -> {
+      final MemorySegment ids = arena.allocate(JAVA_LONG, k);
+      final MemorySegment distances = arena.allocate(JAVA_FLOAT, k);
+      final MemorySegment n = arena.allocate(JAVA_INT);
+      library.check((int) library.nearestAmong.invokeExact(graph, floats(arena, query), (long) among.length,
+          arena.allocateFrom(JAVA_LONG, among), k, ids, distances, n));
       found[0] = ids.asSlice(0, (long) n.get(JAVA_INT, 0) * Long.BYTES).toArray(JAVA_LONG);
     });
     return found[0];

@@ -79,6 +79,13 @@ final class NativeGraphPath {
   /** Apart: a cosine distance above this, or for Euclidean a squared distance above this share of the squared lengths. */
   private static final float APART = 1e-4f;
   private static final int SAMPLE = 25_000;
+  /**
+   * A filter that lets no more rows pass has each of them compared by its code, which finds the nearest for certain. At 990,000 rows of 768
+   * dimensions a filtered walk is as fast from 10,000 on, but still misses rows there.
+   */
+  private static final int COMPARED = 40_000;
+  /** A place in the beam of a walk costs about as much as this many compared codes. */
+  private static final int WALKED_PER_COMPARED = 16;
   static final String SNAPSHOT_EXTENSION = ".diskann";
   private static final String SNAPSHOT_MARK_EXTENSION = ".mark";
   /** Id, bucket, and position. */
@@ -847,50 +854,39 @@ final class NativeGraphPath {
       final int k = Math.min(requestedK, Math.max(locations.size(), 0) + LSMVectorIndex.pendingCount(overlay));
       final VectorFloat<?> vector = vts.createFloatVector(query);
       final Ranking ranking = new Ranking(vector, locations, allowList, overlay, guard);
-      NativeVectorGraph current = graph;
-      if (ranking.filtered && !(allowList instanceof PredicateRidSet)) {
-        // the exact scan over the members of the list
-        for (final RID rid : allowList)
-          for (final int id : locations.getVectorIdsForRid(rid))
-            ranking.add(id);
-      } else if (ranking.filtered || current == null || index.isUnscorable(query)) {
-        ranking.addAll();
+      final int best = (int) Math.min(Integer.MAX_VALUE, (long) k * (rerank < 0 ? overfetch() : Math.max(1, rerank)));
+      final int beam = efSearch > 0 ? efSearch : index.getMetadata().efSearchConfigured ? index.getMetadata().efSearch :
+          LSMVectorIndex.DEFAULT_SEARCH_BEAM_FLOOR;
+      final boolean byGraph = graph != null && !index.isUnscorable(query);
+      final int rows = locations.size();
+      int[] listed = null;
+      if (!ranking.filtered) {
+        if (byGraph)
+          gather((g, wanted, effort) -> g.search(query, wanted, effort), k, best, beam, 1, rows, rows, ranking);
       } else {
-        int wanted = (int) Math.min(Integer.MAX_VALUE, (long) k * (rerank < 0 ? overfetch() : Math.max(1, rerank)));
-        final int beam = efSearch > 0 ? efSearch : index.getMetadata().efSearchConfigured ? index.getMetadata().efSearch :
-            LSMVectorIndex.DEFAULT_SEARCH_BEAM_FLOOR;
-        while (wanted > 0) {
-          final long[] found;
-          try {
-            // one more than asked: the start point takes a place in the beam and is never returned
-            found = current.search(query, wanted, Math.max(beam, wanted + 1));
-          } catch (final IllegalStateException e) {
-            if (graph == current)
-              throw e;
-            // replaced under this search: walk the new one; dropped or closed: the scan below answers
-            current = graph;
-            if (current == null)
-              break;
-            continue;
-          } catch (final IllegalArgumentException e) {
-            throw e;
-          } catch (final RuntimeException e) {
-            // a graph that failed, after a panic for one, answers nothing any more: drop it, and score every row
-            discard(current, "search", e);
-            current = null;
-            break;
-          }
-          for (final long id : found)
-            ranking.add((int) id);
-          // deleted or unreadable rows took places: ask for more until the graph has no more to give
-          if (ranking.results.size() >= k || found.length < wanted || wanted > Integer.MAX_VALUE / 2)
-            break;
-          wanted *= 2;
+        listed = listed(allowList, locations, COMPARED);
+        boolean walked = false;
+        if (listed == null && byGraph) {
+          // the walk goes through rows the filter refuses, so it is wider the fewer it lets pass; one it proves too narrow for is given up
+          final boolean predicate = allowList instanceof PredicateRidSet;
+          final double share = predicate ? 1 : Math.min(1.0, (double) allowList.size() / Math.max(1, rows));
+          walked = gather((g, wanted, effort) -> g.search(query, wanted, effort), best, best, beam, share, rows,
+              predicate ? rows / 4 : allowList.size() / WALKED_PER_COMPARED, ranking);
         }
-        // rows no path of the graph reaches, or a graph that went away: score what is left, as a JVector search does
-        if (ranking.results.size() < k)
-          ranking.addAll();
+        if (!walked && listed == null)
+          listed = listed(allowList, locations, Integer.MAX_VALUE);
+        if (!walked && listed != null && listed.length > best && byGraph) {
+          final long[] among = Arrays.stream(listed).asLongStream().toArray();
+          gather((g, wanted, effort) -> g.nearestAmong(query, among, wanted), best, best, 0, 1, among.length, among.length, ranking);
+        }
       }
+      // rows no path of the graph reaches, or a graph that went away: score what is left, as a JVector search does
+      if (ranking.results.size() < k)
+        if (listed != null)
+          for (final int id : listed)
+            ranking.add(id);
+        else
+          ranking.addAll();
       final List<Pair<RID, Float>> results = ranking.results;
       results.sort(Comparator.comparing(Pair::getSecond));
       if (results.size() > k)
@@ -900,6 +896,75 @@ final class NativeGraphPath {
         index.exactScan().mergeWithDeltaScan(vector, k, allowList, results, overlay, guard);
       return results;
     });
+  }
+
+  /** The ids of the rows a filter may let pass; null when they are more than {@code most}, or it cannot tell without a test of every row. */
+  private int[] listed(final Set<RID> allowList, final VectorLocationIndex locations, final int most) {
+    Set<RID> rids = allowList;
+    if (allowList instanceof final PredicateRidSet predicate) {
+      final PredicateRidSet.Candidates candidates = predicate.listCandidates(index.getAssociatedBucketId(), most);
+      rids = candidates == null ? null : candidates.rids();
+    }
+    if (rids == null || rids.size() > most)
+      return null;
+    return rids.stream().flatMapToInt(rid -> Arrays.stream(locations.getVectorIdsForRid(rid))).toArray();
+  }
+
+  private interface Question {
+    long[] ask(NativeVectorGraph graph, int wanted, int effort);
+  }
+
+  /**
+   * Ranks what the graph answers until {@code enough} rows are: deleted, unreadable, and refused rows take places, so it is asked for more
+   * until then.
+   *
+   * @param best  the rows to rank for a good answer, when every one counts
+   * @param share the part of the rows that is expected to count
+   * @param rows  there are not more
+   * @param limit not worth asking for more
+   *
+   * @return false when it was given up: at the limit, or the graph went away
+   */
+  private boolean gather(final Question question, final int enough, final int best, final int beam, final double share, final int rows,
+      final int limit, final Ranking ranking) {
+    double part = share;
+    while (true) {
+      final int wanted = (int) Math.min(rows, Math.ceil(best / part));
+      if (wanted < 1 || wanted > limit)
+        return false;
+      // one more than asked: the start point takes a place in the beam and is never returned
+      final int effort = (int) Math.min(Integer.MAX_VALUE, Math.max(Math.ceil(beam / part), wanted + 1.0));
+      final long[] found = ask(question, wanted, effort);
+      if (found == null)
+        return false;
+      for (final long id : found)
+        ranking.add((int) id);
+      final int counted = ranking.results.size();
+      if (counted >= enough || found.length < wanted || wanted == rows)
+        return true;
+      part = Math.max(part / 8, Math.min(part / 2, (double) counted / found.length));
+    }
+  }
+
+  /** Asks the current graph, again when it was replaced meanwhile. Null without one, and when it failed: it is dropped then. */
+  private long[] ask(final Question question, final int wanted, final int effort) {
+    while (true) {
+      final NativeVectorGraph current = graph;
+      if (current == null)
+        return null;
+      try {
+        return question.ask(current, wanted, effort);
+      } catch (final IllegalStateException e) {
+        if (graph == current)
+          throw e;
+      } catch (final IllegalArgumentException e) {
+        throw e;
+      } catch (final RuntimeException e) {
+        // after a panic, for one, it answers nothing any more
+        discard(current, "search", e);
+        return null;
+      }
+    }
   }
 
   /** The candidates of one search, each scored once on its stored vector. */

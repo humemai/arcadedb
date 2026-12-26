@@ -95,6 +95,11 @@ public final class DiskAnnProvider implements NativeVectorGraph.Provider {
       }
 
       @Override
+      public long[] nearestAmong(final float[] query, final long[] among, final int k) {
+        return graph.nearestAmong(query, among, k);
+      }
+
+      @Override
       public void remap(final long[] oldIds, final long[] newIds) {
         graph.remap(oldIds, newIds);
       }

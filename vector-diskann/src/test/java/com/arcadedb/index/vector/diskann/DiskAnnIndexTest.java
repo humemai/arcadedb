@@ -25,6 +25,7 @@ import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.vector.LSMVectorIndex;
 import com.arcadedb.index.vector.NativeVectorGraph;
+import com.arcadedb.index.vector.PredicateRidSet;
 import com.arcadedb.index.vector.VectorIndexReader;
 import com.arcadedb.log.DefaultLogger;
 import com.arcadedb.log.LogManager;
@@ -42,15 +43,19 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.AbstractSet;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.stream.IntStream;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -398,12 +403,10 @@ class DiskAnnIndexTest {
         // every live row, also those no path of the graph reaches
         assertThat(index(db).findNeighborsFromVector(data[0], ROWS)).extracting(Pair::getFirst).doesNotHaveDuplicates().hasSize(ROWS);
 
-        // recall against an exact scan, which an allow list of every row takes
-        final Set<RID> every = new HashSet<>(rids);
+        final Map<RID, float[]> stored = stored(db);
         int hits = 0;
         for (final float[] query : vectors(40, 2)) {
-          final Set<RID> exact = new HashSet<>(
-              index(db).findNeighborsFromVector(query, 10, -1, every).stream().map(Pair::getFirst).toList());
+          final Set<RID> exact = Set.copyOf(nearest(stored, query, r -> true));
           final List<Pair<RID, Float>> found = index(db).findNeighborsFromVector(query, 10, 100);
           assertThat(found).hasSize(10).isSortedAccordingTo(Comparator.comparing(Pair::getSecond));
           hits += (int) found.stream().filter(p -> exact.contains(p.getFirst())).count();
@@ -412,6 +415,124 @@ class DiskAnnIndexTest {
         assertThat(index(db).findNeighborsFromVector(data[9], 3, -1, Set.of(rids.get(100), rids.get(1)))).extracting(Pair::getFirst)
             .containsExactly(rids.get(100));
       }
+    }
+  }
+
+  private static Map<RID, float[]> stored(final Database db) {
+    final Map<RID, float[]> stored = new HashMap<>();
+    db.iterateType("Doc", false).forEachRemaining(r -> stored.put(r.getIdentity(), (float[]) r.asDocument().get("vector")));
+    return stored;
+  }
+
+  /** The 10 rows nearest by cosine of those that {@code allowed} lets pass, every one compared. */
+  private static List<RID> nearest(final Map<RID, float[]> stored, final float[] query, final Predicate<RID> allowed) {
+    return stored.entrySet().stream().filter(e -> allowed.test(e.getKey()))
+        .sorted(Comparator.comparingDouble(e -> cosineDistance(e.getValue(), query))).limit(10).map(Map.Entry::getKey).toList();
+  }
+
+  private static double cosineDistance(final float[] a, final float[] b) {
+    double dot = 0, aa = 0, bb = 0;
+    for (int i = 0; i < a.length; i++) {
+      dot += (double) a[i] * b[i];
+      aa += (double) a[i] * a[i];
+      bb += (double) b[i] * b[i];
+    }
+    return 1 - dot / Math.sqrt(aa * bb);
+  }
+
+  /** A filter that only answers whether it lets one row pass, as the {@code where} of a search without an index for it. */
+  private static final class Asked extends AbstractSet<RID> implements PredicateRidSet {
+    private final Set<RID> members;
+    private final boolean  superset;// lists all rows, not only its members
+    private final Set<RID> all;
+    private int            tests;
+
+    private Asked(final Set<RID> members, final Set<RID> all) {
+      this.members = members;
+      this.all = all;
+      this.superset = all != null;
+    }
+
+    @Override
+    public boolean contains(final Object rid) {
+      tests++;
+      return members.contains(rid);
+    }
+
+    @Override
+    public Candidates listCandidates(final int bucketId, final int maxCandidates) {
+      return superset && all.size() <= maxCandidates ? new Candidates(all, false) : null;
+    }
+
+    @Override
+    public Iterator<RID> iterator() {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public int size() {
+      return Integer.MAX_VALUE;
+    }
+  }
+
+  @Test
+  void aFilteredSearchFindsTheNearestOfTheRowsItLetsPass() {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
+        final Database db = create(factory, data, rids, NATIVE)) {
+      db.transaction(() -> {
+        for (int i = 0; i < 40; i++)
+          delete(db, rids.get(i * 7));
+      });
+      final Map<RID, float[]> stored = stored(db);
+      final Set<RID> all = Set.copyOf(rids);
+      // of every 2, 10, and 100 rows one, and the rows of one of the 20 groups, which most queries are far from
+      for (final int[] rule : new int[][] { { 2, 1 }, { 10, 3 }, { 100, 21 }, { 20, 5 } }) {
+        final Set<RID> members = new HashSet<>();
+        for (int i = rule[1]; i < ROWS; i += rule[0])
+          members.add(rids.get(i));
+        for (final Supplier<Set<RID>> filter : List.<Supplier<Set<RID>>>of(() -> members, () -> new Asked(members, null),
+            () -> new Asked(members, all))) {
+          int hits = 0, wanted = 0;
+          for (final float[] query : vectors(40, 2)) {
+            final List<RID> exact = nearest(stored, query, members::contains);
+            final List<Pair<RID, Float>> found = index(db).findNeighborsFromVector(query, 10, -1, filter.get());
+            assertThat(found).hasSameSizeAs(exact).isSortedAccordingTo(Comparator.comparing(Pair::getSecond));
+            assertThat(found).extracting(Pair::getFirst).doesNotHaveDuplicates().allMatch(members::contains);
+            hits += (int) found.stream().filter(p -> exact.contains(p.getFirst())).count();
+            wanted += exact.size();
+          }
+          assertThat((double) hits / wanted).as("one of %d", rule[0]).isGreaterThanOrEqualTo(0.97);
+        }
+      }
+      // the walk stops when it has enough
+      final Asked half = new Asked(new HashSet<>(rids.subList(0, ROWS / 2)), null);
+      index(db).findNeighborsFromVector(one(3), 10, -1, half);
+      assertThat(half.tests).isLessThan(ROWS / 2);
+    }
+  }
+
+  @Test
+  void aFilterThatLetsManyRowsPassIsWalked() {
+    final int rows = 45_000;
+    final float[][] data = vectors(rows, 1);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
+        final Database db = create(factory, data, rids, NATIVE)) {
+      final Map<RID, float[]> stored = stored(db);
+      final Set<RID> members = new HashSet<>(rids);
+      for (int i = 0; i < rows; i += 11)
+        members.remove(rids.get(i));
+      assertThat(members).hasSizeGreaterThan(40_000);
+      int hits = 0;
+      for (final float[] query : vectors(20, 2)) {
+        final List<RID> exact = nearest(stored, query, members::contains);
+        final List<RID> found = index(db).findNeighborsFromVector(query, 10, 200, members).stream().map(Pair::getFirst).toList();
+        assertThat(found).hasSize(10).allMatch(members::contains);
+        hits += (int) found.stream().filter(exact::contains).count();
+      }
+      assertThat(hits / 200.0).isGreaterThanOrEqualTo(0.9);
     }
   }
 

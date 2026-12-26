@@ -69,6 +69,9 @@ public interface NativeVectorGraph extends AutoCloseable {
   /** At most {@code k} ids, nearest first by the graph's own distances. */
   long[] search(float[] query, int k, int effort);
 
+  /** The nearest of the rows {@code among} by the graph's own distances, every one compared: at most {@code k} ids, nearest first. */
+  long[] nearestAmong(float[] query, long[] among, int k);
+
   /** Gives rows new ids, all at once; an old id that is not there is left out. */
   void remap(long[] oldIds, long[] newIds);
 

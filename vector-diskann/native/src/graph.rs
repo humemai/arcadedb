@@ -192,6 +192,53 @@ impl Graph {
     }
 }
 
+impl Graph {
+    /// The nearest of the rows `among`, by their codes and without the graph: at most `ids.len()` of them, nearest first. An id that is not there
+    /// is left out.
+    pub fn nearest_among(
+        &self,
+        v: &[f32],
+        among: &[u64],
+        ids: &mut [u64],
+        d: &mut [f32],
+    ) -> ANNResult<usize> {
+        let _n = self.names.read();
+        let _g = self.store.epochs.enter();
+        let accessor = self.search_accessor(v)?;
+        let mut slots = Vec::with_capacity(among.len());
+        // in parts, so that writers get the lock in between
+        for part in among.chunks(512) {
+            let map = self.ids.lock();
+            for slot in part.iter().filter_map(|id| map.get(id)) {
+                slots.push(*slot);
+            }
+        }
+        // in the order they lie in
+        slots.sort_unstable();
+        slots.dedup();
+        let mut near: Vec<(f32, u32)> = Vec::with_capacity(slots.len());
+        for (i, &slot) in slots.iter().enumerate() {
+            if let Some(&ahead) = slots.get(i + LOOKAHEAD) {
+                self.store.prefetch(ahead);
+            }
+            if let Some(d) = accessor.distance(slot) {
+                near.push((d, slot));
+            }
+        }
+        let order = |a: &(f32, u32), b: &(f32, u32)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
+        let k = ids.len().min(near.len());
+        if k < near.len() {
+            near.select_nth_unstable_by(k, order);
+            near.truncate(k);
+        }
+        near.sort_unstable_by(order);
+        for (i, &(distance, slot)) in near.iter().enumerate() {
+            (ids[i], d[i]) = (self.store.id(slot), distance);
+        }
+        Ok(k)
+    }
+}
+
 pub struct Search<'a> {
     ix: &'a Graph,
     query: Query,
