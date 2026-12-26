@@ -353,6 +353,7 @@ public class PostgresNetworkExecutor extends Thread {
   // The hint of the next error (the H field), null for none (fork issue #241)
   private       String                      pendingErrorHint      = null;
   // the CONTEXT of the next error: the line of a COPY ... FROM STDIN it arose in (fork issue #959)
+  private       String                      pendingErrorContext   = null;
   /** The routine of PostgreSQL that the next error names, for a driver that reads it. */
   private       String                      pendingErrorRoutine   = null;
   // What this connection's SET commands and startup packet established, and what SHOW answers (issue #8217). Per
@@ -1530,7 +1531,7 @@ public class PostgresNetworkExecutor extends Thread {
           writeError(ERROR_SEVERITY.ERROR, "portal already executed: a COPY cannot be run twice", "34000");
         else {
           portal.executed = true;
-          final int rows = portal.copyStatement.isFrom() ? refuseCopyFrom()
+          final int rows = portal.copyStatement.isFrom() ? copyIn(portal.copyStatement, portal.language)
               : copyOut(portal.copyStatement, portal.language, getParams(portal), portal.sqlStatement, profile);
           writeCommandComplete("COPY", rows);
         }
@@ -2007,7 +2008,7 @@ public class PostgresNetworkExecutor extends Thread {
         final PostgresCopyStatement copy = parseCopy(query.language, query.query);
         final Statement inner = "sql".equalsIgnoreCase(query.language) ? parseStatement(copy.getQuery()) : null;
         beginSimpleQueryBlock(query, false);
-        final int rows = copy.isFrom() ? refuseCopyFrom() : copyOut(copy, query.language, NO_PARAMETERS, inner, profile);
+        final int rows = copy.isFrom() ? copyIn(copy, query.language) : copyOut(copy, query.language, NO_PARAMETERS, inner, profile);
         // Unlike the ordinary path below, the CopyData/CopyDone are already sent when this commits, so a failed
         // commit is reported after them - the same order as PostgreSQL, whose finish_xact_command() follows DoCopy()
         commitSimpleQueryTransaction();
@@ -4312,9 +4313,136 @@ public class PostgresNetworkExecutor extends Thread {
     return list;
   }
 
-  private static int refuseCopyFrom() {
-    throw new PostgresCopyStatement.CopyException("COPY ... FROM STDIN is not supported by the postgresql language",
-        PostgresCopyStatement.SQLSTATE_FEATURE_NOT_SUPPORTED);
+  // ---- COPY ... FROM STDIN (fork issue #959) ----
+
+  /** The data of one CopyData is read this much at a time. */
+  private static final int COPY_READ_BUFFER = 64 * 1024;
+
+  /**
+   * Runs a {@code COPY ... FROM STDIN} of the {@code postgresql} language: {@code CopyInResponse}, then the client's
+   * {@code CopyData} until its {@code CopyDone}. Each row is one {@code INSERT} of the language whose values are texts of no
+   * declared type, so it is read, checked, and permitted as that statement is. The rows are of one transaction: the block the
+   * client opened, or one that ends with the message or the Sync that ran the COPY, so a row that fails leaves none of them.
+   *
+   * @return the number of rows written
+   */
+  private int copyIn(final PostgresCopyStatement copy, final String language) throws IOException {
+    // a replica forwards each statement and the leader commits it by itself: a load that stopped halfway would stay
+    if (isHAFollower())
+      throw new PostgresCopyStatement.CopyException("COPY ... FROM STDIN is not supported on a replica: connect to the leader",
+          PostgresCopyStatement.SQLSTATE_FEATURE_NOT_SUPPORTED);
+    applySessionToLanguage(language);
+    blockRanStatement = true;
+    final PostgreSQLQueryEngine engine = (PostgreSQLQueryEngine) database.getQueryEngine(language);
+
+    try (final RunningStatement statement = startStatement(language, copy.getQuery())) {
+      List<String> columns = copy.getColumns();
+      List<String> names = copy.getColumnNames();
+      final String insert;
+      try (final QueryAdmissionGate.Ticket ignored = QueryAdmissionGate.getInstance().admit()) {
+        if (columns.isEmpty()) {
+          names = engine.describe("SELECT * FROM ONLY " + copy.getTable()).stream().map(PostgreSQLResultSet.Column::name).toList();
+          columns = names.stream().map(name -> '"' + name.replace("\"", "\"\"") + '"').toList();
+        }
+        // OVERRIDING SYSTEM VALUE: PostgreSQL's COPY writes what the data says into an identity column too
+        insert = "INSERT INTO " + copy.getTable() + " (" + String.join(", ", columns) + ") OVERRIDING SYSTEM VALUE VALUES ("
+            + String.join(", ", IntStream.rangeClosed(1, columns.size()).mapToObj(i -> "$" + i).toList()) + ")";
+        checkReadOnlyBlock(language, insert);
+        // an unknown table or column is refused before the client is asked for the data
+        engine.describeStatement(insert);
+        if (!database.isTransactionActive())
+          database.begin(sessionSettings.defaultIsolationLevel());
+      }
+
+      final int count = columns.size();
+      writeMessage("copy in response", () -> {
+        channel.writeByte((byte) 0);
+        channel.writeUnsignedShort((short) count);
+        for (int i = 0; i < count; i++)
+          channel.writeUnsignedShort((short) 0);
+      }, 'G', 4 + 1 + 2 + 2 * count);
+      flushReplies();
+
+      final List<String> targets = names;
+      final int[] written = { 0 };
+      try (final PostgresRowHeap rowHeap = new PostgresRowHeap(heap)) {
+        final PostgresCopyReader reader = new PostgresCopyReader(copy, names, rowHeap, fields -> {
+          if (fields.size() < targets.size())
+            throw new PostgresCopyStatement.CopyException("missing data for column \"" + targets.get(fields.size()) + '"', "22P04");
+          if (fields.size() > targets.size())
+            throw new PostgresCopyStatement.CopyException("extra data after last expected column", "22P04");
+          statement.entry.checkNotTerminated("COPY");
+          final Object[] values = new Object[fields.size()];
+          for (int i = 0; i < values.length; i++)
+            values[i] = fields.get(i) == null ? null : new UnknownText(fields.get(i));
+          database.command(language, insert, server.getConfiguration(), values).close();
+          written[0]++;
+        });
+        try {
+          receiveCopyData(reader);
+        } catch (final RuntimeException e) {
+          if (reader.lineNumber() > 0)
+            pendingErrorContext = "COPY " + copy.getTable() + ", line " + reader.lineNumber() + ": \"" + abbreviate(reader.lineText()) + '"';
+          throw e;
+        }
+      }
+      return written[0];
+    }
+  }
+
+  private static String abbreviate(final String line) {
+    return line.length() <= 100 ? line : line.substring(0, 100) + "...";
+  }
+
+  /** Feeds the data of a COPY to its reader, up to the CopyDone of the client. */
+  private void receiveCopyData(final PostgresCopyReader reader) throws IOException {
+    final byte[] buffer = new byte[COPY_READ_BUFFER];
+    final boolean[] done = { false };
+    while (!done[0]) {
+      final boolean open = readMessage("copy data", (type, length) -> {
+        // as in ignoreCopyMessage(): nothing is sized from the declared length
+        if (length < 0 || length + 4 > (type == 'd' ? MAX_COPY_DATA_LENGTH : MAX_SMALL_MESSAGE_LENGTH)) {
+          writeError(ERROR_SEVERITY.FATAL, "invalid message length", SQLSTATE_PROTOCOL_VIOLATION);
+          fatalErrorSent = true;
+          shutdown = true;
+          throw new PostgresProtocolException("Invalid length " + length + " in the data of a COPY");
+        }
+        switch (type) {
+        case 'd' -> {
+          for (long left = length; left > 0; ) {
+            final int chunk = (int) Math.min(left, buffer.length);
+            channel.getDataInput().readFully(buffer, 0, chunk);
+            left -= chunk;
+            try (final QueryAdmissionGate.Ticket ignored = QueryAdmissionGate.getInstance().admit()) {
+              reader.feed(buffer, chunk);
+            } catch (final RuntimeException e) {
+              // the rest of the message is read, so that the next one is found where it starts
+              channel.getDataInput().skipNBytes(left);
+              throw e;
+            }
+          }
+        }
+        case 'c' -> {
+          try (final QueryAdmissionGate.Ticket ignored = QueryAdmissionGate.getInstance().admit()) {
+            reader.finish();
+          }
+          done[0] = true;
+        }
+        case 'f' -> {
+          final byte[] reason = new byte[(int) length];
+          channel.getDataInput().readFully(reason);
+          throw new PostgresCopyStatement.CopyException("COPY from stdin failed: "
+              + new String(reason, 0, Math.max(0, reason.length - 1), DatabaseFactory.getDefaultCharset()), "57014");
+        }
+        // Flush and Sync: what an extended-protocol client sends behind its Execute, which PostgreSQL ignores here
+        default -> channel.getDataInput().skipNBytes(length);
+        }
+      }, NO_LENGTH_LIMIT, 'd', 'c', 'f', 'H', 'S');
+      if (!open) {
+        shutdown = true;
+        throw new PostgresProtocolException("The connection was closed during a COPY");
+      }
+    }
   }
 
   // ---- COPY ... TO STDOUT (issue #7188) ----
@@ -6584,7 +6712,10 @@ public class PostgresNetworkExecutor extends Thread {
       final String sev = severity.toString();
       // The character position of the error in the statement the client sent, counted from 1, for an error of the postgresql
       // language that the parser or the binder could place (fork issue #12): read once, so it belongs to this error alone
-      final String position = pendingErrorPosition > 0 ? Integer.toString(pendingErrorPosition) : null;
+      final String context = pendingErrorContext;
+      pendingErrorContext = null;
+      // a position in the statement a COPY builds for a row means nothing to the client
+      final String position = pendingErrorPosition > 0 && context == null ? Integer.toString(pendingErrorPosition) : null;
       pendingErrorPosition = 0;
       final String hint = pendingErrorHint;
       pendingErrorHint = null;
@@ -6598,6 +6729,7 @@ public class PostgresNetworkExecutor extends Thread {
           (position != null ? 1 + position.length() + 1 : 0) +//
           (hint != null ? 1 + hint.getBytes(StandardCharsets.UTF_8).length + 1 : 0) +//
           (routine != null ? 1 + routine.length() + 1 : 0) +//
+          (context != null ? 1 + context.getBytes(StandardCharsets.UTF_8).length + 1 : 0) +//
           1;
 
       channel.writeByte((byte) 'E');
@@ -6625,6 +6757,11 @@ public class PostgresNetworkExecutor extends Thread {
       if (routine != null) {
         channel.writeByte((byte) 'R');
         writeString(routine);
+      }
+
+      if (context != null) {
+        channel.writeByte((byte) 'W');
+        writeString(context);
       }
 
       channel.writeByte((byte) 0);

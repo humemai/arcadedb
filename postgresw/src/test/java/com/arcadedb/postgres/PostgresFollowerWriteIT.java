@@ -29,6 +29,7 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -144,6 +145,33 @@ class PostgresFollowerWriteIT extends BaseRaftHATest {
     }
   }
 
+  /** A follower would send each row of a COPY to the leader, to be committed by itself, so it refuses the load before the data. */
+  @Test
+  @Timeout(300)
+  void copyFromIsForTheLeaderAndCopyToRunsAnywhere() throws Exception {
+    final int leader = requireLeaderIndex();
+    final int follower = firstFollowerOf(leader);
+    try (final Connection connection = connect(leader, "extended", "postgresql");
+        final Statement statement = connection.createStatement()) {
+      statement.execute("CREATE TABLE loaded (id int PRIMARY KEY)");
+      assertThat(connection.unwrap(PGConnection.class).getCopyAPI().copyIn("COPY loaded FROM STDIN",
+          new ByteArrayInputStream("1\n2\n".getBytes(StandardCharsets.UTF_8)))).isEqualTo(2);
+    }
+    waitForAllServers();
+    try (final Connection connection = connect(follower, "extended", "postgresql");
+        final Statement statement = connection.createStatement()) {
+      assertThatThrownBy(() -> connection.unwrap(PGConnection.class).getCopyAPI().copyIn("COPY loaded FROM STDIN",
+          new ByteArrayInputStream("3\n".getBytes(StandardCharsets.UTF_8))))
+          .isInstanceOfSatisfying(SQLException.class, e -> assertThat(e.getSQLState()).isEqualTo("0A000"))
+          .hasMessageContaining("connect to the leader");
+      final ByteArrayOutputStream out = new ByteArrayOutputStream();
+      connection.unwrap(PGConnection.class).getCopyAPI().copyOut("COPY loaded TO STDOUT", out);
+      assertThat(out.toString(StandardCharsets.UTF_8).lines()).containsExactlyInAnyOrder("1", "2");
+      // the connection is in step, and nothing of the refused load is there
+      assertThat(rows(statement, "SELECT count(*) FROM loaded")).containsExactly("2");
+    }
+  }
+
   /** A statement that the leader refuses has the same SQLSTATE on a follower. */
   @Test
   @Timeout(300)
@@ -158,7 +186,7 @@ class PostgresFollowerWriteIT extends BaseRaftHATest {
     getServerDatabase(leader, getDatabaseName()).command("postgresql", "INSERT INTO typed (id) VALUES (1)");
     waitForAllServers();
     for (final String sql : List.of("INSERT INTO typed (id) VALUES (1)", "INSERT INTO nowhere VALUES (1)",
-        "UPDATE typed SET nothing = 1", "INSERT INTO typed (id) VALUES ('x')", "COPY typed TO STDOUT")) {
+        "UPDATE typed SET nothing = 1", "INSERT INTO typed (id) VALUES ('x')", "COPY nowhere TO STDOUT")) {
       final List<String> states = new ArrayList<>();
       for (final int server : new int[] { leader, firstFollowerOf(leader) })
         try (final Connection connection = connect(server, "extended", "postgresql");

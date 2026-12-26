@@ -600,24 +600,31 @@ The value that a scan returns is read with its position in the type as the type 
 | An array of the type (`ARRAY[...]::mood[]`, `array_agg(m)`, `= ANY (...)`) | allowed | `0A000` with a hint: use `jsonb_agg` or a column of `text[]` |
 | `UNIQUE` and `PRIMARY KEY` over an enum column | allowed | the same |
 | `FOREIGN KEY` over an enum column | allowed | `0A000` with a hint: use a text column |
-| [`COPY`](#copy) | allowed | `TO STDOUT` only |
+| [`COPY`](#copy) | allowed | the same |
 
 ## `COPY`
 
 ```sql
 COPY person (id, name) TO STDOUT;
 COPY (SELECT id, name FROM person ORDER BY id) TO STDOUT WITH (FORMAT csv, HEADER);
+COPY person FROM STDIN WITH (FORMAT csv, HEADER MATCH);
 ```
 
-`COPY ... TO STDOUT` runs in the text and the CSV format, with the older spelling without parentheses too, over both protocols (`PostgreSQLCopyTest`, against PostgreSQL 18). A value is written in the text that an answer has, and the rows are streamed.
+`COPY ... TO STDOUT` and `COPY ... FROM STDIN` run in the text and the CSV format, with the older spelling without parentheses too, over both protocols, so `\copy` of `psql`, `copy()` of psycopg, `CopyManager` of pgjdbc, and the data of a `pg_dump` file work (`PostgreSQLCopyTest`, against PostgreSQL 18). A value is written in the text that an answer has, and is read as a string constant of `INSERT ... VALUES` is, so types, defaults, identity columns, constraints, foreign keys, and permissions are those of an `INSERT`. An error names the line, and a load that fails or that the client gives up keeps no row. The rows of a load go to the transaction one by one and are not held as text.
 
 | topic | PostgreSQL 18 | `postgresql` |
 | --- | --- | --- |
 | The `binary` format | allowed | `0A000` with a hint |
 | A file of the server, `PROGRAM` | for a superuser and some roles | `0A000` |
-| `COPY ... FROM STDIN` | allowed | `0A000` |
+| `FROM ... WHERE`, `ON_ERROR ignore`, `DEFAULT`, `REJECT_LIMIT` | allowed | `0A000` |
+| `FROM` on a replica | a replica is read only | `0A000`: connect to the leader, because a replica would send each row to the leader and the leader would commit it by itself |
 | The order of the rows of `COPY table TO` | not defined; a new table gives them as written | not defined; a table has several buckets, so they are often not in the order of writing |
 | `COPY view TO STDOUT` | `42809` | reads the view |
+| `COPY view FROM STDIN` | `42809` | `55000`, as `INSERT` |
+| `FROM` without a column list | needs `INSERT` | needs `INSERT` and `SELECT` |
+| A foreign key | checked at the end of the statement, so a row may refer to a later row of the same data | checked at each row, so write the row referred to first. The error names the line |
+| The `CONTEXT` of a value that cannot be read | the line and the column | the line and its text |
+| The size of a load | the rows are written as they come | the rows are held by the transaction in memory until it commits, so a very large file is better loaded in parts |
 
 ## `CREATE EXTENSION`
 
