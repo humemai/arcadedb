@@ -1655,7 +1655,7 @@ collate-ucs-basic	ok	inside	-	SELECT max(name COLLATE ucs_basic) FROM person	for
 collate-pg-catalog-group-by	ok	inside	-	SELECT count(*) FROM person GROUP BY name COLLATE pg_catalog."C"	fork issue #924	-
 collate-column-definition	ok	inside	-	CREATE TABLE t (a text COLLATE "C")	fork issue #924	-
 collate-index-column	ok	inside	-	CREATE INDEX i ON person (name COLLATE "C" DESC)	fork issue #924	-
-collate-default	ok	outside	-	SELECT name FROM person ORDER BY name COLLATE "default"	fork issue #924	-
+collate-default	ok	inside	-	SELECT name FROM person ORDER BY name COLLATE "default"	fork issue #995	-
 collate-column-other	ok	outside	-	CREATE TABLE t (a text COLLATE "en_US")	fork issue #924	-
 collate-index-other	ok	outside	-	CREATE INDEX i ON person (name COLLATE "en_US")	fork issue #924	-
 for-update-in-update	ok	inside	-	UPDATE job SET state = 'taken' WHERE id = (SELECT id FROM job WHERE state = 'new' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *	fork issue #854	42P01
@@ -1685,3 +1685,6 @@ sp-rollback-work-to	ok	inside	-	ROLLBACK WORK TO "My a"	fork issue #968	-
 create-table-generated-stored	ok	inside	-	CREATE TABLE gen (a integer, g integer GENERATED ALWAYS AS (a * 2) STORED)	s3	-
 alter-table-add-generated-stored	ok	inside	-	ALTER TABLE person ADD COLUMN twice integer GENERATED ALWAYS AS (age * 2) STORED	s3	-
 alter-table-drop-expression	ok	inside	-	ALTER TABLE person ALTER COLUMN twice DROP EXPRESSION IF EXISTS	s3	-
+operator-of-pg-catalog	ok	inside	-	SELECT name FROM person WHERE name OPERATOR(pg_catalog.~) '^(a)$' COLLATE pg_catalog.default	written for the parser	-
+operator-of-pg-catalog-any	ok	inside	-	SELECT name FROM person WHERE age OPERATOR(pg_catalog.=) ANY (ARRAY[1, 2])	written for the parser	-
+like-operators	ok	inside	-	SELECT name FROM person WHERE name ~~ 'a%' AND name !~~* 'B%'	written for the parser	-

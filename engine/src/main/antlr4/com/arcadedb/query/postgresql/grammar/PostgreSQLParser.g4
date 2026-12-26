@@ -1077,7 +1077,11 @@ aExpr
   | l=aExpr op=(PLUS | MINUS) r=aExpr                                         # additiveExpr
   | TILDE aExpr                                                               # bitNotExpr
   | unsupportedPrefixOperator aExpr                                           # unsupportedPrefixExpr
-  | l=aExpr op=(OP | TILDE) r=aExpr                                           # operatorExpr
+  | l=aExpr opr=operatorName r=aExpr                                          # operatorExpr
+  | l=aExpr OPERATOR LPAREN (colId DOT)? op=(LT | GT | EQ | LE | GE | NE) RPAREN
+      quantifier=(ANY | SOME | ALL) LPAREN selectStmt RPAREN                    # schemaQuantifiedSubqueryExpr
+  | l=aExpr OPERATOR LPAREN (colId DOT)? op=(LT | GT | EQ | LE | GE | NE) RPAREN
+      quantifier=(ANY | SOME | ALL) LPAREN r=aExpr RPAREN                       # schemaQuantifiedArrayExpr
   | aExpr NOT? IN LPAREN selectStmt RPAREN                                    # inSubqueryExpr
   | aExpr NOT? IN LPAREN exprList RPAREN                                      # inListExpr
   | aExpr NOT? IN unsupportedInSubquery                                       # unsupportedInExpr
@@ -1115,6 +1119,17 @@ bExpr
   | unsupportedPrefixOperator bExpr                                           # bUnsupportedPrefixExpr
   | l=bExpr op=(OP | TILDE) r=bExpr                                           # bOperatorExpr
   | l=bExpr op=(LT | GT | EQ | LE | GE | NE) r=bExpr                          # bComparisonExpr
+  ;
+
+// An operator, as it is or with its schema, as psql and pg_dump write the matching of names: OPERATOR(pg_catalog.~)
+operatorName
+  : OP
+  | TILDE
+  | OPERATOR LPAREN (colId DOT)? qualifiedOperator RPAREN
+  ;
+
+qualifiedOperator
+  : OP | TILDE | EQ | NE | LT | GT | LE | GE | PLUS | MINUS | STAR | SLASH | PERCENT | CARET
   ;
 
 unsupportedPrefixOperator

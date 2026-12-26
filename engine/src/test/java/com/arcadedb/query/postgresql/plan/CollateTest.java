@@ -101,7 +101,7 @@ class CollateTest extends TestHelper {
   /** Other collations, and what PostgreSQL does for the ASCII letters only under these. */
   @Test
   void whatWouldAnswerOtherwiseIsRefused() {
-    for (final String sql : List.of("SELECT c FROM t ORDER BY c COLLATE \"default\"", "SELECT c FROM t ORDER BY c COLLATE \"en_US\"",
+    for (final String sql : List.of("SELECT c FROM t ORDER BY c COLLATE \"en_US\"",
         "SELECT c COLLATE c FROM t", "SELECT c COLLATE posix FROM t", "SELECT c COLLATE public.\"C\" FROM t",
         "CREATE TABLE u (a text COLLATE \"en_US\")", "CREATE INDEX ON t (c COLLATE \"en_US\")",
         "SELECT upper(c COLLATE \"C\") FROM t", "SELECT lower(c || 'x' COLLATE \"C\") FROM t", "SELECT initcap(max(c COLLATE \"C\")) FROM t",

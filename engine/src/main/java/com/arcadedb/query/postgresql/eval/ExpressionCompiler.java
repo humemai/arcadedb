@@ -806,7 +806,7 @@ public final class ExpressionCompiler {
         return value == null ? null : Numbers.negate(type, value);
       }, operand);
     }
-    case COLLATE_C, COLLATE_POSIX, COLLATE_UCS_BASIC: {
+    case COLLATE_C, COLLATE_POSIX, COLLATE_UCS_BASIC, COLLATE_DEFAULT: {
       // the value and the order are those of the operand: text has this order anyway (fork issue 924)
       final PgType type = operand.type();
       if (type == PgType.ARRAY)
@@ -2884,7 +2884,9 @@ public final class ExpressionCompiler {
    * this language reads all letters (fork issue 924).
    */
   private static void refuseCollatedLetters(final String what, final Object read) {
-    if (Node.any(read, node -> node instanceof Expression.UnaryOp unary && unary.operator().isCollation()))
+    // the default collation is what everything has without COLLATE, so what is taken without it is taken with it
+    if (Node.any(read, node -> node instanceof Expression.UnaryOp unary && unary.operator().isCollation()
+        && unary.operator() != Expression.UnaryOperator.COLLATE_DEFAULT))
       throw PostgreSQLEvaluationException.unsupported(what + " with COLLATE is not supported: under this collation PostgreSQL reads"
           + " the ASCII letters only, and this language reads all letters");
   }
