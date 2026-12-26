@@ -134,6 +134,8 @@ public final class AstPrinter {
       case AlterTableStatement.AddConstraint add -> "ADD " + print(add.constraint());
       case AlterTableStatement.DropColumn drop -> "DROP COLUMN " + (drop.ifExists() ? "IF EXISTS " : "") + print(drop.column())
           + (drop.cascade() ? " CASCADE" : "");
+      case AlterTableStatement.NoEffect none -> none.column() == null ? "SET STORAGE OPTIONS"
+          : "ALTER COLUMN " + print(none.column()) + " SET STATISTICS";
       case AlterTableStatement.RenameColumn rename -> "RENAME COLUMN " + print(rename.from()) + " TO " + print(rename.to());
       case AlterTableStatement.RenameConstraint rename -> "RENAME CONSTRAINT " + print(rename.from()) + " TO " + print(rename.to());
       case AlterTableStatement.RenameTable rename -> "RENAME TO " + print(rename.to());
@@ -164,6 +166,8 @@ public final class AstPrinter {
             + (element.operatorClass() == null ? "" : " " + print(element.operatorClass()))
             + (element.order() == CreateIndexStatement.Order.DEFAULT ? "" : " " + element.order().name()))
         .collect(Collectors.joining(", ", " (", ")")));
+    if (!create.included().isEmpty())
+      text.append(create.included().stream().map(AstPrinter::print).collect(Collectors.joining(", ", " INCLUDE (", ")")));
     if (!create.parameters().isEmpty())
       text.append(create.parameters().stream().map(parameter -> print(parameter.name()) + " = " + parameter.value())
           .collect(Collectors.joining(", ", " WITH (", ")")));

@@ -250,7 +250,7 @@ unsupportedTableKind
   ;
 
 createTableBody
-  : LPAREN (items+=tableElement (COMMA items+=tableElement)*)? RPAREN (unsupportedTableOption skipRest)?  # createTableElements
+  : LPAREN (items+=tableElement (COMMA items+=tableElement)*)? RPAREN (WITH reloptions)? (unsupportedTableOption skipRest)?  # createTableElements
   | unsupportedTableForm skipRest                                                                       # createTableOtherForm
   // CREATE TABLE AS (CreateAsStmt of gram.y), fork issue #486: the columns take their names, then their types, from the query
   | (LPAREN names+=colId (COMMA names+=colId)* RPAREN)? AS body=selectStmt (WITH NO? DATA)?               # createTableAs
@@ -420,6 +420,10 @@ alterTableAction
   | ALTER COLUMN? column=colId DROP NOT NULL                                        # dropColumnNotNullAction
   // as pg_dump writes an identity column (fork issue #848)
   | ALTER COLUMN? column=colId ADD GENERATED generatedWhen AS IDENTITY (LPAREN identityOptions+=identityOption+ RPAREN)?  # addIdentityAction
+  // what changes no answer in PostgreSQL, and nothing here (fork issue #966)
+  | SET reloptions                                                                  # setStorageAction
+  | RESET reloptions                                                                # resetStorageAction
+  | ALTER COLUMN? column=colId SET STATISTICS (DEFAULT | MINUS? ICONST)             # setStatisticsAction
   | unsupportedAlterAction skipRest                                                 # otherAlterAction
   ;
 
@@ -452,7 +456,8 @@ unsupportedDropConcurrently
 createIndexStmt
   : CREATE UNIQUE? INDEX CONCURRENTLY? (IF NOT EXISTS name=colId | name=colId)? ON relationExpr (USING method=colId)?
     LPAREN elements+=indexElement (COMMA elements+=indexElement)* RPAREN
-    (WITH LPAREN parameters+=indexParameter (COMMA parameters+=indexParameter)* RPAREN)?
+    (INCLUDE LPAREN included+=colId (COMMA included+=colId)* RPAREN)?
+    (WITH reloptions)?
     (unsupportedIndexOption skipRest)?
     (WHERE predicate=aExpr)?
   ;
@@ -473,25 +478,23 @@ unsupportedIndexElementOption
   : NULLS | DOT | LPAREN
   ;
 
-indexParameter
-  : name=colId unsupportedParameterNamespace? EQ indexParameterValue
+// reloptions of gram.y: WITH of CREATE TABLE and CREATE INDEX, SET and RESET of ALTER TABLE (fork issue #966)
+reloptions
+  : LPAREN options+=reloption (COMMA options+=reloption)* RPAREN
   ;
 
-unsupportedParameterNamespace
-  : DOT colLabel
+reloption
+  : name=colLabel (DOT option=colLabel)? (EQ reloptionValue)?
   ;
 
-indexParameterValue
-  : ICONST                                 # integerValue
-  | unsupportedIndexParameter skipRest     # otherValue
-  ;
-
-unsupportedIndexParameter
-  : ~ICONST
+reloptionValue
+  : (PLUS | MINUS)? (ICONST | FCONST)   # numberOption
+  | sconst                              # stringOption
+  | colLabel                            # wordOption
   ;
 
 unsupportedIndexOption
-  : INCLUDE | NULLS | TABLESPACE
+  : NULLS | TABLESPACE
   ;
 
 // ============================================================================

@@ -38,7 +38,16 @@ public record AlterTableStatement(SourcePosition position, List<Name> table, boo
   /** One change of a table. */
   public sealed interface Action
       permits AddColumn, AddConstraint, DropColumn, DropConstraint, RenameColumn, RenameConstraint, RenameTable, SetDefault, SetNotNull, SetType,
-      AddIdentity {
+      AddIdentity, NoEffect {
+  }
+
+  /**
+   * {@code SET (...)}, {@code RESET (...)} and {@code ALTER [COLUMN] c SET STATISTICS n}, which change no answer in PostgreSQL and
+   * nothing here (fork issue #966).
+   *
+   * @param column the column of {@code SET STATISTICS}, which has to be there; {@code null} for storage options
+   */
+  public record NoEffect(Name column) implements Action {
   }
 
   /** {@code RENAME TO name}, which is a statement of its own: the only action of one. */

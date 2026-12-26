@@ -235,6 +235,7 @@ public final class AlterTablePlan {
       case AlterTableStatement.SetNotNull ignored -> false;
       // its name is checked last, and a refusal then takes back the rows that another action of the statement wrote
       case AlterTableStatement.AddIdentity ignored -> true;
+      case AlterTableStatement.NoEffect ignored -> false;
     };
   }
 
@@ -288,6 +289,10 @@ public final class AlterTablePlan {
       switch (action) {
       case AlterTableStatement.SetType ignored -> {
         // done above
+      }
+      case AlterTableStatement.NoEffect none -> {
+        if (none.column() != null)
+          column(table, none.column(), added, changed);
       }
       case AlterTableStatement.RenameTable ignored -> {
         // done above

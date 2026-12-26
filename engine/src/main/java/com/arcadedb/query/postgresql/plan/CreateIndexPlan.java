@@ -195,6 +195,12 @@ public final class CreateIndexPlan {
       columns.add(column);
       names.add(column.name());
     }
+    // the columns of INCLUDE only let PostgreSQL answer from the index, so they have to be there and are not kept
+    if ((vector || gin) && !statement.included().isEmpty())
+      throw new PostgreSQLEvaluationException("0A000", "access method \"" + method + "\" does not support included columns");
+    for (final Name column : statement.included())
+      if (table.findColumn(identifier(column)) == null)
+        throw new PostgreSQLEvaluationException("42703", "column \"" + column.value() + "\" does not exist");
     if (vector || gin)
       for (final CreateIndexStatement.Element element : statement.elements())
         if (element.order() != CreateIndexStatement.Order.DEFAULT)
@@ -281,8 +287,6 @@ public final class CreateIndexPlan {
    * @return false: no index of the engine stands behind the name
    */
   private boolean ginIndex(final List<Column> columns) {
-    if (!statement.parameters().isEmpty())
-      throw unsupported("A parameter of a gin index", statement.parameters().get(0).position());
     for (int i = 0; i < columns.size(); i++) {
       final CreateIndexStatement.Element element = statement.elements().get(i);
       final ColumnType type = columns.get(i).type();
@@ -308,8 +312,6 @@ public final class CreateIndexPlan {
 
   /** @return whether an index of the engine stands behind the statement */
   private boolean treeIndex(final Table table, final List<Column> columns) {
-    if (!statement.parameters().isEmpty())
-      throw unsupported("A parameter of a tree index", statement.parameters().get(0).position());
     for (int i = 0; i < columns.size(); i++) {
       final Name operatorClass = statement.elements().get(i).operatorClass();
       if (operatorClass == null)

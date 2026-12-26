@@ -1648,7 +1648,7 @@ primary-key-without-overlaps	ok	outside	-	CREATE TABLE t (id int, valid_at int4r
 unique-without-overlaps	ok	outside	-	CREATE TABLE t (id int, valid_at int4range, UNIQUE (id, valid_at WITHOUT OVERLAPS))	fork issue #202	-
 create-table-as-on-commit	ok	outside	-	CREATE TABLE t (col) ON COMMIT DELETE ROWS AS SELECT 1	fork issue #202	-
 coalesce-in-from	ok	outside	-	SELECT * FROM person, coalesce(row(1)) AS (a int, b int)	fork issue #202	-
-index-parameter-with-namespace	ok	outside	-	CREATE INDEX i ON person (pid) WITH (toast.fillfactor = 2)	fork issue #202	-
+storage-parameter-with-namespace	ok	inside	-	CREATE TABLE person2 (pid int) WITH (toast.autovacuum_enabled = false)	fork issue #202	-
 collate-c-order-by	ok	inside	-	SELECT name FROM person ORDER BY name COLLATE "C"	fork issue #924	-
 collate-posix-comparison	ok	inside	-	SELECT 1 FROM person WHERE name COLLATE "POSIX" < 'a'	fork issue #924	-
 collate-ucs-basic	ok	inside	-	SELECT max(name COLLATE ucs_basic) FROM person	fork issue #924	-
@@ -1671,3 +1671,8 @@ alter-view-rename-if-exists	ok	inside	-	ALTER VIEW IF EXISTS v RENAME TO w	s3	-
 explain-costs-off	ok	inside	-	EXPLAIN (COSTS OFF) SELECT 1	s3	-
 explain-verbose	ok	inside	-	EXPLAIN VERBOSE SELECT 1	s3	-
 explain-format-json	ok	outside	-	EXPLAIN (FORMAT JSON) SELECT 1	s3	-
+index-include	ok	inside	-	CREATE INDEX i ON person (pid) INCLUDE (name)	s3	-
+table-storage-options	ok	inside	-	CREATE TABLE p2 (a int) WITH (fillfactor = 70)	s3	-
+alter-table-set-options	ok	inside	-	ALTER TABLE person SET (autovacuum_vacuum_scale_factor = 0.05)	s3	-
+alter-table-reset-options	ok	inside	-	ALTER TABLE person RESET (fillfactor)	s3	-
+alter-table-set-statistics	ok	inside	-	ALTER TABLE person ALTER COLUMN name SET STATISTICS 500	s3	-

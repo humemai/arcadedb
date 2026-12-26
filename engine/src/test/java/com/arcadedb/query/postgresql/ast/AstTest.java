@@ -151,6 +151,7 @@ class AstTest {
       case Expression.ArrayConstructor e -> "array";
       case Expression.SpecialFunction e -> "special";
       case Expression.Quantified e -> "quantified";
+      case Expression.BooleanTest e -> "boolean-test";
     };
     assertThat(kind).isEqualTo("integer");
 
@@ -184,6 +185,7 @@ class AstTest {
       case FetchStatement s -> "fetch";
       case CloseStatement s -> "close";
       case DiscardSequencesStatement s -> "discard sequences";
+      case AlterRenameStatement s -> "alter rename";
     };
     assertThat(statementKind).isEqualTo("empty");
 
