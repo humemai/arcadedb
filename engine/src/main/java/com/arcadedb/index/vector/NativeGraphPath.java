@@ -72,6 +72,7 @@ final class NativeGraphPath {
   /** Rows asked of the graph per row wanted, ranked again on the stored vectors. */
   private static final int OVERFETCH = 3;
   static final String SNAPSHOT_EXTENSION = ".diskann";
+  private static final String SNAPSHOT_MARK_EXTENSION = ".mark";
   /** Id, bucket, and position. */
   private static final int SNAPSHOT_ROW_BYTES = Integer.BYTES + Integer.BYTES + Long.BYTES;
 
@@ -84,7 +85,6 @@ final class NativeGraphPath {
   private final    NativeVectorGraph.Provider implementation;
   private volatile NativeVectorGraph          graph;
   /** Ids a commit has published in the locations and not yet inserted in the graph: searches score them beside the walk. */
-  private final    Map<Integer, float[]>      pending = new ConcurrentHashMap<>();
   private volatile boolean                    closed;
   private volatile long                       buildMillis;
   private volatile int                        builds;
@@ -96,6 +96,7 @@ final class NativeGraphPath {
   private volatile long                       deleted;
   /** Live ids the graph does not hold: unreadable or unscorable. */
   private final    Set<Integer>               absent  = ConcurrentHashMap.newKeySet();
+  private volatile boolean stale;// a saved graph that a read-only handle must not take
   /** Changed since it was last saved. */
   private volatile boolean                    dirty;
 
@@ -144,30 +145,23 @@ final class NativeGraphPath {
 
   // ---------------------------------------------------------------- writes
 
-  /** Under the index write lock, for an id just published in the locations. */
-  void queue(final int id, final float[] vector) {
-    if (graph != null)
-      pending.put(id, vector);
-  }
-
-  /** Without the index write lock, before the put returns. */
-  void insertPending() {
+  /**
+   * Without the index write lock, BEFORE the id is published in the locations: a search drops an id it has no location for,
+   * so the graph is the one place a search looks, and it holds a row by the time the row can be seen. The commit's data file
+   * lock keeps builds, saves, and compactions out until the publication.
+   */
+  void insert(final int id, final float[] vector) {
     final NativeVectorGraph current = graph;
-    if (current == null || pending.isEmpty())
+    if (current == null)
       return;
-    for (final Map.Entry<Integer, float[]> row : pending.entrySet()) {
-      try {
-        if (index.isUnscorable(row.getValue()))
-          absent.add(row.getKey());
-        else
-          current.insert(row.getKey(), row.getValue());
-      } catch (final RuntimeException e) {
-        discard(current, "insert", e);
-        return;
-      }
+    try {
+      if (index.isUnscorable(vector))
+        absent.add(id);
+      else
+        current.insert(id, vector);
       dirty = true;
-      // after the insert: a search that no longer finds the id here finds it in the graph
-      pending.remove(row.getKey());
+    } catch (final RuntimeException e) {
+      discard(current, "insert", e);
     }
   }
 
@@ -177,7 +171,6 @@ final class NativeGraphPath {
       return;
     try {
       for (int i = 0; i < count; i++) {
-        pending.remove(ids[i]);
         absent.remove(ids[i]);
         current.delete(ids[i]);
         dirty = true;
@@ -220,7 +213,6 @@ final class NativeGraphPath {
         cause, operation, index.getName());
     if (graph == failed) {
       graph = null;
-      pending.clear();
       failed.close();
       // whatever was wrong with it must not come back from the file
       deleteSnapshot(index.getDatabase(), index.getName());
@@ -469,14 +461,55 @@ final class NativeGraphPath {
         + metadata.maxConnections + '|' + metadata.beamWidth + '|' + metadata.alphaDiversityRelaxation;
   }
 
+  private Path markFile() {
+    return Path.of(snapshotFile() + SNAPSHOT_MARK_EXTENSION);
+  }
+
+  /**
+   * How far the data file has been written: its pages and the version of the last one. Both are durable with the pages, and every
+   * new id is an entry appended to the last page, so pages that a power cut took leave a lower mark.
+   */
+  private long mark() throws IOException {
+    final int pages = index.getDataPages();
+    final long version = pages == 0 ? 0 : index.getDataPageVersion(pages - 1);
+    return (long) pages << 32 | version & 0xffffffffL;
+  }
+
+  /**
+   * At open, before any write: a saved graph that is ahead of the pages holds ids which they will give out again, to other
+   * vectors, possibly of the same records. It is removed (kept and not read on a read-only handle), as is one without a mark.
+   * Loading is lazy, and by then new writes may have caught up with the mark.
+   */
+  void opened() {
+    if (!Files.exists(snapshotFile()))
+      return;
+    try {
+      final long saved = Long.parseLong(Files.readString(markFile()).trim());
+      final long now = mark();
+      if (saved <= now)
+        return;
+      LogManager.instance().log(this, Level.WARNING,
+          "The saved graph of index '%s' is ahead of its pages (%d pages at version %d, saved at %d and %d): committed pages were lost, "
+              + "building from the pages", index.getName(), now >>> 32, now & 0xffffffffL, saved >>> 32, saved & 0xffffffffL);
+    } catch (final IOException | NumberFormatException e) {
+      LogManager.instance().log(this, Level.WARNING,
+          "The saved graph of index '%s' cannot be matched to its pages (%s): building from the pages", index.getName(), e.toString());
+    }
+    if (index.getDatabase().getMode() == ComponentFile.MODE.READ_WRITE)
+      deleteSnapshot(index.getDatabase(), index.getName());
+    else
+      stale = true;
+  }
+
   /** Removes the saved graph of a data file that is gone, and what an interrupted save of it left. */
   static void deleteSnapshot(final DatabaseInternal database, final String dataFile) {
     final Path file = snapshotFile(database, dataFile);
-    try {
-      Files.deleteIfExists(file);
-    } catch (final IOException e) {
-      LogManager.instance().log(NativeGraphPath.class, Level.WARNING, "Cannot delete '%s': %s", file, e.toString());
-    }
+    for (final Path part : List.of(file, Path.of(file + SNAPSHOT_MARK_EXTENSION)))
+      try {
+        Files.deleteIfExists(part);
+      } catch (final IOException e) {
+        LogManager.instance().log(NativeGraphPath.class, Level.WARNING, "Cannot delete '%s': %s", part, e.toString());
+      }
     deleteTemporaries(file);
   }
 
@@ -512,12 +545,16 @@ final class NativeGraphPath {
       // the rows the graph holds: one it could not take is left out, so that a load tries it again
       final int[] ids = index.vectorIndex().getAllVectorIds().toArray();
       final ByteBuffer rows = rowTable(ids, absent);
+      final long mark = mark();
+      // no mark while the file is replaced: a stop in between leaves a graph that the next open does not take
+      Files.deleteIfExists(markFile());
       current.save(snapshotFile(), tag(), rows.position() == rows.capacity() ? rows.array() : Arrays.copyOf(rows.array(), rows.position()));
+      Files.writeString(markFile(), Long.toString(mark));
       dirty = false;
       saves++;
       LogManager.instance().log(this, Level.INFO, "Saved the native graph of index '%s': %d rows in %d ms", index.getName(), ids.length,
           System.currentTimeMillis() - start);
-    } catch (final RuntimeException e) {
+    } catch (final RuntimeException | IOException e) {
       LogManager.instance().log(this, Level.WARNING, "The native graph of index '%s' was not saved: %s", index.getName(), e.toString());
     }
   }
@@ -585,7 +622,7 @@ final class NativeGraphPath {
     final Path file = snapshotFile();
     if (index.getDatabase().getMode() == ComponentFile.MODE.READ_WRITE)
       deleteTemporaries(file);
-    if (!Files.exists(file))
+    if (stale || !Files.exists(file))
       return false;
     NativeVectorGraph loaded = null;
     boolean taken = false;
@@ -639,8 +676,6 @@ final class NativeGraphPath {
       } else if (ranking.filtered || current == null) {
         ranking.addAll();
       } else {
-        // taken before the walk: an id leaves this set only after the graph holds it
-        final List<Integer> inFlight = new ArrayList<>(pending.keySet());
         int wanted = (int) Math.min(Integer.MAX_VALUE, (long) k * OVERFETCH);
         final int beam = efSearch > 0 ? efSearch : index.getMetadata().efSearchConfigured ? index.getMetadata().efSearch :
             LSMVectorIndex.DEFAULT_SEARCH_BEAM_FLOOR;
@@ -665,8 +700,6 @@ final class NativeGraphPath {
             break;
           wanted *= 2;
         }
-        for (final int id : inFlight)
-          ranking.add(id);
         // rows no path of the graph reaches, or a graph that went away: score what is left, as a JVector search does
         if (ranking.results.size() < k)
           ranking.addAll();
@@ -762,7 +795,6 @@ final class NativeGraphPath {
     closed = true;
     final NativeVectorGraph current = graph;
     graph = null;
-    pending.clear();
     if (current != null)
       current.close();
   }

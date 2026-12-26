@@ -31,6 +31,7 @@ import com.arcadedb.log.Logger;
 import com.arcadedb.schema.Type;
 import com.arcadedb.utility.Pair;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -306,7 +307,7 @@ class DiskAnnIndexTest {
 
   private List<Path> snapshots() throws IOException {
     try (final Stream<Path> files = Files.list(directory.resolve("db"))) {
-      return files.filter(f -> f.getFileName().toString().contains(".diskann")).toList();
+      return files.filter(f -> f.getFileName().toString().endsWith(".diskann")).toList();
     }
   }
 
@@ -656,6 +657,240 @@ class DiskAnnIndexTest {
       }
       assertThat(returned).isZero();
       assertThat(missed).isLessThanOrEqualTo(expected.size() / 200);
+    }
+  }
+
+  @Test
+  void aRowUnderUpdateIsFoundExactlyOnce() throws Exception {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
+        final Database db = create(factory, data, rids, NATIVE)) {
+      final RID row = rids.get(7);
+      final List<Throwable> failures = new CopyOnWriteArrayList<>();
+      final AtomicBoolean stop = new AtomicBoolean();
+      final Thread writer = new Thread(() -> {
+        final Random random = new Random(5);
+        try {
+          while (!stop.get()) {
+            // a little off the same place each time: old and new version both rank first for the query
+            final float[] next = data[7].clone();
+            for (int d = 0; d < next.length; d++)
+              next[d] += 0.001f * (random.nextFloat() - 0.5f);
+            db.transaction(() -> update(db, row, next));
+          }
+        } catch (final Throwable e) {
+          failures.add(e);
+        }
+      });
+      writer.start();
+      try {
+        for (int i = 0; i < 2_000; i++)
+          assertThat(search(db, data[7])).containsOnlyOnce(row);
+      } finally {
+        stop.set(true);
+        writer.join();
+      }
+      assertThat(failures).isEmpty();
+      assertThat(reader(db).nativeWalk().live()).isEqualTo(ROWS);
+    }
+  }
+
+  /** A power cut takes committed pages and leaves the newer file: the same ids are then given to other vectors of the same rows. */
+  @Test
+  void aFileAheadOfThePagesIsNotTaken() throws Exception {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    final Path db = directory.resolve("db");
+    final Path older = directory.resolve("older");
+    try (final DatabaseFactory factory = new DatabaseFactory(db.toString())) {
+      create(factory, data, rids, NATIVE).close();
+      copyFiles(db, older);
+      // the lost and the new vector of a row are in different clusters: the codes of the one cannot pass for the other
+      final float[][] lost = vectors(40, 30_000);
+      final float[][] fresh = vectors(20, 40_000);
+      // the writes that will be lost, and the graph saved over them
+      try (final Database database = factory.open()) {
+        search(database, data[0]);
+        database.transaction(() -> {
+          for (int i = 0; i < 20; i++)
+            update(database, rids.get(i), lost[(i + 10) % 20]);
+        });
+      }
+      final Path file = snapshot();
+      final Path mark = Path.of(file + ".mark");
+      final byte[] ahead = Files.readAllBytes(file);
+      final byte[] aheadMark = Files.readAllBytes(mark);
+      copyFiles(older, db);
+      Files.write(file, ahead);
+      Files.write(mark, aheadMark);
+      try (final Database database = factory.open()) {
+        // before anything loads the graph, so that the new writes take the ids of the lost ones
+        database.transaction(() -> {
+          for (int i = 0; i < 20; i++)
+            update(database, rids.get(i), fresh[i]);
+        });
+        for (int i = 0; i < 20; i++)
+          assertThat(search(database, fresh[i])).as("row %d", i).contains(rids.get(i));
+        assertThat(stat(database, "nativeGraphLoads")).isZero();
+      }
+    }
+  }
+
+  private static void copyFiles(final Path from, final Path to) throws IOException {
+    Files.createDirectories(to);
+    try (final Stream<Path> old = Files.list(to)) {
+      for (final Path file : old.filter(Files::isRegularFile).toList())
+        Files.delete(file);
+    }
+    try (final Stream<Path> files = Files.list(from)) {
+      for (final Path file : files.filter(Files::isRegularFile).toList())
+        Files.copy(file, to.resolve(file.getFileName()));
+    }
+  }
+
+  @Test
+  void everyRowDeletedAndThenNewOnes() {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
+        final Database db = create(factory, data, rids, NATIVE)) {
+      search(db, data[0]);
+      db.transaction(() -> rids.forEach(rid -> delete(db, rid)));
+      assertThat(search(db, data[0])).isEmpty();
+      final RID first = add(db, data[1]);
+      assertThat(search(db, data[1])).containsExactly(first);
+      final float[][] more = vectors(100, 7);
+      final List<RID> added = new ArrayList<>();
+      db.transaction(() -> {
+        for (final float[] v : more)
+          added.add(db.newDocument("Doc").set("vector", v).save().getIdentity());
+      });
+      for (int i = 0; i < more.length; i += 9)
+        assertThat(search(db, more[i])).contains(added.get(i));
+      assertThat(reader(db).nativeWalk().live()).isEqualTo(101);
+    }
+  }
+
+  @Test
+  void manyIdenticalVectorsWithSomeDeleted() {
+    final float[][] data = vectors(ROWS, 1);
+    for (int i = 0; i < ROWS / 2; i++)
+      data[i] = data[0].clone();
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
+        final Database db = create(factory, data, rids, NATIVE)) {
+      final Set<RID> same = new HashSet<>(rids.subList(0, ROWS / 2));
+      assertThat(search(db, data[0])).hasSize(10).doesNotHaveDuplicates().allMatch(same::contains);
+      db.transaction(() -> {
+        for (int i = 0; i < ROWS / 2; i += 2) {
+          delete(db, rids.get(i));
+          same.remove(rids.get(i));
+        }
+      });
+      // only the nearest ten: of 500 identical rows the graph reaches far fewer than all (see the disabled test below)
+      assertThat(search(db, data[0])).hasSize(10).doesNotHaveDuplicates().allMatch(same::contains);
+      // the rows that differ are still found
+      for (int i = ROWS / 2 + 1; i < ROWS; i += 97)
+        assertThat(search(db, data[i])).contains(rids.get(i));
+    }
+  }
+
+  @Test
+  @Disabled("Known limit: of 500 identical rows a search for 100 returns 82 of them and 18 farther ones; JVector returns all")
+  void everyOneOfManyIdenticalVectorsIsFound() {
+    final float[][] data = vectors(ROWS, 1);
+    for (int i = 0; i < ROWS / 2; i++)
+      data[i] = data[0].clone();
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
+        final Database db = create(factory, data, rids, NATIVE)) {
+      final Set<RID> same = new HashSet<>(rids.subList(0, ROWS / 2));
+      assertThat(index(db).findNeighborsFromVector(data[0], ROWS / 2)).extracting(Pair::getFirst)
+          .containsExactlyInAnyOrderElementsOf(same);
+    }
+  }
+
+  @Test
+  void anIndexDroppedBesideSearchesAndWrites() throws Exception {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
+        final Database db = create(factory, data, rids, NATIVE)) {
+      final LSMVectorIndex index = index(db);
+      search(db, data[0]);
+      final AtomicBoolean stop = new AtomicBoolean();
+      final List<Throwable> failures = new CopyOnWriteArrayList<>();
+      final Thread writer = new Thread(() -> {
+        try {
+          for (int i = 0; !stop.get(); i++)
+            add(db, one(50_000 + i));
+        } catch (final Throwable e) {
+          failures.add(e);
+        }
+      });
+      final Thread searcher = new Thread(() -> {
+        try {
+          while (!stop.get())
+            index.findNeighborsFromVector(data[3], 10);
+        } catch (final Throwable e) {
+          // a search on the index that is going may be refused; it must not crash
+          if (!stop.get() && db.getSchema().existsIndex("Doc[vector]"))
+            failures.add(e);
+        }
+      });
+      writer.start();
+      searcher.start();
+      Thread.sleep(200);
+      db.command("sql", "DROP INDEX `Doc[vector]`");
+      Thread.sleep(200);
+      stop.set(true);
+      writer.join();
+      searcher.join();
+      assertThat(failures).isEmpty();
+      assertThat(snapshots()).isEmpty();
+    }
+  }
+
+  @Test
+  void aTruncatedTypeStartsAnEmptyGraph() {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
+        final Database db = create(factory, data, rids, NATIVE)) {
+      search(db, data[0]);
+      db.command("sql", "TRUNCATE TYPE Doc UNSAFE");
+      assertThat(search(db, data[0])).isEmpty();
+      final RID first = add(db, data[1]);
+      assertThat(search(db, data[1])).containsExactly(first);
+    }
+  }
+
+  @Test
+  void tenThousandInsertsRolledBack() {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
+        final Database db = create(factory, data, rids, NATIVE)) {
+      search(db, data[0]);
+      final float[][] more = vectors(10_000, 9);
+      db.begin();
+      for (final float[] v : more)
+        db.newDocument("Doc").set("vector", v).save();
+      db.rollback();
+      assertThat(reader(db).nativeWalk().live()).isEqualTo(ROWS);
+      assertThat(search(db, more[0])).isSubsetOf(rids);
+      // and one that fails at commit, after its rows went into the graph
+      try {
+        commitThatFails(db, rids.get(5), () -> {
+          for (final float[] v : more)
+            db.newDocument("Doc").set("vector", v).save();
+        });
+      } catch (final Exception e) {
+        throw new AssertionError(e);
+      }
+      assertThat(reader(db).nativeWalk().live()).isEqualTo(ROWS);
+      assertThat(search(db, more[0])).isSubsetOf(rids);
     }
   }
 

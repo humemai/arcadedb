@@ -1467,6 +1467,15 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     return nativeGraph;
   }
 
+  int getDataPages() {
+    return mutable.getTotalPages();
+  }
+
+  long getDataPageVersion(final int page) throws IOException {
+    return getDatabase().getPageManager()
+        .getImmutablePage(new PageId(getDatabase(), mutable.getFileId(), page), mutable.getPageSize(), false, false).getVersion();
+  }
+
   /** Runs a build of the native graph alone among builds, with the commits of this index kept out. */
   void underNativeBuildLocks(final WorkGuard guard, final Runnable build) {
     underGraphBuildLock(guard, () -> withCommitsKeptOut(build));
@@ -1498,6 +1507,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    */
   public void loadVectorsAfterSchemaLoad() {
     selectGraphImplementation();
+    if (nativeGraph != null)
+      nativeGraph.opened();
     LogManager.instance()
         .log(this, Level.FINE, "loadVectorsAfterSchemaLoad called for index %s: dimensions=%d, mutablePages=%d, hasGraphFile=%s",
             null, indexName, metadata.dimensions, mutable.getTotalPages(), graphFile != null);
@@ -5794,6 +5805,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     if (metadata.dimensions < 1)
       deriveDimensionsFromData();
 
+    final int[] ids = insertIntoNativeGraph(keysList);
     lock.writeLock().lock();
     try {
       // A removed record that the batch gives a vector again is re-embedded, not gone: its RID stays its own (issue #15392)
@@ -5804,13 +5816,12 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       // the write lock is reentrant: each removal takes it again, and finds the locations materialised above
       for (int i = 0; i < removedRids.size(); i++)
         remove(null, removedRids.get(i), true);
-      putBatchUnderLock(keysList, ridsList);
+      putBatchUnderLock(keysList, ridsList, ids);
     } finally {
       replacedInReplay = null;
       lock.writeLock().unlock();
+      dropUnpublished(ids);
     }
-    if (nativeGraph != null)
-      nativeGraph.insertPending();
 
     rebuildScheduler.scheduleInactivityRebuild();
     metrics.addInsertLatency(System.currentTimeMillis() - startTime);
@@ -5909,13 +5920,14 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
 
         // No transaction OR during commit replay: apply immediately
         // During commit phases, TransactionIndexContext.commit() calls this method directly
+        final int[] graphIds = insertIntoNativeGraph(List.<Object[]>of(new Object[] { vector }));
         lock.writeLock().lock();
         try {
           // Opened BEFORE anything is written, so it captures the insert cursor the rollback has to put back
           // (issue #7931). Null whenever there is no transaction that could still abort.
           final VectorIndexReplayUndo undo = openReplayUndo();
 
-          final int id = allocateVectorId();
+          final int id = graphIds != null ? graphIds[0] : allocateVectorId();
           // Recorded as soon as the id is minted, not after the writes below succeed: forgetting an id that never
           // reached the location index is a no-op, while missing one that did is the leak this exists to close.
           if (undo != null) {
@@ -5927,9 +5939,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           // Persist vector to page (will be added to vectorIndex inside persistVectorWithLocation)
           persistVectorWithLocation(id, rid, vector);
 
-          if (nativeGraph != null)
-            nativeGraph.queue(id, vector);
-          else
+          if (nativeGraph == null)
             // Add to delta buffer so the vector is visible in search via mergeWithDeltaScan.
             // Skipping expensive O(log n) HNSW graph inserts during commit replay (issue #3864):
             // the inactivity rebuild timer will incorporate delta vectors into the graph.
@@ -5948,10 +5958,9 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
             ++undo.mutationsCharged;
         } finally {
           lock.writeLock().unlock();
+          dropUnpublished(graphIds);
         }
 
-        if (nativeGraph != null)
-          nativeGraph.insertPending();
         // Schedule inactivity rebuild timer outside the lock (issue #3737)
         rebuildScheduler.scheduleInactivityRebuild();
       }
@@ -6473,14 +6482,14 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     if (metadata.dimensions < 1)
       deriveDimensionsFromData();
 
+    final int[] ids = insertIntoNativeGraph(keysList);
     lock.writeLock().lock();
     try {
-      putBatchUnderLock(keysList, ridsList);
+      putBatchUnderLock(keysList, ridsList, ids);
     } finally {
       lock.writeLock().unlock();
+      dropUnpublished(ids);
     }
-    if (nativeGraph != null)
-      nativeGraph.insertPending();
 
     // Schedule ONE inactivity rebuild for the entire batch (outside the lock)
     rebuildScheduler.scheduleInactivityRebuild();
@@ -6489,8 +6498,47 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     metrics.addInsertLatency(elapsed);
   }
 
+  /**
+   * Gives the rows of a write their ids and puts them in a native graph that is built, before the index lock and before any
+   * location is published: a commit holds no index lock for the length of a graph insert, and a row that becomes visible is
+   * already in the graph. -1 for a row that gets no vector; null without a native graph.
+   */
+  private int[] insertIntoNativeGraph(final List<Object[]> keysList) {
+    final NativeGraphPath graph = nativeGraph;
+    if (graph == null || !graph.isBuilt())
+      return null;
+    final int[] ids = new int[keysList.size()];
+    Arrays.fill(ids, -1);
+    for (int i = 0; i < ids.length; i++) {
+      final Object[] keys = keysList.get(i);
+      if (keys == null || keys.length == 0 || keys[0] == null)
+        continue;
+      final float[] vector;
+      try {
+        vector = keys[0] instanceof ComparableVector c ? c.vector : VectorUtils.toFloatArray(keys[0], metadata.encoding);
+      } catch (final IllegalArgumentException e) {
+        continue;// the write itself reports it
+      }
+      if (vector.length != metadata.dimensions)
+        continue;
+      ids[i] = allocateVectorId();
+      graph.insert(ids[i], vector);
+    }
+    return ids;
+  }
+
+  /** Takes out of the native graph the ids that a write which failed never published. */
+  private void dropUnpublished(final int[] graphIds) {
+    if (graphIds == null)
+      return;
+    final VectorLocationIndex locations = vectorIndex();
+    for (final int id : graphIds)
+      if (id >= 0 && locations.getRid(id) == null)
+        nativeGraph.delete(new int[] { id }, 1);
+  }
+
   /** The body of {@link #putBatch}, run by a caller that holds the write lock and did the steps that precede it. */
-  private void putBatchUnderLock(final List<Object[]> keysList, final List<RID> ridsList) {
+  private void putBatchUnderLock(final List<Object[]> keysList, final List<RID> ridsList, final int[] graphIds) {
     // See put(): opened before the first page write so the insert cursor is captured (issue #7931).
     final VectorIndexReplayUndo undo = openReplayUndo();
 
@@ -6532,7 +6580,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         continue;
       }
 
-      final int id = allocateVectorId();
+      final int id = graphIds != null && graphIds[i] >= 0 ? graphIds[i] : allocateVectorId();
       if (undo != null) {
         undo.recordAllocated(id);
         // Before the vector is visible: a search that finds it finds it marked (issue #13323)
@@ -6541,9 +6589,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
 
       persistVectorWithLocation(id, rid, vector);
 
-      if (nativeGraph != null)
-        nativeGraph.queue(id, vector);
-      else
+      // a native graph holds it since before the lock
+      if (nativeGraph == null)
         // Add to delta buffer for search visibility via mergeWithDeltaScan, reusing the already-converted
         // VectorFloat so the search path never re-converts the whole buffer per query (issue #5391).
         deltaBuffer.queueDeltaEntry(new DeltaVectorEntry(id, rid, vts.createFloatVector(vector)));
