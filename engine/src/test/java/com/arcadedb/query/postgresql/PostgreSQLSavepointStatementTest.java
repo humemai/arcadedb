@@ -19,6 +19,8 @@
 package com.arcadedb.query.postgresql;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -279,6 +281,29 @@ class PostgreSQLSavepointStatementTest extends TestHelper {
     run("ROLLBACK TO a");
     run("INSERT INTO made VALUES (1), (1)");
     run("COMMIT");
+  }
+
+  /** A rollback to a savepoint of the Java API takes no schema change back, so it is refused. */
+  @Test
+  void aSavepointOfTheJavaApiDoesNotTakeBackSchemaChanges() {
+    database.begin();
+    final TransactionContext transaction = ((DatabaseInternal) database).getTransaction();
+    transaction.setSavepoint("a");
+    run("CREATE TABLE made (id int)");
+    assertThatThrownBy(() -> transaction.rollbackToSavepoint("a")).hasMessageContaining("the schema changed after it");
+    database.rollback();
+  }
+
+  @Test
+  void aSchemaChangeOfANestedTransactionThatRolledBackIsNotTakenBack() {
+    run("BEGIN");
+    run("SAVEPOINT a");
+    assertThatThrownBy(() -> database.transaction(() -> {
+      run("CREATE TABLE nested (id int)");
+      throw new IllegalStateException("no");
+    }, false)).hasMessage("no");
+    assertState("0A000", "ROLLBACK TO a");
+    run("ROLLBACK");
   }
 
   @Test

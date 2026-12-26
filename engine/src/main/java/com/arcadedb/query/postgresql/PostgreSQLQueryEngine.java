@@ -748,7 +748,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     private Owed(final TransactionContext transaction, final Owed outer) {
       this.transaction = transaction;
       this.outer = outer;
-      // registered when the commit starts, as a rollback to a savepoint drops the after-commit callbacks registered since it
+      // a rollback to a savepoint drops the after-commit callbacks registered since it: registered again when the commit starts
+      transaction.addAfterCommitCallback(() -> committed = true);
       transaction.addBeforeCommitCallbackIfAbsent(OWED + ":committed",
           () -> transaction.addAfterCommitCallback(() -> committed = true));
       transaction.addAfterCompletionCallbackIfAbsent(OWED, () -> {
@@ -765,6 +766,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         final int from = changes.size();
         return () -> rollbackFrom = from;
       });
+      if (transaction.hasSavepoints())
+        transaction.reportOwnSchemaChange();
       changes.add(change);
     }
 
@@ -910,8 +913,11 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         if (!committed && !changes.isEmpty()) {
           if (block.open)
             block.failed = true;
-          for (Owed level = outer; level != null; level = level.outer)
+          for (Owed level = outer; level != null; level = level.outer) {
             refuseCommit(level.transaction);
+            // the refusal stays, so no rollback to a savepoint may look as if it had lifted it
+            level.transaction.reportSchemaChange();
+          }
         }
         changes.forEach(change -> outer.add(committed ? change.ofCommittedLevel() : change));
         return;

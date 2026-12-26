@@ -461,6 +461,7 @@ public class TransactionContext implements Transaction {
   // Schema changes of this context's blocks (issue #14550): a schema statement is not part of the transaction, so no rollback takes it
   // back and a block that made one is unsafe to replay. Kept apart from commitCount for the reason above: no buffered write was published
   private       long                                 schemaChanges                = 0;
+  private       long                                 ownSchemaChanges                = 0;
   // The edges of unidirectional types this context's transactions created or deleted, for the queries that read their
   // incoming side (issue #8625). Created on the first such change; outlives the transaction, like the context.
   private       UnidirectionalEdgeChanges            unidirectionalEdgeChanges;
@@ -868,6 +869,14 @@ public class TransactionContext implements Transaction {
    */
   public void reportSchemaChange() {
     ++schemaChanges;
+  }
+
+  /**
+   * As {@link #reportSchemaChange()}, for a change that the caller takes back itself, in the {@code after} of
+   * {@link #rollbackToSavepoint(String, Runnable)}: a rollback to a savepoint without one is refused.
+   */
+  public void reportOwnSchemaChange() {
+    ++ownSchemaChanges;
   }
 
   /**
@@ -1320,8 +1329,8 @@ public class TransactionContext implements Transaction {
 
   private static final int MAX_SPARE_JOURNALS = 8;
 
-  private record Savepoint(String name, StatementSavepoint journal, long schemaChanges, String rollbackOnlyReason,
-      LinkedHashMap<Object, Runnable> undos) {
+  private record Savepoint(String name, StatementSavepoint journal, long schemaChanges, long ownSchemaChanges,
+      String rollbackOnlyReason, LinkedHashMap<Object, Runnable> undos) {
   }
 
   /**
@@ -1348,7 +1357,7 @@ public class TransactionContext implements Transaction {
         new StatementSavepoint(this) :
         spareJournals.removeLast();
     journal.begin(Integer.MAX_VALUE);
-    savepoints.add(new Savepoint(name, journal, schemaChanges, rollbackOnlyReason, new LinkedHashMap<>(0)));
+    savepoints.add(new Savepoint(name, journal, schemaChanges, ownSchemaChanges, rollbackOnlyReason, new LinkedHashMap<>(0)));
     statement = journal;
     // the object queued for the commit is the only copy of its update, and the caller may hold it and change it
     if (updatedRecords != null)
@@ -1384,7 +1393,7 @@ public class TransactionContext implements Transaction {
     final int found = findSavepoint(name);
     final Savepoint target = savepoints.get(found);
     final String refusal = "Cannot roll back to savepoint '" + name + "': ";
-    if (schemaChanges != target.schemaChanges)
+    if (schemaChanges != target.schemaChanges || after == null && ownSchemaChanges != target.ownSchemaChanges)
       throw new TransactionException(refusal + "the schema changed after it");
     for (int i = savepoints.size() - 1; i >= found; i--) {
       final StatementSavepoint journal = savepoints.get(i).journal;
@@ -1418,8 +1427,10 @@ public class TransactionContext implements Transaction {
       }
     }
     try {
-      if (after != null && !undoFailed)
+      if (after != null && !undoFailed) {
         after.run();
+        ownSchemaChanges = target.ownSchemaChanges;
+      }
     } finally {
       target.journal.begin(Integer.MAX_VALUE);
       statement = target.journal;
@@ -7088,8 +7099,7 @@ public class TransactionContext implements Transaction {
   }
 
   public void removeFile(final int fileId) {
-    // a file that the transaction holds nothing of, such as an index that ALTER TABLE drops, takes nothing from a journal; index
-    // entries queued for it are noticed when the journal ends
+    // a file that the transaction holds nothing of, such as an index that ALTER TABLE drops, takes nothing from a journal
     if (statement != null && holdsWritesOfFile(fileId))
       statement.markUnrestorable("the statement dropped a file");
     if (newPages != null)
@@ -7119,7 +7129,8 @@ public class TransactionContext implements Transaction {
   }
 
   private boolean holdsWritesOfFile(final int fileId) {
-    return newPages != null && newPages.keySet().stream().anyMatch(page -> page.getFileId() == fileId)
+    // which index a queued entry is for cannot be asked any more here, so any entry counts
+    return !indexChanges.isEmpty() || newPages != null && newPages.keySet().stream().anyMatch(page -> page.getFileId() == fileId)
         || modifiedPages != null && modifiedPages.keySet().stream().anyMatch(page -> page.getFileId() == fileId)
         || updatedRecords != null && updatedRecords.keySet().stream().anyMatch(rid -> rid.bucketId == fileId);
   }
