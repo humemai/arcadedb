@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.parser;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.query.postgresql.AdvisoryLocks.RowMode;
 import com.arcadedb.query.postgresql.AdvisoryLocks.RowWait;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
@@ -1173,13 +1174,32 @@ final class AstBuilder {
 
   private TransactionStatement transaction(final TransactionStmtContext context) {
     final TransactionStatement.Kind kind;
-    if (context instanceof BeginTransactionContext || context instanceof StartTransactionContext)
+    PostgreSQLParser.TransactionModesContext modes = null;
+    if (context instanceof BeginTransactionContext begin) {
       kind = TransactionStatement.Kind.BEGIN;
-    else if (context instanceof CommitTransactionContext)
+      modes = begin.transactionModes();
+    } else if (context instanceof StartTransactionContext start) {
+      kind = TransactionStatement.Kind.BEGIN;
+      modes = start.transactionModes();
+    } else if (context instanceof CommitTransactionContext)
       kind = TransactionStatement.Kind.COMMIT;
     else
       kind = TransactionStatement.Kind.ROLLBACK;
-    return new TransactionStatement(position(context.getStart()), kind);
+
+    // of two modes of one kind the last one stands, as over the PostgreSQL protocol
+    Database.TRANSACTION_ISOLATION_LEVEL isolation = null;
+    Boolean readOnly = null;
+    if (modes != null)
+      for (final PostgreSQLParser.TransactionModeContext mode : modes.transactionMode()) {
+        if (mode instanceof PostgreSQLParser.IsolationModeContext level)
+          // READ UNCOMMITTED runs as READ COMMITTED, as in PostgreSQL
+          isolation = level.REPEATABLE() != null ?
+              Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ :
+              Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED;
+        else if (mode instanceof PostgreSQLParser.AccessModeContext access)
+          readOnly = access.ONLY() != null;
+      }
+    return new TransactionStatement(position(context.getStart()), kind, isolation, readOnly);
   }
 
   /** {@code qualified_name} of a table: one part or schema and name; a name with three parts is a cross-database reference. */
@@ -1266,18 +1286,22 @@ final class AstBuilder {
       // a lock is only taken for the statement itself: anywhere else the clause is refused, never dropped
       if (with != null || !atTheTopLevel(context) || !(body instanceof SelectStatement select))
         throw Diagnostics.notSupported("A locking clause of anything but a plain SELECT, which is the whole statement,", start);
-      RowMode mode = RowMode.KEY_SHARE;
-      RowWait wait = RowWait.WAIT;
+      final List<LockingSelectStatement.Clause> clauses = new ArrayList<>();
       for (final LockingClauseContext clause : context.lockingClause()) {
-        // the strongest of several clauses, as in PostgreSQL
         final LockStrengthContext strength = clause.lockStrength();
-        final RowMode asked = strength.UPDATE() != null ? strength.NO() != null ? RowMode.NO_KEY_UPDATE : RowMode.UPDATE
+        final RowMode mode = strength.UPDATE() != null ? strength.NO() != null ? RowMode.NO_KEY_UPDATE : RowMode.UPDATE
             : strength.KEY() != null ? RowMode.KEY_SHARE : RowMode.SHARE;
-        final RowWait how = clause.NOWAIT() != null ? RowWait.NOWAIT : clause.LOCKED() != null ? RowWait.SKIP_LOCKED : RowWait.WAIT;
-        mode = asked.compareTo(mode) > 0 ? asked : mode;
-        wait = how.compareTo(wait) > 0 ? how : wait;
+        final RowWait held = clause.NOWAIT() != null ? RowWait.NOWAIT : clause.LOCKED() != null ? RowWait.SKIP_LOCKED : RowWait.WAIT;
+        final List<Name> tables = new ArrayList<>();
+        for (final QualifiedNameContext table : clause.tables) {
+          final List<Name> name = dottedNames(table);
+          if (name.size() > 1)
+            throw Diagnostics.syntaxError(mode.clause() + " must specify unqualified relation names", table.getStart());
+          tables.add(name.get(0));
+        }
+        clauses.add(new LockingSelectStatement.Clause(mode, held, tables));
       }
-      return new LockingSelectStatement(position(context.getStart()), select, mode, wait);
+      return new LockingSelectStatement(position(context.getStart()), select, clauses);
     }
     if (with == null)
       return body;
@@ -2523,7 +2547,7 @@ final class AstBuilder {
 
   // ------------------------------------------------------------------------------------------------------ types
 
-  private TypeName typeName(final TypenameContext context) {
+  TypeName typeName(final TypenameContext context) {
     final TypeName type = simpleType(context.simpleTypename());
     if (context.arrayBounds() == null)
       return type;
@@ -2549,6 +2573,12 @@ final class AstBuilder {
       return datetimeType(e.datetimeType());
     if (context instanceof JsonTypeNameContext)
       return jsonType(context.getStart());
+    // only StatementParser.parseTypeName comes here with one: a statement that has one is refused
+    if (context instanceof BitTypeNameContext e) {
+      final boolean varying = has(e.unsupportedBitType(), PostgreSQLParser.VARYING);
+      final String name = has(e.unsupportedBitType(), PostgreSQLParser.BIT) ? varying ? "varbit" : "bit" : varying ? "varchar" : "bpchar";
+      return new TypeName(position(context.getStart()), List.of(name), List.of(), null, 0);
+    }
     if (context instanceof IntervalTypeNameContext e) {
       final IntervalTypeContext interval = e.intervalType();
       final String fields = interval.intervalFields() == null ? null : intervalFields(interval.intervalFields());
@@ -2584,7 +2614,11 @@ final class AstBuilder {
       if (precision == null) {
         name = "float8";
       } else {
-        final int bits = Integer.parseInt(precision.getText());
+        // PostgreSQL's scanner reads no larger number as the integer this has to be
+        final BigInteger written = ((Expression.IntegerLiteral) integer(precision.getSymbol(), false)).value();
+        if (written.bitLength() > 31)
+          throw Diagnostics.syntaxError(precision.getSymbol());
+        final int bits = written.intValue();
         if (bits < 1)
           throw Diagnostics.syntaxError("precision for type float must be at least 1 bit", precision.getSymbol());
         if (bits > 53)

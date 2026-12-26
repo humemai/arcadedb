@@ -25,7 +25,9 @@ import com.arcadedb.postgres.PostgresCatalogSyntax.FromEntry;
 import com.arcadedb.postgres.PostgresCatalogSyntax.Join;
 import com.arcadedb.postgres.PostgresCatalogSyntax.SetOperation;
 import com.arcadedb.postgres.PostgresCatalogSyntax.Statement;
+import com.arcadedb.query.postgresql.ast.TypeName;
 import com.arcadedb.query.postgresql.eval.ObjectText;
+import com.arcadedb.query.postgresql.parser.StatementParser;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.query.postgresql.plan.CheckClause;
@@ -72,6 +74,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.logging.Level;
@@ -2450,6 +2453,8 @@ public class PostgresCatalog {
     private Map<String, DocumentType> typesByFoldedName;
     /** The types that hold the rows of a materialized view or a continuous aggregate, by name (issue #10691). */
     private Map<String, MaterializedRelation> materializedRelations;
+    // the type names of the statement as the parser read them, for regtype
+    private final Map<String, Optional<TypeName>> typeNames = new HashMap<>();
     /** Whether the principal may be given the defining query of each materialized view asked for, see {@link #definitionOf}. */
     private final Map<String, Boolean>        readableDefinitions = new HashMap<>();
     /** The columns of each relation, by type name: built at most once per statement, see {@link #columnsOf}. */
@@ -4004,6 +4009,20 @@ public class PostgresCatalog {
   private static int sequenceOidOf(final String name) {
     return FIRST_USER_OID + Math.floorMod(("pg_sequence:" + name).hashCode(), OID_SPACE);
   }
+
+  /** The catalog names ({@code pg_type.typname}) of the built-in types of PostgreSQL 18. */
+  private static final Set<String> POSTGRESQL_TYPE_NAMES = Set.of(
+      ("aclitem,any,anyarray,anycompatible,anycompatiblearray,anycompatiblemultirange,anycompatiblenonarray,"
+      + "anycompatiblerange,anyelement,anyenum,anymultirange,anynonarray,anyrange,bit,bool,box,bpchar,bytea,char,cid,"
+      + "cidr,circle,cstring,date,datemultirange,daterange,event_trigger,fdw_handler,float4,float8,gtsvector,"
+      + "index_am_handler,inet,int2,int2vector,int4,int4multirange,int4range,int8,int8multirange,int8range,internal,"
+      + "interval,json,jsonb,jsonpath,language_handler,line,lseg,macaddr,macaddr8,money,name,numeric,nummultirange,"
+      + "numrange,oid,oidvector,path,pg_brin_bloom_summary,pg_brin_minmax_multi_summary,pg_ddl_command,pg_dependencies,"
+      + "pg_lsn,pg_mcv_list,pg_ndistinct,pg_node_tree,pg_snapshot,point,polygon,record,refcursor,regclass,regcollation,"
+      + "regconfig,regdictionary,regnamespace,regoper,regoperator,regproc,regprocedure,regrole,regtype,table_am_handler,"
+      + "text,tid,time,timestamp,timestamptz,timetz,trigger,tsm_handler,tsmultirange,tsquery,tsrange,tstzmultirange,"
+      + "tstzrange,tsvector,txid_snapshot,unknown,uuid,varbit,varchar,void,xid,xid8,xml")
+      .split(","));
 
   /** The enum types of the language (fork issue #492), none for any other. */
   private static List<EnumTypes> relationalEnums(final Context context) {
@@ -5562,7 +5581,8 @@ public class PostgresCatalog {
      * <p>
      * A statement of the {@code postgresql} language reads the name of a row type as PostgreSQL does (fork issue #867): the schema
      * of the tables and quotes leave out the SQL spellings of the built-in types, and a name without the schema finds no row type
-     * that the {@code search_path} leaves out, which the cast ({@code required}) refuses with {@code 42704}.
+     * that the {@code search_path} leaves out, which the cast ({@code required}) refuses with {@code 42704}. A connection of another
+     * language is refused nothing.
      */
     private static Object regType(final List<Object> arguments, final Context context, final boolean required) {
       if (arguments.size() != 1)
@@ -5583,25 +5603,100 @@ public class PostgresCatalog {
           return null;
         }
 
-      final String name = unqualify(written);
-      final boolean quoted = written.indexOf('"') >= 0;
-      final boolean ofTables = context.relational
-          && written.replace("\"", "").toLowerCase(Locale.ENGLISH).equals(context.schema() + "." + name.toLowerCase(Locale.ENGLISH));
-      // pgvector's type is in that schema in PostgreSQL
-      final PostgresType type = ofTables && !"vector".equalsIgnoreCase(name) ? null : PostgresType.byName(name);
-      if (type != null && (!context.relational || !quoted || type.typeName.equals(name)))
-        return type.code;
-      // the row type of a relation is a type of the same name (issue #10873)
-      final DocumentType relation = context.typeNamed(name);
-      if (relation == null || context.relational && quoted && !relation.getName().equals(name))
-        return null;
-      if (!ofTables && context.searchPathSkips()) {
-        if (required)
-          throw new PostgreSQLEvaluationException("42704",
-              "type \"" + (quoted ? name : name.toLowerCase(Locale.ENGLISH)) + "\" does not exist");
-        return null;
+      // the OID 0, as PostgreSQL reads it
+      if ("-".equals(written))
+        return 0;
+      // a connection of another language: a type of the protocol or a type of the schema, and no error
+      if (!context.relational) {
+        final String name = unqualify(written);
+        final PostgresType type = PostgresType.byName(name);
+        if (type != null)
+          return type.code;
+        // the row type of a relation is a type of the same name (issue #10873)
+        final DocumentType relation = context.typeNamed(name);
+        return relation == null ? null : rowTypeOidOf(relation.getName());
       }
-      return rowTypeOidOf(relation.getName());
+
+      // a text that is no type name to the parser of the language answers no row: PostgreSQL may still read it
+      // read once for a statement, not once for each row it looks at
+      final TypeName read = context.typeNames.computeIfAbsent(written, w -> Optional.ofNullable(StatementParser.parseTypeName(w)))
+          .orElse(null);
+      if (read == null || read.name().size() > 2)
+        return null;
+      final String schema = read.name().size() == 2 ? read.name().getFirst() : null;
+      final String name = read.name().getLast();
+      final boolean array = read.arrayDimensions() > 0;
+      final boolean ofTables = context.schema().equals(schema);
+
+      // pg_catalog is searched first, and PostgreSQL has pgvector's type in public. The parser gives the catalog's own name for
+      // an SQL spelling that is not quoted, so a name is compared as it stands
+      final PostgresType type = PostgresType.byName(name);
+      if (type != null && type.typeName.equals(name) && (type == PostgresType.VECTOR ?
+          ofTables || schema == null && !context.searchPathSkips() :
+          schema == null || "pg_catalog".equals(schema)) && !(array && type.isArrayType()))
+        return !array ? type.code : type.arrayCode == 0 ? null : (Object) type.arrayCode;
+
+      // the array of a type of the tables is there, with no row here
+      final Integer own = schema == null || ofTables ? ownTypeOid(name, written.indexOf('"') >= 0, context) : null;
+      if (own != null && (ofTables || !context.searchPathSkips()))
+        return array ? null : own;
+      // as the cast of PostgreSQL, and unlike to_regtype (fork issue #927), also for a type that the search_path leaves out
+      if (required && schema != null && !ofTables && !"pg_catalog".equals(schema) && !"information_schema".equals(schema))
+        throw new PostgreSQLEvaluationException("3F000", "schema \"" + schema + "\" does not exist");
+      // PostgreSQL has no array of an array type
+      if (required && (own != null || array && name.startsWith("_") || !mayBeTypeOfPostgreSQL(schema, name)))
+        throw new PostgreSQLEvaluationException("42704",
+            "type \"" + (schema == null ? name : schema + "." + name) + (array ? "[]" : "") + "\" does not exist");
+      return null;
+    }
+
+    /**
+     * The OID of the row type of the table or view of this name, or of the enum type, {@code null} without one. The row type of a
+     * relation is a type of the same name (issue #10873). The exact name comes first; a name that is not quoted then finds the
+     * only one that differs in case.
+     */
+    private static Integer ownTypeOid(final String name, final boolean quoted, final Context context) {
+      final DocumentType table = context.typeNamed(name);
+      if (table != null && table.getName().equals(name))
+        return rowTypeOidOf(name);
+      final List<Integer> inAnotherCase = new ArrayList<>(1);
+      if (table != null)
+        inAnotherCase.add(rowTypeOidOf(table.getName()));
+      for (final Views view : relationalViews(context)) {
+        if (view.name().equals(name))
+          return rowTypeOidOf(name);
+        if (view.name().equalsIgnoreCase(name))
+          inAnotherCase.add(rowTypeOidOf(view.name()));
+      }
+      for (final EnumTypes enumType : relationalEnums(context)) {
+        if (enumType.name().equals(name))
+          return enumTypeOidOf(name);
+        if (enumType.name().equalsIgnoreCase(name))
+          inAnotherCase.add(enumTypeOidOf(enumType.name()));
+      }
+      // two tables that differ only in case answer nothing, and so no third type beside them
+      if (table == null && context.typesByFoldedName != null && context.typesByFoldedName.containsKey(name.toLowerCase(Locale.ENGLISH)))
+        return null;
+      return !quoted && inAnotherCase.size() == 1 ? inAnotherCase.getFirst() : null;
+    }
+
+    /**
+     * Whether PostgreSQL may have a type of this name that this catalog has no row for, which is no error. The relations of its
+     * catalog have row types, and which names of {@code information_schema} are types is not listed here.
+     */
+    private static boolean mayBeTypeOfPostgreSQL(final String schema, final String name) {
+      if ("information_schema".equals(schema))
+        return true;
+      // the name of an array type
+      final String element = name.startsWith("_") ? name.substring(1) : name;
+      // pgvector's, in public: its name without the schema is found above unless the search_path leaves public out
+      if ("vector".equals(element) && !name.equals(element))
+        return schema == null || "public".equals(schema);
+      if (schema != null && !"pg_catalog".equals(schema))
+        return false;
+      final PostgresType type = PostgresType.byName(element);
+      return POSTGRESQL_TYPE_NAMES.contains(element) || element.startsWith("pg_")
+          || type != null && type != PostgresType.VECTOR && type.typeName.equals(element);
     }
 
     /**

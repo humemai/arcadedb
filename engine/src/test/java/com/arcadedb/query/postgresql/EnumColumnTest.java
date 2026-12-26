@@ -42,7 +42,7 @@ class EnumColumnTest extends TestHelper {
 
   private List<Object> column(final String statement) {
     final List<Object> out = new ArrayList<>();
-    try (final ResultSet rows = database.query("postgresql", statement)) {
+    try (final ResultSet rows = Answers.typed(database.query("postgresql", statement))) {
       while (rows.hasNext()) {
         final var row = rows.next();
         out.add(row.getPropertyNames().isEmpty() ? null : row.getProperty(row.getPropertyNames().iterator().next()));

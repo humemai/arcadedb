@@ -61,6 +61,69 @@ class SequenceRollbackBesideAnotherSessionTest extends TestHelper {
   }
 
   @Test
+  void aRolledBackRestartLeavesALaterRestartOfAnotherSession() {
+    for (final String later : List.of("500", "50", "2")) {
+      sql("CREATE SEQUENCE s");
+      number("SELECT nextval('s') AS n");
+      database.begin();
+      sql("ALTER SEQUENCE s RESTART WITH 50");
+      elsewhere(() -> sql("ALTER SEQUENCE s RESTART WITH " + later));
+      database.rollback();
+
+      assertThat(number("SELECT nextval('s') AS n")).as(later).isEqualTo(Long.parseLong(later));
+      sql("DROP SEQUENCE s");
+    }
+  }
+
+  @Test
+  void aRolledBackRestartOfTheSequenceOfAColumnLeavesALaterRestartOfAnotherSession() {
+    // the other session restarts where the statement did, which the value of the counter alone does not tell apart
+    for (final String[] restart : new String[][] { { "ALTER SEQUENCE t_id_seq RESTART WITH 50", "50" },
+        { "TRUNCATE t RESTART IDENTITY", "1" } }) {
+      sql("CREATE TABLE t (id serial, v integer)");
+      sql("INSERT INTO t (v) VALUES (1)");
+      database.begin();
+      sql(restart[0]);
+      elsewhere(() -> sql("ALTER SEQUENCE t_id_seq RESTART WITH " + restart[1]));
+      database.rollback();
+
+      sql("INSERT INTO t (v) VALUES (3)");
+      assertThat(ids()).as(restart[0]).containsExactlyInAnyOrder("1", restart[1]);
+      sql("DROP TABLE t");
+    }
+  }
+
+  @Test
+  void aRolledBackRestartOfASequenceThatTheTransactionThenDroppedGivesThePositionBack() {
+    sql("CREATE SEQUENCE s");
+    number("SELECT nextval('s') AS n");
+    database.begin();
+    sql("ALTER SEQUENCE s RESTART WITH 50");
+    sql("DROP SEQUENCE s");
+    database.rollback();
+
+    assertThat(number("SELECT nextval('s') AS n")).isEqualTo(2);
+  }
+
+  @Test
+  void twoRolledBackRestartsOfOneTransactionGiveTheFirstPositionBack() {
+    sql("CREATE SEQUENCE s");
+    sql("CREATE TABLE t (id serial, v integer)");
+    number("SELECT nextval('s') AS n");
+    sql("INSERT INTO t (v) VALUES (1)");
+    database.begin();
+    sql("ALTER SEQUENCE s RESTART WITH 50");
+    sql("ALTER SEQUENCE s RESTART WITH 60");
+    sql("ALTER SEQUENCE t_id_seq RESTART WITH 50");
+    sql("ALTER SEQUENCE t_id_seq RESTART WITH 60");
+    database.rollback();
+
+    assertThat(number("SELECT nextval('s') AS n")).isEqualTo(2);
+    sql("INSERT INTO t (v) VALUES (2)");
+    assertThat(ids()).containsExactlyInAnyOrder("1", "2");
+  }
+
+  @Test
   void aRolledBackRestartIdentityGivesNoValueTwice() {
     sql("CREATE TABLE t (id serial, v integer)");
     sql("INSERT INTO t (v) VALUES (1)");

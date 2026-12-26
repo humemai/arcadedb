@@ -250,7 +250,7 @@ public final class CreateTablePlan {
     if (EnumTypes.find(database, table) != null)
       throw PostgreSQLEvaluationException.duplicateType(table);
     // an index and a sequence are relations too
-    PostgreSQLQueryEngine.requireSequenceNameNotHeld(database, table);
+    PostgreSQLQueryEngine.requireNameNotHeld(database, table);
     if (exists(statement.table().get(statement.table().size() - 1)) || AlterTablePlan.relationNamed(database, table)) {
       if (statement.ifNotExists())
         return answer("CREATE TABLE " + table + ": the table exists, nothing to do");

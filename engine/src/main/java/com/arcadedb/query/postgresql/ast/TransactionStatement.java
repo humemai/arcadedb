@@ -18,16 +18,20 @@
  */
 package com.arcadedb.query.postgresql.ast;
 
+import com.arcadedb.database.Database;
 import java.util.Objects;
 
 /**
  * {@code BEGIN}, {@code START TRANSACTION}, {@code COMMIT}, {@code END}, {@code ROLLBACK} and {@code ABORT}, each with the optional
- * {@code WORK} or {@code TRANSACTION}: {@code TransactionStmt} of {@code gram.y} without transaction modes ({@code ISOLATION
- * LEVEL}, {@code READ ONLY}, {@code DEFERRABLE}) and without {@code AND CHAIN}, which are refused with SQLSTATE 0A000.
+ * {@code WORK} or {@code TRANSACTION}: {@code TransactionStmt} of {@code gram.y}. Of the transaction modes, {@code SERIALIZABLE}
+ * is refused with SQLSTATE 0A000, as is {@code AND CHAIN}. {@code isolation} is the level a {@code BEGIN} asks for, {@code null}
+ * when it names none, and {@code readOnly} is true for {@code READ ONLY}, false for
+ * {@code READ WRITE}, {@code null} when it names neither.
  * {@code BEGIN} and {@code START TRANSACTION} are one kind, as are {@code COMMIT} and {@code END}, {@code ROLLBACK} and
  * {@code ABORT}.
  */
-public record TransactionStatement(SourcePosition position, Kind kind) implements Statement {
+public record TransactionStatement(SourcePosition position, Kind kind, Database.TRANSACTION_ISOLATION_LEVEL isolation,
+    Boolean readOnly) implements Statement {
   public enum Kind {
     BEGIN, COMMIT, ROLLBACK
   }

@@ -18,10 +18,12 @@
  */
 package com.arcadedb.query.postgresql.parser;
 
+import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.query.postgresql.PostgreSQLErrors;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.PostgreSQLSyntaxException;
 import com.arcadedb.query.postgresql.ast.Statement;
+import com.arcadedb.query.postgresql.ast.TypeName;
 import com.arcadedb.query.postgresql.grammar.PostgreSQLLexer;
 import com.arcadedb.query.postgresql.grammar.PostgreSQLParser;
 import org.antlr.v4.runtime.BailErrorStrategy;
@@ -68,6 +70,29 @@ public final class StatementParser {
   public static Statement parse(final String text) {
     final Statement fast = parseFast(text);
     return fast != null ? fast : parseFull(text);
+  }
+
+  /**
+   * {@code text} as one type name with nothing after it, {@code null} when it is none or the subset does not read it. A type that
+   * only a statement refuses, such as {@code bit}, is read too.
+   */
+  public static TypeName parseTypeName(final String text) {
+    try {
+      final PostgreSQLLexer lexer = new PostgreSQLLexer(CharStreams.fromString(text));
+      lexer.removeErrorListeners();
+      lexer.addErrorListener(new BailListener());
+      final PostgreSQLParser parser = new PostgreSQLParser(new CommonTokenStream(lexer));
+      parser.removeErrorListeners();
+      parser.setErrorHandler(new BailErrorStrategy());
+      final UnsupportedCollector collector = new UnsupportedCollector(parser.getRuleNames());
+      parser.addParseListener(collector);
+      final PostgreSQLParser.TypenameContext type = parser.typeNameOnly().typename();
+      if (collector.first != null && !"unsupportedBitType".equals(collector.firstName))
+        return null;
+      return new AstBuilder().typeName(type);
+    } catch (final ParseCancellationException | CommandParsingException e) {
+      return null;
+    }
   }
 
   /**

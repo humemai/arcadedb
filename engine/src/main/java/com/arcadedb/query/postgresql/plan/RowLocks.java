@@ -27,7 +27,6 @@ import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.query.postgresql.AdvisoryLocks;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
-import com.arcadedb.query.postgresql.ast.LockingSelectStatement;
 import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 
@@ -41,8 +40,16 @@ import java.util.function.Supplier;
 final class RowLocks {
   private final DatabaseInternal      database;
   private final AdvisoryLocks.Session session;
-  /** The clause that asks for the locks, {@code null} for a write, which takes them on its way. */
-  private final LockingSelectStatement asked;
+  /** Whether the statement asks for the locks, and is no write that takes them on its way. */
+  private final boolean                asked;
+
+  /**
+   * A row that a statement read and wants to write.
+   *
+   * @param content its fingerprint as the statement read it
+   */
+  record Read(RID row, Long content, AdvisoryLocks.RowMode mode) {
+  }
 
   /** What became of a row. */
   enum Outcome {
@@ -54,14 +61,14 @@ final class RowLocks {
     SKIPPED
   }
 
-  private RowLocks(final DatabaseInternal database, final AdvisoryLocks.Session session, final LockingSelectStatement asked) {
+  private RowLocks(final DatabaseInternal database, final AdvisoryLocks.Session session, final boolean asked) {
     this.database = database;
     this.session = session;
     this.asked = asked;
   }
 
   /** For a locking clause: refused where the lock would hold nothing, without a session and on a follower. */
-  static RowLocks asked(final DatabaseInternal database, final LockingSelectStatement clause) {
+  static RowLocks asked(final DatabaseInternal database) {
     final AdvisoryLocks.Session session = AdvisoryLocks.current();
     if (session == null)
       throw new PostgreSQLFeatureNotSupportedException("A locking clause takes locks of the session, which only a connection over the"
@@ -71,7 +78,7 @@ final class RowLocks {
       throw new PostgreSQLFeatureNotSupportedException("A locking clause is not supported on a follower: only the leader of the cluster"
           + " locks rows", "Connect to the leader" + (leader == null ? "" : ", which is server '" + leader + "'"));
     }
-    return new RowLocks(database, session, clause);
+    return new RowLocks(database, session, true);
   }
 
   /**
@@ -79,7 +86,7 @@ final class RowLocks {
    */
   static RowLocks ofWrite(final DatabaseInternal database) {
     final AdvisoryLocks.Session session = AdvisoryLocks.current();
-    return session == null || database.isFollower() ? null : new RowLocks(database, session, null);
+    return session == null || database.isFollower() ? null : new RowLocks(database, session, false);
   }
 
   /**
@@ -103,24 +110,30 @@ final class RowLocks {
     }
   }
 
+  /** Locks a row for a write, which waits while another transaction holds it. */
+  boolean lock(final Read read) {
+    return lock(read.row(), read.content(), read.mode(), AdvisoryLocks.RowWait.WAIT, null) == Outcome.AS_READ;
+  }
+
   /**
-   * Locks a row, waiting while another transaction holds it unless the clause says otherwise.
+   * Locks a row.
    *
+   * @param held    what to do while another transaction holds it
    * @param content the fingerprint of the row as the statement read it
    * @param table   the name of its table
    */
-  Outcome lock(final RID row, final Long content, final AdvisoryLocks.RowMode mode, final String table) {
+  Outcome lock(final RID row, final Long content, final AdvisoryLocks.RowMode mode, final AdvisoryLocks.RowWait held, final String table) {
     // a lightweight edge is no record: nothing can change it
     if (row.getPosition() < 0)
       return Outcome.AS_READ;
-    final AdvisoryLocks.RowLock lock = session.lockRow(row, mode, asked == null || asked.held() == AdvisoryLocks.RowWait.WAIT);
+    final AdvisoryLocks.RowLock lock = session.lockRow(row, mode, held == AdvisoryLocks.RowWait.WAIT);
     if (lock == AdvisoryLocks.RowLock.BUSY) {
-      if (asked.held() == AdvisoryLocks.RowWait.SKIP_LOCKED)
+      if (held == AdvisoryLocks.RowWait.SKIP_LOCKED)
         return Outcome.SKIPPED;
       throw new PostgreSQLEvaluationException("55P03", "could not obtain lock on row in relation \"" + table + "\"");
     }
     if (lock == AdvisoryLocks.RowLock.FULL) {
-      if (asked != null)
+      if (asked)
         throw new PostgreSQLEvaluationException("53200", "a transaction cannot lock more than " + AdvisoryLocks.MAX_ROW_LOCKS
             + " rows. Hint: Lock fewer rows, or take one lock for all of them with pg_advisory_xact_lock(key)");
       // a write of more rows goes on without locks: its commit fails when another transaction changed one of them
@@ -128,7 +141,7 @@ final class RowLocks {
     }
     final boolean asRead = isStill(row, content);
     // a write is compared by the engine. Without a transaction the locks end with the statement, so there is nothing to protect
-    if (asRead && asked != null && database.isTransactionActive())
+    if (asRead && asked && database.isTransactionActive())
       LockedRows.of(database).add(row, content, mode);
     return asRead ? Outcome.AS_READ : Outcome.CHANGED;
   }

@@ -199,6 +199,8 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   public static final String AUTHORIZATION_BEARER = "Bearer";
   // The importer's wrapper (the integration module is reached by name, as ServerControlPlane reaches the importer)
   private static final String IMPORTER_WRAPPER_CLASS = "com.arcadedb.integration.importer.ImportException";
+  // Set for a request whose session has run the postgresql language: its conflicts are answered with a SQLSTATE
+  static final AttachmentKey<Boolean> POSTGRESQL_SESSION = AttachmentKey.create(Boolean.class);
   // How many levels of a cause chain classifyError follows: no failure the engine builds is wrapped that deep, and a chain
   // that loops on itself must not hang the answer
   private static final int    MAX_CAUSE_WALK_DEPTH   = 16;
@@ -1967,7 +1969,13 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    * chain issue #7396 removed.
    */
   private void sendMappedErrorResponse(final HttpServerExchange exchange, final Throwable e) {
-    final ErrorClassification classification = classifyError(e);
+    ErrorClassification classification = classifyError(e);
+    // A COMMIT names no language, and its conflict is not an error of one: the session says who asks
+    if (classification.sqlState() == null && exchange.getAttachment(POSTGRESQL_SESSION) != null) {
+      final String sqlState = PostgreSQLErrors.conflictSqlState(classification.reported());
+      if (sqlState != null)
+        classification = classification.withSqlState(sqlState);
+    }
     rebaseSyntaxErrorPosition(exchange, classification.reported());
     logClassifiedError(classification);
     if (classification.retryAfter() != null && !exchange.isResponseStarted())

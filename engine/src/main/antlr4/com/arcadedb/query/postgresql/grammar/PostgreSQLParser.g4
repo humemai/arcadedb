@@ -51,6 +51,11 @@ root
   : stmt EOF
   ;
 
+// a type name and nothing after it, for a text that names a type: 'int4[]'::regtype
+typeNameOnly
+  : typename EOF
+  ;
+
 stmt
   : selectStmt SEMI?       # selectCommand
   | insertStmt SEMI?       # insertCommand
@@ -678,8 +683,8 @@ unsupportedCurrentOf
   ;
 
 transactionStmt
-  : BEGIN transactionKeyword? (unsupportedTransactionMode skipRest)?                   # beginTransaction
-  | START TRANSACTION (unsupportedTransactionMode skipRest)?                           # startTransaction
+  : BEGIN transactionKeyword? transactionModes?                                        # beginTransaction
+  | START TRANSACTION transactionModes?                                                # startTransaction
   | (COMMIT | END) transactionKeyword? (unsupportedTransactionChain skipRest)?          # commitTransaction
   | (ROLLBACK | ABORT) transactionKeyword? (unsupportedTransactionChain skipRest)?      # rollbackTransaction
   ;
@@ -689,11 +694,20 @@ transactionKeyword
   | TRANSACTION
   ;
 
+transactionModes
+  : transactionMode (COMMA? transactionMode)*
+  ;
+
+// DEFERRABLE says nothing without SERIALIZABLE, as in PostgreSQL
+transactionMode
+  : ISOLATION LEVEL (READ (COMMITTED | UNCOMMITTED) | REPEATABLE READ)   # isolationMode
+  | READ (ONLY | WRITE)                                                  # accessMode
+  | NOT? DEFERRABLE                                                      # deferrableMode
+  | unsupportedTransactionMode skipRest                                  # otherMode
+  ;
+
 unsupportedTransactionMode
-  : ISOLATION
-  | READ
-  | DEFERRABLE
-  | NOT
+  : ISOLATION LEVEL SERIALIZABLE
   ;
 
 unsupportedTransactionChain
@@ -807,11 +821,10 @@ windowDefinition
   : name=colId AS windowSpec
   ;
 
-// The locking clauses (fork issue #854), without the OF that names tables
+// The locking clauses (fork issue #854)
 lockingClause
-  : FOR lockStrength (NOWAIT | SKIP_KW LOCKED)?
+  : FOR lockStrength (OF tables+=qualifiedName (COMMA tables+=qualifiedName)*)? (NOWAIT | SKIP_KW LOCKED)?
   | FOR unsupportedLockingClause skipRest
-  | FOR lockStrength unsupportedLockingClause skipRest
   ;
 
 lockStrength
@@ -819,7 +832,7 @@ lockStrength
   ;
 
 unsupportedLockingClause
-  : READ | OF
+  : READ
   ;
 
 // ---------------------------------------------------------------- select list

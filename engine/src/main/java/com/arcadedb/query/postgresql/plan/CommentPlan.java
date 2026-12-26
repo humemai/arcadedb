@@ -89,7 +89,7 @@ public final class CommentPlan {
         throw column ? new PostgreSQLFeatureNotSupportedException("A comment on a column of a view is not supported by the postgresql"
             + " language (" + statement.position() + ")", "Comment on the column of the table that the view reads, or on the view")
             : new PostgreSQLEvaluationException("42809", "\"" + name.text() + "\" is not a table");
-      if (catalog.findTable(name) == null && AlterTablePlan.relationNamed(database, name.text()))
+      if (catalog.findTable(name) == null && AlterTablePlan.relationThere(database, name.text()))
         throw column ? new PostgreSQLEvaluationException("42809", "cannot set comment on relation \"" + name.text() + "\"")
             : notOfThisKind(name, "a table");
       final Table table = catalog.table(name);
@@ -157,7 +157,7 @@ public final class CommentPlan {
 
   /** A table, a view, an index, and a sequence share their names: {@code 42809} when the name is that of another one. */
   private RuntimeException notOfThisKind(final Identifier name, final String kind) {
-    return catalog.findTable(name) == null && !AlterTablePlan.relationNamed(database, name.text())
+    return catalog.findTable(name) == null && !AlterTablePlan.relationThere(database, name.text())
         ? new PostgreSQLUndefinedTableException(name.text())
         : new PostgreSQLEvaluationException("42809", "\"" + name.text() + "\" is not " + kind);
   }

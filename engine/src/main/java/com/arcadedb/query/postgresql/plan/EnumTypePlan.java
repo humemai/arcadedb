@@ -24,6 +24,7 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
+import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
 import com.arcadedb.query.postgresql.PostgreSQLAmbiguousIdentifierException;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.StatementGuard;
@@ -84,6 +85,7 @@ public final class EnumTypePlan {
 
   public PostgreSQLResultSet create(final CreateTypeStatement statement) {
     final String name = typeName(statement.name(), statement.position());
+    PostgreSQLQueryEngine.requireNameNotHeld(database, name);
     if (taken(statement.name().get(statement.name().size() - 1)))
       throw PostgreSQLEvaluationException.duplicateType(name);
     final Set<String> seen = new HashSet<>();

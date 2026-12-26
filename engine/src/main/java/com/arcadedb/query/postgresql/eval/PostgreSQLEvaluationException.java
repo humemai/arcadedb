@@ -247,8 +247,8 @@ public class PostgreSQLEvaluationException extends StatementErrorException imple
     return taken("42P07", new AlreadyExistsException(holder, "relation \"" + name + "\" already exists"));
   }
 
-  /** {@code 42P07} for the name of a sequence that a transaction has dropped and not yet committed (fork issue #918). */
-  public static PostgreSQLEvaluationException heldSequenceName(final String name) {
+  /** {@code 42P07} for the name of a sequence, view, or type that a transaction has dropped and not yet committed (#918, #936). */
+  public static PostgreSQLEvaluationException heldName(final String name) {
     return taken("42P07", new AlreadyExistsException(AlreadyExistsException.Kind.TYPE, "relation \"" + name + "\" already exists:"
         + " a transaction that has not ended dropped it, and the name is free when that one commits"));
   }

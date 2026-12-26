@@ -34,6 +34,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -59,6 +60,17 @@ class PostgreSQLRowLockTest extends PostgresWireProtocolTestBase {
 
   @Override
   protected void populateDatabase() {
+  }
+
+  /** Sends a statement that has to wait for a lock, and answers once its thread of the server waits. */
+  private static Future<String> waits(final ExecutorService thread, final Connection connection, final String sql) throws Exception {
+    final Future<String> sent = thread.submit(() -> run(connection, sql));
+    while (Thread.getAllStackTraces().values().stream().flatMap(Arrays::stream).noneMatch(
+        frame -> frame.getClassName().equals(PostgresAdvisoryLocks.class.getName()) && frame.getMethodName().equals("await"))) {
+      assertThat(sent.isDone()).as("ended without a wait: " + sql).isFalse();
+      Thread.sleep(5);
+    }
+    return sent;
   }
 
   @Test
@@ -89,7 +101,7 @@ class PostgreSQLRowLockTest extends PostgresWireProtocolTestBase {
       assertThat(run(b, "INSERT INTO t SELECT i, i FROM generate_series(101, 164) AS i")).isEqualTo("ok");
       run(a, "BEGIN");
       run(a, LOCK);
-      final Future<String> waiting = thread.submit(() -> run(b, LOCK));
+      final Future<String> waiting = waits(thread, b, LOCK);
       run(a, "UPDATE t SET n = 11 WHERE id = 1");
       run(a, "COMMIT");
       assertThat(waiting.get(60, TimeUnit.SECONDS)).isEqualTo("11");
@@ -99,6 +111,62 @@ class PostgreSQLRowLockTest extends PostgresWireProtocolTestBase {
       assertThat(run(a, "SELECT count(*) FROM t")).isEqualTo("67");
     } finally {
       thread.shutdownNow();
+    }
+  }
+
+  /** In a block, where nothing runs a statement again after a 40001: each waits, and then writes to the committed row. */
+  @Test
+  void everyWriteWaitsAndGoesOnWithTheCommittedRow() throws Exception {
+    final ExecutorService thread = Executors.newSingleThreadExecutor();
+    try (final Connection a = open(); final Connection b = open()) {
+      table(a);
+      run(a, "CREATE TABLE s (id int PRIMARY KEY, n int)");
+      run(a, "INSERT INTO s VALUES (1, 100), (4, 100)");
+      final String upsert = "INSERT INTO t VALUES (1, 7) ON CONFLICT (id) DO UPDATE SET n = t.n + 100";
+      for (final String[] c : new String[][] { //
+          { "UPDATE t SET n = 10 WHERE id = 1", "UPDATE t SET n = t.n + s.n FROM s WHERE t.id = s.id", "110,1,1" }, //
+          { "UPDATE t SET n = 10 WHERE id = 1", "UPDATE t SET n = t.n + s.n FROM s WHERE t.id = s.id AND t.n < 5", "10,1,1" }, //
+          { "UPDATE t SET n = 10 WHERE id = 1", "DELETE FROM t USING s WHERE t.id = s.id AND t.n < 5", "10,1,1" }, //
+          { "DELETE FROM t WHERE id = 1", "DELETE FROM t USING s WHERE t.id = s.id", "1,1" }, //
+          { "UPDATE t SET n = 10 WHERE id = 1", "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED AND t.n < 5 THEN DELETE"
+              + " WHEN MATCHED THEN UPDATE SET n = t.n + s.n", "110,1,1" }, //
+          { "UPDATE t SET n = 10 WHERE id = 1", upsert, "110,1,1" }, //
+          { "DELETE FROM t WHERE id = 1", upsert, "7,1,1" } }) {
+        run(a, "DELETE FROM t");
+        run(a, "INSERT INTO t VALUES (1, 1), (2, 1), (3, 1)");
+        run(a, "BEGIN");
+        assertThat(run(a, c[0])).isEqualTo("ok");
+        run(b, "BEGIN");
+        final Future<String> waiting = waits(thread, b, c[1]);
+        assertThat(run(a, "COMMIT")).as(c[1]).isEqualTo("ok");
+        assertThat(waiting.get(60, TimeUnit.SECONDS)).as(c[1]).isEqualTo("ok");
+        assertThat(run(b, "COMMIT")).as(c[1]).isEqualTo("ok");
+        assertThat(run(a, "SELECT n FROM t ORDER BY id")).as(c[1]).isEqualTo(c[2]);
+      }
+    } finally {
+      thread.shutdownNow();
+    }
+  }
+
+  @Test
+  void aLockOfAJoinIsOneOfTheTablesThatItNames() throws Exception {
+    try (final Connection a = open(); final Connection b = open()) {
+      table(a);
+      run(a, "CREATE TABLE item (id int PRIMARY KEY, tid int)");
+      run(a, "INSERT INTO item VALUES (10, 1), (20, 2), (21, 2)");
+      run(b, "SET lock_timeout = '200ms'");
+      final String join = "SELECT i.id FROM t JOIN item AS i ON i.tid = t.id ";
+      run(a, "BEGIN");
+      assertThat(run(a, join + "WHERE t.id = 1 FOR UPDATE")).isEqualTo("10");
+      assertThat(run(a, join + "WHERE t.id = 2 ORDER BY i.id FOR UPDATE OF t FOR KEY SHARE OF i")).isEqualTo("20,21");
+      assertThat(run(b, "UPDATE t SET n = 5 WHERE id = 1")).isEqualTo("55P03");
+      assertThat(run(b, "UPDATE item SET tid = tid WHERE id = 10")).isEqualTo("55P03");
+      assertThat(run(b, "UPDATE t SET n = 5 WHERE id = 2")).isEqualTo("55P03");
+      assertThat(run(b, "UPDATE item SET tid = tid WHERE id = 20")).isEqualTo("ok");
+      assertThat(run(b, join + "ORDER BY i.id LIMIT 1 FOR SHARE OF i SKIP LOCKED")).isEqualTo("20");
+      assertThat(run(b, join + "FOR UPDATE SKIP LOCKED")).isEmpty();
+      assertThat(run(b, "SELECT x.id FROM t AS x, t AS y WHERE x.id = 3 AND y.id = 1 FOR UPDATE OF x")).isEqualTo("3");
+      run(a, "COMMIT");
     }
   }
 
@@ -224,7 +292,7 @@ class PostgreSQLRowLockTest extends PostgresWireProtocolTestBase {
     try (final Connection a = open(); final Connection b = open()) {
       table(a);
       run(a, "UPDATE t SET n = id");
-      // the first row leaves the condition, the order, and the table while the other session waits for it, or before it asks
+      // the first row leaves the condition, the order, and the table while the other session waits for it
       for (final String[] change : new String[][] { //
           { "UPDATE t SET n = 100 WHERE id = 1", "SELECT id FROM t ORDER BY n LIMIT 1 FOR UPDATE", "2" }, //
           { "UPDATE t SET n = 102 WHERE id = 2", "SELECT id FROM t WHERE n < 50 FOR UPDATE", "3" }, //
@@ -233,7 +301,7 @@ class PostgreSQLRowLockTest extends PostgresWireProtocolTestBase {
           { "UPDATE t SET n = 3 WHERE id = 2", "DELETE FROM t WHERE n = 102 RETURNING id", "" } }) {
         run(a, "BEGIN");
         run(a, "SELECT id FROM t ORDER BY id FOR UPDATE");
-        final Future<String> waiting = thread.submit(() -> run(b, change[1]));
+        final Future<String> waiting = waits(thread, b, change[1]);
         assertThat(run(a, change[0])).isEqualTo("ok");
         assertThat(run(a, "COMMIT")).isEqualTo("ok");
         assertThat(waiting.get(60, TimeUnit.SECONDS)).as(change[1]).isEqualTo(change[2]);
@@ -355,11 +423,11 @@ class PostgreSQLRowLockTest extends PostgresWireProtocolTestBase {
     try (final Connection a = open()) {
       table(a);
       run(a, "CREATE VIEW v AS SELECT id FROM t");
-      for (final String statement : List.of("SELECT 1 FOR UPDATE", "SELECT x.id FROM t AS x, t AS y FOR UPDATE", "SELECT id FROM v FOR UPDATE",
-          "SELECT x.id FROM t AS x JOIN t AS y ON x.id = y.id FOR UPDATE", "SELECT id FROM (SELECT id FROM t FOR UPDATE) AS s",
+      for (final String statement : List.of("SELECT id FROM v FOR UPDATE",
+          "SELECT x.id FROM t AS x LEFT JOIN t AS y ON x.id = y.id FOR UPDATE", "SELECT id FROM (SELECT id FROM t FOR UPDATE) AS s",
           "SELECT id FROM (SELECT id FROM t) AS s FOR UPDATE", "WITH s AS (SELECT 1) SELECT id FROM t FOR UPDATE",
-          "SELECT oid FROM pg_catalog.pg_class FOR UPDATE", "SELECT i FROM generate_series(1, 2) AS i FOR UPDATE",
-          "SELECT id FROM t FOR UPDATE OF t", "SELECT x.id FROM t AS x, t AS y FOR SHARE SKIP LOCKED",
+          "SELECT oid FROM pg_catalog.pg_class FOR UPDATE", "SELECT i FROM generate_series(1, 2) AS i FOR UPDATE OF i",
+          "SELECT t.id FROM t, (SELECT id FROM t) AS s FOR SHARE SKIP LOCKED",
           "INSERT INTO t SELECT id + 10 FROM t FOR UPDATE", "CREATE TABLE c AS SELECT id FROM t FOR UPDATE",
           "DECLARE c CURSOR WITH HOLD FOR SELECT id FROM t FOR UPDATE"))
         assertThat(run(a, statement)).as(statement).isEqualTo("0A000");

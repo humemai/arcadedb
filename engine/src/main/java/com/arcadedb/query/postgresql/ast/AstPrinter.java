@@ -57,7 +57,7 @@ public final class AstPrinter {
       case ExplainStatement explain -> "EXPLAIN " + print(explain.select());
       case ExplainWriteStatement explain -> "EXPLAIN " + print(explain.statement());
       case SelectStatement select -> print(select);
-      case LockingSelectStatement locking -> print(locking.query()) + " " + locking.clause();
+      case LockingSelectStatement locking -> print(locking.query()) + " " + locking.text();
       case SetOperationStatement setOperation -> print(setOperation);
       case WithStatement with -> print(with);
       case WithWriteStatement with -> printWith(with.ctes(), with.recursive()).append(' ').append(print(with.write())).toString();
@@ -65,7 +65,9 @@ public final class AstPrinter {
       case UpdateStatement update -> print(update);
       case DeleteStatement delete -> print(delete);
       case MergeStatement merge -> print(merge);
-      case TransactionStatement transaction -> transaction.kind().name();
+      case TransactionStatement transaction -> transaction.kind().name()
+          + (transaction.isolation() == null ? "" : " ISOLATION LEVEL " + transaction.isolation().name().replace('_', ' '))
+          + (transaction.readOnly() == null ? "" : transaction.readOnly() ? " READ ONLY" : " READ WRITE");
       case CreateTableStatement create -> print(create);
       case CreateIndexStatement create -> print(create);
       case CreateTableAsStatement create -> "CREATE TABLE " + (create.ifNotExists() ? "IF NOT EXISTS " : "") + dotted(create.table())
@@ -458,7 +460,7 @@ public final class AstPrinter {
     return expressions.stream().map(AstPrinter::print).collect(Collectors.joining(", "));
   }
 
-  private static String print(final Name name) {
+  static String print(final Name name) {
     return name.quoted() ? quote(name.value()) : name.value();
   }
 
