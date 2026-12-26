@@ -416,7 +416,7 @@ public final class DropPlan {
       }
     }
     for (final EnumTypes type : dropped.values()) {
-      PostgreSQLQueryEngine.holdName(database, type.name());
+      PostgreSQLQueryEngine.holdTypeName(database, type.name());
       EnumTypes.remove(database, type.name());
       droppedTypes.add(type);
     }

@@ -2203,7 +2203,7 @@ public final class AlterTablePlan {
     return relationThere(database, name, null, Set.of());
   }
 
-  private static boolean relationThere(final Database database, final String name, final String table, final Set<String> added) {
+  static boolean relationThere(final Database database, final String name, final String table, final Set<String> added) {
     if (database.getSchema().existsType(name) || Views.find(database, name) != null || Sequences.named(database, name) != null)
       return true;
     for (final DocumentType type : database.getSchema().getTypes()) {
