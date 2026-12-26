@@ -12,6 +12,7 @@ An index whose metadata says `graphImplementation: diskann` keeps its live write
 
 - A committed put is in the graph when put returns. A delete leaves the graph once the commit can no longer be undone. A failed commit takes its inserts back.
 - There is no delta buffer and no rebuild. A search walks the graph, drops ids that are no longer live, and ranks on the stored vectors. A search with an allow list scans.
+- A walk that ends with fewer than k live rows is followed by a scan. `REBUILD INDEX` that compacts in place renames the graph's rows and keeps the graph.
 - Below 256 rows there is no graph (nothing to train the codes on) and searches scan.
 - The graph is not saved. It is built from the pages on first use after an open (or at the end of `CREATE INDEX`), and writers wait meanwhile.
 - Not there: grouped search, a vector cache for ranking, ArcadeDB's memory budgets, a snapshot file, replicas.

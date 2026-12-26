@@ -188,7 +188,9 @@ final class NativeGraphPath {
 
   /** Builds the graph from the pages unless it is there, or the index holds too few rows for one. */
   void ensureBuilt(final WorkGuard guard) {
-    if (graph != null || closed)
+    // asked here too: at a schema load the database is not yet wrapped by its replication, so the index could not tell then.
+    // Never built on a replicated database, since replicated pages do not reach it: searches score every row.
+    if (graph != null || closed || index.isReplicated())
       return;
     index.vectorIndex();
     index.deriveDimensionsFromData();
@@ -257,10 +259,10 @@ final class NativeGraphPath {
       threads = Runtime.getRuntime().availableProcessors();
     // the vectors read and not yet inserted
     final Semaphore room = new Semaphore(threads * 64);
-    final AtomicReference<RuntimeException> failure = new AtomicReference<>();
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
     int unreadable = 0;
     try (final ExecutorService pool = Executors.newFixedThreadPool(threads)) {
-      for (int i = 0; i < ids.length && failure.get() == null; i++) {
+      for (int i = 0; i < ids.length && failure.get() == null && !closed; i++) {
         final int id = ids[i];
         final float[] v = index.readPersistedVectorArray(id);
         if (v == null) {
@@ -271,7 +273,7 @@ final class NativeGraphPath {
         pool.execute(() -> {
           try {
             built.insert(id, v);
-          } catch (final RuntimeException e) {
+          } catch (final Throwable e) {
             failure.compareAndSet(null, e);
           } finally {
             room.release();
@@ -302,8 +304,7 @@ final class NativeGraphPath {
           for (final int id : locations.getVectorIdsForRid(rid))
             ranking.add(id);
       } else if (ranking.filtered || current == null) {
-        for (final int id : locations.getAllVectorIds().toArray())
-          ranking.add(id);
+        ranking.addAll();
       } else {
         // taken before the walk: an id leaves this set only after the graph holds it
         final List<Integer> inFlight = new ArrayList<>(pending.keySet());
@@ -311,7 +312,16 @@ final class NativeGraphPath {
         final int beam = efSearch > 0 ? efSearch : index.getMetadata().efSearchConfigured ? index.getMetadata().efSearch :
             LSMVectorIndex.DEFAULT_SEARCH_BEAM_FLOOR;
         while (wanted > 0) {
-          final long[] found = current.search(query, wanted, Math.max(beam, wanted));
+          final long[] found;
+          try {
+            // one more than asked: the start point takes a place in the beam and is never returned
+            found = current.search(query, wanted, Math.max(beam, wanted + 1));
+          } catch (final IllegalStateException e) {
+            if (graph == current)
+              throw e;
+            // dropped or closed under this search: the scan below answers
+            break;
+          }
           for (final long id : found)
             ranking.add((int) id);
           // deleted or unreadable rows took places: ask for more until the graph has no more to give
@@ -321,6 +331,9 @@ final class NativeGraphPath {
         }
         for (final int id : inFlight)
           ranking.add(id);
+        // rows no path of the graph reaches, or a graph that went away: score what is left, as a JVector search does
+        if (ranking.results.size() < k)
+          ranking.addAll();
       }
       final List<Pair<RID, Float>> results = ranking.results;
       results.sort(Comparator.comparing(Pair::getSecond));
@@ -353,6 +366,11 @@ final class NativeGraphPath {
       this.filtered = allowList != null && !allowList.isEmpty();
       this.overlay = overlay;
       this.guard = guard;
+    }
+
+    void addAll() {
+      for (final int id : locations.getAllVectorIds().toArray())
+        add(id);
     }
 
     void add(final int id) {

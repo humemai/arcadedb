@@ -276,6 +276,9 @@ class DiskAnnIndexTest {
         assertThat(walk.live()).isEqualTo(ROWS);
         assertThat(walk.unreached()).isLessThanOrEqualTo(walk.live() / 200);
 
+        // every live row, also those no path of the graph reaches
+        assertThat(index(db).findNeighborsFromVector(data[0], ROWS)).extracting(Pair::getFirst).doesNotHaveDuplicates().hasSize(ROWS);
+
         // recall against an exact scan, which an allow list of every row takes
         final Set<RID> every = new HashSet<>(rids);
         int hits = 0;

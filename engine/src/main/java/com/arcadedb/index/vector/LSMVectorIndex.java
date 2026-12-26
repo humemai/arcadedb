@@ -3354,7 +3354,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * Whether this index's database replicates its commits: asked of the current wrapper, which is the Raft-replicated
    * database on an HA node, and never of the inner instance, which is not replicated by itself.
    */
-  private boolean isReplicated() {
+  boolean isReplicated() {
     return getDatabase().getWrappedDatabaseInstance().isReplicated();
   }
 
