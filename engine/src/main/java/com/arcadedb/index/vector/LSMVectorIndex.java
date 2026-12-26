@@ -394,6 +394,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   private final VectorScorers scorers;
   /** The delta scan, the brute-force scan and the pre-filter plan (#15592). */
   private final VectorExactScan exactScan;
+  /** Set while a rebuild compacts: it saves the graph it builds afterwards. */
+  private volatile boolean rebuildingNativeGraph;
   /** The graph outside JVector this index writes and searches, or null: the default, JVector (prototype). */
   private volatile NativeGraphPath nativeGraph;
   /** The exact, the PQ and the BINARY search (#15592). */
@@ -1467,17 +1469,26 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
 
   /** Runs a build of the native graph alone among builds, with the commits of this index kept out. */
   void underNativeBuildLocks(final WorkGuard guard, final Runnable build) {
+    underGraphBuildLock(guard, () -> withCommitsKeptOut(build));
+  }
+
+  /** Runs {@code work} alone among graph builds and compactions; commits go on. */
+  void underGraphBuildLock(final WorkGuard guard, final Runnable work) {
     lockGraphBuild(guard);
     try {
-      final int locked = lockDataFileForNativeGraph();
-      try {
-        build.run();
-      } finally {
-        if (locked >= 0)
-          getDatabase().getTransactionManager().unlockFile(locked, Thread.currentThread());
-      }
+      work.run();
     } finally {
       graphBuildLock.unlock();
+    }
+  }
+
+  void withCommitsKeptOut(final Runnable work) {
+    final int locked = lockDataFileForNativeGraph();
+    try {
+      work.run();
+    } finally {
+      if (locked >= 0)
+        getDatabase().getTransactionManager().unlockFile(locked, Thread.currentThread());
     }
   }
 
@@ -7356,11 +7367,11 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         if (success) {
           // Track successful compaction
           metrics.incrementCompactionCount();
+          // also without a graph here: an earlier session may have saved one
+          NativeGraphPath.deleteSnapshot(getDatabase(), dataFileBefore);
           final NativeGraphPath other = nativeGraph;
-          if (other != null) {
-            NativeGraphPath.deleteSnapshot(getDatabase(), dataFileBefore);
+          if (other != null && !rebuildingNativeGraph)
             other.save();
-          }
         }
         return success;
       } catch (final TimeoutException e) {
@@ -7814,10 +7825,10 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         }
       }
 
-      if (nativeGraph != null && db != null) {
+      if (nativeGraph != null)
         nativeGraph.close();
+      if (db != null)
         NativeGraphPath.deleteSnapshot(db, indexName);
-      }
 
       // Drop the mutable component (this properly deletes the physical file)
       if (mutable != null) {
@@ -8124,8 +8135,13 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   public void compactAfterRebuild() throws IOException, InterruptedException {
     if (metadata.quantizationType == VectorQuantizationType.PRODUCT)
       productQuantization.discardProductQuantization();
-    if (scheduleCompaction())
-      compact();
+    rebuildingNativeGraph = true;
+    try {
+      if (scheduleCompaction())
+        compact();
+    } finally {
+      rebuildingNativeGraph = false;
+    }
     // a compaction only renames the rows of a native graph: a rebuild makes it anew
     final NativeGraphPath other = nativeGraph;
     if (other != null)

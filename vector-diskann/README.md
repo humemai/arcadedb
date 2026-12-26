@@ -14,7 +14,7 @@ An index whose metadata says `graphImplementation: diskann` keeps its live write
 - There is no delta buffer and no rebuild. A search walks the graph, drops ids that are no longer live, and ranks on the stored vectors. A search with an allow list scans.
 - A walk that ends with fewer than k live rows is followed by a scan.
 - Below 256 rows there is no graph (nothing to train the codes on) and searches scan.
-- The graph is saved beside the data file (`<data file>.diskann`: codes, links, id and record of every row, CRC) after a build, after a compaction, and at close, under a temporary name first. On first use after an open it is loaded and brought up to date from the pages. A missing, damaged, or older file means a build. A power cut that loses committed pages can give an old id to another vector of the same record, which this check does not see.
+- The graph is saved beside the data file (`<data file>.diskann`: codes, links, id and record of every row, CRC) after a build, after a compaction, and at close, under a temporary name first. On first use after an open it is loaded and brought up to date from the pages. A missing or damaged file, or one of an earlier data file or other settings, means a build. A power cut that loses committed pages can give an old id to another vector of the same record, which this check does not see.
 - A build reads vectors on several threads, unless the calling thread holds the database lock (`CREATE INDEX`); writers wait meanwhile. `REBUILD INDEX` builds the graph anew.
 - Not there: grouped search, a vector cache for ranking, ArcadeDB's memory budgets, replicas.
 

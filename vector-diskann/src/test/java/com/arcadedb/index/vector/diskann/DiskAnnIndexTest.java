@@ -514,6 +514,40 @@ class DiskAnnIndexTest {
   }
 
   @Test
+  void writesGoOnBesideARebuild() throws Exception {
+    final float[][] data = vectors(20_000, 1);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
+        final Database db = create(factory, data, rids, NATIVE)) {
+      final Map<RID, float[]> expected = expected(rids, data);
+      final List<RID> touched = new ArrayList<>();
+      final AtomicReference<Throwable> failure = new AtomicReference<>();
+      final Thread rebuild = new Thread(() -> {
+        try {
+          db.command("sql", "REBUILD INDEX `Doc[vector]`");
+        } catch (final Throwable t) {
+          failure.set(t);
+        }
+      });
+      rebuild.start();
+      int round = 0;
+      while (rebuild.isAlive() || round == 0) {
+        final float[] added = one(70_000 + round);
+        final RID rid = add(db, added);
+        expected.put(rid, added);
+        touched.add(rid);
+        final RID gone = rids.get(round % rids.size());
+        db.transaction(() -> delete(db, gone), true, 100);
+        expected.remove(gone);
+        round++;
+      }
+      rebuild.join();
+      assertThat(failure.get()).isNull();
+      assertHolds(db, expected, touched.subList(0, Math.min(50, touched.size())));
+    }
+  }
+
+  @Test
   void aCompactionRenamesTheRowsOfTheGraph() throws Exception {
     final float[][] data = vectors(ROWS, 1);
     final List<RID> rids = new ArrayList<>();
