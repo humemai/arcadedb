@@ -21,6 +21,7 @@ package com.arcadedb.query.postgresql.plan;
 import com.arcadedb.database.Database;
 import com.arcadedb.query.postgresql.StatementGuard;
 import com.arcadedb.query.postgresql.ast.SetOperationStatement;
+import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.eval.Casts;
 import com.arcadedb.query.postgresql.eval.Comparison;
 import com.arcadedb.query.postgresql.eval.Evaluable;
@@ -71,6 +72,8 @@ import java.util.function.UnaryOperator;
  * read stops as soon as {@code OFFSET + LIMIT} rows are in.
  */
 public final class SelectPlan implements QueryPlan {
+  /** More rows than this are sorted, which can write them to files: those of an index are held in memory. */
+  private static final int MOST_IN_INDEX_ORDER = 10_000;
 
   /** One key of the sort: where its value is in the row (output values first, then the extra keys), and its order. */
   record SortKey(int position, Comparator<Object> ordering) {
@@ -126,6 +129,8 @@ public final class SelectPlan implements QueryPlan {
   private final int[]          distinctOn;
   /** The sort keys that are keys of {@code DISTINCT ON}. */
   private final List<SortKey>  distinctOnOrder;
+  /** The columns of the sort keys when an index has the rows in their order, {@code null} otherwise. */
+  private final List<Column>   indexOrder;
   private final Evaluable      limit;
   private final Evaluable      offset;
   /** The {@code LIMIT} as the last run evaluated it, -1 for none. */
@@ -144,7 +149,7 @@ public final class SelectPlan implements QueryPlan {
 
   SelectPlan(final RelationSource source, final OneTimeFilter once, final Evaluable where, final GroupStage group, final Evaluable having,
       final Evaluable[] outputs, final Evaluable[] extras, final List<PostgreSQLResultSet.Column> columns, final boolean distinct,
-      final List<SortKey> sortKeys, final int[] distinctOn, final Evaluable limit, final Evaluable offset,
+      final List<SortKey> sortKeys, final int[] distinctOn, final List<Column> indexOrder, final Evaluable limit, final Evaluable offset,
       final Supplier<List<String>> steps, final List<String> warnings, final WindowStage windows, final BitSet recordIds,
       final TemporaryFiles temporaryFiles, final TableScans scans, final long capBytes) {
     this.temporaryFiles = temporaryFiles;
@@ -165,6 +170,7 @@ public final class SelectPlan implements QueryPlan {
     this.sortKeys = List.copyOf(sortKeys);
     this.distinctOnOrder = this.sortKeys.stream()
         .filter(key -> Arrays.stream(distinctOn).anyMatch(position -> position == key.position())).toList();
+    this.indexOrder = indexOrder;
     this.limit = limit;
     this.offset = offset;
     this.steps = SemiJoin.withPlanLines(steps, where);
@@ -324,7 +330,7 @@ public final class SelectPlan implements QueryPlan {
       if (limitValue != null && limitValue == 0)
         return;
       final boolean goesOn = memory != null && memory.goesOn();
-      final Iterator<Object[]> input = inputRows(true, goesOn);
+      final Iterator<Object[]> input = inputRows(wanted, true, goesOn);
       if (distinct || !sortKeys.isEmpty()) {
         distinctAndSorted(input, skip, wanted, goesOn, sink);
         return;
@@ -466,7 +472,7 @@ public final class SelectPlan implements QueryPlan {
     if (limitValue != null && limitValue == 0)
       return new ArrayList<>();
     final long cap = !sorted && !distinct ? wanted : Long.MAX_VALUE;
-    final Iterator<Object[]> input = inputRows(false, false);
+    final Iterator<Object[]> input = inputRows(wanted, false, false);
     final long usedBefore = memory.used();
     // DISTINCT ON takes the first row of each key after the sort, so it needs them all
     final FirstRows first = sorted && distinctOn.length == 0 && wanted <= FirstRows.MOST
@@ -764,6 +770,13 @@ public final class SelectPlan implements QueryPlan {
       return windows.apply(rows, offsets, temporaryFiles, capBytes, goesOn);
     // the windows keep every row they are given
     return windows.apply(charged(rows, rows instanceof GroupsOfFiles ? group.answerMemory() : null), offsets).iterator();
+  }
+
+  /** {@link #inputRows(boolean, boolean)}, or of rows that an index has in the order of the sort only the first ones that are wanted. */
+  private Iterator<Object[]> inputRows(final long wanted, final boolean mayWrite, final boolean goesOn) {
+    final List<Object[]> first = indexOrder == null || wanted > MOST_IN_INDEX_ORDER || readsNothing() ? null
+        : ((TableSource) source).firstInOrder(indexOrder, where, wanted, new BuildMemory(capBytes, "the first rows of an index", ""));
+    return first == null ? inputRows(mayWrite, goesOn) : first.iterator();
   }
 
   /** @param given what the rows are charged to, {@code null} for the memory of an answer once rows were written to files */

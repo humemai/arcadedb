@@ -53,6 +53,7 @@ import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.eval.PaddedText;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 import com.arcadedb.query.postgresql.plan.join.RowCounter;
 import com.arcadedb.query.postgresql.plan.join.RowSize;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
@@ -99,6 +100,7 @@ import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 /**
  * The rows of one table. How it reads them is its access path, chosen by the planner from the {@code WHERE} clause:
@@ -843,6 +845,100 @@ public final class TableSource implements RelationSource {
         return List.of();
     }
     return List.<Object[]>of(indexKeys);
+  }
+
+  /**
+   * Whether an index holds the rows of this lookup of one key in the ascending order of these columns (fork issue #957): {@code state =
+   * 'new' ORDER BY id} with an index on {@code (state, id)}. Only for integers, whose order is the same in the index and in SQL, and not
+   * for a column that can be {@code NULL}, which the index has first.
+   */
+  boolean holdsInOrder(final List<Column> order) {
+    final DocumentType type = table.documentType();
+    return order.stream().allMatch(column -> !column.nullable() && column.kind() == Column.Kind.PROPERTY && column.property() != null
+        && type.getPropertyIfExists(column.property()) instanceof Property property && (property.getType() == Type.INTEGER
+        || property.getType() == Type.LONG || property.getType() == Type.SHORT))
+        && !(key instanceof Evaluable.Constant constant && constant.value() instanceof List) && indexInOrder(order) != null;
+  }
+
+  private TypeIndex indexInOrder(final List<Column> order) {
+    if (access != Access.INDEX || later != null || range != null && !range.column().equals(order.get(0)))
+      return null;
+    final int keys = keyColumns().size();
+    final List<String> wanted = Stream.concat(keyColumns().stream(), order.stream()).map(Column::property).toList();
+    for (final TypeIndex index : table.documentType().getAllIndexes(false)) {
+      final List<String> names = index.getPropertyNames();
+      if (index.getType() == Schema.INDEX_TYPE.LSM_TREE && names.size() >= wanted.size() && names.subList(0, wanted.size()).equals(wanted)
+          && index.prefixReachesEveryRecord(keys))
+        return index;
+    }
+    return null;
+  }
+
+  /**
+   * The first {@code wanted} rows that pass {@code where} in the order of these columns, see {@link #holdsInOrder}: a record is read when its
+   * entry comes, and none after the last row. {@code null} when it is not certain that they are the first ones, and the caller then sorts
+   * all rows: commits overlap the read, a record does not have the key of its entry any more, the rows are over the memory, or the
+   * transaction is {@code REPEATABLE READ} and can hold pages of an earlier state.
+   */
+  List<Object[]> firstInOrder(final List<Column> order, final Evaluable where, final long wanted, final BuildMemory memory) {
+    final DocumentType type = table.documentType();
+    final TypeIndex index = indexInOrder(order);
+    final Object[] single = prefix == null ? singleKey(type) : null;
+    final List<Object[]> keys = prefix != null ? prefixKeys(type) : single == null ? List.of() : List.<Object[]>of(single);
+    final TransactionContext tx = ((DatabaseInternal) database).getTransactionIfExists();
+    if (index == null || keys.size() != 1 || range != null && range.isEmpty() || tx != null && tx.isRepeatableRead())
+      return null;
+    final PageManager pages = ((DatabaseInternal) database).getPageManager();
+    for (int attempt = 0; attempt < ConsistentKeyLookup.MAX_ATTEMPTS; attempt++) {
+      final long before = pages.awaitPublicationEnd(ConsistentKeyLookup.PUBLICATION_WAIT_NANOS);
+      if ((before & 1) != 0)
+        continue;
+      final long[] state = index.getReadState();
+      memory.releaseTo(0);
+      final int[] read = new int[1];
+      final List<Object[]> rows = firstEntries(index, keys.get(0), order, where, wanted, memory, read);
+      // as ConsistentKeyLookup: few entries are read from one commit. For more it is enough that no key moved from behind the cursor to
+      // before it, where its row would be missed
+      if (rows == null || pages.getPublicationSequence() == before)
+        return rows;
+      // many entries are not read a second time
+      if (read[0] > ConsistentKeyLookup.MAX_ENTRIES)
+        return state != null && Arrays.equals(state, index.getReadState()) ? rows : null;
+    }
+    return null;
+  }
+
+  private List<Object[]> firstEntries(final TypeIndex index, final Object[] keys, final List<Column> order, final Evaluable where,
+      final long wanted, final BuildMemory memory, final int[] read) {
+    final List<Object[]> rows = new ArrayList<>();
+    final StatementGuard guard = StatementGuard.current();
+    try (final IndexCursor cursor = index.rangeForQuery(true, bound(keys, true), true, bound(keys, false), true)) {
+      while (rows.size() < wanted && cursor.hasNext()) {
+        guard.tick();
+        final Identifiable entry = cursor.next();
+        if (entry == null)
+          continue;
+        ++read[0];
+        final Document record;
+        try {
+          record = (Document) entry.getRecord();
+        } catch (final RecordNotFoundException e) {
+          // deleted by a commit after the entry was read: no row any more
+          continue;
+        }
+        for (int i = 0; i < order.size(); i++)
+          if (!(record.get(order.get(i).property()) instanceof Number value && cursor.getKeys()[keys.length + i] instanceof Number held
+              && value.longValue() == held.longValue()))
+            return null;
+        final Object[] row = belongs(record) ? rowOf(record) : null;
+        if (row == null || where != null && !Boolean.TRUE.equals(where.eval(row)))
+          continue;
+        if (!memory.tryCharge(row, 0))
+          return null;
+        rows.add(row);
+      }
+    }
+    return rows;
   }
 
   /** The value of a lookup by one column as the index holds it, {@code null} when no record can have it. */
