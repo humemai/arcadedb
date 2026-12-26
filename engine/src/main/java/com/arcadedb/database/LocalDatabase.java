@@ -2801,6 +2801,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         // comes back as BrokenChunkChainException on an attempt that is not racing a publication.
       }
 
+      final long writesBefore = getTransaction().getCompletedRecordWrites();
       try {
         if (record instanceof Edge edge) {
           if (!graphEngine.deleteEdge(edge, skipEdgeEndpoint, skipEdgeDirection))
@@ -2864,6 +2865,11 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         // nothing undoes them. Make the commit fail rather than let a caller that goes on publish the half-applied delete
         // (issue #9305).
         doomAfterRefusedDelete(record, e);
+        throw e;
+      } catch (final RuntimeException | Error e) {
+        // An after-delete listener or trigger of an edge of this vertex failed, say: edges are gone and the vertex is not (issue #16036)
+        if (record instanceof Vertex && getTransaction().getCompletedRecordWrites() != writesBefore)
+          getTransaction().failedHalfway("deleting vertex " + record.getIdentity(), e);
         throw e;
       }
 

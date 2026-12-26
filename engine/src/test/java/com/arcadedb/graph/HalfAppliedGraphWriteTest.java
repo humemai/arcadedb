@@ -238,6 +238,31 @@ class HalfAppliedGraphWriteTest extends TestHelper {
     counts(3, 1);
   }
 
+  /** The edges of the vertex are deleted before it, each with its own listeners. */
+  @ParameterizedTest
+  @ValueSource(strings = { "delete", "moveToType" })
+  void aListenerFailsAfterAnEdgeOfTheVertexWasDeleted(final String call) {
+    final AfterRecordDeleteListener failing = record -> {
+      if (record instanceof Edge)
+        throw new IllegalStateException("no deletes");
+    };
+    database.getEvents().registerListener(failing);
+    try {
+      database.begin();
+      final Vertex linked = vertex(b);
+      assertThatThrownBy(() -> {
+        if (call.equals("delete"))
+          linked.delete();
+        else
+          linked.moveToType("Other");
+      }).isInstanceOf(IllegalStateException.class);
+      commitIsRefused();
+    } finally {
+      database.getEvents().unregisterListener(failing);
+    }
+    counts(3, 1);
+  }
+
   /** Under a savepoint of the transaction the commit is refused all the same, until the half is taken back with a rollback to it. */
   @ParameterizedTest
   @ValueSource(booleans = { true, false })
