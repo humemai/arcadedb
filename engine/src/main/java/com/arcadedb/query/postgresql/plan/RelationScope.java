@@ -37,6 +37,7 @@ import com.arcadedb.query.postgresql.plan.infoschema.InformationSchema;
 
 import java.util.ArrayList;
 import java.util.BitSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -72,6 +73,8 @@ public final class RelationScope implements ExpressionCompiler.Scope {
   /** The positions of the row that the expressions compiled with this scope read (fork issue #85). */
   private final BitSet                     used = new BitSet();
   private final BitSet                     converted = new BitSet();
+  // the references of a * to columns that share a name, by instance: their position says which one each reads
+  private final Map<Expression.ColumnRef, Integer> starred = new IdentityHashMap<>();
   /** True once an expression of this scope asked for a subquery: what such an expression reads of the row is not tracked here. */
   private boolean                          subqueryAsked;
   /** A name that two relations of this scope have, which a statement cannot write before a column, {@code null} for none. */
@@ -475,6 +478,9 @@ public final class RelationScope implements ExpressionCompiler.Scope {
 
   /** The position in the rows of the column of this query that a reference reads. */
   private int position(final Expression.ColumnRef reference) {
+    final Integer expanded = starred.get(reference);
+    if (expanded != null)
+      return expanded;
     final Name relation = relationOf(reference);
     return relation == null && outputs != null ? output(reference.column()).index() : resolve(relation, reference.column());
   }
@@ -490,6 +496,11 @@ public final class RelationScope implements ExpressionCompiler.Scope {
   }
 
   private Evaluable own(final Expression.ColumnRef reference) {
+    final Integer expanded = starred.get(reference);
+    if (expanded != null) {
+      used.set(expanded);
+      return new Evaluable.Slot(fields.get(expanded).type(), fields.get(expanded).typeName(), expanded);
+    }
     final Name relation = relationOf(reference);
     if (relation == null && outputs != null) {
       final RelationSource.Output output = output(reference.column());
@@ -620,17 +631,30 @@ public final class RelationScope implements ExpressionCompiler.Scope {
           // a merged column of two types: its name stands for it, and is read in the common type
           out.add(new Expression.ColumnRef(star.position(), List.of(), new Name(star.position(), output.name(), true)));
         else
-          out.add(new Expression.ColumnRef(star.position(), List.of(new Name(star.position(), field.relation(), true)),
-              new Name(star.position(), field.name(), true)));
+          out.add(expanded(star, output.index()));
       }
       return out;
     }
-    for (final RelationSource.Field field : fields) {
+    for (int i = 0; i < fields.size(); i++) {
+      final RelationSource.Field field = fields.get(i);
       if (field.hidden() || relation != null && !sameRelation(relation, field.relation()))
         continue;
-      out.add(new Expression.ColumnRef(star.position(), List.of(new Name(star.position(), field.relation(), true)),
-          new Name(star.position(), field.name(), true)));
+      out.add(expanded(star, i));
     }
     return out;
+  }
+
+  /**
+   * The reference of {@code *} to the column at {@code index}. Columns of one relation may share a name, as the ones of
+   * {@code unnest} with several arrays do: {@code *} reads each, although the name alone is ambiguous (fork issue #1001).
+   */
+  private Expression.ColumnRef expanded(final SelectItem.Star star, final int index) {
+    final RelationSource.Field field = fields.get(index);
+    final Expression.ColumnRef reference = new Expression.ColumnRef(star.position(),
+        List.of(new Name(star.position(), field.relation(), true)), new Name(star.position(), field.name(), true));
+    for (int i = 0; i < fields.size(); i++)
+      if (i != index && fields.get(i).name().equals(field.name()) && fields.get(i).relation().equals(field.relation()))
+        starred.put(reference, index);
+    return reference;
   }
 }
