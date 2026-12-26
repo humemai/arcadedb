@@ -980,6 +980,8 @@ public final class KitE {
       live.loadAdded(Path.of(text("added")));
       final int last = live.ids - 1;
       final float[] query = base.row(live.rowOf[last]);
+      // before the clock starts: it takes the cores a rebuild would run on
+      final int[][] truth = KitData.truth(base, live.rowOf, live.ids, null, queries, 0, 500, number("threads"));
       System.gc();
       memory.reset();
       final Usage start = Usage.now();
@@ -1010,15 +1012,16 @@ public final class KitE {
             .put("first_right_answer_seconds", correct.since(start).wall()).put("right", right).put("searches_until_right", tries)
             .put("cpu_seconds", correct.since(start).cpu()).put("next_200_searches", after.drain());
         memory.peaks(line);
+        final long pause = System.nanoTime();
         Memory.held(line);
+        final double paused = KitMeasure.seconds(System.nanoTime() - pause);
         if (diskann())
           line.put("graph_loaded", stat(index, "nativeGraphLoads")).put("graph_load_ms", stat(index, "nativeGraphLoadMillis")).put("graph_built", stat(index, "nativeGraphBuilds"))
               .put("rows_inserted_at_load", stat(index, "nativeGraphLoadInserted"));
-        final int[][] truth = KitData.truth(base, live.rowOf, live.ids, null, queries, 0, 500, number("threads"));
         line.put("recall", recall(index, queries, live, 0, truth, effort, null)).put("rows_expected", live.live)
             .put("rows_counted", db.countType("Doc", false));
         final boolean settled = settle(index);
-        line.put("caught_up", settled).put("caught_up_seconds", Usage.now().since(start).wall())
+        line.put("caught_up", settled).put("caught_up_seconds", diskann() ? correct.since(start).wall() : Usage.now().since(start).wall() - paused)
             .put("rebuilds", diskann() ? 0 : new VectorIndexSizes(index).rebuilds());
         emit(line);
       }

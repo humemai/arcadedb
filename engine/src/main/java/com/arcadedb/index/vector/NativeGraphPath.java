@@ -110,8 +110,10 @@ final class NativeGraphPath {
   private volatile int                        readers;
   private volatile long                       inserted;
   private volatile long                       deleted;
+  // the filtered searches, by what answered them
   private final    LongAdder                  compared = new LongAdder();
   private final    LongAdder                  walked   = new LongAdder();
+  private final    LongAdder                  scored   = new LongAdder();
   /** Live ids the graph does not hold: unreadable or unscorable. */
   private final    Set<Integer>               absent  = ConcurrentHashMap.newKeySet();
   private volatile boolean stale;// a saved graph that a read-only handle must not take
@@ -865,6 +867,7 @@ final class NativeGraphPath {
       final int rows = locations.size();
       int[] listed = null;
       Gathered gathered = Gathered.GIVEN_UP;
+      boolean byCodes = false;
       if (!ranking.filtered) {
         if (byGraph)
           gathered = gather((g, wanted, effort) -> g.search(query, wanted, effort), k, best, beam, 1, rows, Integer.MAX_VALUE, ranking);
@@ -878,13 +881,11 @@ final class NativeGraphPath {
           // a list can be compared instead of a walk with less than its beam; a predicate has only the scan of every row left
           if (predicate || beam / share <= limit)
             gathered = gather((g, wanted, effort) -> g.search(query, wanted, effort), best, best, beam, share, rows, limit, ranking);
-          if (gathered == Gathered.ENOUGH)
-            walked.increment();
         }
         if (gathered != Gathered.ENOUGH && listed == null)
           listed = listed(allowList, locations, Integer.MAX_VALUE, guard);
         if (gathered == Gathered.GIVEN_UP && listed != null && listed.length > best && byGraph) {
-          compared.increment();
+          byCodes = true;
           final long[] among = Arrays.stream(listed).asLongStream().toArray();
           gathered = gather((g, wanted, effort) -> g.nearestAmong(query, among, wanted), best, best, 0, 1, among.length,
               Integer.MAX_VALUE, ranking);
@@ -892,7 +893,10 @@ final class NativeGraphPath {
       }
       // rows no path of the graph reaches, or a graph that went away: score what is left, as a JVector search does. What a graph that failed
       // answered before is no reason to stop, however many rows it was
-      if (ranking.results.size() < k || gathered == Gathered.FAILED)
+      final boolean scan = ranking.results.size() < k || gathered == Gathered.FAILED;
+      if (ranking.filtered)
+        (scan ? scored : byCodes ? compared : walked).increment();
+      if (scan)
         if (listed != null)
           for (final int id : listed)
             ranking.add(id);
@@ -1069,6 +1073,7 @@ final class NativeGraphPath {
     stats.put("nativeGraphLoadDeleted", deleted);
     stats.put("nativeGraphFiltersCompared", compared.sum());
     stats.put("nativeGraphFiltersWalked", walked.sum());
+    stats.put("nativeGraphFiltersScored", scored.sum());
     stats.put("nativeGraphBytes", onGraph(NativeVectorGraph::nativeBytes, 0L));
   }
 

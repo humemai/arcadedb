@@ -411,7 +411,7 @@ final class KitSummary {
   private void open() {
     say("\n## 7. Opening\n");
     say("*right answer*: from the call that opens the database to the first search that returns the row written last. The files were out of the file cache. *written since*: rows inserted after the graph was last built and saved with the database; JVector may have rebuilt and saved its graph meanwhile (*rebuilds before*). A kill is `kill -9`: the operating system goes on, so nothing given to it is lost.\n");
-    table("ended by", "written since", "walk scored on", "arm", "rebuilds before", "outside the graph at the end", "close s", "open s", "first answer s", "right answer s", "CPU s", "next 200 searches p50 us", "p99 us", "recall", "graph complete after s", "of it reading the graph file s", "live heap MB", "outside heap MB", "peak heap MB", "peak outside heap MB");
+    table("ended by", "written since", "walk scored on", "arm", "rebuilds before", "outside the graph at the end", "close s", "open s", "first answer s", "right answer s", "CPU s", "next 200 searches p50 us", "p99 us", "recall", "graph complete after s", "of it loading the graph file and catching up with the pages s", "live heap MB", "outside heap MB", "peak heap MB", "peak outside heap MB");
     for (final String one : args.get("opens").split(",")) {
       final String end = one.split("-")[0];
       final int rows = Integer.parseInt(one.split("-")[1]);
