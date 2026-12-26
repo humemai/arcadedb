@@ -787,11 +787,17 @@ public final class TableSource implements RelationSource {
     final DocumentType type = table.documentType();
     final List<PartialKey> out = new ArrayList<>();
     for (final TypeIndex index : type.getMaintainedIndexes(false)) {
-      final String where = index.getCondition();
-      if (where != null && index.isUnique() && index.getType() == Schema.INDEX_TYPE.LSM_TREE && index.isReadyForQueries()
-          && index.getPropertyNames().stream()
-              .allMatch(name -> type.getPropertyIfExists(name) instanceof Property property && hasKeys(property)))
-        out.add(new PartialKey(List.copyOf(index.getPropertyNames()), where));
+      // ready first: the other questions throw for an index that another session is making or dropping
+      if (!index.isReadyForQueries())
+        continue;
+      try {
+        final String where = index.getCondition();
+        if (where != null && index.isUnique() && index.getType() == Schema.INDEX_TYPE.LSM_TREE && index.getPropertyNames().stream()
+            .allMatch(name -> type.getPropertyIfExists(name) instanceof Property property && hasKeys(property)))
+          out.add(new PartialKey(List.copyOf(index.getPropertyNames()), where));
+      } catch (final IndexException dropped) {
+        // dropped since it was asked: a scan answers
+      }
     }
     return out;
   }
@@ -889,9 +895,14 @@ public final class TableSource implements RelationSource {
   private TypeIndex partialIndex(final DocumentType type) {
     final List<String> wanted = prefix.stream().map(Column::property).toList();
     for (final TypeIndex candidate : type.getMaintainedIndexes(false))
-      if (condition.equals(candidate.getCondition()) && candidate.isUnique() && candidate.getType() == Schema.INDEX_TYPE.LSM_TREE
-          && candidate.getPropertyNames().equals(wanted) && candidate.isReadyForQueries())
-        return candidate;
+      // ready first, as in partialKeys
+      try {
+        if (candidate.isReadyForQueries() && condition.equals(candidate.getCondition()) && candidate.isUnique()
+            && candidate.getType() == Schema.INDEX_TYPE.LSM_TREE && candidate.getPropertyNames().equals(wanted))
+          return candidate;
+      } catch (final IndexException dropped) {
+        // dropped since it was asked
+      }
     return null;
   }
 
