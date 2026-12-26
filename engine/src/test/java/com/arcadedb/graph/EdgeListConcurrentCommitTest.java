@@ -36,8 +36,10 @@ import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -631,6 +633,73 @@ class EdgeListConcurrentCommitTest extends TestHelper {
     assertThat(failure).isNull();
     assertThat(stats().edgeListHeadMerges).isGreaterThan(mergesBefore);
     database.transaction(() -> assertThat(neighbours(replacement, Vertex.DIRECTION.IN)).containsExactlyInAnyOrder(a, c));
+  }
+
+  /**
+   * The table of deleted vertices has 16,384 stripes, so two vertices of a bucket that far apart share one. The delete of one of them
+   * is not a delete of the other.
+   */
+  private static final int    STRIPES = 1 << 14;
+  /** Fits only where a vertex of this size was deleted, so that a new one takes the RID of the deleted one. */
+  private static final String BIG     = "v".repeat(20_000);
+
+  private RID[] twoVerticesOfOneStripe() {
+    createSingleBucketGraph();
+    // three to a page and nine pages: a page takes 2,048 RIDs, so eight pages on is the same stripe
+    final Set<RID> rids = new HashSet<>();
+    for (int i = 0; i < 27; i++)
+      rids.add(newVertex(BIG));
+    for (final RID rid : rids) {
+      final RID far = new RID(rid.getBucketId(), rid.getPosition() + STRIPES);
+      if (rids.contains(far))
+        return new RID[] { rid, far };
+    }
+    throw new AssertionError("no two vertices share a stripe: " + rids);
+  }
+
+  @Test
+  void aVertexIsNotRefusedForTheDeleteOfAnotherOneOfItsStripe() throws Exception {
+    final RID[] pair = twoVerticesOfOneStripe();
+    for (int i = 0; i < 2; i++) {
+      final RID written = pair[i];
+      final RID other = pair[1 - i];
+      final Throwable failure = interleave(() -> vertex(written).modify().set("name", "w").save(), () -> {
+        database.transaction(() -> vertex(other).delete());
+        assertThat(newVertex(BIG)).as("the RID is used again, for the other direction").isEqualTo(other);
+      });
+      assertThat(failure).isNull();
+      database.transaction(() -> assertThat(vertex(written).getString("name")).isEqualTo("w"));
+    }
+  }
+
+  @Test
+  void aVertexReplacedConcurrentlyConflictsWhenAnotherOneOfItsStripeIsDeletedAfterIt() throws Exception {
+    final RID[] pair = twoVerticesOfOneStripe();
+    assertReplacedVertexConflicts(pair[0], () -> {
+    }, () -> database.transaction(() -> vertex(pair[1]).delete()));
+  }
+
+  @Test
+  void aVertexReplacedConcurrentlyConflictsWhenAnotherOneOfItsStripeIsDeletedBeforeIt() throws Exception {
+    final RID[] pair = twoVerticesOfOneStripe();
+    assertReplacedVertexConflicts(pair[0], () -> {
+      // the RID of the other one is taken again, so that the vertex created next takes the RID under test
+      database.transaction(() -> vertex(pair[1]).delete());
+      assertThat(newVertex(BIG)).isEqualTo(pair[1]);
+    }, () -> {
+    });
+  }
+
+  private void assertReplacedVertexConflicts(final RID b, final Runnable before, final Runnable after) throws Exception {
+    final RID a = newVertex("a");
+    final Throwable failure = interleave(() -> vertex(a).newEdge("E", vertex(b)), () -> {
+      before.run();
+      database.transaction(() -> vertex(b).delete());
+      assertThat(newVertex(BIG)).as("the new vertex reuses the RID of the deleted one").isEqualTo(b);
+      after.run();
+    });
+    assertThat(failure).isInstanceOf(ConcurrentModificationException.class);
+    database.transaction(() -> assertThat(neighbours(b, Vertex.DIRECTION.IN)).isEmpty());
   }
 
   private void assertRelationshipToReplacedVertexConflicts(final String replacementName) throws Exception {
