@@ -171,7 +171,7 @@ final class PostgresTransactionStatement {
   }
 
   /** Where the first word of the text begins, behind white space and comments. */
-  private static int firstWord(final String text) {
+  static int firstWord(final String text) {
     int depth = 0;
     int i = 0;
     while (i < text.length()) {

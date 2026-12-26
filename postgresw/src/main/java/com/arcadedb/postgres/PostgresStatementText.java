@@ -41,4 +41,58 @@ final class PostgresStatementText {
       i++;
     return i;
   }
+
+  /**
+   * A {@code SET}, {@code SHOW}, or {@code RESET} with each comment replaced by a space, and any other statement as it is. These
+   * statements are read by the wire itself, word by word, and PostgreSQL reads no comment as a word (fork issue #1002).
+   */
+  static String withoutSessionComments(final String text) {
+    if (text.indexOf("--") < 0 && text.indexOf("/*") < 0 || !isSessionStatement(text, PostgresTransactionStatement.firstWord(text)))
+      return text;
+    final StringBuilder kept = new StringBuilder(text.length());
+    int depth = 0;
+    for (int i = 0; i < text.length(); i++) {
+      final char c = text.charAt(i);
+      final char next = i + 1 < text.length() ? text.charAt(i + 1) : 0;
+      if (c == '/' && next == '*') {
+        // PostgreSQL nests block comments
+        ++depth;
+        ++i;
+      } else if (depth > 0) {
+        if (c == '*' && next == '/') {
+          if (--depth == 0)
+            kept.append(' ');
+          ++i;
+        }
+      } else if (c == '-' && next == '-') {
+        while (i + 1 < text.length() && text.charAt(i + 1) != '\n' && text.charAt(i + 1) != '\r')
+          ++i;
+        kept.append(' ');
+      } else if (c == '\'' || c == '"') {
+        final boolean escapes = c == '\'' && i > 0 && (text.charAt(i - 1) == 'e' || text.charAt(i - 1) == 'E');
+        int end = i + 1;
+        while (end < text.length() && text.charAt(end) != c)
+          end += escapes && text.charAt(end) == '\\' ? 2 : 1;
+        if (end >= text.length())
+          return text;
+        // a doubled quote starts the next quoted part
+        kept.append(text, i, end + 1);
+        i = end;
+      } else if (c == '$')
+        return text;
+      else
+        kept.append(c);
+    }
+    // an unterminated comment is a syntax error, which the statement answers as it was written
+    return depth > 0 ? text : PostgresNetworkExecutor.normalizeStatementText(kept.toString());
+  }
+
+  private static boolean isSessionStatement(final String text, final int word) {
+    for (final String keyword : new String[] { "SET", "SHOW", "RESET" })
+      if (text.regionMatches(true, word, keyword, 0, keyword.length())) {
+        final int after = word + keyword.length();
+        return after < text.length() && !Character.isLetterOrDigit(text.charAt(after)) && text.charAt(after) != '_';
+      }
+    return false;
+  }
 }

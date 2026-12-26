@@ -7519,7 +7519,8 @@ public class PostgresNetworkExecutor extends Thread {
     final PostgresQueryLanguages.Selection selection = languages.select(query,
         messageLanguage != null ? messageLanguage : sessionSettings.language());
     final String language = selection.language();
-    String queryText = selection.text();
+    String queryText = PostgresQueryLanguages.POSTGRESQL.equals(language) ?
+        PostgresStatementText.withoutSessionComments(selection.text()) : selection.text();
 
     // What a position in an error of this statement is counted against: the text the engine is handed, and where it starts in what
     // the client sent
