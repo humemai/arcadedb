@@ -134,8 +134,9 @@ public final class AstPrinter {
       case AlterTableStatement.AddConstraint add -> "ADD " + print(add.constraint());
       case AlterTableStatement.DropColumn drop -> "DROP COLUMN " + (drop.ifExists() ? "IF EXISTS " : "") + print(drop.column())
           + (drop.cascade() ? " CASCADE" : "");
-      case AlterTableStatement.NoEffect none -> none.column() == null ? "SET STORAGE OPTIONS"
-          : "ALTER COLUMN " + print(none.column()) + " SET STATISTICS";
+      // the tree keeps no option and no target, so the print names one of each
+      case AlterTableStatement.NoEffect none -> none.column() == null ? "RESET (fillfactor)"
+          : "ALTER COLUMN " + print(none.column()) + " SET STATISTICS DEFAULT";
       case AlterTableStatement.RenameColumn rename -> "RENAME COLUMN " + print(rename.from()) + " TO " + print(rename.to());
       case AlterTableStatement.RenameConstraint rename -> "RENAME CONSTRAINT " + print(rename.from()) + " TO " + print(rename.to());
       case AlterTableStatement.RenameTable rename -> "RENAME TO " + print(rename.to());
