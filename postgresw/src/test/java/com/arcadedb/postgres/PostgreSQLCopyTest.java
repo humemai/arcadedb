@@ -303,8 +303,8 @@ class PostgreSQLCopyTest extends PostgreSQLSideBySideTestBase {
 
   @Test
   void aCopyOverTheExtendedProtocolHasTheTimeoutOfItsSession() throws Exception {
+    exposeThisServer();
     try (final GenericContainer<?> container = startPostgres()) {
-      Testcontainers.exposeHostPorts(getServerPostgresPort());
       final StringBuilder script = new StringBuilder("CREATE TABLE s (id int PRIMARY KEY);\nSET statement_timeout = '1ms';\n"
           + "COPY s FROM STDIN \\bind \\g\n");
       for (int i = 0; i < 100_000; i++)
@@ -377,7 +377,7 @@ class PostgreSQLCopyTest extends PostgreSQLSideBySideTestBase {
   /** psql, with {@code \copy}, COPY data in a script, the extended protocol, pg_dump's own file, and psycopg. */
   @Test
   void psqlAndPsycopgLoadAndRead() throws Exception {
-    Testcontainers.exposeHostPorts(getServerPostgresPort());
+    exposeThisServer();
     try (final GenericContainer<?> container = startPostgres()) {
       container.copyFileToContainer(Transferable.of("""
           CREATE TABLE p (id int PRIMARY KEY, name text);
@@ -436,7 +436,7 @@ class PostgreSQLCopyTest extends PostgreSQLSideBySideTestBase {
   /** The file that pg_dump writes of a small schema: psql runs every statement of it, its COPY ... FROM stdin included. */
   @Test
   void psqlLoadsAPgDumpFile() throws Exception {
-    Testcontainers.exposeHostPorts(getServerPostgresPort());
+    exposeThisServer();
     try (final GenericContainer<?> container = startPostgres(); final Connection postgres = postgres(container, "");
         final Connection arcade = arcade("")) {
       for (final String statement : List.of("CREATE TYPE mood AS ENUM ('sad', 'happy')",
@@ -464,6 +464,12 @@ class PostgreSQLCopyTest extends PostgreSQLSideBySideTestBase {
       assertThat(in(arcade, "COPY titles FROM STDIN", "t\n")).startsWith("    error 55000");
       assertThat(failures).isEmpty();
     }
+  }
+
+  /** Before a container starts, for psql in it to reach this server; without Docker the test is left out here. */
+  private void exposeThisServer() {
+    requireDocker();
+    Testcontainers.exposeHostPorts(getServerPostgresPort());
   }
 
   private static Container.ExecResult psql(final GenericContainer<?> container, final String host, final int port,
