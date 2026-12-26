@@ -394,6 +394,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   private final VectorScorers scorers;
   /** The delta scan, the brute-force scan and the pre-filter plan (#15592). */
   private final VectorExactScan exactScan;
+  /** The graph outside JVector this index writes and searches, or null: the default, JVector (prototype). */
+  private volatile NativeGraphPath nativeGraph;
   /** The exact, the PQ and the BINARY search (#15592). */
   private final VectorSearch search;
   /** The grouped search (#15592). */
@@ -793,6 +795,9 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         // longer live (deleted, or superseded by a newer vector of its record) has no new one: its ordinal answers -1, which
         // every reader of the map treats as a vector that is gone. The write lock is held.
         renumberResidentIds(oldVectorIds);
+        final NativeGraphPath other = nativeGraph;
+        if (other != null)
+          other.renumber(oldVectorIds);
 
         // The rename and the schema re-keying are ONE step and must stay adjacent: `indexName` is volatile and read
         // without this lock (getName(), which is what TransactionIndexContext keys a lane by), so between these two
@@ -1364,6 +1369,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           .log(this, Level.FINE, "Created LSMVectorIndex: indexName=%s, vectorFileId=%d, graphFileId=%d", indexName,
               mutable.getFileId(), graphFile.getFileId());
 
+      selectGraphImplementation();
       initializeGraphIndex();
     } catch (final IOException e) {
       throw new IndexException("Error on creating index '" + name + "'", e);
@@ -1437,10 +1443,50 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   }
 
   /**
+   * Takes the graph implementation the metadata asks for. JVector stays when the metadata asks for nothing else, when the other one
+   * cannot run here, or when this index has a shape the prototype does not serve. The pages are the same either way.
+   */
+  private synchronized void selectGraphImplementation() {
+    if (nativeGraph != null || LSMVectorIndexMetadata.GRAPH_JVECTOR.equals(metadata.graphImplementation))
+      return;
+    if (metadata.quantizationType != VectorQuantizationType.NONE || metadata.encoding != VectorEncoding.FLOAT32
+        || metadata.similarityFunction == VectorSimilarityFunction.DOT_PRODUCT || isReplicated()) {
+      LogManager.instance().log(this, Level.WARNING,
+          "Vector index '%s' uses JVector: '%s' serves unquantized FLOAT32, cosine or Euclidean, on a single node", indexName,
+          metadata.graphImplementation);
+      return;
+    }
+    final NativeVectorGraph.Provider provider = NativeGraphPath.provider(metadata.graphImplementation);
+    if (provider != null)
+      nativeGraph = new NativeGraphPath(this, provider);
+  }
+
+  NativeGraphPath nativeGraph() {
+    return nativeGraph;
+  }
+
+  /** Runs a build of the native graph alone among builds, with the commits of this index kept out. */
+  void underNativeBuildLocks(final WorkGuard guard, final Runnable build) {
+    lockGraphBuild(guard);
+    try {
+      final int locked = lockDataFileForCompaction();
+      try {
+        build.run();
+      } finally {
+        if (locked >= 0)
+          getDatabase().getTransactionManager().unlockFile(locked, Thread.currentThread());
+      }
+    } finally {
+      graphBuildLock.unlock();
+    }
+  }
+
+  /**
    * Load vectors from pages after schema has loaded metadata.
    * Called by LSMVectorIndexMutable.onAfterSchemaLoad() after dimensions are set from schema.json.
    */
   public void loadVectorsAfterSchemaLoad() {
+    selectGraphImplementation();
     LogManager.instance()
         .log(this, Level.FINE, "loadVectorsAfterSchemaLoad called for index %s: dimensions=%d, mutablePages=%d, hasGraphFile=%s",
             null, indexName, metadata.dimensions, mutable.getTotalPages(), graphFile != null);
@@ -1946,7 +1992,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    */
   @Override
   public boolean isWarm() {
-    return graphIndex != null;
+    final NativeGraphPath other = nativeGraph;
+    return other != null ? other.isBuilt() : graphIndex != null;
   }
 
   /**
@@ -1961,6 +2008,11 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * or runs out of time stops waiting instead of sitting out a build of the whole corpus (issue #9896).
    */
   void ensureGraphAvailable(final WorkGuard guard) {
+    final NativeGraphPath other = nativeGraph;
+    if (other != null) {
+      other.ensureBuilt(guard);
+      return;
+    }
     if (!graphNotYetMaterialised())
       return; // Graph already available or being built
 
@@ -2569,6 +2621,11 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    */
   void buildGraphFromScratchWithRetry(final GraphBuildCallback graphCallback, final boolean compactDataFile,
       final boolean releaseResidentGraphFirst, final int buildCacheCapacityCap) {
+    final NativeGraphPath other = nativeGraph;
+    if (other != null && !compactDataFile) {
+      other.ensureBuilt(WorkGuard.forCommandDeadline(null));
+      return;
+    }
     if (isDatabaseReadOnly())
       throw new DatabaseIsReadOnlyException("Cannot build the vector graph of index '" + indexName
           + "': the database is open in read-only mode");
@@ -5415,7 +5472,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     ensureGraphAvailable(guard);
 
     // Issue #3679: rebuild graph if needed (sync for first build or small graphs, async for large graphs)
-    rebuildScheduler.rebuildGraphBeforeSearch(guard);
+    if (nativeGraph == null)
+      rebuildScheduler.rebuildGraphBeforeSearch(guard);
 
     // Not under this index's lock: findNeighborsFromVector takes the database lock and then this one around its walk (issue
     // #11836), and held across the call this lock would be held while the search takes the database lock and while it waits
@@ -5423,7 +5481,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     try {
       // Perform scored search via findNeighborsFromVector (includes delta scan)
       final List<RID> resultRIDs;
-      if (graphIndex == null && deltaBuffer.isDeltaEmpty() && !scansWithoutGraph()) {
+      if (nativeGraph == null && graphIndex == null && deltaBuffer.isDeltaEmpty() && !scansWithoutGraph()) {
         resultRIDs = Collections.emptyList();
       } else {
         final List<Pair<RID, Float>> scoredResults = findNeighborsFromVector(queryVector, k, -1, null, guard);
@@ -5727,6 +5785,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       replacedInReplay = null;
       lock.writeLock().unlock();
     }
+    if (nativeGraph != null)
+      nativeGraph.insertPending();
 
     rebuildScheduler.scheduleInactivityRebuild();
     metrics.addInsertLatency(System.currentTimeMillis() - startTime);
@@ -5843,13 +5903,14 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           // Persist vector to page (will be added to vectorIndex inside persistVectorWithLocation)
           persistVectorWithLocation(id, rid, vector);
 
-          final VectorFloat<?> vf = vts.createFloatVector(vector);
-
-          // Add to delta buffer so the vector is visible in search via mergeWithDeltaScan.
-          // Skipping expensive O(log n) HNSW graph inserts during commit replay (issue #3864):
-          // the inactivity rebuild timer will incorporate delta vectors into the graph.
-          // The already-converted VectorFloat is reused so the search path never re-converts (issue #5391).
-          deltaBuffer.queueDeltaEntry(new DeltaVectorEntry(id, rid, vf));
+          if (nativeGraph != null)
+            nativeGraph.queue(id, vector);
+          else
+            // Add to delta buffer so the vector is visible in search via mergeWithDeltaScan.
+            // Skipping expensive O(log n) HNSW graph inserts during commit replay (issue #3864):
+            // the inactivity rebuild timer will incorporate delta vectors into the graph.
+            // The already-converted VectorFloat is reused so the search path never re-converts (issue #5391).
+            deltaBuffer.queueDeltaEntry(new DeltaVectorEntry(id, rid, vts.createFloatVector(vector)));
 
           if (graphState == GraphState.IMMUTABLE || graphState == GraphState.LOADING) {
             if (undo != null)
@@ -5865,6 +5926,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           lock.writeLock().unlock();
         }
 
+        if (nativeGraph != null)
+          nativeGraph.insertPending();
         // Schedule inactivity rebuild timer outside the lock (issue #3737)
         rebuildScheduler.scheduleInactivityRebuild();
       }
@@ -6293,7 +6356,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       if (lifted != null)
         for (int i = 0; i < undo.tombstonedCount; i++) {
           final int id = undo.tombstonedIds[i];
-          if (lifted.contains(id) && !buffered.contains(id) && !graphReaches(id)) {
+          if (nativeGraph == null && lifted.contains(id) && !buffered.contains(id) && !graphReaches(id)) {
             deltaBuffer.addDeltaEntryAsIs(new DeltaVectorEntry(id, undo.tombstonedRids[i], null));
             buffered.add(id);
           }
@@ -6338,6 +6401,14 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     } finally {
       lock.writeLock().unlock();
     }
+    if (nativeGraph != null && undo.allocatedCount > 0)
+      nativeGraph.delete(undo.allocatedIds, undo.allocatedCount);
+  }
+
+  /** The commit that made this journal stands: its deletes leave the native graph now. */
+  void replayCommitted(final VectorIndexReplayUndo undo) {
+    if (nativeGraph != null && undo.tombstonedCount > 0)
+      nativeGraph.delete(undo.tombstonedIds, undo.tombstonedCount);
   }
 
   /**
@@ -6384,6 +6455,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     } finally {
       lock.writeLock().unlock();
     }
+    if (nativeGraph != null)
+      nativeGraph.insertPending();
 
     // Schedule ONE inactivity rebuild for the entire batch (outside the lock)
     rebuildScheduler.scheduleInactivityRebuild();
@@ -6444,11 +6517,12 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
 
       persistVectorWithLocation(id, rid, vector);
 
-      final VectorFloat<?> vf = vts.createFloatVector(vector);
-
-      // Add to delta buffer for search visibility via mergeWithDeltaScan, reusing the already-converted
-      // VectorFloat so the search path never re-converts the whole buffer per query (issue #5391).
-      deltaBuffer.queueDeltaEntry(new DeltaVectorEntry(id, rid, vf));
+      if (nativeGraph != null)
+        nativeGraph.queue(id, vector);
+      else
+        // Add to delta buffer for search visibility via mergeWithDeltaScan, reusing the already-converted
+        // VectorFloat so the search path never re-converts the whole buffer per query (issue #5391).
+        deltaBuffer.queueDeltaEntry(new DeltaVectorEntry(id, rid, vts.createFloatVector(vector)));
 
       mutationsSinceSerialize.incrementAndGet();
       if (undo != null)
@@ -6556,6 +6630,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
 
       // No transaction OR during commit replay: apply immediately
       // During commit phases, TransactionIndexContext.commit() calls this method directly
+      int[] deletedNow = null;
       lock.writeLock().lock();
       try {
         // See put(): opened before the first page write so the insert cursor is captured (issue #7931).
@@ -6589,6 +6664,9 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         // Persist deletion tombstones
         if (!deletedIds.isEmpty()) {
           persistDeletionTombstones(deletedIds, rid);
+          // Inside a transaction the graph keeps them until the commit can no longer be undone (VectorIndexReplayUndo)
+          if (undo == null && nativeGraph != null)
+            deletedNow = deletedIds.stream().mapToInt(Integer::intValue).toArray();
 
           // Remove matching entries from delta buffer
           if (!deltaBuffer.isDeltaEmpty()) {
@@ -6632,6 +6710,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       } finally {
         lock.writeLock().unlock();
       }
+      if (deletedNow != null)
+        nativeGraph.delete(deletedNow, deletedNow.length);
     }
   }
 
@@ -7319,6 +7399,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       json.put("encoding", metadata.encoding.name());
     json.put("maxConnections", metadata.maxConnections);
     json.put("beamWidth", metadata.beamWidth);
+    if (!LSMVectorIndexMetadata.GRAPH_JVECTOR.equals(metadata.graphImplementation))
+      json.put("graphImplementation", metadata.graphImplementation);
     // Every remaining knob is written too, so the persisted definition is complete: a setting that only lives until
     // the next restart is barely better than one that was dropped at creation (issue #5639). LSMVectorIndexMetadata
     // reads each of these back, and a value equal to its default round-trips as itself.
@@ -7383,6 +7465,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     }
 
     metadata.fromJSON(indexJSON);
+    selectGraphImplementation();
 
     LogManager.instance().log(this, Level.FINE, "Applied metadata from schema to vector index: %s (dimensions=%d)",
         indexName,
@@ -7521,7 +7604,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    */
   private boolean needsGraphBuild(final LSMVectorIndexGraphFile gf) {
     final boolean graphAlreadyOnDisk = gf != null && gf.hasPersistedGraph();
-    return hasAnyVectors() && (graphState == GraphState.MUTABLE
+    return nativeGraph == null && hasAnyVectors() && (graphState == GraphState.MUTABLE
         || (graphState == GraphState.LOADING && !graphAlreadyOnDisk));
   }
 
@@ -7616,6 +7699,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     // cancelInactivityRebuildTimer() cleared the armed one, cannot bypass the isValid() guard and arm another.
     valid = false;
     rebuildScheduler.cancelInactivityRebuildTimer();
+    if (nativeGraph != null)
+      nativeGraph.close();
 
     // This instance is no longer the schema's (a close, a drop, a simulated crash): whatever its buffer still holds
     // stops counting against the heap share the vector indexes of the database have together (issue #12379)
@@ -7804,6 +7889,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     stats.put("dimensions", (long) metadata.dimensions);
     stats.put("maxConnections", (long) metadata.maxConnections);
     stats.put("beamWidth", (long) metadata.beamWidth);
+    if (nativeGraph != null)
+      nativeGraph.stats(stats);
 
     // NEW: Graph state metrics
     stats.put("graphState", (long) graphState.ordinal()); // LOADING=0, IMMUTABLE=1, MUTABLE=2
@@ -8154,7 +8241,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
             // transaction too, so the bulk-loaded vector pages it still held landed on this node only. Skipped, the
             // graph is built the way every other node of the cluster builds it for this same build: node-locally, on
             // first use. It is also exactly what this build does whenever the graph is already loaded.
-            final boolean graphPersisted = vectorIndex().size() > 0 && graphState == GraphState.LOADING && !isReplicated();
+            final boolean graphPersisted =
+                nativeGraph == null && vectorIndex().size() > 0 && graphState == GraphState.LOADING && !isReplicated();
             if (graphPersisted) {
               buildGraphWithChunking(graphCallback, chunkedCommitAllowed);
             }
@@ -8192,6 +8280,10 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
               graphFile.getManifest().markUnusable("graph pages not on the disk yet");
 
             persistBuildState(BUILD_STATE.READY);
+
+            // not for a build inside a caller's transaction: its rows are not committed, and nothing else could read them
+            if (nativeGraph != null && commitsItsOwnPages)
+              nativeGraph.ensureBuilt(WorkGuard.forCommandDeadline(null));
 
             LogManager.instance().log(this, Level.INFO,
                 "Vector index '%s' build complete: %d records, state=READY", indexName, totalRecords);

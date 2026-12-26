@@ -6,7 +6,9 @@ M="$(cd "$(dirname "$0")" && pwd)"; W="$(dirname "$M")"; O="${1:?out directory}"
 mkdir -p "$O"; O="$(cd "$O" && pwd)"
 # uncommitted engine edits rebuild the jar too, and show in the name the kit records
 rev="$(git -C "$W" rev-parse HEAD)"
-[ -z "$(git -C "$W" status --porcelain -- engine)" ] || rev="$rev+$( { git -C "$W" diff HEAD -- engine; git -C "$W" status --porcelain -- engine; } | sha256sum | cut -c1-12)"
+[ -z "$(git -C "$W" status --porcelain -- engine)" ] || rev="$rev+$( { git -C "$W" diff HEAD -- engine; git -C "$W" status --porcelain -- engine
+    # the diff leaves out new files: their content counts too
+    (cd "$W" && git ls-files -z -o --exclude-standard -- engine | xargs -0r sha256sum); } | sha256sum | cut -c1-12)"
 if [ ! -f "$O/engine.rev" ] || [ "$(cat "$O/engine.rev")" != "$rev" ]; then
     rm -rf -- "$O/engine" "$O/gen"; mkdir -p "$O/engine" "$O/gen"
     antlr="$(tr ':' '\n' <<< "$CP" | grep -E '/(antlr4|antlr4-runtime|antlr-runtime|ST4|treelayout|javax.json|icu4j)-[^/]*\.jar$' | tr '\n' ':')${ANTLR_CP:-}"
@@ -26,9 +28,11 @@ fi
 cp "${CARGO_TARGET_DIR:-$O/cargo}/release/libarcadedb_diskann.so" "$O/"
 rm -rf -- "$O/module"; mkdir -p "$O/module"
 "$J/javac" -J-Xmx1g --release 22 --add-modules jdk.incubator.vector -proc:none -Xlint:all,-incubating -d "$O/module" -cp "$O/arcadedb-engine.jar:$CP" $(find "$M/src/main/java" -name '*.java')
+cp -r "$M/src/main/resources/." "$O/module/"
 "$J/jar" --create --file "$O/arcadedb-vector-diskann.jar" -C "$O/module" .
 [ "${2:-}" = test ] || exit 0
 rm -rf -- "$O/test"; mkdir -p "$O/test/classes"
 "$J/javac" -J-Xmx1g --release 25 -proc:none -nowarn -d "$O/test/classes" -cp "$O/arcadedb-vector-diskann.jar:$O/arcadedb-engine.jar:$CP" $(find "$M/src/test/java" -name '*.java') ${RUNNER:?a main class that runs named JUnit classes}
-(cd "$O/test" && "$J/java" -Xmx1g -ea --enable-native-access=ALL-UNNAMED --add-modules jdk.incubator.vector -Darcadedb.diskann.library="$O/libarcadedb_diskann.so" \
+# the limit ends a hang that the test's own cannot interrupt, so that it frees its slot
+(cd "$O/test" && timeout -k 10 300 "$J/java" -Xmx1g -ea --enable-native-access=ALL-UNNAMED --add-modules jdk.incubator.vector -Darcadedb.diskann.library="$O/libarcadedb_diskann.so" \
     -cp "$O/test/classes:$O/arcadedb-vector-diskann.jar:$O/arcadedb-engine.jar:$CP" Run com.arcadedb.index.vector.diskann.DiskAnnIndexTest)

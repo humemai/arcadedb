@@ -669,7 +669,8 @@ final class VectorRebuildScheduler {
    * see that method for why the two cases are treated differently.
    */
   void scheduleInactivityRebuild() {
-    if (index.isDatabaseReadOnly())
+    // a native graph takes every write as it comes: nothing to rebuild
+    if (index.nativeGraph() != null || index.isDatabaseReadOnly())
       return;
     lastMutationNanos = System.nanoTime();
     if (inactivityRebuildTask == null)

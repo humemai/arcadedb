@@ -241,6 +241,8 @@ final class VectorGroupedSearch {
 
       // A statement already terminated, or already past its deadline, gets no search at all (issue #9896)
       guard.check();
+      if (index.nativeGraph() != null)
+        throw new UnsupportedOperationException("Grouped vector search is not in the native graph prototype");
       index.ensureGraphAvailable(guard);
       index.rebuildScheduler().rebuildGraphBeforeSearch(guard);
 

@@ -1,0 +1,65 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.index.vector;
+
+/**
+ * A vector graph outside JVector that an LSM_VECTOR index writes and searches, selected by the metadata key
+ * {@code graphImplementation} (prototype). Rows are the index's own vector ids; the vectors stay in the database. Implementations
+ * are found with {@link java.util.ServiceLoader}, so the engine does not depend on them.
+ * <p>
+ * Inserts run beside inserts and searches. A failure throws a {@link RuntimeException}, and the caller then discards the graph.
+ */
+public interface NativeVectorGraph extends AutoCloseable {
+  /** Creates graphs of one implementation. The constructor fails when the implementation cannot run here. */
+  interface Provider {
+    /** The key value this provider answers to. */
+    String name();
+
+    /**
+     * An empty graph. {@code sample} trains its codes and places its start point.
+     *
+     * @param cosine cosine distance, else squared Euclidean
+     */
+    NativeVectorGraph create(boolean cosine, int degree, int maxDegree, int buildBeam, float alpha, float[][] sample);
+  }
+
+  /** The live rows, and those of them that no path from the start point reaches. */
+  record Walk(long live, long unreached) {
+  }
+
+  /** Nothing when the id is there already. */
+  void insert(long id, float[] vector);
+
+  /** Nothing when the id is not there. */
+  void delete(long id);
+
+  /** At most {@code k} ids, nearest first by the graph's own distances. */
+  long[] search(float[] query, int k, int effort);
+
+  /** Gives rows new ids, all at once; an old id that is not there is left out. */
+  void remap(long[] oldIds, long[] newIds);
+
+  Walk walk();
+
+  /** Bytes outside the heap held for the rows. */
+  long nativeBytes();
+
+  @Override
+  void close();
+}

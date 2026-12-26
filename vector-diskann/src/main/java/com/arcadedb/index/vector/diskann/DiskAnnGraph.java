@@ -66,6 +66,9 @@ public final class DiskAnnGraph implements AutoCloseable {
   }
 
   private static final int ABI = 1;
+  /** Codes of native/src/lib.rs. */
+  static final int NOT_FOUND = -2;
+  static final int EXISTS    = -3;
 
   /** The library's exports, bound once. */
   public static final class Library {
@@ -197,7 +200,7 @@ public final class DiskAnnGraph implements AutoCloseable {
     return found[0];
   }
 
-  /** Gives rows new ids, all or none. */
+  /** Gives rows new ids, all at once; an old id that is not there is left out. */
   public void remap(final long[] oldIds, final long[] newIds) {
     if (oldIds.length != newIds.length)
       throw new IllegalArgumentException("remap: " + oldIds.length + " old ids, " + newIds.length + " new ids");

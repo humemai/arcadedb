@@ -18,8 +18,8 @@ package com.arcadedb.index.vector;
 import com.arcadedb.database.RID;
 
 /**
- * Read access to what an LSM_VECTOR index holds, for a graph that is not inside the index yet (prototype). It lives in the engine's package
- * because these members are package-private; the engine itself is unchanged.
+ * What the measuring program and the tests read of an LSM_VECTOR index. It lives in the engine's package because these members are
+ * package-private.
  */
 public final class VectorIndexReader {
   private final LSMVectorIndex index;
@@ -28,27 +28,28 @@ public final class VectorIndexReader {
     this.index = index;
   }
 
-  public LSMVectorIndex index() {
-    return index;
+  /** Whether the index asked for another graph and has it, rather than JVector. */
+  public boolean usesNativeGraph() {
+    return index.nativeGraph() != null;
   }
 
-  /** The ids of the live vectors, ascending. */
-  public int[] liveIds() {
-    return index.vectorIndex().getAllVectorIds().toArray();
-  }
-
-  /** Null when the id is not live. */
-  public RID rid(final int id) {
-    return index.vectorIndex().getRid(id);
-  }
-
-  /** The stored vector of an id, null when it is not live or cannot be scored. */
-  public float[] vector(final int id) {
-    return index.readPersistedVectorArray(id);
+  /** The live rows of the native graph and those no path reaches; null without a built one. */
+  public NativeVectorGraph.Walk nativeWalk() {
+    return index.nativeGraph() == null ? null : index.nativeGraph().walk();
   }
 
   /** Rows of the current JVector graph that no path from its entry reaches, or -1 without a graph. */
   public int jvectorUnreachable() {
     return index.getGraphIndex() == null ? -1 : index.findUnreachableOrdinals(index.getGraphIndex()).length;
+  }
+
+  /** Rows of the delta buffer. */
+  public int deltaRows() {
+    return Math.toIntExact(index.getStats().get("deltaVectorsCount"));
+  }
+
+  /** As if no provider had been looked for yet, so that a test can take the library away. */
+  public static void forgetNativeProviderForTest() {
+    NativeGraphPath.forgetProviderForTest();
   }
 }

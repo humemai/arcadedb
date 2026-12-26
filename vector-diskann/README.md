@@ -1,11 +1,21 @@
 # arcadedb-vector-diskann (prototype)
 
-A DiskANN3 graph beside ArcadeDB's `LSM_VECTOR` index, to measure it. Not a part of the build: no `pom.xml`, and the index's write path does not use it.
+A DiskANN3 graph behind ArcadeDB's `LSM_VECTOR` index, to measure it beside JVector. Not a part of the build: no `pom.xml`.
 
-- `native/`: a Rust library with a small C interface over the DiskANN3 crates (`diskann`, pinned and unmodified). The graph and 8-bit codes live in native memory and can be saved to a file and loaded.
-- `src/main/java`: the FFM binding (Java 22 or later), a builder that reads an index's live vectors and reranks from the stored ones, and `Bench`, the measuring program.
+- `native/`: a Rust library with a small C interface over the DiskANN3 crates (`diskann`, pinned and unmodified). The graph and 8-bit codes live in native memory.
+- `src/main/java`: the FFM binding (Java 22 or later), the provider the engine loads, and `Bench`, the measuring program.
 - `build.sh <out dir> [test]`: builds without Maven. `kit/make-kit.sh` puts a build into a folder a host can run (`kit/run_ab.sh`).
 
-The start point is a copy of one row, the closest to the mean of 1,000 sampled rows. Deleting that row keeps the copy (never returned), so its 8-bit code stays in memory and in saved files until the graph is built anew. The made-up start points tried before failed on one shape of data each (the mean: rows unreachable; the zero vector: recall for queries unlike the data).
+## Using it
+
+An index whose metadata says `graphImplementation: diskann` keeps its live writes and searches in the DiskANN3 graph. The default, `jvector`, is unchanged. It needs the module jar and `-Darcadedb.diskann.library=<path of libarcadedb_diskann.so>`; without them the index uses JVector and a warning says so once. Quantization, `INT8` vectors, `DOT_PRODUCT`, and replicated databases also stay on JVector.
+
+- A committed put is in the graph when put returns. A delete leaves the graph once the commit can no longer be undone. A failed commit takes its inserts back.
+- There is no delta buffer and no rebuild. A search walks the graph, drops ids that are no longer live, and ranks on the stored vectors. A search with an allow list scans.
+- Below 256 rows there is no graph (nothing to train the codes on) and searches scan.
+- The graph is not saved. It is built from the pages on first use after an open (or at the end of `CREATE INDEX`), and writers wait meanwhile.
+- Not there: grouped search, a vector cache for ranking, ArcadeDB's memory budgets, a snapshot file, replicas.
+
+The start point is a copy of one row, the closest to the mean of 1,000 sampled rows. Deleting that row keeps the copy (never returned), so its 8-bit code stays in memory until the graph is built anew. The made-up start points tried before failed on one shape of data each (the mean: rows unreachable; the zero vector: recall for queries unlike the data).
 
 Linux x86-64 with AVX2 only.

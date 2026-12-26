@@ -269,14 +269,17 @@ fn a_saved_graph_loads_and_answers_the_same_and_a_damaged_file_is_refused() {
 }
 
 #[test]
-fn remap_renames_rows_all_or_nothing() {
+fn remap_renames_rows() {
     let data = rows(300, 23);
     let (g, _) = built(&data);
     let remap = |old: &[u64], new: &[u64]| {
         // SAFETY: a live handle and two arrays of the given length
         unsafe { dg_remap(g.0, old.len() as u64, old.as_ptr(), new.as_ptr()) }
     };
-    assert_eq!(remap(&[1, 9999], &[500, 501]), DG_E_ARG);
+    // an old id that is not there is left out
+    assert_eq!(remap(&[1, 9999], &[500, 501]), DG_OK);
+    assert_eq!(g.search(&data[1], 1, 64), vec![500]);
+    assert_eq!(remap(&[500], &[1]), DG_OK);
     assert_eq!(remap(&[1, 2], &[500, 3]), DG_E_ARG);
     assert_eq!(g.search(&data[1], 1, 64), vec![1]);
     // the new ids of a compaction overlap the old ones

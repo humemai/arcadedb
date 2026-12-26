@@ -21,6 +21,7 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.vector.LSMVectorIndex;
+import com.arcadedb.index.vector.NativeVectorGraph;
 import com.arcadedb.index.vector.VectorIndexReader;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
@@ -43,20 +44,27 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
- * The measuring program of the prototype, one arm per process: {@code load}, {@code jvector} (search), {@code diskann} (build and search),
- * {@code stream} (adds, updates, and deletes on the JVector index until it has rebuilt several times). Arguments are {@code key=value}; every
- * result is one JSON line appended to {@code out}.
+ * The measuring program of the prototype, one arm per process: {@code load}, {@code search}, and {@code stream} (adds, updates, and deletes
+ * beside searches). {@code graph=diskann} creates the index with that graph, or requires it of the index that is opened. A stream stops
+ * after {@code rebuilds} rebuilds, measuring after each, or after {@code ops} operations, measuring after those listed in {@code at}.
+ * Arguments are {@code key=value}; every result is one JSON line appended to {@code out}.
  */
 public final class Bench {
   private static final int    K           = 10;
@@ -84,8 +92,7 @@ public final class Bench {
     final Bench bench = new Bench(args);
     switch (argv[0]) {
       case "load" -> bench.load();
-      case "jvector" -> bench.jvector();
-      case "diskann" -> bench.diskann();
+      case "search" -> bench.search();
       case "stream" -> bench.stream();
       default -> throw new IllegalArgumentException("Unknown mode " + argv[0]);
     }
@@ -129,12 +136,14 @@ public final class Bench {
         final double insertSeconds = seconds(start);
         memory.record(emit("load", "insert").put("n", n).put("seconds", insertSeconds));
         start = System.nanoTime();
-        db.command("sql",
-            "CREATE INDEX ON Doc (vector) LSM_VECTOR METADATA {\"dimensions\": " + base.dimensions + ", \"similarity\": \"COSINE\"}");
+        db.command("sql", "CREATE INDEX ON Doc (vector) LSM_VECTOR METADATA {\"dimensions\": " + base.dimensions + ", \"similarity\": \"COSINE\""
+            + (nativeWanted() ? ", \"graphImplementation\": \"" + args.get("graph") + "\"" : "") + "}");
+        requireGraph(index(db));
         index(db).buildVectorGraphNow();
-        memory.record(emit("load", "index").put("n", n).put("seconds", seconds(start))
-            .put("unreachable", new VectorIndexReader(index(db)).jvectorUnreachable()));
+        memory.record(emit("load", "index").put("n", n).put("seconds", seconds(start)).put("unreachable", unreachable(index(db))));
       }
+      if (!args.containsKey("truth"))
+        return;
       final int[] live = new int[n];
       Arrays.setAll(live, i -> i);
       final int[][] truth = truth(base, live, n, queries, 0, TUNE + EVAL, threads);
@@ -146,45 +155,48 @@ public final class Bench {
     }
   }
 
-  private void jvector() throws IOException {
+  private void search() throws IOException {
     try (final Vectors queries = new Vectors(Path.of(required("queries")));
         final DatabaseFactory factory = new DatabaseFactory(required("db"));
         final Database db = factory.open()) {
       final int[][] truth = readTruth();
       memory.reset();
       final LSMVectorIndex index = index(db);
+      requireGraph(index);
       final long start = System.nanoTime();
       index.findNeighborsFromVector(queries.row(0), K);
-      memory.record(emit("jvector", "open").put("first_search_seconds", seconds(start)).put("provider", jvectorProvider()));
+      final JSONLine open = emit("search", "open").put("first_search_seconds", seconds(start)).put("jvector_provider", jvectorProvider());
+      nativeStats(open, index);
+      memory.record(open);
       final Search search = (query, effort) -> index.findNeighborsFromVector(query, K, effort);
-      final int effort = tune("jvector", db, queries, truth, search);
-      evaluate("jvector", db, queries, truth, search, effort);
-      emit("jvector", "end").put("rebuilds", stat(index, "graphRebuildCount"))
-          .put("unreachable", new VectorIndexReader(index).jvectorUnreachable()).write();
+      final int effort = tune("search", db, queries, truth, search);
+      evaluate("search", db, queries, truth, search, effort);
+      emit("search", "end").put("rebuilds", stat(index, "graphRebuildCount")).put("unreachable", unreachable(index)).write();
     }
   }
 
-  private void diskann() throws IOException {
-    final DiskAnnGraph.Library library = new DiskAnnGraph.Library(Path.of(required("lib")));
-    try (final Vectors queries = new Vectors(Path.of(required("queries")));
-        final DatabaseFactory factory = new DatabaseFactory(required("db"));
-        final Database db = factory.open()) {
-      final int[][] truth = readTruth();
-      memory.reset();
-      final VectorIndexReader reader = new VectorIndexReader(index(db));
-      final long start = System.nanoTime();
-      try (final DiskAnnIndex diskann = DiskAnnIndex.build(reader, library, DiskAnnGraph.Settings.DEFAULT, number("threads", 4))) {
-        final DiskAnnGraph.Walk walk = diskann.graph().walk();
-        memory.record(emit("diskann", "build").put("seconds", seconds(start)).put("live", walk.live()).put("unreachable", walk.unreached())
-            .put("native_graph_bytes", diskann.graph().nativeBytes()));
-        final int candidates = number("rerank", 3 * K);
-        narrowest = candidates;
-        final Search search = (query, effort) -> diskann.search(query, K, effort, candidates);
-        final int effort = tune("diskann", db, queries, truth, search);
-        evaluate("diskann", db, queries, truth, search, effort);
-        emit("diskann", "end").put("rerank_candidates", candidates).put("rebuilds", stat(reader.index(), "graphRebuildCount")).write();
-      }
-    }
+  private boolean nativeWanted() {
+    return args.containsKey("graph");
+  }
+
+  /** An arm that asked for another graph must not measure JVector in its place. */
+  private void requireGraph(final LSMVectorIndex index) {
+    if (new VectorIndexReader(index).usesNativeGraph() != nativeWanted())
+      throw new IllegalStateException("The index does not have the graph this arm asks for, graph=" + args.get("graph"));
+  }
+
+  private static long unreachable(final LSMVectorIndex index) {
+    final VectorIndexReader reader = new VectorIndexReader(index);
+    if (!reader.usesNativeGraph())
+      return reader.jvectorUnreachable();
+    final NativeVectorGraph.Walk walk = reader.nativeWalk();
+    return walk == null ? -1 : walk.unreached();
+  }
+
+  private void nativeStats(final JSONLine line, final LSMVectorIndex index) {
+    if (nativeWanted())
+      line.put("native_graph_build_ms", stat(index, "nativeGraphBuildMillis")).put("native_graph_builds", stat(index, "nativeGraphBuilds"))
+          .put("native_graph_bytes", stat(index, "nativeGraphBytes"));
   }
 
   /**
@@ -202,6 +214,11 @@ public final class Bench {
         final Database db = factory.open()) {
       final int n = (int) db.countType("Doc", false);
       final int maxOps = number("ops", 6 * n);
+      // with a list of points the stream stops after ops operations; without one, after the wanted rebuilds
+      final Set<Integer> at = new HashSet<>();
+      if (args.containsKey("at"))
+        for (final String point : args.get("at").split(","))
+          at.add(Integer.parseInt(point));
       if (n + (long) maxOps > base.rows)
         throw new IllegalArgumentException("The stream needs " + (n + (long) maxOps) + " rows, the base file has " + base.rows);
       // ids n.. are the added rows; a live id has its file row, a deleted one -1
@@ -216,7 +233,12 @@ public final class Bench {
       final int effort = Integer.parseInt(required("effort"));
       memory.reset();
       final LSMVectorIndex index = index(db);
+      requireGraph(index);
+      final long opened = System.nanoTime();
       index.findNeighborsFromVector(queries.row(0), K, effort);
+      final JSONLine open = emit("stream", "open").put("first_search_seconds", seconds(opened));
+      nativeStats(open, index);
+      memory.record(open);
       final long startRebuilds = stat(index, "graphRebuildCount");
 
       final ReentrantReadWriteLock pause = new ReentrantReadWriteLock(true);
@@ -255,10 +277,11 @@ public final class Bench {
       int nextRow = n;
       int ops = 0;
       int writeErrors = 0;
-      long checkpoints = 0;
+      long rebuildsMeasured = 0;
+      int measuredAt = -1;
       long due = System.nanoTime();
       try {
-        while (ops < maxOps && checkpoints < wanted) {
+        while (ops < maxOps && (!at.isEmpty() || rebuildsMeasured < wanted)) {
           due = await(due + 1_000_000_000L / rate);
           final int kind = ops % 3;
           int target = -1;
@@ -291,35 +314,91 @@ public final class Bench {
           }
           ops++;
 
-          if (ops % 100 == 0 || ops == maxOps) {
-            final long rebuilt = stat(index, "graphRebuildCount") - startRebuilds;
-            if (rebuilt > checkpoints) {
-              pause.writeLock().lock();
-              try {
-                pauses.incrementAndGet();
-                checkpoints = rebuilt;
-                final JSONLine line = emit("stream", "rebuild").put("rebuilds", rebuilt).put("ops", ops);
-                memory.record(line.put("search", searches.drain()).put("write", writes.drain()), false);
-                final int[][] truth = truth(base, rowOf, nextId, queries, TUNE, checked, threads);
-                line.put("recall", recall(db, queries, truth, TUNE, (q, e) -> index.findNeighborsFromVector(q, K, e), effort, null))
-                    .put("unreachable", new VectorIndexReader(index).jvectorUnreachable())
-                    .put("delta_rows", stat(index, "deltaVectorsCount")).write();
-                memory.reset();
-              } finally {
-                pause.writeLock().unlock();
-              }
-              due = System.nanoTime();
+          final long rebuilt = at.isEmpty() && ops % 100 == 0 ? stat(index, "graphRebuildCount") - startRebuilds : rebuildsMeasured;
+          final boolean last = ops == maxOps || at.isEmpty() && rebuilt >= wanted;
+          if (rebuilt > rebuildsMeasured || at.contains(ops) || last && measuredAt != ops) {
+            pause.writeLock().lock();
+            try {
+              pauses.incrementAndGet();
+              rebuildsMeasured = rebuilt;
+              measuredAt = ops;
+              final JSONLine line = emit("stream", "checkpoint").put("rebuilds", stat(index, "graphRebuildCount") - startRebuilds)
+                  .put("ops", ops);
+              // memory first: what the measuring below allocates is not the database's
+              memory.record(line.put("search", searches.drain()).put("write", writes.drain()), false);
+              final int[][] truth = truth(base, rowOf, nextId, queries, TUNE, checked, threads);
+              check(line, index, base, queries, rowOf, ridOf, nextId, truth, effort, threads);
+              nativeStats(line, index);
+              line.put("unreachable", unreachable(index)).put("delta_rows", stat(index, "deltaVectorsCount")).write();
+              memory.reset();
+            } finally {
+              pause.writeLock().unlock();
             }
+            due = System.nanoTime();
           }
         }
       } finally {
         stop.set(true);
         searcher.join();
       }
-      final JSONLine end = emit("stream", "end").put("ops", ops).put("rebuilds", stat(index, "graphRebuildCount") - startRebuilds)
+      final JSONLine end = emit("stream", "end").put("ops", ops).put("ops_wanted", at.isEmpty() ? -1 : maxOps).put("rebuilds", stat(index, "graphRebuildCount") - startRebuilds)
           .put("search_errors", searchErrors.get()).put("write_errors", writeErrors).put("search", searches.drain()).put("write", writes.drain());
       memory.record(end);
     }
+  }
+
+  /**
+   * With the writes stopped: recall of {@code truth}; live rows that a search for their own vector does not return (a sample of
+   * {@code selfsample} of them); and rows returned that are deleted, over all of these searches.
+   */
+  private void check(final JSONLine line, final LSMVectorIndex index, final Vectors base, final Vectors queries, final int[] rowOf,
+      final RID[] ridOf, final int ids, final int[][] truth, final int effort, final int threads) throws Exception {
+    final Map<RID, Integer> live = new HashMap<>();
+    for (int id = 0; id < ids; id++)
+      if (rowOf[id] >= 0)
+        live.put(ridOf[id], rowOf[id]);
+    int hits = 0;
+    int deletedReturned = 0;
+    for (int q = 0; q < truth.length; q++)
+      for (final Pair<RID, Float> hit : index.findNeighborsFromVector(queries.row(TUNE + q), K, effort)) {
+        final Integer row = live.get(hit.getFirst());
+        if (row == null)
+          deletedReturned++;
+        else
+          for (final int wanted : truth[q])
+            if (wanted == row) {
+              hits++;
+              break;
+            }
+      }
+
+    final List<Map.Entry<RID, Integer>> sample = new ArrayList<>(live.entrySet());
+    sample.sort(Map.Entry.comparingByValue());
+    Collections.shuffle(sample, new Random(3));
+    final int checked = Math.min(sample.size(), number("selfsample", 100_000));
+    final AtomicInteger next = new AtomicInteger();
+    final AtomicInteger missed = new AtomicInteger();
+    final AtomicInteger dead = new AtomicInteger();
+    try (final ExecutorService pool = Executors.newFixedThreadPool(threads)) {
+      final List<Future<?>> workers = new ArrayList<>();
+      for (int t = 0; t < threads; t++)
+        workers.add(pool.submit(() -> {
+          for (int i = next.getAndIncrement(); i < checked; i = next.getAndIncrement()) {
+            boolean found = false;
+            for (final Pair<RID, Float> hit : index.findNeighborsFromVector(base.row(sample.get(i).getValue()), K, effort)) {
+              if (!live.containsKey(hit.getFirst()))
+                dead.incrementAndGet();
+              found |= hit.getFirst().equals(sample.get(i).getKey());
+            }
+            if (!found)
+              missed.incrementAndGet();
+          }
+        }));
+      for (final Future<?> worker : workers)
+        worker.get();
+    }
+    line.put("recall", (double) hits / (K * truth.length)).put("live_rows", live.size()).put("live_rows_searched_for", checked)
+        .put("live_rows_never_returned", missed.get()).put("deleted_rows_returned", deletedReturned + dead.get());
   }
 
   // ---------------------------------------------------------------- search and recall
@@ -328,13 +407,10 @@ public final class Bench {
     List<Pair<RID, Float>> search(float[] query, int effort);
   }
 
-  /** A search never walks with a beam narrower than this. */
-  private int narrowest;
-
   private int tune(final String arm, final Database db, final Vectors queries, final int[][] truth, final Search search) throws IOException {
     for (final int effort : EFFORTS) {
       final double recall = recall(db, queries, truth, 0, search, effort, null, TUNE);
-      emit(arm, "tune").put("effort", effort).put("beam", Math.max(effort, narrowest)).put("recall", recall).write();
+      emit(arm, "tune").put("effort", effort).put("recall", recall).write();
       if (recall >= TUNE_TARGET || effort == EFFORTS[EFFORTS.length - 1])
         return effort;
     }
@@ -345,7 +421,7 @@ public final class Bench {
       final int effort) throws IOException {
     final Latencies latencies = new Latencies();
     final double recall = recall(db, queries, truth, TUNE, search, effort, latencies, EVAL);
-    memory.record(emit(arm, "search").put("effort", effort).put("beam", Math.max(effort, narrowest)).put("recall", recall).put("search", latencies.drain()));
+    memory.record(emit(arm, "search").put("effort", effort).put("recall", recall).put("search", latencies.drain()));
   }
 
   private static double recall(final Database db, final Vectors queries, final int[][] truth, final int from, final Search search,

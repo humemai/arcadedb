@@ -110,6 +110,10 @@ final class VectorSearch {
       // A statement already terminated, or already past its deadline, gets no search at all (issue #9896)
       guard.check();
 
+      final NativeGraphPath nativeGraph = index.nativeGraph();
+      if (nativeGraph != null)
+        return nativeGraph.search(queryVector, requestedK, efSearch, allowList, guard);
+
       // Ensure graph is available (lazy-load from disk if needed, or build if not persisted)
       index.ensureGraphAvailable(guard);
 

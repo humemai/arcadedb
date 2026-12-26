@@ -1,0 +1,93 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package com.arcadedb.index.vector.diskann;
+
+import com.arcadedb.index.vector.NativeVectorGraph;
+
+import java.nio.file.Path;
+
+/** The engine's way to a {@link DiskAnnGraph}: loads the library named by {@code -Darcadedb.diskann.library}, or fails. */
+public final class DiskAnnProvider implements NativeVectorGraph.Provider {
+  public static final String LIBRARY_PROPERTY = "arcadedb.diskann.library";
+
+  private final DiskAnnGraph.Library library;
+
+  public DiskAnnProvider() {
+    final String file = System.getProperty(LIBRARY_PROPERTY);
+    if (file == null)
+      throw new IllegalStateException("-D" + LIBRARY_PROPERTY + " does not name the native library");
+    library = new DiskAnnGraph.Library(Path.of(file));
+  }
+
+  @Override
+  public String name() {
+    return "diskann";
+  }
+
+  @Override
+  public NativeVectorGraph create(final boolean cosine, final int degree, final int maxDegree, final int buildBeam, final float alpha,
+      final float[][] sample) {
+    final DiskAnnGraph graph = DiskAnnGraph.create(library, cosine ? DiskAnnGraph.Metric.COSINE : DiskAnnGraph.Metric.L2,
+        new DiskAnnGraph.Settings(degree, maxDegree, buildBeam, alpha), sample);
+    return new NativeVectorGraph() {
+      @Override
+      public void insert(final long id, final float[] vector) {
+        try {
+          graph.insert(id, vector);
+        } catch (final DiskAnnGraph.DiskAnnException e) {
+          if (e.code() != DiskAnnGraph.EXISTS)
+            throw e;
+        }
+      }
+
+      @Override
+      public void delete(final long id) {
+        try {
+          graph.delete(id);
+        } catch (final DiskAnnGraph.DiskAnnException e) {
+          if (e.code() != DiskAnnGraph.NOT_FOUND)
+            throw e;
+        }
+      }
+
+      @Override
+      public long[] search(final float[] query, final int k, final int effort) {
+        return graph.search(query, k, effort);
+      }
+
+      @Override
+      public void remap(final long[] oldIds, final long[] newIds) {
+        graph.remap(oldIds, newIds);
+      }
+
+      @Override
+      public Walk walk() {
+        final DiskAnnGraph.Walk walk = graph.walk();
+        return new Walk(walk.live(), walk.unreached());
+      }
+
+      @Override
+      public long nativeBytes() {
+        return graph.nativeBytes();
+      }
+
+      @Override
+      public void close() {
+        graph.close();
+      }
+    };
+  }
+}

@@ -149,6 +149,9 @@ final class VectorGraphBuilder {
 
     final GraphBuildRun run = startGraphBuildRun(graphCallback, compactDataFile, buildCacheCapacityCap);
     final int[] vectorIds = readAndPublishLiveSet(run);
+    // a compaction of an index with a native graph is the rewrite of the data file alone
+    if (index.nativeGraph() != null)
+      return;
     if (!validateAndPreload(run, vectorIds))
       return;
 

@@ -3,9 +3,11 @@
 # The arms, one JVM each, in its own systemd scope, on its own copy of one database (768d wiki-cohere, cosine, one bucket):
 #   jvector          the LSM_VECTOR index as it is
 #   jvnative         the same with arcadedb.vectorIndex.nativeVectorization=true
-#   diskann          a DiskANN3 graph built from the same database, exact rerank from the stored vectors
+#   diskann          the same index with graphImplementation=diskann, on its own database loaded the same way
 #   stream-jvector   adds, updates, and deletes (equal shares, 200/s) with 20 searches/s until the index has rebuilt 5 more times
 #   stream-jvnative  the same with native vectors
+#   stream-diskann   the same stream on the diskann database. It has no rebuilds, so it stops after as many operations as
+#                    stream-jvector did, and measures after the same ones
 # Writes <label>/summary.md (verdict on the last line), <label>/results.jsonl and one log per arm.
 # Exit 0 the job ran to its end (an arm that crashed or ran out of memory is a result), 2 usage or a host that cannot run it.
 # JAVA (a JDK 25 bin folder), DATA (the folder of the vector files), WORK (on a disk, not in memory), and SCOPE_SLICE may be set.
@@ -46,9 +48,9 @@ arm() {
     [ "$option" = - ] || extra=("$option")
     local start=$SECONDS
     systemd-run --user --scope -q ${SCOPE_SLICE:+--slice="$SCOPE_SLICE"} -- timeout -k 30 "$LIMIT" "$J/java" -Xms$HEAP -Xmx$HEAP -XX:+AlwaysPreTouch -XX:ActiveProcessorCount=4 \
-        --add-modules jdk.incubator.vector --enable-native-access=ALL-UNNAMED -Djava.io.tmpdir="$W/tmp" "${extra[@]}" \
+        --add-modules jdk.incubator.vector --enable-native-access=ALL-UNNAMED -Djava.io.tmpdir="$W/tmp" -Darcadedb.diskann.library="$HERE/lib/libarcadedb_diskann.so" "${extra[@]}" \
         -cp "$CP" com.arcadedb.index.vector.diskann.Bench "$mode" out="$R" label="$name" base="$BASE" queries="$QUERIES" \
-        truth="$W/truth" threads=4 lib="$HERE/lib/libarcadedb_diskann.so" "$@" > "$O/$name.log" 2>&1
+        threads=4 "$@" > "$O/$name.log" 2>&1
     local code=$?
     arms+=("$name: exit $code, $((SECONDS - start)) s")
     echo "${arms[-1]}"
@@ -56,23 +58,34 @@ arm() {
 }
 # a fresh copy of the loaded database, out of the file cache, so that each arm reads and is charged its own pages
 fresh() {
-    rm -rf -- "$W/db" && cp -r "$W/loaded" "$W/db" && sync -f "$W/db" &&
+    rm -rf -- "$W/db" && cp -r "$W/$1" "$W/db" && sync -f "$W/db" &&
         find "$W/db" -type f -exec sh -c 'for f; do dd if="$f" iflag=nocache count=0 status=none; done' sh {} +
 }
 effort_of() { grep -a "\"arm\":\"$1\",\"phase\":\"search\"" "$R" | grep -o '"effort":[0-9]*' | tail -1 | cut -d: -f2; }
 
 loaded=no
-if arm load load - db="$W/loaded" n=$N; then
+if arm load load - db="$W/loaded" n=$N truth="$W/truth"; then
     loaded=yes
-    fresh && arm jvector jvector - db="$W/db"
-    fresh && arm jvnative jvector "$NATIVE_ON" db="$W/db"
-    fresh && arm diskann diskann - db="$W/db"
+    fresh loaded && arm jvector search - db="$W/db" truth="$W/truth"
+    fresh loaded && arm jvnative search "$NATIVE_ON" db="$W/db" truth="$W/truth"
+    if arm load-diskann load - db="$W/loaded-diskann" n=$N graph=diskann; then
+        fresh loaded-diskann && arm diskann search - db="$W/db" graph=diskann truth="$W/truth"
+    fi
     for kind in jvector jvnative; do
         effort="$(effort_of "$kind")"
         if [ -z "$effort" ]; then arms+=("stream-$kind: not run, the $kind search arm gave no effort"); continue; fi
         option=-; [ "$kind" = jvector ] || option="$NATIVE_ON"
-        fresh && arm "stream-$kind" stream "$option" db="$W/db" effort="$effort"
+        fresh loaded && arm "stream-$kind" stream "$option" db="$W/db" effort="$effort"
     done
+    effort="$(effort_of diskann)"
+    # the operations of stream-jvector, only if it ran to its end
+    ops="$(grep -a '"arm":"stream-jvector","phase":"end"' "$R" | grep -o '"ops":[0-9]*' | cut -d: -f2)"
+    at="$(grep -a '"arm":"stream-jvector"' "$R" | grep -a '"phase":"checkpoint"' | grep -o '"ops":[0-9]*' | cut -d: -f2 | paste -sd,)"
+    if [ -n "$effort" ] && [ -n "$ops" ] && [ -n "$at" ]; then
+        fresh loaded-diskann && arm stream-diskann stream - db="$W/db" effort="$effort" graph=diskann ops="$ops" at="$at"
+    else
+        arms+=("stream-diskann: not run, it needs the diskann effort and a stream-jvector that ran to its end")
+    fi
 fi
 
 T1=$(throttled); ELAPSED=$((SECONDS - S0)); [ "$ELAPSED" -gt 0 ] || ELAPSED=1
@@ -80,11 +93,23 @@ T1=$(throttled); ELAPSED=$((SECONDS - S0)); [ "$ELAPSED" -gt 0 ] || ELAPSED=1
 PCT=$(awk -v d=$((T1 - T0)) -v s=$ELAPSED 'BEGIN { printf "%.1f", d / (s * 10) }')
 { echo "# DiskANN3 beside JVector inside ArcadeDB: $OUT, $N rows"
   echo
-  echo "**The DiskANN3 arm is not yet inside the index's write path.** The ArcadeDB index under it, with its vector locations, delta buffer, and caches, is opened but does no graph work, and the DiskANN3 graph takes no writes here: its memory figures are a lower limit, and this is not a full comparison. It has no stream arm."
+  echo "**A prototype.** What each arm includes and leaves out:"
   echo
-  echo "The DiskANN3 graph starts its searches at a copy of one row, the closest to the mean of 1,000 sampled rows. With the mean itself about 4% of real rows could not be reached; with the zero vector recall fell for queries unlike the data."
+  echo "| | jvector, jvnative (and their streams) | diskann, stream-diskann |"
+  echo "|---|---|---|"
+  echo "| Writes reach the index inside the commit | yes, delta buffer | yes, graph insert and delete |"
+  echo "| Graph saved to disk | yes | no: built from the pages on first use after every open |"
+  echo "| Vector cache for searches | yes | no: every candidate is ranked on a vector read from its record |"
+  echo "| Writers during the first graph build | as ArcadeDB does it | wait for it, or time out |"
+  echo "| Quantization, grouped search, replication | ArcadeDB's | not supported |"
+  echo "| Memory outside the heap counted by ArcadeDB's budgets | - | no |"
+  echo "| Restart after a kill, replicas | ArcadeDB's | not measured |"
   echo
-  echo "Memory: \`peak_outside_heap_bytes\` is peak anonymous memory less the fixed, pre-touched heap ($HEAP). \`cgroup_peak_bytes\` is the arm's own scope, with the file pages that arm read first. \`live_heap_after_gc_bytes\` is the heap in use after a collection. Latencies are in microseconds."
+  echo "The stream of stream-diskann has as many operations as stream-jvector's and is measured after the same ones. \`live_rows_never_returned\` counts rows (of \`live_rows_searched_for\`) that a top-10 search for their own vector does not return, so exact duplicates and a narrow beam count too. \`unreachable\` counts graph rows no path reaches; for JVector it leaves out the delta buffer."
+  echo
+  echo "The DiskANN3 graph starts its searches at a copy of one row, the closest to the mean of 1,000 sampled rows."
+  echo
+  echo "Memory: \`peak_outside_heap_bytes\` is peak anonymous memory less the fixed, pre-touched heap ($HEAP). \`cgroup_peak_bytes\` is the arm's own scope, with the file pages that arm read first. \`live_heap_after_gc_bytes\` is the heap in use after a collection. Latencies are in microseconds; a stream's include the wait behind its schedule."
   echo
   cat "$O/host.txt"
   echo "thermal throttling: ${PCT}% of $ELAPSED s"

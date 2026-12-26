@@ -53,7 +53,7 @@ public class LSMVectorIndexMetadata extends IndexMetadata {
       "maxConnections", "beamWidth", "efSearch", "neighborOverflowFactor", "alphaDiversityRelaxation", "idPropertyName",
       "locationCacheSize", "graphBuildCacheSize", "mutationsBeforeRebuild", "inactivityRebuildTimeoutMs",
       "storeVectorsInGraph", "addHierarchy", "pqSubspaces", "pqClusters", "pqCenterGlobally", "pqTrainingLimit", "fusedPQ",
-      "rerankOversample", "sizeOnFirstVector");
+      "rerankOversample", "sizeOnFirstVector", "graphImplementation");
 
   /** The largest {@link #maxConnections} a new index may declare, see {@link #checkGraphParametersBound}. */
   public static final int   MAX_CONNECTIONS_BOUND = 2048;
@@ -102,6 +102,9 @@ public class LSMVectorIndexMetadata extends IndexMetadata {
    */
   public int                      maxConnections           = 32;
   public int                      beamWidth                = 100;
+  /** The graph the index writes and searches: JVector, or another one found on the classpath (prototype). */
+  public static final String      GRAPH_JVECTOR            = "jvector";
+  public String                   graphImplementation      = GRAPH_JVECTOR;
   public int                      efSearch                 = 100;  // Search beam width (higher = better recall but slower)
   /**
    * Whether {@link #efSearch} was actually configured, as opposed to sitting at its default. The search path used
@@ -181,6 +184,7 @@ public class LSMVectorIndexMetadata extends IndexMetadata {
     copy.pqTrainingLimit = pqTrainingLimit;
     copy.fusedPQ = fusedPQ;
     copy.rerankOversample = rerankOversample;
+    copy.graphImplementation = graphImplementation;
     return copy;
   }
 
@@ -264,6 +268,16 @@ public class LSMVectorIndexMetadata extends IndexMetadata {
 
     if (json.has("rerankOversample"))
       setRerankOversample(metadataInt(json, "rerankOversample"));
+
+    if (json.has("graphImplementation"))
+      setGraphImplementation(json.getString("graphImplementation"));
+  }
+
+  public void setGraphImplementation(final String graphImplementation) {
+    final String name = graphImplementation.toLowerCase(Locale.ROOT);
+    if (!name.equals(GRAPH_JVECTOR) && !name.equals("diskann"))
+      throw new IndexException("Invalid graphImplementation: " + graphImplementation + ". Supported values: jvector, diskann");
+    this.graphImplementation = name;
   }
 
   /**
@@ -303,6 +317,7 @@ public class LSMVectorIndexMetadata extends IndexMetadata {
       case "pqTrainingLimit" -> pqTrainingLimit;
       case "fusedPQ" -> fusedPQ;
       case "rerankOversample" -> rerankOversample;
+      case "graphImplementation" -> graphImplementation;
       default -> null;
     };
   }
@@ -637,5 +652,8 @@ public class LSMVectorIndexMetadata extends IndexMetadata {
     // database, not on the first search of every door that reads the index default
     if (metadata.has("rerankOversample"))
       setRerankOversample(metadataInt(metadata, "rerankOversample"));
+
+    if (metadata.has("graphImplementation"))
+      setGraphImplementation(metadata.getString("graphImplementation"));
   }
 }

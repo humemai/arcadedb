@@ -212,26 +212,25 @@ impl Graph {
         Ok(true)
     }
 
-    /// Gives rows new ids, all at once (the host renumbers its ids when it rewrites its data file). `Err`: an old id is not there or a new one is
-    /// taken twice; nothing has changed then.
+    /// Gives rows new ids, all at once (the host renumbers its ids when it rewrites its data file). An old id that is not there is left out.
+    /// `Err`: a new id is taken twice; nothing has changed then.
     pub fn remap(&self, old: &[u64], new: &[u64]) -> Result<(), String> {
         let _w = self.writes.write();
         let _n = self.names.write();
         let mut ids = self.ids.lock();
         let mut moved = Vec::with_capacity(old.len());
         let mut left = ids.clone();
-        for &o in old {
-            moved.push(
-                left.remove(&o)
-                    .ok_or_else(|| format!("remap: id {o} is not there"))?,
-            );
+        for (&o, &n) in old.iter().zip(new) {
+            if let Some(slot) = left.remove(&o) {
+                moved.push((n, slot));
+            }
         }
-        for (&n, &slot) in new.iter().zip(&moved) {
+        for &(n, slot) in &moved {
             if left.insert(n, slot).is_some() {
                 return Err(format!("remap: id {n} is taken twice"));
             }
         }
-        for (&n, &slot) in new.iter().zip(&moved) {
+        for &(n, slot) in &moved {
             self.store.set_id(slot, n);
         }
         *ids = left;

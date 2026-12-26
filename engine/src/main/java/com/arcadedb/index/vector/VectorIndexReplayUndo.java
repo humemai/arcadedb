@@ -237,6 +237,7 @@ class VectorIndexReplayUndo implements IndexReplayConclusion {
    */
   @Override
   public void publishIndexReplay() {
+    index.replayCommitted(this);
     index.putsConcluded(putRids, putCount, bulkPut);
   }
 }
