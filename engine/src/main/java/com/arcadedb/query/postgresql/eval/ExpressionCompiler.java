@@ -447,6 +447,14 @@ public final class ExpressionCompiler {
     return false;
   }
 
+  /** The condition with these terms after it, {@code null} for none at all. */
+  public static Expression and(final Expression condition, final List<Expression> terms) {
+    Expression all = condition;
+    for (final Expression term : terms)
+      all = all == null ? term : new Expression.BinaryOp(term.position(), Expression.BinaryOperator.AND, all, term);
+    return all;
+  }
+
   /** The direct sub-expressions of an expression. */
   public static List<Expression> children(final Expression expression) {
     final List<Expression> out = new ArrayList<>();
@@ -1673,7 +1681,7 @@ public final class ExpressionCompiler {
         return null;
       final Object y = r.eval(row);
       return y == null ? null : (String) x + (String) y;
-    }, l, r);
+    }, l, r).asPure();
   }
 
   /**

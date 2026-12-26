@@ -30,8 +30,10 @@ import org.junit.jupiter.params.provider.CsvSource;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.UnaryOperator;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * A condition on a derived table, a view, or a {@code WITH} query reaches the table inside where PostgreSQL moves it (fork issue #990), which
@@ -185,6 +187,68 @@ class InnerConditionsTest extends TestHelper {
     reads(1, 1, with + " SELECT x FROM w20 WHERE id = 5");
     assertThat(queriesPlanned("SELECT x FROM (" + nested + ") q WHERE id = 5")).isLessThan(300);
     assertThat(queriesPlanned(with + " SELECT x FROM w20 WHERE id = 5")).isLessThan(300);
+  }
+
+  /** The plan of a join that lifts an EXISTS plans its right side twice, once for all levels, so the plans grow by the level and not by doubling. */
+  @Test
+  void nestedJoinsWithAnExistsArePlannedAFewTimes() {
+    final String exists = " AND EXISTS (SELECT 1 FROM o e WHERE e.id = q.id AND e.x >= 0)";
+    final List<UnaryOperator<String>> levels = List.of(
+        inner -> "SELECT q.* FROM o JOIN (" + inner + ") q ON q.id = o.id WHERE o.id = 5" + exists,
+        inner -> "SELECT l.* FROM (" + inner + ") l JOIN (SELECT * FROM k) q ON q.id = l.id WHERE l.id = 5" + exists,
+        inner -> "SELECT q.* FROM o JOIN (SELECT * FROM k) q ON q.id = o.id WHERE o.id = 5 AND EXISTS (SELECT 1 FROM (" + inner + ") z WHERE z.id = q.id)");
+    for (final UnaryOperator<String> level : levels) {
+      String sql = "SELECT * FROM k";
+      int before = 0;
+      int more = 0;
+      for (int i = 1; i <= 8; i++) {
+        sql = level.apply(sql);
+        final int plans = queriesPlanned(sql);
+        // the step from one level to the next grows by two at most
+        assertThat(plans - before).as("level %s of %s", i, level.apply("...")).isLessThanOrEqualTo(i == 1 ? 6 : more + 2);
+        more = plans - before;
+        before = plans;
+      }
+    }
+  }
+
+  /** A term of HAVING on keys of GROUP BY is tested before the rows are grouped (fork issue #997). */
+  @Test
+  void aConditionOnTheKeysOfHavingReachesTheTable() {
+    reads(1, 1, "SELECT id, sum(x) FROM k GROUP BY id HAVING id = 5");
+    reads(GROUP, 1, "SELECT g, count(*) FROM k GROUP BY g HAVING g = 5 AND count(*) = " + GROUP);
+    reads(1, 1, "SELECT id, count(*) FROM k WHERE x >= 0 GROUP BY id, lower(s) HAVING lower(s) = 'no' AND id = 5");
+    reads(1, 1, "SELECT id FROM k GROUP BY id HAVING x = 5 AND id = 5");
+    reads(2, 1, "SELECT k.id, count(*) FROM k JOIN o ON o.id = k.g GROUP BY k.id HAVING k.id = 5");
+    reads(ROWS + 100, 1, "SELECT o.id, count(*) FROM k LEFT JOIN o ON o.id = k.id GROUP BY o.id HAVING o.id IS NULL");
+    reads(ROWS, 1, "SELECT g, count(*) FROM k GROUP BY ROLLUP (g) HAVING g = 5");
+    reads(ROWS, 0, "SELECT g FROM k GROUP BY g HAVING count(*) = 5");
+    reads(ROWS, 1, "SELECT g FROM k WHERE x <> 5 GROUP BY g HAVING g = 5 + floor(random())::int");
+    reads(ROWS, 1, "SELECT x FROM k WHERE length(s || s) > 0 AND s ~ '^[0-9]+$' AND id >= 1 GROUP BY x, s HAVING s::int = 6");
+    assertThatThrownBy(() -> rows("SELECT g FROM k GROUP BY g HAVING x = 5")).hasMessageContaining("must appear in the GROUP BY clause");
+    assertThatThrownBy(() -> rows("SELECT nosuch FROM k GROUP BY g HAVING other = 5")).hasMessageContaining("nosuch");
+  }
+
+  /** A join looks a derived table up by its own key also when the WHERE of that table has an index of its own (fork issue #997). */
+  @Test
+  void aJoinTakesTheBetterOfTwoIndexes() {
+    reads(2, 1, "SELECT q.x FROM o JOIN (SELECT * FROM k WHERE g = 5) q ON q.id = o.id WHERE o.id = 5");
+    reads(1, 0, "SELECT q.x FROM o JOIN (SELECT * FROM k WHERE g = 6) q ON q.id = o.id WHERE o.id = 5");
+    reads(1, 1, "SELECT q.x FROM o LEFT JOIN (SELECT * FROM (SELECT * FROM k WHERE g = 6) p WHERE x > 0) q ON q.id = o.id WHERE o.id = 5");
+    reads(2, 1, "SELECT q.x FROM o JOIN (SELECT * FROM k WHERE g IN (5, 6)) q ON q.id = o.id WHERE o.id = 5");
+    reads(100 + GROUP, 1, "SELECT q.x FROM o JOIN (SELECT * FROM k WHERE g = 5) q ON q.id = o.id");
+    reads(1 + GROUP, 0, "SELECT q.x FROM o JOIN (SELECT * FROM k WHERE g = 5) q ON q.x = o.id WHERE o.id = 6");
+  }
+
+  /** A function or a cast that has a value for every row goes in, and one that can fail does not ({@code NeverFails}). */
+  @Test
+  void aFunctionThatNeverFailsGoesIn() {
+    reads(3, 3, "SELECT x FROM v WHERE g = 5 AND length(s) > 0 ORDER BY id LIMIT 3");
+    reads(3, 3, "SELECT x FROM v WHERE g = 5 AND id::text <> lower(coalesce(s, 'a') || 'A') ORDER BY id LIMIT 3");
+    reads(3, 3, "SELECT x FROM (SELECT g, id, x, upper(s) AS u FROM k) q WHERE g = 5 AND u <> 'a' ORDER BY id LIMIT 3");
+    reads(GROUP, 3, "SELECT x FROM v WHERE g = 5 AND abs(x) >= 0 ORDER BY id LIMIT 3");
+    reads(GROUP, 3, "SELECT x FROM v WHERE g = 5 AND x + 1 > 0 ORDER BY id LIMIT 3");
+    reads(GROUP, 3, "SELECT x FROM v WHERE g = 5 AND s::varchar(1) <> 'a' ORDER BY id LIMIT 3");
   }
 
   private int queriesPlanned(final String sql) {

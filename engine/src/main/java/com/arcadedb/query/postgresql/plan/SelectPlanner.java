@@ -23,6 +23,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.query.postgresql.PostgreSQLAmbiguousIdentifierException;
 import com.arcadedb.query.postgresql.PostgreSQLCatalogException;
 import com.arcadedb.query.postgresql.PostgreSQLErrors;
+import com.arcadedb.query.postgresql.PostgreSQLError;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.PostgreSQLReferenceException;
 import com.arcadedb.query.postgresql.PostgreSQLSyntaxException;
@@ -59,6 +60,7 @@ import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
 import com.arcadedb.query.postgresql.eval.Json;
 import com.arcadedb.query.postgresql.eval.Numbers;
 import com.arcadedb.query.postgresql.eval.PaddedText;
+import com.arcadedb.query.postgresql.eval.NeverFails;
 import com.arcadedb.query.postgresql.eval.Parameters;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.Subquery;
@@ -774,17 +776,18 @@ public class SelectPlanner {
   private SelectPlan planSelect(final SelectStatement select, final boolean keepUnknown) {
     // PostgreSQL takes the terms that every branch of an OR has in common out of it before it plans
     // (prepqual.c); a statement that is only described stays as written, as the first place of a parameter in the text gives its type
-    final Expression whereClause = parameters.isDescribing() ? select.where() : OrFactoring.factor(select.where());
+    final Expression written = parameters.isDescribing() ? select.where() : OrFactoring.factor(select.where());
     final boolean grouping = !select.groupBy().isEmpty() || select.having() != null || hasAggregate(select);
 
     RelationSource source;
     JoinPlanner.Result joined = null;
     if (hasJoin(select.from())) {
-      joined = joinPlanner().plan(select.from(), whereClause, true);
+      joined = joinPlanner().plan(select.from(), written, joins -> testedBeforeGrouping(select, joins), true);
       source = joined.source();
     } else
       source = planFrom(select.from());
     final RelationScope scope = new RelationScope(source.columns(), catalog, subqueryPlanner(), source.outputs(), outerScope);
+    final Expression whereClause = ExpressionCompiler.and(written, testedBeforeGrouping(select, scope));
     final ExpressionCompiler compiler = new ExpressionCompiler(scope, parameters);
     final SameExpressions same = new SameExpressions(
         new RelationScope(source.columns(), catalog, subqueryPlanner(), source.outputs(), outerScope));
@@ -1034,7 +1037,8 @@ public class SelectPlanner {
     return new SelectPlan(source, gate, filter, group, having, outputs.toArray(new Evaluable[0]), extras.toArray(new Evaluable[0]),
         columns,
         select.distinct(), sortKeys, distinctKeys, indexOrder, limit, offset, steps, warnings, windows, recordIds, parameters.temporaryFiles(),
-        scans, joinMemoryCap, () -> takesConditions(select, asts, groups, windowScope, distinctKeys, targets));
+        scans, joinMemoryCap, () -> takesConditions(select, asts, groups, windowScope, distinctKeys, targets,
+            new ExpressionCompiler(scope.unused(), parameters)));
   }
 
   // ---- conditions from outside ----
@@ -1046,7 +1050,7 @@ public class SelectPlanner {
    * volatile value is computed once for each row, in the select list.
    */
   private static List<Expression> takesConditions(final SelectStatement select, final List<Expression> asts, final GroupBy groupBy,
-      final WindowScope windows, final int[] distinctKeys, final KeyTargets targets) {
+      final WindowScope windows, final int[] distinctKeys, final KeyTargets targets, final ExpressionCompiler input) {
     final List<Expression> out = new ArrayList<>(Collections.nCopies(asts.size(), null));
     // a query that groups without a key has a row from no row, and one with grouping sets has rows without their keys
     if (select.limit() != null || select.offset() != null || groupBy != null && (groupBy.keys().isEmpty() || groupBy.sets() != null))
@@ -1058,7 +1062,7 @@ public class SelectPlanner {
           && !ExpressionCompiler.containsAggregate(value) && !hasWindow(value)
           // these have no type of their own
           && !(value instanceof Expression.ParameterRef) && !(value instanceof Expression.NullLiteral)
-          && windows.arePartitionedBy(value) && (distinctKeys.length == 0 || isKey(i, distinctKeys, targets)))
+          && NeverFails.test(value, input::compile) && windows.arePartitionedBy(value) && (distinctKeys.length == 0 || isKey(i, distinctKeys, targets)))
         out.set(i, value);
     }
     return out;
@@ -1106,8 +1110,9 @@ public class SelectPlanner {
     if (!(source instanceof MaterializedSource kept) || kept.inner() == null || parameters.isDescribing())
       return source;
     final MaterializedSource.Inner inner = kept.inner();
+    final ExpressionCompiler compiler = new ExpressionCompiler(scope.unused(), parameters);
     final List<InnerConditions.Condition> conditions = terms.stream().map(term -> InnerConditions.Condition.of(term, scope,
-        subquery -> planned().containsKey(subquery) && !dependsOnItsTime(subquery))).filter(Objects::nonNull).toList();
+        subquery -> planned().containsKey(subquery) && !dependsOnItsTime(subquery), compiler::compile)).filter(Objects::nonNull).toList();
     final Statement query = InnerConditions.into(inner.query(), kept.plan(), conditions, conditions.size() == terms.size() ? first : null);
     if (query == inner.query() && !inner.unfinished())
       return source;
@@ -3098,6 +3103,29 @@ public class SelectPlanner {
   private static boolean hasSubPlan(final Expression expression) {
     return expression instanceof Expression.InSubquery
         || ExpressionCompiler.children(expression).stream().anyMatch(SelectPlanner::hasSubPlan);
+  }
+
+  /**
+   * The terms of {@code HAVING} that are tested in {@code WHERE} too, as PostgreSQL does (fork issue #997): they read keys of {@code GROUP BY}, so
+   * all rows of a group meet them or none does. A term that reads a column that is no key is refused later, where {@code HAVING} is compiled.
+   */
+  private List<Expression> testedBeforeGrouping(final SelectStatement select, final RelationScope scope) {
+    if (select.having() == null || select.groupBy().isEmpty() || parameters.isDescribing()
+        || select.groupBy().stream().anyMatch(SelectPlanner::isGroupingMarker))
+      return List.of();
+    final ExpressionCompiler compiler = new ExpressionCompiler(scope.unused(), parameters);
+    return conjuncts(select.having()).stream().filter(term -> {
+      if (ReadTwice.hasSubquery(term) || ExpressionCompiler.containsAggregate(term) || hasWindow(term))
+        return false;
+      try {
+        return InnerConditions.Condition.of(term, scope, subquery -> false, compiler::compile) != null && compiler.compile(term).type() == PgType.BOOL;
+      } catch (final RuntimeException e) {
+        // the same error comes in its place, after those of the select list
+        if (e instanceof PostgreSQLError)
+          return false;
+        throw e;
+      }
+    }).toList();
   }
 
   /** The {@code AND} terms of a {@code HAVING}; one that is a key of {@code GROUP BY} stays whole, to be found as that key. */
