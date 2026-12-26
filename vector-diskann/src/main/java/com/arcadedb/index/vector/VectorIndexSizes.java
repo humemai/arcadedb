@@ -65,7 +65,7 @@ public final class VectorIndexSizes {
 
   /** Whether the graph is there and holds every row. DiskANN3's does from the moment it is there; JVector's waits for a rebuild. */
   public boolean complete() {
-    if (index.nativeGraph() != null)
+    if (index.nativeGraph() != null || !index.isWarm())
       return index.isWarm();
     try {
       return !rebuilding() && ((AtomicInteger) unmerged.get(index)).get() == 0;
