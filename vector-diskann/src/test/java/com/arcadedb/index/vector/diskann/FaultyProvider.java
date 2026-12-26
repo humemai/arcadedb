@@ -13,6 +13,10 @@ public final class FaultyProvider implements NativeVectorGraph.Provider {
   static volatile boolean panicOnce;
   /** Inserts find no memory while set. */
   static volatile boolean noRoom;
+  /** The first search with a wider beam panics; 0 for none. */
+  static volatile int     panicAbove;
+  /** The widest beam a search had. */
+  static volatile int     widest;
 
   private final DiskAnnProvider real = new DiskAnnProvider();
 
@@ -49,7 +53,9 @@ public final class FaultyProvider implements NativeVectorGraph.Provider {
 
       @Override
       public long[] search(final float[] query, final int k, final int effort) {
-        if (panicOnce) {
+        widest = Math.max(widest, effort);
+        if (panicOnce || (panicAbove > 0 && effort > panicAbove)) {
+          panicAbove = 0;
           panicOnce = false;
           throw new DiskAnnGraph.DiskAnnException(-6, "a panic, says the test");
         }

@@ -507,9 +507,37 @@ class DiskAnnIndexTest {
         }
       }
       // the walk stops when it has enough
-      final Asked half = new Asked(new HashSet<>(rids.subList(0, ROWS / 2)), null);
-      index(db).findNeighborsFromVector(one(3), 10, -1, half);
-      assertThat(half.tests).isLessThan(ROWS / 2);
+      final Asked most = new Asked(new HashSet<>(rids.subList(0, ROWS * 3 / 4)), null);
+      index(db).findNeighborsFromVector(one(3), 10, -1, most);
+      assertThat(most.tests).isLessThan(ROWS / 2);
+
+      // one that lets nothing pass does not make it walk the whole graph, one row at a time
+      FaultyProvider.widest = 0;
+      assertThat(index(db).findNeighborsFromVector(one(3), 1, -1, new Asked(Set.of(), null))).isEmpty();
+      assertThat(FaultyProvider.widest).isBetween(100, ROWS / 4);
+    }
+  }
+
+  @Test
+  void aGraphThatFailsAfterAFirstAnswerLeavesTheRestToTheScan() {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
+        final Database db = create(factory, data, rids, NATIVE)) {
+      search(db, data[0]);
+      final Map<RID, float[]> stored = stored(db);
+      final Set<RID> members = new HashSet<>();
+      for (int i = 0; i < ROWS; i++)
+        if (i / 20 % 2 == 0)// of each of the 20 groups half
+          members.add(rids.get(i));
+      final Asked half = new Asked(members, null);
+      // half of the first 30 rows pass, more than the 10 asked for and fewer than are ranked: the second search has a wider beam
+      FaultyProvider.panicAbove = 110;
+      final List<Pair<RID, Float>> found = index(db).findNeighborsFromVector(one(3), 10, -1, half);
+      assertThat(FaultyProvider.panicAbove).as("the panic").isZero();
+      assertThat(half.tests).isGreaterThanOrEqualTo(ROWS);
+      assertThat(found).extracting(Pair::getFirst).containsExactlyElementsOf(nearest(stored, one(3), members::contains));
+      assertThat(stat(db, "nativeGraphBytes")).isZero();
     }
   }
 

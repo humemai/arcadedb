@@ -58,8 +58,10 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Function;
 import java.util.logging.Level;
+import java.util.stream.IntStream;
 
 /**
  * Everything an {@link LSMVectorIndex} does with a {@link NativeVectorGraph} instead of its JVector graph (prototype).
@@ -108,6 +110,7 @@ final class NativeGraphPath {
   private volatile int                        readers;
   private volatile long                       inserted;
   private volatile long                       deleted;
+  private final    LongAdder                  compared = new LongAdder();
   /** Live ids the graph does not hold: unreadable or unscorable. */
   private final    Set<Integer>               absent  = ConcurrentHashMap.newKeySet();
   private volatile boolean stale;// a saved graph that a read-only handle must not take
@@ -860,28 +863,31 @@ final class NativeGraphPath {
       final boolean byGraph = graph != null && !index.isUnscorable(query);
       final int rows = locations.size();
       int[] listed = null;
+      Gathered gathered = Gathered.GIVEN_UP;
       if (!ranking.filtered) {
         if (byGraph)
-          gather((g, wanted, effort) -> g.search(query, wanted, effort), k, best, beam, 1, rows, rows, ranking);
+          gathered = gather((g, wanted, effort) -> g.search(query, wanted, effort), k, best, beam, 1, rows, Integer.MAX_VALUE, ranking);
       } else {
-        listed = listed(allowList, locations, COMPARED);
-        boolean walked = false;
+        listed = listed(allowList, locations, COMPARED, guard);
         if (listed == null && byGraph) {
           // the walk goes through rows the filter refuses, so it is wider the fewer it lets pass; one it proves too narrow for is given up
           final boolean predicate = allowList instanceof PredicateRidSet;
           final double share = predicate ? 1 : Math.min(1.0, (double) allowList.size() / Math.max(1, rows));
-          walked = gather((g, wanted, effort) -> g.search(query, wanted, effort), best, best, beam, share, rows,
+          gathered = gather((g, wanted, effort) -> g.search(query, wanted, effort), best, best, beam, share, rows,
               predicate ? rows / 4 : allowList.size() / WALKED_PER_COMPARED, ranking);
         }
-        if (!walked && listed == null)
-          listed = listed(allowList, locations, Integer.MAX_VALUE);
-        if (!walked && listed != null && listed.length > best && byGraph) {
+        if (gathered != Gathered.ENOUGH && listed == null)
+          listed = listed(allowList, locations, Integer.MAX_VALUE, guard);
+        if (gathered == Gathered.GIVEN_UP && listed != null && listed.length > best && byGraph) {
+          compared.increment();
           final long[] among = Arrays.stream(listed).asLongStream().toArray();
-          gather((g, wanted, effort) -> g.nearestAmong(query, among, wanted), best, best, 0, 1, among.length, among.length, ranking);
+          gathered = gather((g, wanted, effort) -> g.nearestAmong(query, among, wanted), best, best, 0, 1, among.length,
+              Integer.MAX_VALUE, ranking);
         }
       }
-      // rows no path of the graph reaches, or a graph that went away: score what is left, as a JVector search does
-      if (ranking.results.size() < k)
+      // rows no path of the graph reaches, or a graph that went away: score what is left, as a JVector search does. What a graph that failed
+      // answered before is no reason to stop, however many rows it was
+      if (ranking.results.size() < k || gathered == Gathered.FAILED)
         if (listed != null)
           for (final int id : listed)
             ranking.add(id);
@@ -899,7 +905,7 @@ final class NativeGraphPath {
   }
 
   /** The ids of the rows a filter may let pass; null when they are more than {@code most}, or it cannot tell without a test of every row. */
-  private int[] listed(final Set<RID> allowList, final VectorLocationIndex locations, final int most) {
+  private int[] listed(final Set<RID> allowList, final VectorLocationIndex locations, final int most, final WorkGuard guard) {
     Set<RID> rids = allowList;
     if (allowList instanceof final PredicateRidSet predicate) {
       final PredicateRidSet.Candidates candidates = predicate.listCandidates(index.getAssociatedBucketId(), most);
@@ -907,7 +913,23 @@ final class NativeGraphPath {
     }
     if (rids == null || rids.size() > most)
       return null;
-    return rids.stream().flatMapToInt(rid -> Arrays.stream(locations.getVectorIdsForRid(rid))).toArray();
+    final IntStream.Builder ids = IntStream.builder();
+    int read = 0;
+    for (final RID rid : rids) {
+      guard.checkPeriodically(++read);
+      for (final int id : locations.getVectorIdsForRid(rid))
+        ids.add(id);
+    }
+    return ids.build().toArray();
+  }
+
+  private enum Gathered {
+    /** What the graph has to say is ranked. */
+    ENOUGH,
+    /** Asking for more costs more than another way. */
+    GIVEN_UP,
+    /** The graph went away while it was asked. */
+    FAILED
   }
 
   private interface Question {
@@ -921,27 +943,26 @@ final class NativeGraphPath {
    * @param best  the rows to rank for a good answer, when every one counts
    * @param share the part of the rows that is expected to count
    * @param rows  there are not more
-   * @param limit not worth asking for more
-   *
-   * @return false when it was given up: at the limit, or the graph went away
+   * @param limit a wider search than this is not worth it. It bounds the beam, which is what a walk and its memory grow with
    */
-  private boolean gather(final Question question, final int enough, final int best, final int beam, final double share, final int rows,
+  private Gathered gather(final Question question, final int enough, final int best, final int beam, final double share, final int rows,
       final int limit, final Ranking ranking) {
     double part = share;
     while (true) {
       final int wanted = (int) Math.min(rows, Math.ceil(best / part));
-      if (wanted < 1 || wanted > limit)
-        return false;
       // one more than asked: the start point takes a place in the beam and is never returned
       final int effort = (int) Math.min(Integer.MAX_VALUE, Math.max(Math.ceil(beam / part), wanted + 1.0));
+      if (wanted < 1 || effort > limit)
+        return Gathered.GIVEN_UP;
+      ranking.guard.check();
       final long[] found = ask(question, wanted, effort);
       if (found == null)
-        return false;
+        return Gathered.FAILED;
       for (final long id : found)
         ranking.add((int) id);
       final int counted = ranking.results.size();
       if (counted >= enough || found.length < wanted || wanted == rows)
-        return true;
+        return Gathered.ENOUGH;
       part = Math.max(part / 8, Math.min(part / 2, (double) counted / found.length));
     }
   }
@@ -1041,6 +1062,7 @@ final class NativeGraphPath {
     stats.put("nativeGraphNoRoom", (long) noRoom);
     stats.put("nativeGraphLoadInserted", inserted);
     stats.put("nativeGraphLoadDeleted", deleted);
+    stats.put("nativeGraphFiltersCompared", compared.sum());
     stats.put("nativeGraphBytes", onGraph(NativeVectorGraph::nativeBytes, 0L));
   }
 
