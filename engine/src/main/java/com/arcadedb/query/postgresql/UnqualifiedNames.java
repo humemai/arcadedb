@@ -189,9 +189,9 @@ final class UnqualifiedNames {
       if (alter.name().size() == 1)
         throw noObject("type", alter.name());
     }
-    // the last part of the name of a column is the column
+    // the last part of the name of a column is the column, and that of a constraint is the constraint
     case CommentStatement comment -> existing(comment.kind() == CommentStatement.Kind.COLUMN
-        ? comment.name().subList(0, comment.name().size() - 1) : comment.name());
+        || comment.kind() == CommentStatement.Kind.CONSTRAINT ? comment.name().subList(0, comment.name().size() - 1) : comment.name());
     case DropStatement drop -> drop.names().forEach(name -> dropped(drop.kind(), name));
     case CreateTableStatement.Reference reference -> existing(reference.table());
     // the built-in types are of pg_catalog, an enum type is of the schema of the tables

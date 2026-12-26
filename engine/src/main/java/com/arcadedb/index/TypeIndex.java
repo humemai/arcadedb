@@ -367,8 +367,8 @@ public class TypeIndex implements RangeIndex, IndexInternal {
       // has added an entry of this key the key can have more than one record. Every other key keeps the single-entry lookup
       final boolean mayHoldPendingDuplicate = isUnique() && holdsPendingAddition(keys);
       for (final Index index : getIndexesByKeys(keys)) {
-        // an all-null key is exempt from uniqueness, so a unique index holds an entry per record that has it (issue #9237)
-        final boolean unique = index.isUnique() && !LSMTreeIndexAbstract.isKeyNull(keys) && !mayHoldPendingDuplicate;
+        // a key with NULL may be exempt from uniqueness, and a unique index then holds an entry per record that has it (issue #9237)
+        final boolean unique = index.isUnique() && !isExemptFromUniqueness(keys) && !mayHoldPendingDuplicate;
 
         // #5662: try-with-resources - the unique branch returns from inside the loop, abandoning the cursor partway
         try (final IndexCursor cursor = index.get(keys, unique ? 1 : -1)) {
@@ -1533,6 +1533,12 @@ public class TypeIndex implements RangeIndex, IndexInternal {
       return metadata;
     final IndexInternal first = firstOrNull();
     return first == null ? null : first.getMetadata();
+  }
+
+  @Override
+  public boolean isExemptFromUniqueness(final Object[] keys) {
+    final IndexInternal first = firstOrNull();
+    return first == null ? LSMTreeIndexAbstract.isKeyNull(keys) : first.isExemptFromUniqueness(keys);
   }
 
   @Override

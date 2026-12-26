@@ -49,7 +49,7 @@ class PostgreSQLErrorHintTest extends PostgreSQLSessionAgainstPostgresTestBase {
   private static final List<List<String>> REFUSED = List.of(
       List.of("CREATE SCHEMA s", "one schema"),
       List.of("SELECT v FROM acc WHERE id = 1 FOR READ ONLY", "Leave FOR READ ONLY out"),
-      List.of("CREATE TABLE gen (id bigint PRIMARY KEY, twice bigint GENERATED ALWAYS AS (id * 2) STORED)", "GENERATED"),
+      List.of("CREATE TABLE gen (id bigint PRIMARY KEY, twice bigint GENERATED ALWAYS AS (id * 2) VIRTUAL)", "STORED"),
       List.of("SELECT make_date(year => 2024, month => 3, day => 15)", "interval '3 days'"),
       List.of("SELECT '{\"a\": 1}'::jsonb AS v ORDER BY v", "->>"),
       List.of("CREATE EXTENSION IF NOT EXISTS plpgsql", "Leave the statement out"));

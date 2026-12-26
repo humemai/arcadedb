@@ -203,6 +203,26 @@ class PostgresFollowerWriteIT extends BaseRaftHATest {
     }
   }
 
+  /** The rule of a unique key over NULLs (fork issue #982) reaches the followers with the schema. */
+  @Test
+  @Timeout(300)
+  void aUniqueKeyTakesTwoNullsOnEveryServer() throws Exception {
+    final int leader = requireLeaderIndex();
+    try (final Connection connection = connect(leader, "extended", "postgresql");
+        final Statement statement = connection.createStatement()) {
+      statement.execute("CREATE TABLE keyed (a int, b int, UNIQUE (a, b))");
+    }
+    waitForAllServers();
+    for (final int server : new int[] { firstFollowerOf(leader), leader })
+      try (final Connection connection = connect(server, "extended", "postgresql");
+          final Statement statement = connection.createStatement()) {
+        assertThat(statement.executeUpdate("INSERT INTO keyed VALUES (1, NULL), (1, NULL)")).isEqualTo(2);
+      }
+    waitForAllServers();
+    for (int server = 0; server < getServerCount(); server++)
+      assertThat(getServerDatabase(server, getDatabaseName()).countType("keyed", true)).isEqualTo(4);
+  }
+
   /**
    * Every type in the RETURNING of a follower's write is what the leader answers for the same statement, in the text and in the
    * binary format, in a session of another time zone, with values that JSON has no form for.

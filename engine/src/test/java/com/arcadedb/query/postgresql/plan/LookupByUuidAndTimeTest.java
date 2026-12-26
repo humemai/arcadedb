@@ -157,12 +157,13 @@ class LookupByUuidAndTimeTest extends TestHelper {
     return ((Number) database.getStats().get("readRecord")).longValue();
   }
 
-  /** An {@code integer} is the measure: the same statements read the same records. */
+  /** A number in quotes reads what the others do (fork issue #986). */
   @ParameterizedTest
-  @ValueSource(strings = { "integer", "uuid", "date", "timestamp", "timestamptz" })
+  @ValueSource(strings = { "integer", "bigint", "smallint", "uuid", "date", "timestamp", "timestamptz" })
   void onlyTheRecordsOfTheAnswerAreRead(final String type) {
+    final boolean isNumber = type.endsWith("int") || type.equals("integer");
     final String value = type.equals("uuid") ? "('00000000-0000-0000-0000-' || lpad(g::text, 12, '0'))::uuid"
-        : type.equals("integer") ? "g" : type.equals("date") ? "DATE '2026-01-01' + g" : "TIMESTAMP '2026-01-01' + g * INTERVAL '1 day'";
+        : isNumber ? "g" : type.equals("date") ? "DATE '2026-01-01' + g" : "TIMESTAMP '2026-01-01' + g * INTERVAL '1 day'";
     for (final String table : List.of("k", "p")) {
       run("CREATE TABLE " + table + " (v " + type + (table.equals("k") ? " PRIMARY KEY" : " NOT NULL") + ", g integer, x integer)");
       run("INSERT INTO " + table + " SELECT " + value + ", g % 2, g FROM generate_series(0, 1999) g");
@@ -170,14 +171,14 @@ class LookupByUuidAndTimeTest extends TestHelper {
     run("CREATE INDEX ON k (g, v)");
     run("CREATE TABLE few (id integer, r " + type + " REFERENCES k (v)" + ")");
     final boolean isUuid = type.equals("uuid");
-    final String a = isUuid ? "'00000000-0000-0000-0000-000000000005'" : type.equals("integer") ? "5" : "'2026-01-06'";
-    final String b = isUuid ? "'00000000-0000-0000-0000-000000000007'" : type.equals("integer") ? "7" : "'2026-01-08'";
-    final String c = isUuid ? "'00000000-0000-0000-0000-000000000009'" : type.equals("integer") ? "9" : "'2026-01-10'";
+    final String a = isUuid ? "'00000000-0000-0000-0000-000000000005'" : isNumber ? "'5'" : "'2026-01-06'";
+    final String b = isUuid ? "'00000000-0000-0000-0000-000000000007'" : isNumber ? "'7'" : "'2026-01-08'";
+    final String c = isUuid ? "'00000000-0000-0000-0000-000000000009'" : isNumber ? "'9'" : "'2026-01-10'";
     run("INSERT INTO few VALUES (1, " + a + "), (2, " + b + "), (3, NULL)");
     for (final String one : List.of(a, a + "::" + type, "$1", "$1::" + type, "(SELECT " + a + "::" + type + ")", "ANY (ARRAY(SELECT " + a + "::" + type + "))"))
       if (one.startsWith("$1"))
         reads(1, "SELECT x FROM %s WHERE v = " + one, one.equals("$1") ? switch (type) {
-          case "integer" -> 5;
+          case "integer", "bigint", "smallint" -> 5;
           case "uuid" -> UUID.fromString(a.replace("'", ""));
           case "date" -> LocalDate.of(2026, 1, 6);
           case "timestamp" -> LocalDateTime.of(2026, 1, 6, 0, 0);

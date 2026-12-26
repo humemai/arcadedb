@@ -43,6 +43,13 @@ public class IndexMetadata {
   public int          associatedBucketId;
 
   /**
+   * Whether two {@code NULL}s are never equal to a unique index (fork issue #982): a key with a {@code NULL} in any of its columns is
+   * then not held unique, as PostgreSQL's {@code NULLS DISTINCT}. Without it, the rule of the engine, only a key that is {@code NULL}
+   * in every column is not. Set by the {@code postgresql} language for the keys it makes, and read by {@code LSM_TREE} indexes.
+   */
+  public boolean      nullsDistinct;
+
+  /**
    * User-supplied name of the {@link com.arcadedb.index.TypeIndex} aggregating this bucket-level
    * index, or {@code null} when no manual name was provided (then the auto-derived
    * {@code typeName + "[" + propertyNames + "]"} form is used). Persisted in the bucket-level
@@ -86,6 +93,7 @@ public class IndexMetadata {
    */
   protected final <T extends IndexMetadata> T copyCommonTo(final T copy) {
     copy.collations = collations;
+    copy.nullsDistinct = nullsDistinct;
     copy.typeIndexName = typeIndexName;
     return copy;
   }
@@ -109,6 +117,7 @@ public class IndexMetadata {
     if (source == null || source == this)
       return;
     collations = source.collations;
+    nullsDistinct = source.nullsDistinct;
     typeIndexName = source.typeIndexName;
   }
 
@@ -119,6 +128,7 @@ public class IndexMetadata {
     final JSONArray collationsJSON = metadata.getJSONArray("collations", null);
     if (collationsJSON != null)
       collations = collationsJSON.toListOfStrings();
+    nullsDistinct = metadata.getBoolean("nullsDistinct", false);
     typeIndexName = metadata.getString("typeIndexName", null);
   }
 

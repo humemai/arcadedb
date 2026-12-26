@@ -436,6 +436,9 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
     if (indexType == null)
       throw new DatabaseMetadataException(
           "Cannot create index on type '" + metadata.typeName + "' because indexType was not specified");
+    if (metadata.nullsDistinct && indexType != Schema.INDEX_TYPE.LSM_TREE)
+      throw new DatabaseMetadataException(
+          "Cannot create index on type '" + metadata.typeName + "': only an LSM_TREE index can hold two NULLs distinct");
 
     // The index is built by SCANNING the buckets, so everything the async executor has been asked to write has to be
     // committed first, or the build simply does not see it and the records end up with no entry at all - a silent
@@ -1259,7 +1262,7 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
             // EVERY ENTRY DESERIALIZES ITS OWN KEY ARRAY (PageIterator.getKeys()), AND THE MERGE ONLY PASSES IT ON: HOLDING THE PREVIOUS ONE
             // ACROSS next() IS SAFE
             final Object[] keys = cursor.getKeys();
-            if (previousKeys != null && !rid.equals(previousRid) && !LSMTreeIndexAbstract.isKeyNull(keys)
+            if (previousKeys != null && !rid.equals(previousRid) && !index.isExemptFromUniqueness(keys)
                 && LSMTreeIndexAbstract.compareKeys(cursor.getComparator(), cursor.getBinaryKeyTypes(), previousKeys, keys) == 0
                 && (!confirmWithLookup || isKeyHeldByMoreThanOneRecord(index, keys)))
               throw new DuplicatedKeyException(indexName, Arrays.toString(keys), previousRid);
@@ -1484,6 +1487,15 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
     } catch (final Throwable cleanupError) {
       originalError.addSuppressed(cleanupError);
     }
+  }
+
+  /**
+   * Whether a key with a {@code NULL} in any of its columns is left out of the uniqueness of the index, see
+   * {@link IndexMetadata#nullsDistinct}. Only an {@code LSM_TREE} index reads it.
+   */
+  public TypeIndexBuilder withNullsDistinct(final boolean nullsDistinct) {
+    metadata.nullsDistinct = nullsDistinct;
+    return this;
   }
 
   /**

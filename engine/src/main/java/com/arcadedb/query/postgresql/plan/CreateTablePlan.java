@@ -52,6 +52,7 @@ import com.arcadedb.query.postgresql.eval.PgInfinity;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.schema.CheckConstraint;
+import com.arcadedb.schema.GeneratedColumn;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
@@ -78,6 +79,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 /**
  * {@code CREATE TABLE} (fork issue #118). A table is a vertex type. A table that declares both ends of an edge, the columns
@@ -201,6 +203,8 @@ public final class CreateTablePlan {
     String                 identitySequence;
     /** the key of the sequence that {@code SET DEFAULT nextval(...)} names, {@code null} for any other default */
     String                 counter;
+    /** the expression of a generated column as written (fork issue #972), {@code null} for any other column */
+    CreateTableStatement.Constraint generated;
 
     Spec(final String name, final SourcePosition position, final Mapped mapped) {
       this.name = name;
@@ -329,6 +333,8 @@ public final class CreateTablePlan {
       if (spec.literal != null)
         readDefault(spec);
 
+    final List<GeneratedColumn> generated = generated(table, columns, endTables.keySet());
+
     final Set<String> keyNames = new LinkedHashSet<>();
     final List<com.arcadedb.schema.ForeignKey> checked = new ArrayList<>();
     for (final ForeignKey key : foreignKeys)
@@ -347,7 +353,11 @@ public final class CreateTablePlan {
       before.run();
       return execute(null);
     }
+    for (final com.arcadedb.schema.ForeignKey key : checked)
+      requireNoGeneratedAction(key, generated);
     create(table, columns, unique, endTables, uniqueEnds, definition, checked, checks);
+    if (!generated.isEmpty())
+      database.getSchema().getType(table).setCustomValue(GeneratedColumn.CUSTOM_KEY, GeneratedColumn.toJson(generated));
     if (!notNull.isEmpty()) {
       final DocumentType type = database.getSchema().getType(table);
       type.setCustomValue(AlterTablePlan.NOT_NULL_NAMES_KEY, new JSONArray(List.copyOf(notNull.keySet())).toString());
@@ -504,6 +514,70 @@ public final class CreateTablePlan {
     return new PostgreSQLResultSet(List.of(), new PostgreSQLResultSet.Plan(List.of(step))).rowless().withAffectedRows(0);
   }
 
+  // ------------------------------------------------------------------------------------------------ generated columns
+
+  /** A default or an identity of a column that has a generation expression already. */
+  static void requireNotGenerated(final String table, final Spec spec, final String second) {
+    if (spec.generated != null)
+      throw new PostgreSQLEvaluationException("42601", "both " + second + " and generation expression specified for column \""
+          + spec.name + "\" of table \"" + table + "\"");
+  }
+
+  /** A column takes its value from one of these at most: a default, an identity, or an expression. */
+  static void requireOneValueSource(final String table, final String column, final Counted counted, final boolean defaultSeen,
+      final boolean generatedSeen) {
+    final boolean identity = counted == Counted.ALWAYS || counted == Counted.BY_DEFAULT;
+    if (generatedSeen)
+      throw new PostgreSQLEvaluationException("42601",
+          "multiple generation clauses specified for column \"" + column + "\" of table \"" + table + "\"");
+    if (identity)
+      throw new PostgreSQLEvaluationException("42601",
+          "both identity and generation expression specified for column \"" + column + "\" of table \"" + table + "\"");
+    if (defaultSeen)
+      throw new PostgreSQLEvaluationException("42601",
+          "both default and generation expression specified for column \"" + column + "\" of table \"" + table + "\"");
+  }
+
+  /** The generated columns of the table, each compiled over its columns. */
+  private List<GeneratedColumn> generated(final String table, final Map<String, Spec> columns, final Set<String> ends) {
+    final Set<String> names = columns.values().stream().filter(spec -> spec.generated != null).map(spec -> spec.name)
+        .collect(Collectors.toSet());
+    final List<GeneratedColumn> generated = new ArrayList<>(names.size());
+    if (names.isEmpty())
+      return generated;
+    for (final Spec spec : columns.values()) {
+      if (spec.generated == null)
+        continue;
+      if (!ends.isEmpty())
+        throw new PostgreSQLFeatureNotSupportedException("A generated column of a link table is not supported by the postgresql language ("
+            + spec.generated.position() + "). Hint: Compute the value in the queries that read it");
+      CheckExpression.generation(table, spec.generated.value(), column -> {
+        final Spec read = columns.get(column);
+        return read == null ? null : declared(column, read);
+      }, declared(spec.name, spec), names, database.getSchema());
+      generated.add(new GeneratedColumn(spec.name, spec.generated.text()));
+    }
+    return generated;
+  }
+
+  static Column declared(final String name, final Spec spec) {
+    final Column column = Column.declaration(name, spec.mapped.type()).withModifier(spec.mapped.modifier());
+    return spec.mapped.enumType() == null ? column : column.withEnum(spec.mapped.enumType());
+  }
+
+  /** As PostgreSQL: no referential action may write a generated column. */
+  static void requireNoGeneratedAction(final com.arcadedb.schema.ForeignKey key, final List<GeneratedColumn> generated) {
+    if (generated.stream().noneMatch(column -> key.columns().contains(column.property())))
+      return;
+    if (key.onDelete() == com.arcadedb.schema.ForeignKey.Action.SET_NULL)
+      throw new PostgreSQLEvaluationException("42601",
+          "invalid ON DELETE action for foreign key constraint containing generated column");
+    if (key.onUpdate() == com.arcadedb.schema.ForeignKey.Action.CASCADE
+        || key.onUpdate() == com.arcadedb.schema.ForeignKey.Action.SET_NULL)
+      throw new PostgreSQLEvaluationException("42601",
+          "invalid ON UPDATE action for foreign key constraint containing generated column");
+  }
+
   // ------------------------------------------------------------------------------------------------ check constraints
 
   /**
@@ -511,7 +585,7 @@ public final class CreateTablePlan {
    * the one the statement gives, else the one PostgreSQL would give: {@code table_column_check} for an expression that reads one
    * column, else {@code table_check}, with a number when it is taken.
    */
-  private static List<CheckConstraint> checks(final String table, final Map<String, Spec> columns, final Set<String> ends,
+  private List<CheckConstraint> checks(final String table, final Map<String, Spec> columns, final Set<String> ends,
       final List<CreateTableStatement.Constraint> written, final Set<String> foreignKeyNames) {
     final List<CreateTableStatement.Constraint> inOrder = new ArrayList<>(written);
     inOrder.sort(Comparator.<CreateTableStatement.Constraint>comparingInt(each -> each.position().line())
@@ -523,8 +597,8 @@ public final class CreateTablePlan {
         if (ends.contains(column))
           throw unsupported("A CHECK that reads an end of a link table", constraint.position());
         final Spec spec = columns.get(column);
-        return spec == null ? null : Column.declaration(column, spec.mapped.type());
-      });
+        return spec == null ? null : declared(column, spec);
+      }, database.getSchema());
       String name = constraint.name() == null ? null : constraint.name().value();
       if (name != null) {
         if (!taken.add(name))
@@ -632,6 +706,7 @@ public final class CreateTablePlan {
         spec.nullable = true;
       }
       case IDENTITY_ALWAYS, IDENTITY_BY_DEFAULT -> {
+        requireNotGenerated(table, spec, "identity");
         if (spec.counted == Counted.ALWAYS || spec.counted == Counted.BY_DEFAULT)
           throw new PostgreSQLEvaluationException("42601",
               "multiple identity specifications for column \"" + name + "\" of table \"" + table + "\"");
@@ -647,6 +722,7 @@ public final class CreateTablePlan {
           spec.start = startValue(start.value().longValueExact(), COUNTED_TYPES.get(spec.mapped.type()));
       }
       case DEFAULT -> {
+        requireNotGenerated(table, spec, "default");
         if (spec.counted == Counted.ALWAYS || spec.counted == Counted.BY_DEFAULT)
           throw defaultAndIdentity(table, name);
         if (defaultSeen)
@@ -660,6 +736,10 @@ public final class CreateTablePlan {
       case FOREIGN_KEY -> foreignKeys.add(new ForeignKey(List.of(name), given, constraint.reference()));
       case CHECK -> {
         // read with the table's own checks, once every column is known
+      }
+      case GENERATED -> {
+        requireOneValueSource(table, name, spec.counted, defaultSeen, spec.generated != null);
+        spec.generated = constraint;
       }
       }
     }
@@ -753,6 +833,10 @@ public final class CreateTablePlan {
     }
     if (column.kind() != Column.Kind.PROPERTY || !RelationalCatalog.hasUniqueKey(referenced.documentType(), column.property()))
       throw noUniqueKey(referenced.name());
+    // its value changes with the columns it reads, which the rules of the ends do not watch
+    if (column.isGenerated())
+      throw new PostgreSQLFeatureNotSupportedException("A link table that refers to a generated column is not supported by the"
+          + " postgresql language (" + reference.position() + "). Hint: Refer to a plain column with a unique key");
     if (column.isLink() || !RelationalCatalog.KEY_TYPES.contains(column.type()))
       throw unsupported("A foreign key to a column of type " + column.type(), reference.position());
     final ColumnType own = spec.mapped.type();
@@ -1360,9 +1444,9 @@ public final class CreateTablePlan {
         }
       for (final Key key : keys)
         if (key.columns().stream().noneMatch(endTables::containsKey))
-          type.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, key.columns().toArray(new String[0]));
+          CreateIndexPlan.treeIndex(database, type.getName(), true, key.columns().toArray(new String[0]));
         else if (!key.columns().equals(ENDS))
-          type.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, endpointProperties(type, key.columns()));
+          CreateIndexPlan.treeIndex(database, type.getName(), true, endpointProperties(type, key.columns()));
       if (edge) {
         declare(type, endTables.get(Column.SOURCE_ID), EdgeEndpoints.SOURCE_KEY, EdgeEndpoints.SOURCE_COLUMN_KEY,
             EdgeEndpoints.SOURCE_ON_DELETE_KEY, EdgeEndpoints.SOURCE_ON_UPDATE_KEY);

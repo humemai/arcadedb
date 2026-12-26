@@ -70,6 +70,7 @@ import com.arcadedb.query.postgresql.plan.infoschema.InformationSchema;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 import com.arcadedb.query.postgresql.plan.join.RowStore;
 import com.arcadedb.query.sql.executor.ResultInternal;
+import com.arcadedb.schema.GeneratedColumn;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Property;
@@ -785,9 +786,9 @@ public final class WritePlanner {
       if (end && !movesEnds)
         throw new PostgreSQLFeatureNotSupportedException("UPDATE of the column " + column.name() + " of the edge table " + table.name()
             + " is not supported in ON CONFLICT DO UPDATE: use a plain UPDATE (" + assignment.position() + ")");
-      if (!end && (column.isSynthetic() || column.isGeneratedAlways()) && !assignment.value().isDefault())
+      if (!end && (column.isSynthetic() || column.isGeneratedAlways() || column.isGenerated()) && !assignment.value().isDefault())
         throw new PostgreSQLEvaluationException("428C9", "column \"" + column.name() + "\" can only be updated to DEFAULT. Detail: Column \""
-            + column.name() + "\" is an identity column defined as GENERATED ALWAYS.");
+            + column.name() + "\" " + whyNotWritten(column));
       Evaluable value = null;
       PgType type = PgType.UNKNOWN;
       if (!assignment.value().isDefault()) {
@@ -883,6 +884,9 @@ public final class WritePlanner {
     // the record id is the engine's: no value of a statement can be stored there, so OVERRIDING SYSTEM VALUE does not open it
     final boolean overridden = overriding == InsertStatement.Overriding.USER_VALUE
         || overriding == InsertStatement.Overriding.SYSTEM_VALUE && column.kind() == Column.Kind.PROPERTY;
+    if (column.isGenerated())
+      throw new PostgreSQLEvaluationException("428C9", "cannot insert a non-DEFAULT value into column \"" + column.name()
+          + "\". Detail: Column \"" + column.name() + "\" " + whyNotWritten(column));
     if (column.isGeneratedAlways() && !overridden)
       throw new PostgreSQLEvaluationException("428C9", "cannot insert a non-DEFAULT value into column \"" + column.name()
           + "\". Detail: Column \"" + column.name() + "\" is an identity column defined as GENERATED ALWAYS. Hint: leave the column"
@@ -1065,9 +1069,9 @@ public final class WritePlanner {
       final Column column = table.column(identifier(assignment.column()));
       if (columns.contains(column))
         throw new PostgreSQLEvaluationException("42601", "multiple assignments to the same column \"" + column.name() + "\"");
-      if ((column.isSynthetic() || column.isGeneratedAlways()) && !assignment.value().isDefault())
+      if ((column.isSynthetic() || column.isGeneratedAlways() || column.isGenerated()) && !assignment.value().isDefault())
         throw new PostgreSQLEvaluationException("428C9", "column \"" + column.name() + "\" can only be updated to DEFAULT. Detail: Column \""
-            + column.name() + "\" is an identity column defined as GENERATED ALWAYS.");
+            + column.name() + "\" " + whyNotWritten(column));
       columns.add(column);
       defaults.add(assignment.value().isDefault());
       if (!assignment.value().isDefault()) {
@@ -1335,6 +1339,12 @@ public final class WritePlanner {
         return RowMode.UPDATE;
     for (final TypeIndex index : type.getAllIndexes(true))
       if (index.isUnique() && columns.stream().anyMatch(column -> index.getPropertyNames().contains(column.property())))
+        return RowMode.UPDATE;
+    // and so does a key of a generated column that reads one of them
+    for (final GeneratedColumn generated : GeneratedColumn.of(type))
+      if (columns.stream().anyMatch(column -> CheckExpression.reads(generated.expression(), column.property()))
+          && type.getAllIndexes(true).stream()
+          .anyMatch(index -> index.isUnique() && index.getPropertyNames().contains(generated.property())))
         return RowMode.UPDATE;
     for (final DocumentType child : type.getSubTypes())
       if (updateMode(child, columns) == RowMode.UPDATE)
@@ -1749,9 +1759,9 @@ public final class WritePlanner {
           final Column column = table.column(identifier(assignment.column()));
           if (columns.contains(column))
             throw new PostgreSQLEvaluationException("42601", "multiple assignments to the same column \"" + column.name() + "\"");
-          if ((column.isSynthetic() || column.isGeneratedAlways()) && !assignment.value().isDefault())
+          if ((column.isSynthetic() || column.isGeneratedAlways() || column.isGenerated()) && !assignment.value().isDefault())
             throw new PostgreSQLEvaluationException("428C9", "column \"" + column.name() + "\" can only be updated to DEFAULT. Detail: Column \""
-                + column.name() + "\" is an identity column defined as GENERATED ALWAYS.");
+                + column.name() + "\" " + whyNotWritten(column));
           columns.add(column);
           slots.add(mergeValue(items, position, assignment.value(), column, branch, columns.size() - 1));
         }
@@ -2081,8 +2091,14 @@ public final class WritePlanner {
     return value;
   }
 
+  private static String whyNotWritten(final Column column) {
+    return column.isGenerated() ? "is a generated column." : "is an identity column defined as GENERATED ALWAYS.";
+  }
+
   /** A {@code NOTNULL} or {@code MANDATORY} property with no value: {@code 23502}, as a {@code NOT NULL} column has it. */
   private static void requireValues(final Table table, final MutableDocument record) {
+    // as PostgreSQL, the generated columns get their values before the row is held to its NOT NULL (fork issue #972)
+    record.getDatabase().getSchema().getEmbedded().getCheckConstraints().generate(record);
     requireValues(table, record::get);
   }
 
@@ -2110,7 +2126,10 @@ public final class WritePlanner {
       if (!index.isUnique())
         continue;
       final List<String> properties = index.getPropertyNames();
-      if (changed != null && properties.stream().noneMatch(changed::contains))
+      // a generated column changes with the columns it reads
+      if (changed != null && properties.stream().noneMatch(changed::contains)
+          && Collections.disjoint(properties,
+          db.getSchema().getEmbedded().getCheckConstraints().generatedColumns(type.getName())))
         continue;
       final Object[] keys = new Object[properties.size()];
       boolean complete = true;

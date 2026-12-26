@@ -23,12 +23,14 @@ import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 
+import java.util.List;
 import java.util.Map;
 
 /**
  * The comments of {@code COMMENT ON} (fork issue #852), kept in the schema as custom values: that of a table on its type, that of a
  * column on its property, that of an index on the type of its table, and that of a view on the type that holds the views. So a comment
- * goes with a renamed table or column, and with a dropped one.
+ * goes with a renamed table or column, and with a dropped one. That of a constraint is on the type of its table, and that of a
+ * sequence on the type that holds the counters, under the key of the counter, which no other sequence ever has.
  */
 public final class Comments {
   /** The custom value that holds a comment. */
@@ -74,6 +76,45 @@ public final class Comments {
   public static void setIndex(final DocumentType type, final String index, final String comment) {
     if (comment != null || ofIndex(type, index) != null)
       type.setCustomValue(KEY + ":" + index, comment);
+  }
+
+  // no index or view name gives a key of this form: theirs are the key, a colon, and the name
+  private static final String CONSTRAINT_PREFIX = KEY + "_constraint:";
+
+  public static String ofConstraint(final DocumentType type, final String constraint) {
+    return (String) type.getCustomValue(CONSTRAINT_PREFIX + constraint);
+  }
+
+  /** @return the key of the custom value of the type that holds the comment on the constraint */
+  public static String constraintKey(final String constraint) {
+    return CONSTRAINT_PREFIX + constraint;
+  }
+
+  public static void setConstraint(final DocumentType type, final String constraint, final String comment) {
+    if (comment != null || ofConstraint(type, constraint) != null)
+      type.setCustomValue(CONSTRAINT_PREFIX + constraint, comment);
+  }
+
+  /** The constraint names that the type keeps a comment for. */
+  public static List<String> commentedConstraints(final DocumentType type) {
+    return type.getCustomKeys().stream().filter(key -> key.startsWith(CONSTRAINT_PREFIX))
+        .map(key -> key.substring(CONSTRAINT_PREFIX.length())).toList();
+  }
+
+  public static String ofSequence(final Database database, final String counter) {
+    final Schema schema = database.getSchema();
+    return schema.existsType(Sequences.TYPE_NAME) ? ofIndex(schema.getType(Sequences.TYPE_NAME), counter) : null;
+  }
+
+  /** Whether any sequence may have a comment: the type that holds the counters keeps nothing else. */
+  public static boolean hasSequenceComments(final Database database) {
+    final Schema schema = database.getSchema();
+    return schema.existsType(Sequences.TYPE_NAME) && schema.getType(Sequences.TYPE_NAME).getCustomKeys().stream()
+        .anyMatch(key -> key.startsWith(KEY + ":"));
+  }
+
+  public static void setSequence(final Database database, final String counter, final String comment) {
+    setIndex(database.getSchema().getType(Sequences.TYPE_NAME), counter, comment);
   }
 
   public static String ofView(final Database database, final String view) {

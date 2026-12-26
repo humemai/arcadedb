@@ -149,6 +149,17 @@ public final class CheckClause {
     }
   }
 
+  /** The expression of a generated column of {@code type} as {@code generation_expression} shows it (fork issue #972). */
+  public static String generation(final DocumentType type, final String expression) {
+    try {
+      final CheckClause clause = new CheckClause(CheckExpression.declared(type, type));
+      final SelectStatement select = (SelectStatement) StatementParser.parse("SELECT " + expression);
+      return write(clause.part(((SelectItem.Projection) select.items().get(0)).expression()), false);
+    } catch (final RuntimeException notWritten) {
+      return expression;
+    }
+  }
+
   // ---------------------------------------------------------------- writing
 
   private static String write(final Part part, final boolean pretty) {
@@ -459,6 +470,14 @@ public final class CheckClause {
 
   /** {@code COALESCE}, {@code GREATEST} and {@code LEAST} over values of one type, and constants that take it. */
   private Part special(final Expression.SpecialFunction special) {
+    if (special.kind() == Expression.SpecialFunctionKind.NULLIF && special.args().size() == 2) {
+      final Part first = part(special.args().get(0));
+      final Part second = special.args().get(1) instanceof Expression.StringLiteral literal ? literal(literal, first.type())
+          : part(special.args().get(1));
+      if (first.type() != second.type())
+        throw refused();
+      return new Part(Shape.CALL, first.type(), "NULLIF", List.of(first, second));
+    }
     switch (special.kind()) {
     case COALESCE, GREATEST, LEAST -> {
     }

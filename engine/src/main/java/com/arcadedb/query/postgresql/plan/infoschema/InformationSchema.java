@@ -290,7 +290,7 @@ public final class InformationSchema {
             a.datetimePrecision(), null, null, null, null, null, null, null, null, null, null, null, db, column.type() == ColumnType.ENUM ? RelationalCatalog.SCHEMA : PG_CATALOG, a.udtName(), null,
             null, null, null, Integer.toString(position), "NO", yesNo(generation != null), generation,
             counted && start != null ? start.toString() : null, counted ? "1" : null, counted ? largest(column.type()) : null, counted ? "1" : null,
-            "NO", "NEVER", null, "YES"));
+            "NO", column.isGenerated() ? "ALWAYS" : "NEVER", column.generation(), "YES"));
       }
     }
     for (final Views stored : catalog.views()) {

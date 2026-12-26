@@ -504,9 +504,13 @@ public final class Casts {
     if (special != null)
       return special.toLocalDate();
     final Matcher matcher = DATE.matcher(text.strip());
-    if (!matcher.matches())
-      throw DateTimeText.unread(text, PgType.DATE);
-    return day(matcher, text);
+    if (matcher.matches())
+      return day(matcher, text);
+    // PostgreSQL reads a time and a zone after the day, and drops both
+    final Matcher time = timestampText(text, PgType.DATE);
+    offsetSeconds(time, text);
+    localTime(time, text);
+    return day(time, text);
   }
 
   /**
@@ -541,7 +545,11 @@ public final class Casts {
     final Matcher matcher = timestampText(text, PgType.TIMESTAMP);
     // an offset that PostgreSQL does not read is an error here too
     offsetSeconds(matcher, text);
-    return localTime(matcher, text);
+    final LocalDateTime time = localTime(matcher, text);
+    // the last midnight and the last second of the year 9999
+    if (time.getYear() > 9999)
+      throw DateTimeText.unread(text, PgType.TIMESTAMP);
+    return time;
   }
 
   /**
@@ -651,7 +659,10 @@ public final class Casts {
       final int second = matcher.group(6) == null ? 0 : Integer.parseInt(matcher.group(6));
       // timestamps have a precision of microseconds: further digits are rounded, as ParseFractionalSecond does (rint)
       final long micros = matcher.group(7) == null ? 0 : (long) Math.rint(Double.parseDouble("0." + matcher.group(7)) * 1_000_000);
-      return day.atTime(hour, minute, second).plus(micros, ChronoUnit.MICROS);
+      // PostgreSQL also reads 24:00:00, midnight of the next day, and the second 60, which is the next minute
+      final LocalDateTime time = hour == 24 && minute == 0 && second == 0 && micros == 0 ? day.plusDays(1).atStartOfDay()
+          : second == 60 && micros == 0 ? day.atTime(hour, minute).plusMinutes(1) : day.atTime(hour, minute, second);
+      return time.plus(micros, ChronoUnit.MICROS);
     } catch (final DateTimeException e) {
       throw DateTimeText.outOfRange(text);
     }

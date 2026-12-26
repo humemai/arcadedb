@@ -207,7 +207,7 @@ public class SaveElementStep extends AbstractExecutionStep {
         for (int i = 0; i < keyProperties.size(); i++)
           keyValues[i] = doc.get(keyProperties.get(i));
 
-        if (LSMTreeIndexAbstract.isKeyNull(keyValues))
+        if (index.isExemptFromUniqueness(keyValues))
           continue;
 
         try (final IndexCursor existing = index.get(keyValues, 1)) {

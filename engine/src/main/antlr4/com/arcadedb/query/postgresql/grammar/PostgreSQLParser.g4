@@ -120,7 +120,7 @@ unsupportedExplainOption
 // the first words of every other statement of PostgreSQL (WITH, VALUES, TABLE and a parenthesised query start a selectStmt)
 unsupportedStatement
   // ALTER of anything but a table, which alterTableStmt reads
-  : ALTER ~TABLE | CALL | CHECKPOINT | CLUSTER | COMMENT ON ~(TABLE | COLUMN | VIEW | INDEX) | COPY
+  : ALTER ~TABLE | CALL | CHECKPOINT | CLUSTER | COMMENT ON ~(TABLE | COLUMN | VIEW | INDEX | SEQUENCE | CONSTRAINT) | COPY
   // CREATE of anything but a table, an index or an extension, which createTableStmt, createIndexStmt and createExtensionStmt
   // read
   | CREATE ~(TABLE | TEMP | TEMPORARY | UNLOGGED | LOCAL | GLOBAL | INDEX | UNIQUE | EXTENSION | VIEW | OR | TYPE | SEQUENCE)
@@ -197,7 +197,8 @@ closeStmt
 
 // CommentStmt of gram.y for what the language keeps a comment of (fork issue #852)
 commentStmt
-  : COMMENT ON kind=(TABLE | COLUMN | VIEW | INDEX) object=qualifiedName IS (sconst | NULL)
+  : COMMENT ON (kind=(TABLE | COLUMN | VIEW | INDEX | SEQUENCE) object=qualifiedName
+      | kind=CONSTRAINT constraint=colId ON object=qualifiedName) IS (sconst | NULL)
   ;
 
 truncateStmt
@@ -305,15 +306,16 @@ columnConstraintElem
   | CHECK LPAREN aExpr RPAREN               # checkColumnConstraint
   // an identity column, fork issue #221
   | GENERATED generatedWhen AS IDENTITY (LPAREN identityOptions+=identityOption+ RPAREN)?   # identityColumnConstraint
+  // a generated column, fork issue #972; VIRTUAL, the default of PostgreSQL 18, is refused
+  | GENERATED generatedWhen AS LPAREN aExpr RPAREN generatedKind=(STORED | VIRTUAL)?  # generatedColumnConstraint
   // a collation that orders as this language does (fork issue 924)
   | COLLATE qualifiedName                   # collateColumnConstraint
   | constraintAttribute                     # attributeColumnConstraint
   | unsupportedColumnConstraint skipRest    # otherColumnConstraint
   ;
 
-// GENERATED ALWAYS AS (expression) is a generated column, which the language does not run
 unsupportedColumnConstraint
-  : GENERATED ALWAYS AS LPAREN | STORAGE | COMPRESSION | OPTIONS | ENFORCED | NO | NULLS | WITH | USING | NOT ENFORCED
+  : STORAGE | COMPRESSION | OPTIONS | ENFORCED | NO | NULLS | WITH | USING | NOT ENFORCED
   ;
 
 // ConstraintAttr of gram.y, of a column or a table constraint (fork issue #958)
@@ -430,6 +432,7 @@ alterTableAction
   // as pg_dump writes an identity column (fork issue #848)
   | ALTER COLUMN? column=colId ADD GENERATED generatedWhen AS IDENTITY (LPAREN identityOptions+=identityOption+ RPAREN)?  # addIdentityAction
   | VALIDATE CONSTRAINT constraint=colId                                            # validateConstraintAction
+  | ALTER COLUMN? column=colId DROP EXPRESSION (IF EXISTS)?                         # dropExpressionAction
   // what changes no answer in PostgreSQL, and nothing here (fork issue #966)
   | SET reloptions                                                                  # setStorageAction
   | RESET reloptions                                                                # resetStorageAction

@@ -20,6 +20,7 @@ package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.async.DatabaseAsyncExecutorImpl;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
@@ -67,6 +68,7 @@ import com.arcadedb.schema.CheckConstraints;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.ForeignKey;
+import com.arcadedb.schema.GeneratedColumn;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
@@ -226,6 +228,8 @@ public final class AlterTablePlan {
   private static boolean needsOneTransaction(final AlterTableStatement.Action action) {
     return switch (action) {
       case AlterTableStatement.DropColumn ignored -> true;
+      // only the declaration changes
+      case AlterTableStatement.DropExpression ignored -> false;
       case AlterTableStatement.DropConstraint ignored -> true;
       case AlterTableStatement.RenameColumn ignored -> true;
       case AlterTableStatement.SetType ignored -> true;
@@ -273,6 +277,7 @@ public final class AlterTablePlan {
         renameTable(found, rename);
         return;
       }
+    forgetConstraintComments(typeName);
     // then the types change, all at once, so that every USING reads the rows as they were
     final List<AlterTableStatement.SetType> types = statement.actions().stream()
         .filter(AlterTableStatement.SetType.class::isInstance).map(AlterTableStatement.SetType.class::cast).toList();
@@ -299,6 +304,8 @@ public final class AlterTablePlan {
     final Map<String, CreateTablePlan.Spec> later = new LinkedHashMap<>();
     // the columns that become identity columns, once the rest of the statement has made them what they are
     final Map<String, AlterTableStatement.AddIdentity> identities = new LinkedHashMap<>();
+    // the generated columns that keep their values and lose their expression
+    final Set<String> expressions = new LinkedHashSet<>();
     for (final AlterTableStatement.Action action : statement.actions())
       switch (action) {
       case AlterTableStatement.SetType ignored -> {
@@ -340,8 +347,20 @@ public final class AlterTablePlan {
       }
       // once the constraints of this statement are there
       case AlterTableStatement.ValidateConstraint validate -> validations.add(validate.name());
+      case AlterTableStatement.DropExpression drop -> {
+        final State column = column(table, drop.column(), added, changed);
+        final Column existing = table.findColumn(CreateTablePlan.identifier(drop.column()));
+        if (existing != null && existing.isGenerated()) {
+          if (ownGenerated(type).stream().noneMatch(each -> each.property().equals(column.property)))
+            throw changesSuperType("ALTER COLUMN DROP EXPRESSION of");
+          expressions.add(column.property);
+        } else if (!drop.ifExists())
+          throw new PostgreSQLEvaluationException("55000", "column \"" + drop.column().value() + "\" of relation \""
+              + table.name() + "\" is not a generated column");
+      }
       case AlterTableStatement.AddIdentity add -> {
         final State column = column(table, add.column(), added, changed);
+        requireNotGenerated(table, add.column(), added);
         if (!CreateTablePlan.COUNTED_TYPES.containsKey(column.mapped.type()))
           throw new PostgreSQLEvaluationException("22023", "identity column type must be smallint, integer, or bigint");
         if (column.identity != null)
@@ -363,6 +382,7 @@ public final class AlterTablePlan {
         final State column = column(table, set.column(), added, changed);
         if (column.identity != null)
           throw identityColumn(table, set.column());
+        requireNotGenerated(table, set.column(), added);
         final boolean inherited = !added.containsKey(column.property) && onlyInherited(type, column.property);
         final CreateTablePlan.Spec spec = new CreateTablePlan.Spec(column.property, statement.position(), column.mapped);
         spec.literal = set.value() instanceof Expression.NullLiteral ? null : set.value();
@@ -402,8 +422,12 @@ public final class AlterTablePlan {
                     + " NOT NULL on the table that declares the column");
           break;
         }
-        if (!set.notNull())
+        if (!set.notNull()) {
+          // its comment goes now: a NOT NULL that the statement makes again has the name, and no comment
+          if (column.notNull)
+            setCustomValue(typeName, Comments.constraintKey(notNullName(type, table.name(), column.property)), null);
           forgetNotNullNames(typeName, column.property);
+        }
         column.notNull = set.notNull();
         final CreateTablePlan.Spec own = added.get(column.property);
         if (own == null)
@@ -428,6 +452,7 @@ public final class AlterTablePlan {
     });
     for (final CreateTablePlan.Spec spec : added.values())
       checkChildColumns(type, spec, new HashSet<>());
+    compileGenerated(table, type, added);
     checkRows(table, type, added, required);
     // as PostgreSQL does: the keys first, so that a foreign key of the statement can refer to one of them
     constraints.sort(Comparator.comparingInt((CreateTableStatement.Constraint each) -> switch (each.kind()) {
@@ -437,8 +462,50 @@ public final class AlterTablePlan {
       default -> 3;
     }));
     change(table, type, definition, added, defaults, notNull, required, constraints, later);
+    if (!expressions.isEmpty())
+      setGenerated(type.getName(), ownGenerated(database.getSchema().getType(type.getName())).stream()
+          .filter(each -> !expressions.contains(each.property())).toList());
     identities.forEach((property, add) -> addIdentity(table.name(), type.getName(), column(table, add.column(), added, changed), add));
     validations.forEach(name -> validate(type.getName(), name));
+  }
+
+  // ------------------------------------------------------------------------------------------------ generated columns
+
+  /** The generated columns that the type declares itself, without those of its super types. */
+  private static List<GeneratedColumn> ownGenerated(final DocumentType type) {
+    final Object value = type.getCustomValue(GeneratedColumn.CUSTOM_KEY);
+    return value == null ? List.of() : GeneratedColumn.fromJson(value.toString());
+  }
+
+  private void setGenerated(final String typeName, final List<GeneratedColumn> columns) {
+    setCustomValue(typeName, GeneratedColumn.CUSTOM_KEY, columns.isEmpty() ? null : GeneratedColumn.toJson(columns));
+  }
+
+  /** A default or an identity is refused for a column that the engine computes. */
+  private void requireNotGenerated(final Table table, final Name name, final Map<String, CreateTablePlan.Spec> added) {
+    final CreateTablePlan.Spec own = added.get(name.value());
+    final Column column = own != null ? null : table.findColumn(CreateTablePlan.identifier(name));
+    if (own != null && own.generated != null || column != null && column.isGenerated())
+      throw new PostgreSQLEvaluationException("42601",
+          "column \"" + name.value() + "\" of relation \"" + table.name() + "\" is a generated column");
+  }
+
+  /** The expression of each generated column that the statement adds, over the columns the table will have. */
+  private void compileGenerated(final Table table, final DocumentType type, final Map<String, CreateTablePlan.Spec> added) {
+    final Set<String> generated = new HashSet<>();
+    GeneratedColumn.of(type).forEach(each -> generated.add(each.property()));
+    added.values().stream().filter(spec -> spec.generated != null).forEach(spec -> generated.add(spec.name));
+    final Function<String, Column> declared = CheckExpression.declared(type, type);
+    for (final CreateTablePlan.Spec spec : added.values()) {
+      if (spec.generated == null)
+        continue;
+      if (type instanceof EdgeType)
+        throw refused("A generated column of a link table", spec.generated.position(), "Compute the value in the queries");
+      CheckExpression.generation(table.name(), spec.generated.value(), column -> {
+        final CreateTablePlan.Spec read = added.get(column);
+        return read != null ? CreateTablePlan.declared(column, read) : declared.apply(column);
+      }, CreateTablePlan.declared(spec.name, spec), generated, database.getSchema());
+    }
   }
 
   /**
@@ -532,6 +599,11 @@ public final class AlterTablePlan {
         .map(check -> new CheckConstraint(check.name(), CheckExpression.requalified(check.expression(), from, to))).toList();
     if (!checks.equals(renamedChecks))
       setCustomValue(from, CheckConstraint.CUSTOM_KEY, null);
+    final List<GeneratedColumn> generated = ownGenerated(type);
+    final List<GeneratedColumn> renamedGenerated = generated.stream()
+        .map(each -> new GeneratedColumn(each.property(), CheckExpression.requalified(each.expression(), from, to))).toList();
+    if (!generated.equals(renamedGenerated))
+      setGenerated(from, List.of());
 
     final TableDefinition definition = TableDefinition.of(type);
     if (definition != null)
@@ -542,6 +614,8 @@ public final class AlterTablePlan {
 
     if (!checks.equals(renamedChecks))
       setCustomValue(to, CheckConstraint.CUSTOM_KEY, CheckConstraint.toJson(renamedChecks));
+    if (!generated.equals(renamedGenerated))
+      setGenerated(to, renamedGenerated);
     keys.forEach((declaring, before) -> setCustomValue(declaring.equals(from) ? to : declaring, ForeignKey.CUSTOM_KEY,
         ForeignKey.toJson(before.stream().map(key -> key.referencedType().equals(from) ?
             new ForeignKey(key.name(), key.columns(), to, key.referencedColumns(), key.onDelete(), key.onUpdate(),
@@ -583,6 +657,14 @@ public final class AlterTablePlan {
       final String property = column.property();
       if (!seen.add(property))
         throw new PostgreSQLEvaluationException("0A000", "cannot alter type of column \"" + column.name() + "\" twice");
+      for (final GeneratedColumn each : GeneratedColumn.of(type))
+        if (!each.property().equals(property) && CheckExpression.reads(each.expression(), property))
+          throw new PostgreSQLEvaluationException("0A000", "cannot alter type of a column used by a generated column. Detail:"
+              + " Column \"" + column.name() + "\" is used by generated column \"" + each.property() + "\".");
+      if (column.isGenerated() && change.using() != null)
+        throw new PostgreSQLEvaluationException("42611",
+            "cannot specify USING when altering type of generated column. Detail: Column \"" + column.name()
+                + "\" is a generated column.");
       if (!ViewDependencies.readingColumn(database, now, table.name(), column.name()).isEmpty())
         throw new PostgreSQLEvaluationException("0A000", "cannot alter type of a column used by a view or rule. Hint: Drop the view"
             + " first, change the type, and make the view again");
@@ -597,6 +679,10 @@ public final class AlterTablePlan {
             "Add a column of the new type, copy the values with UPDATE (SET new_column = old_column::text::" + (spec.mapped.enumType() != null ? spec.mapped.enumType().name() : "the_type")
                 + "), and drop the old column");
       final Column target = Column.declaration(property, spec.mapped.type()).withModifier(spec.mapped.modifier());
+      // the expression has to hold for the new type, which no row may be there to tell
+      for (final GeneratedColumn each : ownGenerated(type))
+        if (each.property().equals(property))
+          CheckExpression.ofColumn(type, type, each, CreateTablePlan.declared(property, spec));
       final PropertySnapshot before = PropertySnapshot.of(type.getPropertyIfExists(property));
       if (change.using() == null && spec.mapped.type() == column.type()
           && Objects.equals(spec.mapped.modifier(), column.modifier()))
@@ -652,6 +738,9 @@ public final class AlterTablePlan {
     }
 
     final Set<String> properties = new LinkedHashSet<>(retyped.stream().map(Retyped::property).toList());
+    // the generated columns are not computed while the columns are made again
+    final List<GeneratedColumn> generated = ownGenerated(type);
+    setGenerated(typeName, List.of());
     // the keys over the columns are taken off while the rows change
     final Map<String, List<ForeignKey>> keys = new LinkedHashMap<>();
     for (final Retyped each : retyped) {
@@ -680,6 +769,7 @@ public final class AlterTablePlan {
       if (index.type() != Schema.INDEX_TYPE.LSM_TREE && index.type() != Schema.INDEX_TYPE.HASH)
         throw refused("ALTER COLUMN TYPE of a column with a vector or full-text index", statement.position(),
             "Drop the index first, and create it again after the change");
+      requireWaitForIndexBuild("ALTER COLUMN TYPE of an indexed column");
       drop(typeName, index);
     }
 
@@ -759,6 +849,15 @@ public final class AlterTablePlan {
     // DROP CONSTRAINT and DROP COLUMN ran before, so the definition read here is the one they left
     setCustomValue(typeName, TableDefinition.CUSTOM_KEY, new TableDefinition(definition.columns(), text, definition.primaryKey(),
         definition.uniqueKeys(), defaults, definition.foreignKeys(), instants, definition.identity(), uuids, jsons).toJson());
+    setGenerated(typeName, generated);
+    // as PostgreSQL, a generated column of a new type is computed anew: the value of the old type may have lost a part of it
+    if (generated.stream().anyMatch(each -> properties.contains(each.property())))
+      for (final Iterator<Record> records = StatementGuard.over(database.iterateType(typeName, true)); records.hasNext(); ) {
+        final MutableDocument record = records.next().asDocument(true).modify();
+        database.getSchema().getEmbedded().getCheckConstraints().generate(record);
+        CheckConstraints.saveRewritten(record);
+        rowsWritten = true;
+      }
 
     for (final IndexSnapshot index : indexes.values()) {
       undo.push(() -> index.dropFrom(database.getSchema(), typeName));
@@ -870,7 +969,12 @@ public final class AlterTablePlan {
         spec.notNull |= required;
         spec.nullable |= !required;
       }
+      case GENERATED -> {
+        CreateTablePlan.requireOneValueSource(table.name(), name, spec.counted, defaultSeen, spec.generated != null);
+        spec.generated = constraint;
+      }
       case DEFAULT -> {
+        CreateTablePlan.requireNotGenerated(table.name(), spec, "default");
         if (spec.counted == CreateTablePlan.Counted.ALWAYS || spec.counted == CreateTablePlan.Counted.BY_DEFAULT)
           throw CreateTablePlan.defaultAndIdentity(table.name(), name);
         if (defaultSeen)
@@ -885,6 +989,7 @@ public final class AlterTablePlan {
           constraint.kind() == CreateTableStatement.Kind.CHECK ? List.of() : List.of(column.name()), constraint.value(),
           constraint.reference(), constraint.text()));
       case IDENTITY_ALWAYS, IDENTITY_BY_DEFAULT -> {
+        CreateTablePlan.requireNotGenerated(table.name(), spec, "identity");
         if (spec.counted == CreateTablePlan.Counted.ALWAYS || spec.counted == CreateTablePlan.Counted.BY_DEFAULT)
           throw new PostgreSQLEvaluationException("42601",
               "multiple identity specifications for column \"" + name + "\" of table \"" + table.name() + "\"");
@@ -1004,7 +1109,7 @@ public final class AlterTablePlan {
                 + " does not declare,", spec.position,
                 "Remove the property first, in the sql language: {sql}UPDATE `" + type.getName() + "` REMOVE `" + spec.name
                     + "`");
-          if (spec.notNull && spec.literal == null && spec.counted == null)
+          if (spec.notNull && spec.literal == null && spec.counted == null && spec.generated == null)
             throw containsNull(table, spec.name);
         }
         for (final String property : required)
@@ -1301,6 +1406,20 @@ public final class AlterTablePlan {
         && statement.actions().stream().noneMatch(AlterTableStatement.AddColumn.class::isInstance))
       throw refused("DROP COLUMN of the only column of a table", statement.position(), "Write DROP TABLE " + table.name());
 
+    final List<String> computed = GeneratedColumn.of(type).stream()
+        .filter(each -> !each.property().equals(property) && CheckExpression.reads(each.expression(), property))
+        .map(GeneratedColumn::property).toList();
+    if (!computed.isEmpty()) {
+      if (!drop.cascade())
+        throw new PostgreSQLEvaluationException("2BP01", "cannot drop column " + column.name() + " of table " + table.name()
+            + " because other objects depend on it: " + computed.stream()
+            .map(each -> "column " + each + " of table " + table.name()).collect(Collectors.joining("; "))
+            + ". Hint: Use DROP ... CASCADE to drop the dependent objects too.");
+      for (final String each : computed)
+        dropColumn(typeName, new AlterTableStatement.DropColumn(new Name(drop.column().position(), each, true), false, true));
+      dropColumn(typeName, drop);
+      return;
+    }
     final List<Referring> referring = referring(typeName, property);
     final List<String> links = links(typeName, property);
     if (!links.isEmpty() || !referring.isEmpty() && !drop.cascade()) {
@@ -1333,9 +1452,13 @@ public final class AlterTablePlan {
     if (kept.size() != checks.size())
       setCustomValue(typeName, CheckConstraint.CUSTOM_KEY, kept.isEmpty() ? null : CheckConstraint.toJson(kept));
 
+    setGenerated(typeName, ownGenerated(type).stream().filter(each -> !each.property().equals(property)).toList());
+
     final Map<String, DeclaredIndexes.Index> declared = DeclaredIndexes.of(type);
-    for (final IndexSnapshot index : indexesOf(type, property))
+    for (final IndexSnapshot index : indexesOf(type, property)) {
+      requireWaitForIndexBuild("DROP COLUMN of an indexed column");
       drop(typeName, index);
+    }
     // as in PostgreSQL, a partial index whose condition reads the column goes with it (fork issue #380)
     if (declared.values().removeIf(index -> index.columns().contains(property)
         || index.predicate() != null && CheckExpression.reads(index.predicate(), property)))
@@ -1409,10 +1532,19 @@ public final class AlterTablePlan {
     if (foreignKeys(type).stream().anyMatch(key -> key.columns().contains(from)))
       keys.putIfAbsent(typeName, foreignKeys(type));
     keys.keySet().forEach(declaring -> setCustomValue(declaring, ForeignKey.CUSTOM_KEY, null));
+    // and so are the generated columns, which would compute NULL from a column that is half moved
+    final List<GeneratedColumn> generated = ownGenerated(type);
+    final List<GeneratedColumn> renamedGenerated = generated.stream()
+        .map(each -> new GeneratedColumn(each.property().equals(from) ? to : each.property(),
+            CheckExpression.reads(each.expression(), from) ? CheckExpression.renamed(each.expression(), from, to)
+                : each.expression())).toList();
+    setGenerated(typeName, List.of());
     final Map<String, DeclaredIndexes.Index> declared = DeclaredIndexes.of(type);
     final List<IndexSnapshot> indexes = indexesOf(type, from);
-    for (final IndexSnapshot index : indexes)
+    for (final IndexSnapshot index : indexes) {
+      requireWaitForIndexBuild("RENAME COLUMN of an indexed column");
       drop(typeName, index);
+    }
 
     if (definition.identity().containsKey(from))
       keepSequenceName(typeName, table.name(), from);
@@ -1469,6 +1601,7 @@ public final class AlterTablePlan {
         .toList())));
     if (!checks.isEmpty())
       setCustomValue(typeName, CheckConstraint.CUSTOM_KEY, CheckConstraint.toJson(renamedChecks));
+    setGenerated(typeName, renamedGenerated);
     for (final DocumentType link : database.getSchema().getTypes()) {
       if (typeName.equals(link.getCustomValue(EdgeEndpoints.SOURCE_KEY))
           && from.equals(link.getCustomValue(EdgeEndpoints.SOURCE_COLUMN_KEY)))
@@ -1516,7 +1649,20 @@ public final class AlterTablePlan {
     return CheckExpression.of(type, type, check.expression()).columnNames().contains(property);
   }
 
+  /** Takes away the comments on constraints that the table no longer has, so that a later one of the name starts without one. */
+  private void forgetConstraintComments(final String typeName) {
+    final DocumentType type = database.getSchema().getType(typeName);
+    final List<String> commented = Comments.commentedConstraints(type);
+    if (commented.isEmpty())
+      return;
+    final Set<String> there = constraintNames(current(typeName));
+    for (final String name : commented)
+      if (!there.contains(name))
+        setCustomValue(typeName, Comments.constraintKey(name), null);
+  }
+
   private void removeKey(final String declaring, final String name) {
+    setCustomValue(declaring, Comments.constraintKey(name), null);
     final List<ForeignKey> left = foreignKeys(database.getSchema().getType(declaring)).stream()
         .filter(key -> !key.name().equals(name)).toList();
     setCustomValue(declaring, ForeignKey.CUSTOM_KEY, left.isEmpty() ? null : ForeignKey.toJson(left));
@@ -1531,6 +1677,17 @@ public final class AlterTablePlan {
     database.getSchema().dropIndex(index.name());
     indexDropped = true;
     undo.push(() -> index.create(database.getSchema(), typeName));
+  }
+
+  /**
+   * Refuses, while the index is still there, a change that drops one on a worker of the asynchronous executor (fork issue
+   * #953). A take-back builds that index again, a build waits for every worker, and a worker cannot wait for itself: the index
+   * would be missing for the writes queued behind, and a {@code UNIQUE} one would let duplicates in.
+   */
+  private void requireWaitForIndexBuild(final String change) {
+    if (Thread.currentThread() instanceof DatabaseAsyncExecutorImpl.AsyncThread)
+      throw refused(change + " in an asynchronous transaction", statement.position(),
+          "Run the statement outside the asynchronous transaction, for example with the command call of the database");
   }
 
   private void declare(final String typeName, final Map<String, DeclaredIndexes.Index> indexes) {
@@ -1774,6 +1931,9 @@ public final class AlterTablePlan {
     final boolean notValid = NotValidConstraints.names(type).contains(from);
     markValidity(typeName, to, notValid);
     markValidity(typeName, from, false);
+    final String comment = Comments.ofConstraint(type, from);
+    setCustomValue(typeName, Comments.constraintKey(from), null);
+    setCustomValue(typeName, Comments.constraintKey(to), comment);
 
     if (primary != null || unique || link) {
       final Table.Key renamedPrimary = primary != null ? new Table.Key(to, primary.columns()) : definition.primaryKey();
@@ -1896,6 +2056,7 @@ public final class AlterTablePlan {
     if (remaining.contains(key.columns()) || !index.getTypeName().equals(typeName))
       return;
     final String[] properties = index.getPropertyNames().toArray(new String[0]);
+    requireWaitForIndexBuild("DROP CONSTRAINT of a key that drops its index");
     drop(typeName, IndexSnapshot.of(index));
     if (declared.values().stream().anyMatch(each -> each.engine() && each.columns().equals(key.columns()))
         || foreignKeys(database.getSchema().getType(typeName)).stream()
@@ -2078,6 +2239,7 @@ public final class AlterTablePlan {
       if (existing.getType() != Schema.INDEX_TYPE.LSM_TREE)
         throw refused("A key over columns that have an index of another kind", statement.position(),
             "Drop the index first: {sql}DROP INDEX `" + existing.getName() + "`");
+      requireWaitForIndexBuild("A UNIQUE or PRIMARY KEY constraint that replaces an index");
       undo.push(() -> database.getSchema().getType(typeName).createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, columns));
       database.getSchema().dropIndex(existing.getName());
     }
@@ -2105,7 +2267,7 @@ public final class AlterTablePlan {
       if (type instanceof EdgeType && (Column.SOURCE_ID.equals(column) || Column.TARGET_ID.equals(column)))
         throw refused("A CHECK that reads an end of a link table", constraint.position(), "Check a column of the table");
       return declared.apply(column);
-    });
+    }, database.getSchema());
     final Object value = type.getCustomValue(CheckConstraint.CUSTOM_KEY);
     final List<CheckConstraint> checks = new ArrayList<>(value == null ? List.of() : CheckConstraint.fromJson(value.toString()));
     // as PostgreSQL, a check with the name and the expression of an inherited one is merged with it: the table gets its own copy
@@ -2137,6 +2299,7 @@ public final class AlterTablePlan {
     final CreateTablePlan keys = new CreateTablePlan(database, current, null);
     final ForeignKey key = keys.checkedKey(table.name(), referring, List.of(),
         new CreateTablePlan.ForeignKey(properties, name, constraint.reference()), name);
+    CreateTablePlan.requireNoGeneratedAction(key, GeneratedColumn.of(type));
 
     final Object before = type.getCustomValue(ForeignKey.CUSTOM_KEY);
     final Set<String> indexes = new HashSet<>();
@@ -2211,6 +2374,19 @@ public final class AlterTablePlan {
 
   static Set<String> constraintNames(final DocumentType type) {
     return constraintNames(type, Set.of());
+  }
+
+  /**
+   * The names of {@link #constraintNames(DocumentType)} with those of the keys that the catalog gives the table without a stored
+   * definition, as on a type that {@code sql} made or for the record id that a foreign key refers to.
+   */
+  static Set<String> constraintNames(final Table table) {
+    final Set<String> names = constraintNames(table.documentType());
+    if (table.primaryKey() != null)
+      names.add(table.primaryKey().name());
+    table.uniqueKeys().forEach(key -> names.add(key.name()));
+    table.foreignKeys().forEach(key -> names.add(key.name()));
+    return names;
   }
 
   /** The names of the constraints of the table, its own and the inherited ones, which are in one namespace. */
@@ -2397,7 +2573,15 @@ public final class AlterTablePlan {
       final Set<String> required, final Map<String, String> counters) {
     final List<CreateTablePlan.Spec> filled = added.values().stream()
         .filter(spec -> spec.literal != null || counters.containsKey(spec.name)).toList();
-    if (filled.isEmpty() && required.isEmpty())
+    final List<CreateTablePlan.Spec> computed = added.values().stream().filter(spec -> spec.generated != null).toList();
+    if (!computed.isEmpty()) {
+      final List<GeneratedColumn> columns = new ArrayList<>(ownGenerated(type));
+      // what a column of this name that another language dropped left behind goes
+      columns.removeIf(each -> added.containsKey(each.property()));
+      computed.forEach(spec -> columns.add(new GeneratedColumn(spec.name, spec.generated.text())));
+      setGenerated(type.getName(), columns);
+    }
+    if (filled.isEmpty() && computed.isEmpty() && required.isEmpty())
       return;
     final ExpressionCompiler compiler = new ExpressionCompiler(new RelationScope(List.of(), catalog), parameters);
     final List<Evaluable> values = filled.stream().map(spec -> spec.literal == null ? null : compiler.compile(spec.literal))
@@ -2409,7 +2593,7 @@ public final class AlterTablePlan {
           for (final String property : required)
             if (!added.containsKey(property) && record.get(property) == null)
               throw containsNull(table, property);
-          if (filled.isEmpty())
+          if (filled.isEmpty() && computed.isEmpty())
             continue;
           final MutableDocument changed = record.modify();
           for (int i = 0; i < filled.size(); i++) {
@@ -2419,6 +2603,12 @@ public final class AlterTablePlan {
               changed.set(spec.name, Sequences.next(database, counters.get(spec.name)));
             else
               changed.set(spec.name, stored(table, spec, values.get(i).eval(new Object[0]), values.get(i).type()));
+          }
+          if (!computed.isEmpty()) {
+            database.getSchema().getEmbedded().getCheckConstraints().generate(changed);
+            for (final CreateTablePlan.Spec spec : computed)
+              if (spec.notNull && changed.get(spec.name) == null)
+                throw containsNull(table, spec.name);
           }
           CheckConstraints.saveRewritten(changed);
           rowsWritten = true;

@@ -179,10 +179,7 @@ final class Diagnostics {
           + " with CREATE TABLE name AS SELECT ...";
     return switch (ruleName) {
       case "unsupportedExecute" -> "Write the query itself: CREATE TABLE name AS SELECT ...";
-      case "unsupportedColumnConstraint" -> "GENERATED".equals(first) ?
-          "Leave GENERATED ALWAYS AS (...) out and compute the value in the queries that read it. For generated keys write"
-              + " bigserial or GENERATED ALWAYS AS IDENTITY" :
-          "Leave " + first + " and what belongs to it out, and check in your program what it would have checked";
+      case "unsupportedColumnConstraint" -> "Leave " + first + " and what belongs to it out, and check in your program what it would have checked";
       case "unsupportedTableConstraint", "unsupportedConstraintOption" ->
           "Leave " + first + " and what belongs to it out; UNIQUE (columns) and PRIMARY KEY (columns) keep values unique";
       case "unsupportedExplainOption" -> "Leave ANALYZE out: EXPLAIN plans the statement and runs nothing";

@@ -30,6 +30,7 @@ import com.arcadedb.exception.QueryHeapBudgetExceededException;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
 import com.arcadedb.query.opencypher.temporal.CypherTemporalValue;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
+import com.arcadedb.query.postgresql.eval.Casts;
 import com.arcadedb.query.postgresql.eval.PgInfinity;
 import com.arcadedb.query.postgresql.eval.PgInterval;
 import com.arcadedb.query.sql.executor.Result;
@@ -613,6 +614,9 @@ public enum PostgresType {
     try {
       return LocalDate.parse(value);
     } catch (final DateTimeParseException e) {
+      // a day with a time after it, which PostgreSQL drops: an error keeps its code
+      if (value.indexOf(':') > 0)
+        return (LocalDate) Casts.parse(value, com.arcadedb.query.postgresql.eval.PgType.DATE);
       throw unparsableTemporal("DATE", value, e);
     }
   }

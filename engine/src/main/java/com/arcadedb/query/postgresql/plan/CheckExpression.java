@@ -18,6 +18,10 @@
  */
 package com.arcadedb.query.postgresql.plan;
 
+import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.Type;
+import com.arcadedb.query.postgresql.eval.EnumValue;
+import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
@@ -42,9 +46,12 @@ import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.parser.StatementParser;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.GeneratedColumn;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.TypeModifier;
 
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -54,6 +61,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.stream.Collectors;
 
 /**
  * The expression of a check constraint (fork issue #227), ready to run on a record. It reads the columns of one table, and its
@@ -84,17 +92,24 @@ public final class CheckExpression {
    * checks the same way with its own words. The condition of an index is never run, because the engine indexes every row.
    */
   enum Purpose {
-    CHECK, INDEX
+    CHECK, INDEX, GENERATED
   }
+
+  /** Immutable for a check of this language, and only stable in PostgreSQL, which takes none of them in a generated column. */
+  private static final Set<String> STABLE = Set.of("concat", "concat_ws", "to_jsonb", "jsonb_build_object", "jsonb_build_array");
 
   private final List<Column> columns;
   private final PgType[]     types;
   private final Evaluable    condition;
 
-  private CheckExpression(final List<Column> columns, final PgType[] types, final Evaluable condition) {
+  // the column that a generated column expression gives its value to, else null
+  private final Column     target;
+
+  private CheckExpression(final List<Column> columns, final PgType[] types, final Evaluable condition, final Column target) {
     this.columns = columns;
     this.types = types;
     this.condition = condition;
+    this.target = target;
   }
 
   /** The names of the columns that the expression reads, each once, in the order of their first use. */
@@ -104,6 +119,22 @@ public final class CheckExpression {
 
   /** Whether the expression is false for the record: true and unknown meet a check. */
   public boolean isViolatedBy(final Document record) {
+    return Boolean.FALSE.equals(condition.eval(row(record)));
+  }
+
+  /** The value that a generated column has in the record, as the record holds it. */
+  public Object valueFor(final Document record) {
+    final Object value = Assignments.convert(condition.eval(row(record)), condition.type(), target);
+    if (value instanceof OffsetDateTime instant)
+      return instant.withOffsetSameInstant(ZoneOffset.UTC).toLocalDateTime();
+    if (value instanceof EnumValue label)
+      return label.label();
+    if (value == null || !StoredValues.applies(target))
+      return value;
+    return StoredValues.of(record.getDatabase(), record.asDocument().getType(), target, value);
+  }
+
+  private Object[] row(final Document record) {
     final Object[] row = new Object[types.length];
     for (int i = 0; i < row.length; i++) {
       Object value = columns.get(i).read(record);
@@ -111,7 +142,55 @@ public final class CheckExpression {
         value = link.getIdentity().toString();
       row[i] = Casts.fromColumn(value, columns.get(i).type(), types[i]);
     }
-    return Boolean.FALSE.equals(condition.eval(row));
+    return row;
+  }
+
+  /**
+   * The expression of a generated column as the records of {@code type} compute it.
+   *
+   * @throws RuntimeException when the text is no expression that the type can compute
+   */
+  public static CheckExpression ofColumn(final DocumentType declaring, final DocumentType type, final GeneratedColumn column) {
+    return ofColumn(declaring, type, column, declared(declaring, type).apply(column.property()));
+  }
+
+  /** As {@link #ofColumn(DocumentType, DocumentType, GeneratedColumn)}, for the column declared as {@code target}. */
+  static CheckExpression ofColumn(final DocumentType declaring, final DocumentType type, final GeneratedColumn column,
+      final Column target) {
+    if (!(StatementParser.parse("SELECT " + column.expression()) instanceof SelectStatement select) || select.items().size() != 1
+        || !(select.items().get(0) instanceof SelectItem.Projection projection))
+      throw new IllegalArgumentException("not an expression: " + column.expression());
+    if (target == null)
+      throw new IllegalArgumentException("no column " + column.property());
+    // the expression may name its table, which for an inherited column is the one that declares it
+    return generation(declaring.getName(), projection.expression(), declared(declaring, type), target,
+        GeneratedColumn.of(type).stream().map(GeneratedColumn::property).collect(Collectors.toSet()), type.getSchema());
+  }
+
+  /**
+   * Compiles the expression of the generated column {@code target} of the table {@code table}, with PostgreSQL's refusals.
+   *
+   * @param generated the generated columns of the table, none of which an expression reads
+   */
+  static CheckExpression generation(final String table, final Expression expression, final Function<String, Column> declared,
+      final Column target, final Set<String> generated, final Schema schema) {
+    final CheckExpression compiled = compile(table, expression, name -> {
+      if (generated.contains(name))
+        throw new PostgreSQLEvaluationException("42P17",
+            "cannot use generated column \"" + name + "\" in column generation expression");
+      return declared.apply(name);
+    }, Purpose.GENERATED, schema);
+    final Evaluable value = compiled.condition;
+    // a cast from or to timestamp with time zone follows the TimeZone of the session, so the expression is not immutable
+    if (value.type() != PgType.UNKNOWN && (value.type() == PgType.TIMESTAMPTZ) != (target.type() == ColumnType.TIMESTAMPTZ))
+      throw notImmutableColumn();
+    try {
+      Assignments.check(value.type(), value.typeName(), target);
+    } catch (final PostgreSQLEvaluationException e) {
+      throw PostgreSQLEvaluationException.mismatch("column \"" + target.name() + "\" is of type " + Assignments.typeOf(target).displayName()
+          + " but default expression is of type " + value.type().displayName());
+    }
+    return new CheckExpression(compiled.columns, compiled.types, value, target);
   }
 
   /**
@@ -123,7 +202,14 @@ public final class CheckExpression {
     if (!(StatementParser.parse("SELECT " + text) instanceof SelectStatement select) || select.items().size() != 1
         || !(select.items().get(0) instanceof SelectItem.Projection projection))
       throw new IllegalArgumentException("not an expression: " + text);
-    return compile(declaring.getName(), projection.expression(), declared(declaring, type));
+    final Function<String, Column> declared = declared(declaring, type);
+    try {
+      return compile(declaring.getName(), projection.expression(), declared, type.getSchema());
+    } catch (final PostgreSQLEvaluationException asEnum) {
+      // a check added when an enum column was read as its text, such as length(mood) > 0, still holds as it did
+      return compile(declaring.getName(), projection.expression(), declared.andThen(
+          column -> column == null || column.enumType() == null ? column : Column.declaration(column.name(), ColumnType.VARCHAR)), type.getSchema());
+    }
   }
 
   /** The text of a check with every reference to the column {@code from} naming {@code to}, as a rename of the column leaves it. */
@@ -208,7 +294,11 @@ public final class CheckExpression {
       final TypeModifier modifier = columnType == ColumnType.VARCHAR ? TypeModifier.of(property) : null;
       if (modifier != null && modifier.blank())
         return Column.declaration(name, ColumnType.BPCHAR).withModifier(modifier);
-      return Column.declaration(name, columnType);
+      // an enum column compares and orders by its labels' places, not as the text that holds it
+      final Object enumName = property.getType() == Type.STRING ? property.getCustomValue(Column.ENUM_KEY) : null;
+      final EnumTypes enumType = enumName == null ? null : EnumTypes.find(type.getSchema(), enumName.toString());
+      final Column column = Column.declaration(name, columnType);
+      return enumType == null ? column : column.withEnum(enumType);
     };
   }
 
@@ -217,8 +307,9 @@ public final class CheckExpression {
    *
    * @param declared the column of a name, {@code null} when the table has none that a check can read
    */
-  static CheckExpression compile(final String table, final Expression expression, final Function<String, Column> declared) {
-    return compile(table, expression, declared, Purpose.CHECK);
+  static CheckExpression compile(final String table, final Expression expression, final Function<String, Column> declared,
+      final Schema schema) {
+    return compile(table, expression, declared, Purpose.CHECK, schema);
   }
 
   /**
@@ -227,17 +318,18 @@ public final class CheckExpression {
    *
    * @param declared the column of a name, {@code null} when the table has none
    */
-  static void checkIndexCondition(final String table, final Expression expression, final Function<String, Column> declared) {
-    compile(table, expression, declared, Purpose.INDEX);
+  static void checkIndexCondition(final String table, final Expression expression, final Function<String, Column> declared,
+      final Schema schema) {
+    compile(table, expression, declared, Purpose.INDEX, schema);
   }
 
   private static CheckExpression compile(final String table, final Expression expression,
-      final Function<String, Column> declared, final Purpose purpose) {
+      final Function<String, Column> declared, final Purpose purpose, final Schema schema) {
     walk(expression, node -> requireAllowed(node, purpose));
 
     final Map<String, Integer> slots = new LinkedHashMap<>();
     final List<Column> columns = new ArrayList<>();
-    final ExpressionCompiler.Scope scope = reference -> {
+    final Function<Expression.ColumnRef, Evaluable> read = reference -> {
       final String name = reference.column().value();
       final List<Name> qualifier = reference.qualifier();
       if (!qualifier.isEmpty() && (!qualifier.get(qualifier.size() - 1).value().equals(table)
@@ -250,9 +342,12 @@ public final class CheckExpression {
           if (SYSTEM_COLUMNS.contains(name))
             throw purpose == Purpose.INDEX ? new PostgreSQLEvaluationException("0A000",
                 "index creation on system columns is not supported") : new PostgreSQLEvaluationException("42P10",
-                "system column \"" + name + "\" reference in check constraint is invalid");
+                purpose == Purpose.GENERATED ? "cannot use system column \"" + name + "\" in column generation expression"
+                    : "system column \"" + name + "\" reference in check constraint is invalid");
           if ("rid".equals(name))
-            throw refused("A CHECK that reads the record id", "check a column of the table", reference.position());
+            throw purpose == Purpose.GENERATED
+                ? refused("A generated column that reads the record id", "read a column of the table", reference.position())
+                : refused("A CHECK that reads the record id", "check a column of the table", reference.position());
           throw new PostgreSQLUndefinedColumnException(name, table, List.of(), false);
         }
         slot = columns.size();
@@ -260,23 +355,43 @@ public final class CheckExpression {
         columns.add(column);
       }
       final int at = slot;
-      return new Evaluable.Node(PgType.of(columns.get(at).type()), row -> row[at]);
+      final Column column = columns.get(at);
+      return new Evaluable.Slot(PgType.of(column.type()), column.typeName(), at);
+    };
+    final ExpressionCompiler.Scope scope = new ExpressionCompiler.Scope() {
+      @Override
+      public Evaluable column(final Expression.ColumnRef reference) {
+        return read.apply(reference);
+      }
+
+      @Override
+      public EnumTypes enumType(final String name) {
+        // of a column, or of a cast such as 'x'::mood where no column of that type is read
+        return EnumTypes.find(schema, name);
+      }
     };
     final ExpressionCompiler compiler = new ExpressionCompiler(scope, Parameters.NONE);
-    final Evaluable condition = compiler.compileCondition(expression, purpose == Purpose.INDEX ? "WHERE" : "CHECK");
+    final Evaluable condition = purpose == Purpose.GENERATED ? compiler.compile(expression)
+        : compiler.compileCondition(expression, purpose == Purpose.INDEX ? "WHERE" : "CHECK");
     walk(expression, node -> {
-      if (purpose == Purpose.INDEX)
+      if (purpose == Purpose.GENERATED)
+        requireImmutableInColumn(node, compiler);
+      else if (purpose == Purpose.INDEX)
         requireImmutableInIndex(node, compiler);
       else
         requireImmutable(node, compiler);
     });
     final PgType[] types = columns.stream().map(column -> PgType.of(column.type())).toArray(PgType[]::new);
-    return new CheckExpression(columns, types, condition);
+    return new CheckExpression(columns, types, condition, null);
   }
 
   /** What no check or condition of an index holds, whatever its types: PostgreSQL's refusals, and the clock. */
   private static void requireAllowed(final Expression node, final Purpose purpose) {
-    final String where = purpose == Purpose.INDEX ? "index predicates" : "check constraints";
+    final String where = switch (purpose) {
+      case INDEX -> "index predicates";
+      case CHECK -> "check constraints";
+      case GENERATED -> "column generation expressions";
+    };
     switch (node) {
     case Expression.ParameterRef parameter ->
         throw new PostgreSQLEvaluationException("42P02", "there is no parameter $" + parameter.index());
@@ -289,6 +404,8 @@ public final class CheckExpression {
       final String name = functionName(call);
       if (AGGREGATES.contains(name))
         throw new PostgreSQLEvaluationException("42803", "aggregate functions are not allowed in " + where);
+      if (purpose == Purpose.GENERATED && (VOLATILE.contains(name) || STABLE.contains(name)))
+        throw notImmutableColumn();
       if (VOLATILE.contains(name))
         throw purpose == Purpose.INDEX ? notImmutable() : changing("The function " + name + "() in a CHECK", call.position());
     }
@@ -296,7 +413,7 @@ public final class CheckExpression {
       switch (special.kind()) {
       case COALESCE, NULLIF, GREATEST, LEAST -> {
       }
-      default -> throw purpose == Purpose.INDEX ? notImmutable() : changing(special.kind() + " in a CHECK", special.position());
+      default -> throw purpose == Purpose.INDEX ? notImmutable() : purpose == Purpose.GENERATED ? notImmutableColumn() : changing(special.kind() + " in a CHECK", special.position());
       }
     }
     default -> {
@@ -342,6 +459,20 @@ public final class CheckExpression {
       throw notImmutable();
   }
 
+  private static void requireImmutableInColumn(final Expression node, final ExpressionCompiler compiler) {
+    if (node instanceof Expression.FunctionCall call && !IMMUTABLE.contains(functionName(call)))
+      throw refused("The function " + functionName(call) + "() in a generated column",
+          "compute it in the program that writes", call.position());
+    final List<Expression> children = children(node);
+    if (children.stream().anyMatch(child -> compiler.compile(child).type() == PgType.TIMESTAMPTZ)
+        && !(node instanceof Expression.IsNull))
+      throw notImmutableColumn();
+  }
+
+  private static PostgreSQLEvaluationException notImmutableColumn() {
+    return new PostgreSQLEvaluationException("42P17", "generation expression is not immutable");
+  }
+
   private static PostgreSQLEvaluationException notImmutable() {
     return new PostgreSQLEvaluationException("42P17", "functions in index predicate must be marked IMMUTABLE");
   }
@@ -352,6 +483,18 @@ public final class CheckExpression {
 
   private static String functionName(final Expression.FunctionCall call) {
     return call.name().get(call.name().size() - 1).value().toLowerCase(Locale.ROOT);
+  }
+
+  /** Whether a stored expression casts to the type of this name, as {@code 'x'::mood} does without reading a column of it. */
+  static boolean castsTo(final String text, final String typeName) {
+    final boolean[] found = { false };
+    if (StatementParser.parse("SELECT " + text) instanceof SelectStatement select
+        && select.items().get(0) instanceof SelectItem.Projection projection)
+      walk(projection.expression(), node -> {
+        if (node instanceof Expression.Cast cast && cast.type().name().get(cast.type().name().size() - 1).equals(typeName))
+          found[0] = true;
+      });
+    return found[0];
   }
 
   static void walk(final Expression node, final Consumer<Expression> visit) {
@@ -447,7 +590,11 @@ public final class CheckExpression {
 
   private static PostgreSQLEvaluationException subquery(final Purpose purpose) {
     return new PostgreSQLEvaluationException("0A000",
-        "cannot use subquery in " + (purpose == Purpose.INDEX ? "index predicate" : "check constraint"));
+        "cannot use subquery in " + switch (purpose) {
+          case INDEX -> "index predicate";
+          case CHECK -> "check constraint";
+          case GENERATED -> "column generation expression";
+        });
   }
 
   private static PostgreSQLFeatureNotSupportedException changing(final String what, final SourcePosition position) {

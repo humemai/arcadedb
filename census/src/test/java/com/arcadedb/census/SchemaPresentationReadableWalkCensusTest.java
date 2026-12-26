@@ -206,6 +206,11 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("query/postgresql/plan/DropPlan#dependencies",
           "what depends on a table that DROP TABLE drops: DDL, where a type that the caller cannot read holds the table too, and "
               + "the refusal asks for the permission to change the schema first"),
+      Map.entry("query/postgresql/plan/DropPlan#dropTypes",
+          "the checks and generated expressions that cast to an enum that DROP TYPE drops: DDL, where the expression of a type that "
+              + "the caller cannot read needs the enum too, and the refusal asks for the permission to change the schema first"),
+      Map.entry("query/postgresql/plan/EnumTypePlan#requireNoExpressionNames",
+          "the checks and generated expressions that name a label that ALTER TYPE RENAME VALUE renames: DDL, as DropPlan#dropTypes"),
       Map.entry("query/postgresql/plan/DropPlan#findIndex",
           "the type that holds the index a DROP INDEX or a DROP TABLE names: DDL, which resolves a name the caller gave"),
       Map.entry("query/postgresql/plan/SequencePlan#disown",

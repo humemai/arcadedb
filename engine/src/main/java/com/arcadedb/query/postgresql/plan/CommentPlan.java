@@ -29,9 +29,11 @@ import com.arcadedb.query.postgresql.catalog.Comments;
 import com.arcadedb.query.postgresql.catalog.DeclaredIndexes;
 import com.arcadedb.query.postgresql.catalog.Identifier;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
+import com.arcadedb.query.postgresql.catalog.Sequences;
 import com.arcadedb.query.postgresql.catalog.Table;
 import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.postgresql.eval.RegClass;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.security.SecurityDatabaseUser;
@@ -62,7 +64,8 @@ public final class CommentPlan {
     ((DatabaseInternal) database).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     final String comment = statement.comment() == null || statement.comment().isEmpty() ? null : statement.comment();
     final boolean column = statement.kind() == CommentStatement.Kind.COLUMN;
-    final List<Name> relation = column ? statement.name().subList(0, statement.name().size() - 1) : statement.name();
+    final List<Name> relation = column || statement.kind() == CommentStatement.Kind.CONSTRAINT
+        ? statement.name().subList(0, statement.name().size() - 1) : statement.name();
     if (relation.isEmpty())
       throw new PostgreSQLEvaluationException("42601", "column name must be qualified");
     if (relation.size() > 2)
@@ -73,6 +76,8 @@ public final class CommentPlan {
     final Identifier name = CreateTablePlan.identifier(relation.getLast());
     switch (statement.kind()) {
     case INDEX -> commentIndex(name, comment);
+    case CONSTRAINT -> commentConstraint(name, comment);
+    case SEQUENCE -> commentSequence(name, comment);
     case VIEW -> {
       final Views view = Views.find(database, name.text());
       if (view == null)
@@ -134,6 +139,46 @@ public final class CommentPlan {
         Comments.setColumn(found, before);
     });
     Comments.setColumn(property, comment);
+  }
+
+  private void commentConstraint(final Identifier name, final String comment) {
+    final Table table = catalog.findTable(name);
+    final String constraint = statement.name().getLast().value();
+    if (table == null) {
+      // a view and a sequence have no constraint, and an index is not opened at all
+      if (Views.find(database, name.text()) != null || Sequences.named(database, name.text()) != null
+          || RegClass.columnSequence(catalog, name.text()) != null)
+        throw noConstraint(constraint, name.text());
+      if (AlterTablePlan.relationThere(database, name.text()))
+        throw new PostgreSQLEvaluationException("42809", "cannot open relation \"" + name.text() + "\"");
+      throw new PostgreSQLUndefinedTableException(name.text());
+    }
+    if (!AlterTablePlan.constraintNames(table).contains(constraint))
+      throw noConstraint(constraint, table.name());
+    final DocumentType type = table.documentType();
+    final String before = Comments.ofConstraint(type, constraint);
+    takeBack = () -> withType(type.getName(), now -> {
+      if (Objects.equals(Comments.ofConstraint(now, constraint), comment))
+        Comments.setConstraint(now, constraint, before);
+    });
+    Comments.setConstraint(type, constraint, comment);
+  }
+
+  private static PostgreSQLEvaluationException noConstraint(final String constraint, final String table) {
+    return new PostgreSQLEvaluationException("42704",
+        "constraint \"" + constraint + "\" for table \"" + table + "\" does not exist");
+  }
+
+  private void commentSequence(final Identifier name, final String comment) {
+    final String counter = RegClass.sequenceKey(catalog, name.text());
+    if (counter == null)
+      throw notOfThisKind(name, "a sequence");
+    final String before = Comments.ofSequence(database, counter);
+    takeBack = () -> {
+      if (Objects.equals(Comments.ofSequence(database, counter), comment))
+        Comments.setSequence(database, counter, before);
+    };
+    Comments.setSequence(database, counter, comment);
   }
 
   private void commentIndex(final Identifier name, final String comment) {

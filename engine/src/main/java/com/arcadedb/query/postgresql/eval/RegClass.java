@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.eval;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.query.postgresql.PostgreSQLUndefinedSchemaException;
 import com.arcadedb.query.postgresql.PostgreSQLUndefinedTableException;
 import com.arcadedb.query.postgresql.SessionSettings;
@@ -32,6 +33,7 @@ import com.arcadedb.query.postgresql.catalog.Table;
 import com.arcadedb.query.postgresql.catalog.Views;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -128,7 +130,42 @@ public final class RegClass {
       for (final Views view : Views.all(catalog.database()))
         if (printed(view.name()).equals(printed))
           return Comments.ofView(catalog.database(), view.name());
+    if (column == null) {
+      for (final Sequences.Named named : Sequences.named(catalog.database()))
+        if (printed(named.name()).equals(printed))
+          return Comments.ofSequence(catalog.database(), named.key());
+      for (final Table table : catalog.tables())
+        for (final Sequence sequence : sequencesOf(table))
+          if (printed(sequence.name()).equals(printed))
+            return Comments.ofSequence(catalog.database(), sequence.key());
+    }
     return null;
+  }
+
+  /** The key of the counter of the sequence of this name, one of its own or that of a column, {@code null} when there is none. */
+  public static String sequenceKey(final RelationalCatalog catalog, final String name) {
+    final Sequences.Named named = Sequences.named(catalog.database(), name);
+    if (named != null)
+      return named.key();
+    final Sequence column = columnSequence(catalog, name);
+    return column == null ? null : column.key();
+  }
+
+  /** The comments of the sequences that have one, by the name of the sequence. */
+  public static Map<String, String> sequenceComments(final RelationalCatalog catalog) {
+    final Database database = catalog.database();
+    if (!Comments.hasSequenceComments(database))
+      return Map.of();
+    final Map<String, String> keys = new HashMap<>();
+    Sequences.named(database).forEach(named -> keys.put(named.name(), named.key()));
+    catalog.tables().forEach(table -> sequencesOf(table).forEach(sequence -> keys.put(sequence.name(), sequence.key())));
+    final Map<String, String> comments = new HashMap<>();
+    keys.forEach((name, key) -> {
+      final String comment = Comments.ofSequence(database, key);
+      if (comment != null)
+        comments.put(name, comment);
+    });
+    return comments;
   }
 
   /** What a size function answers for the relation that {@code written} names (fork issue #852); a sequence and a view take no file. */

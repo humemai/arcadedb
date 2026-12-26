@@ -9349,6 +9349,8 @@ public class LocalSchema implements Schema {
     // Copy collation settings from builder metadata to the index
     if (metadata != null && metadata.collations != null)
       index.getMetadata().collations = metadata.collations;
+    if (metadata != null && metadata.nullsDistinct)
+      index.getMetadata().nullsDistinct = true;
     // Copy the user-supplied TypeIndex name through to the bucket-level metadata so the
     // upcoming addIndexInternal mints the TypeIndex under the manual name (issue #4139).
     if (metadata != null && metadata.typeIndexName != null)
