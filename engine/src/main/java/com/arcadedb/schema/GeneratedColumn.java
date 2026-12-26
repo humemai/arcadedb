@@ -79,7 +79,7 @@ public record GeneratedColumn(String property, String expression) {
           if (found.stream().noneMatch(each -> each.property.equals(column.property)))
             found.add(column);
       } catch (final RuntimeException unreadable) {
-        // someone changed the value by hand: the writes of the type say so
+        // someone changed the value by hand: CheckConstraints refuses the writes of the type
       }
     for (final DocumentType superType : type.getSuperTypes())
       collect(superType, found);

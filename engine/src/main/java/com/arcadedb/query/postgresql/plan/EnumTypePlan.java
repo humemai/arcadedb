@@ -18,6 +18,8 @@
  */
 package com.arcadedb.query.postgresql.plan;
 
+import com.arcadedb.schema.GeneratedColumn;
+import com.arcadedb.schema.CheckConstraint;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
@@ -134,6 +136,8 @@ public final class EnumTypePlan {
       }
       labels.add(at, statement.label());
     }
+    if (statement.kind() == AlterTypeStatement.Kind.RENAME_VALUE)
+      requireNoExpressionNames(name, statement.label(), statement.position());
     before = type;
     after = new EnumTypes(name, labels);
     if (statement.kind() == AlterTypeStatement.Kind.RENAME_VALUE) {
@@ -152,6 +156,24 @@ public final class EnumTypePlan {
       throw e;
     }
     return answer("ALTER TYPE " + name);
+  }
+
+  /** A check or a generated column keeps its expression as written, so the label it names cannot take another name. */
+  private void requireNoExpressionNames(final String type, final String label, final SourcePosition position) {
+    final String written = "'" + label.replace("'", "''") + "'";
+    for (final EnumTypes.Use use : EnumTypes.columnsOf(database, type)) {
+      final DocumentType table = database.getSchema().getType(use.table());
+      final Object checks = table.getCustomValue(CheckConstraint.CUSTOM_KEY);
+      final List<String> expressions = new ArrayList<>();
+      if (checks != null)
+        CheckConstraint.fromJson(checks.toString()).forEach(check -> expressions.add(check.expression()));
+      GeneratedColumn.of(table).forEach(column -> expressions.add(column.expression()));
+      for (final String expression : expressions)
+        if (expression.contains(written) && CheckExpression.reads(expression, use.property().getName()))
+          throw new PostgreSQLFeatureNotSupportedException("ALTER TYPE RENAME VALUE of a label that a check constraint or a"
+              + " generated column names is not supported by the postgresql language (" + position + "). Hint: Drop the constraint or"
+              + " the expression of " + use.table() + " first, rename the label, and add it again");
+    }
   }
 
   /**

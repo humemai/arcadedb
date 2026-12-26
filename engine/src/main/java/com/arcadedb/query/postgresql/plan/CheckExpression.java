@@ -149,15 +149,20 @@ public final class CheckExpression {
    *
    * @throws RuntimeException when the text is no expression that the type can compute
    */
-  public static CheckExpression ofColumn(final DocumentType type, final GeneratedColumn column) {
+  public static CheckExpression ofColumn(final DocumentType declaring, final DocumentType type, final GeneratedColumn column) {
+    return ofColumn(declaring, type, column, declared(declaring, type).apply(column.property()));
+  }
+
+  /** As {@link #ofColumn(DocumentType, DocumentType, GeneratedColumn)}, for the column declared as {@code target}. */
+  static CheckExpression ofColumn(final DocumentType declaring, final DocumentType type, final GeneratedColumn column,
+      final Column target) {
     if (!(StatementParser.parse("SELECT " + column.expression()) instanceof SelectStatement select) || select.items().size() != 1
         || !(select.items().get(0) instanceof SelectItem.Projection projection))
       throw new IllegalArgumentException("not an expression: " + column.expression());
-    final Function<String, Column> declared = declared(type, type);
-    final Column target = declared.apply(column.property());
     if (target == null)
       throw new IllegalArgumentException("no column " + column.property());
-    return generation(type.getName(), projection.expression(), declared, target,
+    // the expression may name its table, which for an inherited column is the one that declares it
+    return generation(declaring.getName(), projection.expression(), declared(declaring, type), target,
         GeneratedColumn.of(type).stream().map(GeneratedColumn::property).collect(Collectors.toSet()));
   }
 
@@ -196,7 +201,14 @@ public final class CheckExpression {
     if (!(StatementParser.parse("SELECT " + text) instanceof SelectStatement select) || select.items().size() != 1
         || !(select.items().get(0) instanceof SelectItem.Projection projection))
       throw new IllegalArgumentException("not an expression: " + text);
-    return compile(declaring.getName(), projection.expression(), declared(declaring, type));
+    final Function<String, Column> declared = declared(declaring, type);
+    try {
+      return compile(declaring.getName(), projection.expression(), declared);
+    } catch (final PostgreSQLEvaluationException asEnum) {
+      // a check added when an enum column was read as its text, such as length(mood) > 0, still holds as it did
+      return compile(declaring.getName(), projection.expression(), declared.andThen(
+          column -> column == null || column.enumType() == null ? column : Column.declaration(column.name(), ColumnType.VARCHAR)));
+    }
   }
 
   /** The text of a check with every reference to the column {@code from} naming {@code to}, as a rename of the column leaves it. */

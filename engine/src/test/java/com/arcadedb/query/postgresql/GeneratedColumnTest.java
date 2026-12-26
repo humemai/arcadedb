@@ -187,6 +187,34 @@ class GeneratedColumnTest extends TestHelper {
   }
 
   @Test
+  void theExpressionHoldsAsTheTableChanges() {
+    run("CREATE TABLE t (id int, a int)");
+    assertThat(refused("ALTER TABLE t DROP COLUMN a, ADD COLUMN g int GENERATED ALWAYS AS (a * 2) STORED")).startsWith("42703 ");
+    run("CREATE TABLE s (ts timestamp, g timestamp GENERATED ALWAYS AS (ts) STORED)");
+    assertThat(refused("ALTER TABLE s ALTER g TYPE timestamptz")).startsWith("42P17 ");
+    run("INSERT INTO s (ts) VALUES ('2020-01-01')");
+
+    // the name of the declaring table in an expression holds in a subtype too
+    run("CREATE TABLE p (a int, g int GENERATED ALWAYS AS (p.a * 2) STORED)");
+    database.command("sql", "CREATE VERTEX TYPE child EXTENDS p").close();
+    database.transaction(() -> database.command("sql", "INSERT INTO child SET a = 4").close());
+    assertThat(rows("SELECT g FROM child")).containsExactly("[8]");
+
+    // a value that is changed by hand lets no write through
+    database.command("sql", "ALTER TYPE p CUSTOM arcadedb_generatedColumns = 'x'").close();
+    assertThat(refused("INSERT INTO p (a) VALUES (1)")).contains("cannot be read");
+  }
+
+  @Test
+  void anEnumLabelThatAnExpressionNamesKeepsItsName() {
+    run("CREATE TYPE mood AS ENUM ('sad', 'ok')",
+        "CREATE TABLE t (m mood, n int GENERATED ALWAYS AS (CASE WHEN m = 'sad' THEN 1 ELSE 0 END) STORED)");
+    assertThat(refused("ALTER TYPE mood RENAME VALUE 'sad' TO 'blue'")).startsWith("0A000 ");
+    run("ALTER TYPE mood RENAME VALUE 'ok' TO 'fine'", "INSERT INTO t (m) VALUES ('sad')");
+    assertThat(rows("SELECT n FROM t")).containsExactly("[1]");
+  }
+
+  @Test
   void alterTable() {
     run("CREATE TABLE t (id int PRIMARY KEY, a int, b text)", "INSERT INTO t VALUES (1, 5, 'Ab'), (2, NULL, 'C')");
     assertThat(refused("ALTER TABLE t ADD COLUMN n int GENERATED ALWAYS AS (a) STORED NOT NULL"))

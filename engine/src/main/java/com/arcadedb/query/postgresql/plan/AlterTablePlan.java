@@ -673,6 +673,10 @@ public final class AlterTablePlan {
             "Add a column of the new type, copy the values with UPDATE (SET new_column = old_column::text::" + (spec.mapped.enumType() != null ? spec.mapped.enumType().name() : "the_type")
                 + "), and drop the old column");
       final Column target = Column.declaration(property, spec.mapped.type()).withModifier(spec.mapped.modifier());
+      // the expression has to hold for the new type, which no row may be there to tell
+      for (final GeneratedColumn each : ownGenerated(type))
+        if (each.property().equals(property))
+          CheckExpression.ofColumn(type, type, each, CreateTablePlan.declared(property, spec));
       final PropertySnapshot before = PropertySnapshot.of(type.getPropertyIfExists(property));
       if (change.using() == null && spec.mapped.type() == column.type()
           && Objects.equals(spec.mapped.modifier(), column.modifier()))
@@ -844,7 +848,7 @@ public final class AlterTablePlan {
       for (final Iterator<Record> records = StatementGuard.over(database.iterateType(typeName, true)); records.hasNext(); ) {
         final MutableDocument record = records.next().asDocument(true).modify();
         database.getSchema().getEmbedded().getCheckConstraints().generate(record);
-        record.save();
+        CheckConstraints.saveRewritten(record);
         rowsWritten = true;
       }
 

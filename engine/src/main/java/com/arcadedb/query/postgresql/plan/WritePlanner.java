@@ -70,6 +70,7 @@ import com.arcadedb.query.postgresql.plan.infoschema.InformationSchema;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 import com.arcadedb.query.postgresql.plan.join.RowStore;
 import com.arcadedb.query.sql.executor.ResultInternal;
+import com.arcadedb.schema.GeneratedColumn;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Property;
@@ -1338,6 +1339,12 @@ public final class WritePlanner {
         return RowMode.UPDATE;
     for (final TypeIndex index : type.getAllIndexes(true))
       if (index.isUnique() && columns.stream().anyMatch(column -> index.getPropertyNames().contains(column.property())))
+        return RowMode.UPDATE;
+    // and so does a key of a generated column that reads one of them
+    for (final GeneratedColumn generated : GeneratedColumn.of(type))
+      if (columns.stream().anyMatch(column -> CheckExpression.reads(generated.expression(), column.property()))
+          && type.getAllIndexes(true).stream()
+          .anyMatch(index -> index.isUnique() && index.getPropertyNames().contains(generated.property())))
         return RowMode.UPDATE;
     for (final DocumentType child : type.getSubTypes())
       if (updateMode(child, columns) == RowMode.UPDATE)
