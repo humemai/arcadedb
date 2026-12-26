@@ -90,12 +90,18 @@ stmt
   ;
 
 explainStmt
-  : EXPLAIN selectStmt
-  | EXPLAIN writeStmt
-  | EXPLAIN mergeStmt
+  : EXPLAIN explainOptions? selectStmt
+  | EXPLAIN explainOptions? writeStmt
+  | EXPLAIN explainOptions? mergeStmt
   | EXPLAIN unsupportedExplainOption skipRest
-  | EXPLAIN unsupportedStatement skipRest
-  | EXPLAIN unsupportedExplainedCreate skipRest
+  | EXPLAIN explainOptions? unsupportedStatement skipRest
+  | EXPLAIN explainOptions? unsupportedExplainedCreate skipRest
+  ;
+
+// the options that AstBuilder reads; a parenthesised query starts with a reserved word or a parenthesis, never with a name
+explainOptions
+  : VERBOSE
+  | LPAREN options+=utilityOption (COMMA options+=utilityOption)* RPAREN
   ;
 
 writeStmt
@@ -107,8 +113,6 @@ writeStmt
 unsupportedExplainOption
   : ANALYZE
   | ANALYSE
-  | VERBOSE
-  | LPAREN
   ;
 
 // the first words of every other statement of PostgreSQL (WITH, VALUES, TABLE and a parenthesised query start a selectStmt)

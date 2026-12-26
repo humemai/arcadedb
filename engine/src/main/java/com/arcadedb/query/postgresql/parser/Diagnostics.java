@@ -192,7 +192,7 @@ final class Diagnostics {
           "Leave " + first + " and what belongs to it out, and check in your program what it would have checked";
       case "unsupportedTableConstraint", "unsupportedConstraintOption" ->
           "Leave " + first + " and what belongs to it out; UNIQUE (columns) and PRIMARY KEY (columns) keep values unique";
-      case "unsupportedExplainOption" -> "Write EXPLAIN SELECT ... with no option: it plans the statement and runs nothing";
+      case "unsupportedExplainOption" -> "Leave ANALYZE out: EXPLAIN plans the statement and runs nothing";
       case "unsupportedIntoKind" -> "Create an ordinary table, or name the query in a WITH clause";
       case "unsupportedLockingClause" -> "Leave FOR READ ONLY out: it does nothing";
       case "unsupportedGroupByQuantifier" -> "List the columns after GROUP BY";

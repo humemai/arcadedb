@@ -150,6 +150,8 @@ final class AstBuilder {
       return transaction(command.transactionStmt());
     if (stmt instanceof ExplainCommandContext command) {
       final ExplainStmtContext explain = command.explainStmt();
+      if (explain.explainOptions() != null)
+        checkExplainOptions(explain.explainOptions());
       if (explain.writeStmt() != null)
         return new ExplainWriteStatement(position(command.getStart()), write(explain.writeStmt()));
       if (explain.mergeStmt() != null)
@@ -292,6 +294,8 @@ final class AstBuilder {
   }
 
   /** The options of {@code VACUUM} in PostgreSQL 18 ({@code ExecVacuum} of {@code vacuum.c}); {@code ANALYZE} has three of them. */
+  private static final Set<String> EXPLAIN_OPTIONS = Set.of("analyze", "verbose", "costs", "settings", "generic_plan", "buffers",
+      "serialize", "wal", "timing", "summary", "memory", "format");
   private static final Set<String> VACUUM_OPTIONS = Set.of("verbose", "skip_locked", "analyze", "freeze", "full",
       "disable_page_skipping", "index_cleanup", "process_main", "process_toast", "truncate", "parallel", "skip_database_stats",
       "only_database_stats", "buffer_usage_limit");
@@ -344,6 +348,52 @@ final class AstBuilder {
         checkBufferUsageLimit(option);
     return new MaintenanceStatement(position(context.getStart()), MaintenanceStatement.Kind.ANALYZE,
         maintenanceTargets(context.targets));
+  }
+
+  /**
+   * The options of {@code EXPLAIN} (fork issue #964). The plan of this language has no costs, no times and no counts, and it is the
+   * same text whatever is asked, so an option is taken when PostgreSQL's answer would differ only by what it adds to a plan, and
+   * {@code 0A000} when it asks for what only running or measuring gives, or for another format.
+   */
+  private void checkExplainOptions(final ExplainOptionsContext context) {
+    for (final UtilityOptionContext option : context.options) {
+      final String name = utilityOption(option, EXPLAIN_OPTIONS, "EXPLAIN");
+      if ("format".equals(name) || "serialize".equals(name)) {
+        final String value = optionValue(option) == null ? null : optionValue(option).toLowerCase(java.util.Locale.ROOT);
+        if ("serialize".equals(name)) {
+          if (!"none".equals(value))
+            throw explainRefused(option, name);
+        } else if (value == null)
+          throw new PostgreSQLSyntaxException("format requires a parameter (" + position(option.getStart()) + ")");
+        else if (!"text".equals(value)) {
+          if (!Set.of("json", "xml", "yaml").contains(value))
+            throw new PostgreSQLEvaluationException("22023", "unrecognized value for EXPLAIN option \"format\": \"" + value + "\"");
+          throw explainRefused(option, "FORMAT " + value.toUpperCase(java.util.Locale.ROOT));
+        }
+        continue;
+      }
+      final boolean on = isOn(option, name);
+      // what these add is a line or two of a plan that has its own shape here
+      if (on && !"costs".equals(name) && !"verbose".equals(name) && !"settings".equals(name))
+        throw explainRefused(option, name.toUpperCase(java.util.Locale.ROOT));
+    }
+  }
+
+  private PostgreSQLFeatureNotSupportedException explainRefused(final UtilityOptionContext option, final String what) {
+    return new PostgreSQLFeatureNotSupportedException("EXPLAIN with " + what + " is not supported by the postgresql language ("
+        + position(option.getStart()) + ")", "Leave the option out: EXPLAIN plans the statement, as text, and runs nothing");
+  }
+
+  /** A boolean option, as {@code defGetBoolean} reads it: on when no value is written. */
+  private boolean isOn(final UtilityOptionContext option, final String name) {
+    final String value = optionValue(option);
+    if (value == null)
+      return true;
+    return switch (value.toLowerCase(java.util.Locale.ROOT)) {
+      case "true", "on", "1" -> true;
+      case "false", "off", "0" -> false;
+      default -> throw new PostgreSQLSyntaxException(name + " requires a Boolean value (" + position(option.getStart()) + ")");
+    };
   }
 
   /** The value written after the name of the option, without quotes, or {@code null} when there is none. */

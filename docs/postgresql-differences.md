@@ -724,6 +724,7 @@ Limits:
 
 | area | state |
 | --- | --- |
+| Options of `EXPLAIN` | `COSTS`, `VERBOSE`, and `SETTINGS` are taken and change nothing: the plan is this language's own text, without costs. `ANALYZE`, `BUFFERS`, `TIMING`, `WAL`, `SUMMARY`, `MEMORY`, `GENERIC_PLAN`, `SERIALIZE`, and `FORMAT` other than `TEXT` are `0A000`, as `JSON`, `XML`, and `YAML` would need PostgreSQL's plan nodes (fork issue [#964](https://github.com/humemai/arcadedb/issues/964)) |
 | `ALTER` other than [`ALTER TABLE` of columns](#alter-table), [`ALTER TYPE` of an enum](#create-type--as-enum), and `ALTER SEQUENCE`, `DROP` other than [`DROP TABLE`, `DROP INDEX`](#drop-table-and-drop-index), [`DROP VIEW`](#create-view), [`DROP TYPE`](#create-type--as-enum), and `DROP SEQUENCE`, and every `CREATE` but `CREATE TABLE`, `CREATE INDEX`, [`CREATE VIEW`](#create-view), [`CREATE TYPE ... AS ENUM`](#create-type--as-enum), `CREATE SEQUENCE`, and `CREATE EXTENSION IF NOT EXISTS` of [what is built in](#create-extension) | refused; use ArcadeDB `sql`. `COPY` and `GRANT` are refused too ([`TRUNCATE`, `VACUUM`, and `ANALYZE`](#truncate-vacuum-and-analyze) run) |
 | Types | no `timetz`, `uuid[]`, `timestamptz[]`, `time[]`, `interval[]`, `varchar[]`, `smallint[]`, `json[]`, or `jsonb[]` columns |
 | Syntax | a whole-row value such as `(t.*)`, `WITHOUT OVERLAPS`, `COALESCE`, `GREATEST`, `LEAST`, and `NULLIF` as functions in `FROM`, and an index parameter with a namespace are read and refused (`0A000`; fork issue [#202](https://github.com/humemai/arcadedb/issues/202)) |
