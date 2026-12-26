@@ -555,7 +555,10 @@ public final class CreateTablePlan {
         final Spec read = columns.get(column);
         return read == null ? null : declared(column, read);
       }, declared(spec.name, spec), names, database.getSchema());
-      generated.add(new GeneratedColumn(spec.name, spec.generated.text()));
+      generated.add(new GeneratedColumn(spec.name, CheckExpression.withWordsFixed(spec.generated.text(), column -> {
+        final Spec read = columns.get(column);
+        return read == null ? null : declared(column, read);
+      }, database.getSchema())));
     }
     return generated;
   }
@@ -610,7 +613,10 @@ public final class CreateTablePlan {
         for (int next = 1; !taken.add(name); next++)
           name = base + next;
       }
-      checks.add(new CheckConstraint(name, constraint.text()));
+      checks.add(new CheckConstraint(name, CheckExpression.withWordsFixed(constraint.text(), column -> {
+        final Spec spec = columns.get(column);
+        return spec == null ? null : declared(column, spec);
+      }, database.getSchema())));
     }
     return checks;
   }

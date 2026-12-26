@@ -33,6 +33,7 @@ import com.arcadedb.query.postgresql.ast.SelectItem;
 import com.arcadedb.query.postgresql.ast.SelectStatement;
 import com.arcadedb.query.postgresql.ast.SortItem;
 import com.arcadedb.query.postgresql.ast.SourcePosition;
+import com.arcadedb.query.postgresql.ast.TypeName;
 import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.ColumnType;
 import com.arcadedb.query.postgresql.catalog.Identifier;
@@ -44,23 +45,31 @@ import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
 import com.arcadedb.query.postgresql.eval.Parameters;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.postgresql.grammar.PostgreSQLLexer;
 import com.arcadedb.query.postgresql.parser.StatementParser;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.GeneratedColumn;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.TypeModifier;
 
+import org.antlr.v4.runtime.CharStreams;
+import org.antlr.v4.runtime.Token;
+
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -86,7 +95,8 @@ public final class CheckExpression {
       "jsonb_exists_all", "jsonb_extract_path", "jsonb_extract_path_text", "jsonb_build_object", "jsonb_build_array",
       "to_jsonb", "jsonb_strip_nulls", "jsonb_set");
 
-  private static final Pattern MOVING_DAY = Pattern.compile("\\b(now|today|tomorrow|yesterday)\\b", Pattern.CASE_INSENSITIVE);
+  private static final Pattern MOVING_DAY  = Pattern.compile("\\b(now|today|tomorrow|yesterday)\\b", Pattern.CASE_INSENSITIVE);
+  private static final Pattern UNREAD_TIME = Pattern.compile("for type (date|timestamp|time)\\b(?! with time zone).*#word");
   private static final Set<String> SYSTEM_COLUMNS = Set.of("tableoid", "xmin", "cmin", "xmax", "cmax", "ctid");
 
   /**
@@ -221,41 +231,147 @@ public final class CheckExpression {
   }
 
   /**
-   * Whether the text reads {@code now}, {@code today}, {@code tomorrow} or {@code yesterday} as a date or a time. PostgreSQL fixes
-   * such a word when it makes an index; the text that is kept here is read again, so the index would hold the rows of another day.
+   * The text of a definition with its words {@code now}, {@code today}, {@code tomorrow}, and {@code yesterday} replaced by their
+   * values, where they are read as a date or a time: PostgreSQL fixes such a word once, when it makes a constraint, a generated
+   * column, or an index, and the text that is kept here is read again at every write. A word that is a text, and one that is
+   * made by the statement, as in {@code ('to' || 'day')::date}, stays.
    *
-   * @param text the condition, which {@link #of} has compiled
+   * @param text     an expression that has compiled over the same columns
+   * @param declared the column of a name, as {@link #compile} takes it
    */
-  static boolean readsAMovingDay(final DocumentType type, final String text) {
-    final SelectStatement statement = (SelectStatement) StatementParser.parse("SELECT " + text);
-    final Function<String, Column> declared = declared(type, type);
-    final ExpressionCompiler compiler = new ExpressionCompiler(new ExpressionCompiler.Scope() {
+  static String withWordsFixed(final String text, final Function<String, Column> declared, final Schema schema) {
+    final String select = "SELECT " + text;
+    // by place, from the last one, so that the places of the others stay; a comparison of rows names a constant more than once
+    final Map<Integer, Expression.StringLiteral> words = new TreeMap<>(Comparator.reverseOrder());
+    final Set<Expression> readAsText = Collections.newSetFromMap(new IdentityHashMap<>());
+    walk(expressionOf(select), node -> {
+      if (node instanceof Expression.StringLiteral literal && MOVING_DAY.matcher(literal.value()).find())
+        words.put(literal.position().offset(), literal);
+      // 'today'::text::date converts a text, which PostgreSQL does not fix
+      else if (node instanceof Expression.Cast cast && isTextType(cast.type()))
+        readAsText.add(cast.operand());
+    });
+    words.values().removeIf(readAsText::contains);
+    if (words.isEmpty())
+      return text;
+    final StringBuilder changed = new StringBuilder(select);
+    for (final Expression.StringLiteral literal : words.values()) {
+      // a position counts code points, and a string counts UTF-16 units
+      final int start = select.offsetByCodePoints(0, literal.position().offset());
+      final int end = endOfLiteral(select, literal.position().offset());
+      final PgType type = typeReadFrom(select.substring(0, start), select.substring(end), literal.value(), declared, schema);
+      if (type != null)
+        changed.replace(start, end, "'" + valued(literal.value(), type).replace("'", "''") + "'");
+    }
+    return changed.substring("SELECT ".length());
+  }
+
+  private static Expression expressionOf(final String select) {
+    return ((SelectItem.Projection) ((SelectStatement) StatementParser.parse(select)).items().get(0)).expression();
+  }
+
+  private static boolean isTextType(final TypeName type) {
+    final String name = type.name().get(type.name().size() - 1).toLowerCase(Locale.ROOT);
+    return name.equals("text") || name.equals("varchar") || name.equals("character varying") || name.equals("bpchar")
+        || name.equals("character") || name.equals("char");
+  }
+
+  /**
+   * The index after the string constant that starts at the code point {@code offset}, as the lexer ends it: segments on further
+   * lines and the comments between them are one constant, and {@code UESCAPE '!'} is a part of a {@code U&'...'}.
+   */
+  private static int endOfLiteral(final String text, final int offset) {
+    final PostgreSQLLexer lexer = new PostgreSQLLexer(CharStreams.fromString(text));
+    lexer.removeErrorListeners();
+    Token token = lexer.nextToken();
+    while (token.getType() != Token.EOF && token.getStartIndex() < offset)
+      token = lexer.nextToken();
+    int last = token.getStopIndex();
+    do
+      token = lexer.nextToken();
+    while (token.getType() != Token.EOF && token.getChannel() != Token.DEFAULT_CHANNEL);
+    if (token.getType() == PostgreSQLLexer.UESCAPE) {
+      do
+        token = lexer.nextToken();
+      while (token.getType() != Token.EOF && token.getChannel() != Token.DEFAULT_CHANNEL);
+      last = token.getStopIndex();
+    }
+    return text.offsetByCodePoints(0, last + 1);
+  }
+
+  /**
+   * The date or time type that the constant between {@code before} and {@code after} is read as, {@code null} for any other: the
+   * expression is compiled with a text in its place that no such type reads, and the error names the type. So the answer is the
+   * one of the compiler wherever the constant stands.
+   */
+  private static PgType typeReadFrom(final String before, final String after, final String value,
+      final Function<String, Column> declared, final Schema schema) {
+    final String probe = value.strip().startsWith("{") ? "{#word}" : "#word";
+    final ExpressionCompiler compiler = compilerOver(declared, schema);
+    try {
+      compiler.compile(expressionOf(before + "'" + probe + "'" + after));
+    } catch (final PostgreSQLEvaluationException e) {
+      final Matcher named = UNREAD_TIME.matcher(e.getMessage());
+      if (named.find())
+        return switch (named.group(1)) {
+          case "date" -> PgType.DATE;
+          case "time" -> PgType.TIME;
+          default -> PgType.TIMESTAMP;
+        };
+    }
+    return null;
+  }
+
+  private static ExpressionCompiler compilerOver(final Function<String, Column> declared, final Schema schema) {
+    return new ExpressionCompiler(new ExpressionCompiler.Scope() {
       @Override
       public Evaluable column(final Expression.ColumnRef reference) {
         final Column column = declared.apply(reference.column().value());
-        return new Evaluable.Slot(PgType.of(column.type()), column.typeName(), 0);
+        // a column that is no property, as the end of a link table, is a text here
+        return column == null ? new Evaluable.Slot(PgType.TEXT, "text", 0)
+            : new Evaluable.Slot(PgType.of(column.type()), column.typeName(), 0);
       }
 
       @Override
       public EnumTypes enumType(final String name) {
-        return EnumTypes.find(type.getSchema(), name);
+        return EnumTypes.find(schema, name);
       }
     }, Parameters.NONE);
+  }
+
+  /**
+   * Whether the text reads a text as a date or a time, as {@code d > 'today'::text::date} or a cast of a text column does. What
+   * such a text says is known at the write only, so PostgreSQL does not take it in an index.
+   *
+   * @param text a condition that {@link #of} has compiled
+   */
+  static boolean readsATextAsATime(final String text, final Function<String, Column> declared, final Schema schema) {
+    final ExpressionCompiler compiler = compilerOver(declared, schema);
     final List<Expression> found = new ArrayList<>();
-    walk(((SelectItem.Projection) statement.items().get(0)).expression(), node -> {
-      // a date or a time where the node or what is directly under it is one: the words of its texts are read as days
-      if (isTime(compiler, node) || children(node).stream().anyMatch(child -> isTime(compiler, child)))
-        walk(node, under -> {
-          if (under instanceof Expression.StringLiteral literal && MOVING_DAY.matcher(literal.value()).find())
-            found.add(under);
-        });
+    walk(expressionOf("SELECT " + text), node -> {
+      if (node instanceof Expression.Cast cast && !(cast.operand() instanceof Expression.StringLiteral)
+          && compiler.compile(cast.operand()).type().isText()) {
+        final String type = compiler.compile(cast).type().name();
+        if (type.startsWith("DATE") || type.startsWith("TIME"))
+          found.add(node);
+      }
     });
     return !found.isEmpty();
   }
 
-  private static boolean isTime(final ExpressionCompiler compiler, final Expression node) {
-    final String type = compiler.compile(node).type().name();
-    return type.startsWith("DATE") || type.startsWith("TIMESTAMP");
+  /** The constant with each word as the value that the type reads from it now. */
+  private static String valued(final String value, final PgType type) {
+    final Matcher word = MOVING_DAY.matcher(value);
+    final StringBuilder out = new StringBuilder();
+    while (word.find()) {
+      String read = String.valueOf(Casts.cast(Casts.parse(word.group(), type), type, PgType.TEXT, null));
+      // an element of an array literal that holds a space is written in double quotes
+      if (value.strip().startsWith("{") && read.indexOf(' ') >= 0 && !value.startsWith("\"", word.start() - 1))
+        read = '"' + read + '"';
+      word.appendReplacement(out, Matcher.quoteReplacement(read));
+    }
+    word.appendTail(out);
+    return out.toString();
   }
 
   /** The text of a check with every reference to the column {@code from} naming {@code to}, as a rename of the column leaves it. */
@@ -305,7 +421,7 @@ public final class CheckExpression {
     found.sort(Comparator.comparingInt((Name name) -> name.position().offset()).reversed());
     final StringBuilder changed = new StringBuilder(select);
     for (final Name name : found) {
-      final int start = name.position().offset();
+      final int start = select.offsetByCodePoints(0, name.position().offset());
       int end = start;
       if (select.charAt(start) == '"') {
         for (end = start + 1; end < select.length(); end++)

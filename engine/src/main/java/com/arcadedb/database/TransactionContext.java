@@ -508,6 +508,8 @@ public class TransactionContext implements Transaction {
   private       long                                 indexRegistrationSequenceAtBegin;
   // #10588: the indexes an index build already queued this transaction's writes for, which the commit must not queue again
   private       Set<String>                          indexesReconciled;
+  // fork issue #1017: the sequences of the foreign keys this transaction added itself, whose tables it can have written before
+  private       Set<Long>                            foreignKeysAdded;
   // #10588: for each bucket this transaction has written to, the index registration sequence when it first wrote there. An index
   // bound after that write owes the write an entry; one bound before it does not. lastNotedBucket spares the lookup for a run of
   // writes into one bucket, the common case; it is reset wherever the map is (begin() and reset(), which a rollback reaches)
@@ -5808,6 +5810,15 @@ public class TransactionContext implements Transaction {
     // Issue #10588: while the transaction is still BEGUN, the one state an index queues an entry instead of writing it
     reconcileIndexesRegisteredSinceBegin();
 
+    // Fork issue #1017: under the database read lock, which a change of the schema excludes, and on every node that can start a commit
+    if (bucketFirstWriteSequences != null)
+      try {
+        database.getSchema().getEmbedded().refuseForeignKeysAddedSince(this, indexRegistrationSequenceAtBegin);
+      } catch (final RuntimeException e) {
+        rollback();
+        throw e;
+      }
+
     // Issue #11751: the same state, for what was assigned to a record after the save() that queued it, since the flush below writes the
     // record as it is now and does not index. After the reconciliation, which brings the new indexes to the pending values of the records.
     // Issue #12612: such a record is validated first, since the save that validated it saw other values
@@ -6921,6 +6932,7 @@ public class TransactionContext implements Transaction {
     scannedBuckets = null;
     endMergedEdges();
     indexesReconciled = null;
+    foreignKeysAdded = null;
     closeDerived();
     fileStamps = null;
     bucketFirstWriteSequences = null;
@@ -8323,6 +8335,32 @@ public class TransactionContext implements Transaction {
   /** Whether {@link #indexReconciled} was called for the index since this transaction began. */
   public boolean isIndexReconciled(final String indexName) {
     return indexesReconciled != null && indexesReconciled.contains(indexName);
+  }
+
+  /** Called when this transaction adds foreign keys or changes them, with the sequence they took. */
+  public void foreignKeysAdded(final long sequence) {
+    if (foreignKeysAdded == null)
+      foreignKeysAdded = new HashSet<>();
+    foreignKeysAdded.add(sequence);
+  }
+
+  /** Whether this transaction called {@link #foreignKeysAdded} with the sequence. */
+  public boolean hasAddedForeignKeys(final long sequence) {
+    return foreignKeysAdded != null && foreignKeysAdded.contains(sequence);
+  }
+
+  /**
+   * Whether the index was made after this transaction wrote to one of its buckets, by another session: until the commit it does not find
+   * what this transaction wrote then, see {@link #reconcileIndexesRegisteredSinceBegin}.
+   */
+  boolean owesEntriesOf(final TypeIndex index) {
+    if (database.getTransactionManager().getIndexRegistrationSequence() == indexRegistrationSequenceAtBegin)
+      return false;
+    for (final IndexInternal bucketIndex : index.getIndexesOnBuckets())
+      if (!isIndexReconciled(bucketIndex.getName()) && wroteToBucketBefore(bucketIndex.getAssociatedBucketId(),
+          database.getTransactionManager().getIndexRegisteredAt(bucketIndex.getName())))
+        return true;
+    return false;
   }
 
   /**

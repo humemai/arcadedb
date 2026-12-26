@@ -230,7 +230,10 @@ public final class CreateIndexPlan {
     Comments.setIndex(type, name, null);
     DeclaredIndexes.add(type, name,
         new DeclaredIndexes.Index(engine ? columns.stream().map(Column::property).toList() : names, statement.unique(), engine,
-            vector ? null : options(), statement.predicateText(), gin ? DeclaredIndexes.Index.GIN : null));
+            vector ? null : options(), statement.predicateText() == null ? null
+                : CheckExpression.withWordsFixed(statement.predicateText(), column -> table.findColumn(new Identifier(column, true)),
+                database.getSchema()),
+            gin ? DeclaredIndexes.Index.GIN : null));
     changed = type;
     recorded = name;
     return answer("CREATE INDEX " + name + " ON " + table.name());
@@ -379,20 +382,21 @@ public final class CreateIndexPlan {
 
   /** The unique index that holds the key among the rows of the condition only; one with the same key and condition serves. */
   private boolean partialIndex(final DocumentType type, final Table table, final String[] properties) {
-    final String condition = statement.predicateText();
-    if (DeclaredIndexes.partialIndexOf(type, List.of(properties), condition) != null)
-      return true;
+    final String written = statement.predicateText();
     // every language asks the condition of a record, so it can read nothing but the columns of the record
     try {
-      CheckExpression.of(type, type, condition);
+      CheckExpression.of(type, type, written);
     } catch (final RuntimeException e) {
       throw new PostgreSQLFeatureNotSupportedException("A unique index with a WHERE clause that needs more than the columns of a row is"
           + " not supported by the postgresql language (" + statement.predicate().position() + ")",
           "Write the condition over the columns of the table alone");
     }
-    if (CheckExpression.readsAMovingDay(type, condition))
-      throw new PostgreSQLFeatureNotSupportedException("'now', 'today', 'tomorrow' and 'yesterday' in the WHERE clause of a unique index are"
-          + " not supported by the postgresql language (" + statement.predicate().position() + ")", "Write the date itself");
+    if (CheckExpression.readsATextAsATime(written, CheckExpression.declared(type, type), database.getSchema()))
+      throw new PostgreSQLEvaluationException("42P17", "functions in index predicate must be marked IMMUTABLE");
+    // 'today' is the day of this statement, as PostgreSQL has it, and not of each write
+    final String condition = CheckExpression.withWordsFixed(written, CheckExpression.declared(type, type), database.getSchema());
+    if (DeclaredIndexes.partialIndexOf(type, List.of(properties), condition) != null)
+      return true;
     // the condition is kept with the index as it is written, and would not follow a rename of the table
     if (CheckExpression.qualifies(condition))
       throw new PostgreSQLFeatureNotSupportedException("A table written before a column in the WHERE clause of a unique index is"

@@ -537,6 +537,22 @@ public class TransactionManager {
     return indexRegistrationSequence.incrementAndGet();
   }
 
+  /**
+   * Called when a foreign key is seen for the first time (fork issue #1017): a transaction that wrote to one of its tables before left
+   * no note for the key, see {@code LocalSchema#refuseForeignKeysAddedSince}. Shares the sequence of the index registrations, as the
+   * listeners of the views do.
+   *
+   * @return the sequence the key took
+   */
+  public long foreignKeyAdded() {
+    return indexRegistrationSequence.incrementAndGet();
+  }
+
+  /** The sequence {@link #indexRegistered} gave the index, 0 for one that was there when the database was opened. */
+  public long getIndexRegisteredAt(final String indexName) {
+    return indexRegisteredAt.getOrDefault(indexName, 0L);
+  }
+
   /** Called when an index is renamed (a type rename, a vector index compaction): the registration goes with it. */
   public void indexRenamed(final String oldName, final String newName) {
     if (oldName == null || newName == null || oldName.equals(newName))

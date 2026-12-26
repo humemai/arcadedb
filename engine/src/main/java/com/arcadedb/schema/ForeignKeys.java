@@ -30,6 +30,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BiPredicate;
+import java.util.function.LongSupplier;
 
 /**
  * The foreign keys of a schema (fork issue #228), each with the two indexes that hold it, as the types and indexes were when the
@@ -56,7 +58,15 @@ public final class ForeignKeys {
   private record Broken(String type, String referencedType, String reason) {
   }
 
+  /** What a key says of the records. The name is not in it, nor when the key is checked: a change of those leaves every check right. */
+  private record Rule(String type, List<String> columns, String referencedType, List<String> referencedColumns, ForeignKey.Action onDelete,
+      ForeignKey.Action onUpdate) {
+  }
+
   private final long                    serial;
+  /** every declared key, with the registration sequence of the moment it was seen first, 0 for those the database was opened with */
+  private final Map<Rule, Long>         addedAt = new HashMap<>();
+  private       long                    lastAddedAt;
   private final List<Resolved>          keys   = new ArrayList<>();
   private final List<Broken>            broken = new ArrayList<>();
   private final Map<String, List<Role>> roles  = new HashMap<>();
@@ -65,7 +75,12 @@ public final class ForeignKeys {
     this.serial = serial;
   }
 
-  static ForeignKeys of(final long serial, final Collection<? extends DocumentType> types) {
+  /**
+   * @param previous what the types declared before, null when the database is opened
+   * @param sequence gives a key that {@code previous} does not have its place among the first writes of the transactions
+   */
+  static ForeignKeys of(final long serial, final Collection<? extends DocumentType> types, final ForeignKeys previous,
+      final LongSupplier sequence) {
     final ForeignKeys result = new ForeignKeys(serial);
     Map<String, DocumentType> byName = null;
     for (final DocumentType type : types) {
@@ -85,8 +100,14 @@ public final class ForeignKeys {
             "The custom value " + ForeignKey.CUSTOM_KEY + " of type '" + type.getName() + "' is not a list of foreign keys"));
         continue;
       }
-      for (final ForeignKey key : declared)
+      for (final ForeignKey key : declared) {
         result.resolve(type, key, byName.get(key.referencedType()));
+        final Rule rule = new Rule(type.getName(), key.columns(), key.referencedType(), key.referencedColumns(), key.onDelete(), key.onUpdate());
+        final Long before = previous == null ? Long.valueOf(0L) : previous.addedAt.get(rule);
+        if (before == null && result.lastAddedAt == 0L)
+          result.lastAddedAt = sequence.getAsLong();
+        result.addedAt.put(rule, before != null ? before : result.lastAddedAt);
+      }
     }
     return result;
   }
@@ -133,6 +154,21 @@ public final class ForeignKeys {
 
   long serial() {
     return serial;
+  }
+
+  /** The sequence the keys took that this change of the types brought, 0 for none. */
+  long lastAddedAt() {
+    return lastAddedAt;
+  }
+
+  /** Asks {@code wroteBefore}, with a type and a sequence, of both types of every key added after {@code since}: the first type it says yes to. */
+  String firstTypeWrittenBefore(final long since, final BiPredicate<String, Long> wroteBefore) {
+    for (final Map.Entry<Rule, Long> each : addedAt.entrySet())
+      if (each.getValue() > since)
+        for (final String type : List.of(each.getKey().type(), each.getKey().referencedType()))
+          if (wroteBefore.test(type, each.getValue()))
+            return type;
+    return null;
   }
 
   /** Whether the schema declares no key at all, which is all a write of such a database asks. */

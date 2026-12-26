@@ -139,6 +139,7 @@ import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 
 /**
@@ -657,6 +658,7 @@ public class LocalSchema implements Schema {
   private final       AtomicLong                             saveRequests                  = new AtomicLong();
   /** The foreign keys as the types last declared them, see {@link #getForeignKeys()}. */
   private volatile    ForeignKeys                            foreignKeys;
+  private final       Object                                 foreignKeysLock               = new Object();
   /** The check constraints as the types last declared them, see {@link #getCheckConstraints()}. */
   private volatile    CheckConstraints                       checkConstraints;
   private volatile    UnidirectionalFlag                     unidirectionalFlag;
@@ -5008,15 +5010,20 @@ public class LocalSchema implements Schema {
   }
 
   private boolean wroteToSourceBefore(final TransactionContext tx, final MaterializedViewImpl view, final long registeredAt) {
-    for (final String sourceTypeName : view.getSourceTypeNames()) {
-      final LocalDocumentType sourceType = getTypeOrNull(sourceTypeName);
-      if (sourceType == null)
-        continue;
+    for (final String sourceTypeName : view.getSourceTypeNames())
       // polymorphic, as the listeners are: a record of a subtype fires them
-      for (final Bucket bucket : sourceType.getBuckets(true))
+      if (wroteToTypeBefore(tx, sourceTypeName, registeredAt))
+        return true;
+    return false;
+  }
+
+  /** Whether the transaction wrote to the type, or to a subtype, before the registration of that sequence. */
+  private boolean wroteToTypeBefore(final TransactionContext tx, final String typeName, final long registeredAt) {
+    final LocalDocumentType type = getTypeOrNull(typeName);
+    if (type != null)
+      for (final Bucket bucket : type.getBuckets(true))
         if (tx.wroteToBucketBefore(bucket.getFileId(), registeredAt))
           return true;
-    }
     return false;
   }
 
@@ -9651,11 +9658,50 @@ public class LocalSchema implements Schema {
   public ForeignKeys getForeignKeys() {
     final long serial = typesChangeSerial.get();
     ForeignKeys current = foreignKeys;
-    if (current == null || current.serial() != serial) {
-      current = ForeignKeys.of(serial, typeMap().values());
-      foreignKeys = current;
-    }
+    if (current == null || current.serial() != serial)
+      synchronized (foreignKeysLock) {
+        // one at a time: a key is new against what the change before it left, and takes its sequence once
+        final long now = typesChangeSerial.get();
+        current = foreignKeys;
+        if (current == null || current.serial() != now) {
+          current = ForeignKeys.of(now, typeMap().values(), current, database.getTransactionManager()::foreignKeyAdded);
+          foreignKeys = current;
+        }
+      }
     return current;
+  }
+
+  /**
+   * To be called around a change of the foreign keys of a type, under the write lock: the transaction that makes the change checks what
+   * it wrote before by itself, so its own commit is not refused for the key.
+   */
+  <T> T changingForeignKeys(final Supplier<T> change) {
+    final long before = getForeignKeys().lastAddedAt();
+    final T result = change.get();
+    typesChanged();
+    final long added = getForeignKeys().lastAddedAt();
+    final TransactionContext tx = database.getTransactionIfExists();
+    if (tx != null && tx.isActive() && added != 0L && added != before)
+      tx.foreignKeysAdded(added);
+    return result;
+  }
+
+  /**
+   * Refuses, with a conflict, the commit of a transaction that wrote to a table of a foreign key before another session added the key, or
+   * changed what it says (fork issue #1017). The session that added it did not see those records, and the transaction noted nothing to
+   * check for them. It can run again, under the key.
+   *
+   * @param sequence the registration sequence the transaction took when it began
+   */
+  public void refuseForeignKeysAddedSince(final TransactionContext tx, final long sequence) {
+    final ForeignKeys keys = getForeignKeys();
+    if (keys.isEmpty())
+      return;
+    final String type = keys.firstTypeWrittenBefore(sequence,
+        (typeName, addedAt) -> !tx.hasAddedForeignKeys(addedAt) && wroteToTypeBefore(tx, typeName, addedAt));
+    if (type != null)
+      throw new ConcurrentModificationException("A foreign key of type '" + type
+          + "' was added or changed while this transaction was writing to it. Please retry the transaction");
   }
 
   /**

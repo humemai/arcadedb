@@ -115,6 +115,9 @@ final class ForeignKeyChecks {
   // whether there can be a mark to go back to; a first note can be made after the mark, which holds nothing then
   private       boolean                 keepsSteps = true;
 
+  // whether the indexes that another session made while this transaction is open find its records, which they do from the commit on
+  private       boolean                 findsOwnRows;
+
   ForeignKeyChecks(final DatabaseInternal database, final TransactionIndexContext changes) {
     this.database = database;
     this.changes = changes;
@@ -202,6 +205,7 @@ final class ForeignKeyChecks {
    * transaction wrote for the new index by then: before it, the new index does not find the records of this transaction.
    */
   void resolveAgain() {
+    findsOwnRows = true;
     final ForeignKeys keys = database.getSchema().getEmbedded().getForeignKeys();
     for (final Note note : all.values())
       if (!note.isTakenBack() && (note.key().referringIndex().isDropped() || note.key().referencedIndex().isDropped())) {
@@ -210,6 +214,15 @@ final class ForeignKeyChecks {
           throw conflict(note);
         note.left().key = now;
       }
+  }
+
+  /**
+   * Whether an index of the key was made by another session after this transaction wrote to its table. A lookup then does not say what
+   * this transaction wrote: the record that is missing can be its own (fork issue #1017).
+   */
+  private boolean missesOwnRows(final Note note) {
+    final TransactionContext tx = database.getTransaction();
+    return !findsOwnRows && (tx.owesEntriesOf(note.key().referencedIndex()) || tx.owesEntriesOf(note.key().referringIndex()));
   }
 
   /** Whether a check of the key, or of the table of the name, is still to come. */
@@ -292,6 +305,8 @@ final class ForeignKeyChecks {
         final ForeignKey.Action action = row == null ? key.onDelete() : key.onUpdate();
         if (action == ForeignKey.Action.NO_ACTION)
           continue;
+        if (missesOwnRows(note))
+          throw conflict(note);
         final List<RID> referring = find(note.key().referringIndex(), note.value(), Integer.MAX_VALUE);
         if (referring.isEmpty())
           continue;
@@ -340,6 +355,8 @@ final class ForeignKeyChecks {
       SecurityHelper.requireReadOfTable(database, database.getSchema().getType(key.referencedType()), true, key.referencedType());
     if (!find(note.key().referencedIndex(), note.value(), 1).isEmpty())
       return;
+    if (missesOwnRows(note))
+      throw conflict(note);
     if (note.referencedSide())
       throw new ForeignKeyException("23503", "update or delete on table \"" + key.referencedType()
           + "\" violates foreign key constraint \"" + key.name() + "\" on table \"" + note.key().type() + "\": Key " + text(

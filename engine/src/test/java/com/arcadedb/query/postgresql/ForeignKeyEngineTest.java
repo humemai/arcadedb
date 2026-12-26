@@ -20,6 +20,7 @@ package com.arcadedb.query.postgresql;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.ForeignKeyException;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -38,6 +39,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -293,6 +295,150 @@ class ForeignKeyEngineTest extends TestHelper {
     assertThatThrownBy(() -> database.commit()).isInstanceOf(ConcurrentModificationException.class);
     assertThat(count("child")).isEqualTo(1);
     refused("sql", "INSERT INTO child SET id = 20, pid = 2", "cannot be checked");
+  }
+
+  /**
+   * The rows a transaction wrote before another session made the index again are not found through it until the commit (fork issue
+   * #1017): whether one of them is the parent is not known, so the statement is a conflict. A parent that is missing anyway is told.
+   */
+  @Test
+  void aRowRefersToOneOfItsTransactionAfterTheIndexWasMadeAgain() throws Exception {
+    schema(ForeignKey.Action.NO_ACTION, ForeignKey.Action.NO_ACTION);
+    final List<String> again = List.of("DROP INDEX `parent[id]`", "CREATE INDEX ON parent (id) UNIQUE");
+    openWhile("INSERT INTO parent SET id = 5", false, again);
+    assertThatThrownBy(() -> database.command("postgresql", "INSERT INTO child (id, pid) VALUES (20, 5)")).hasRootCauseInstanceOf(
+        ConcurrentModificationException.class);
+    database.rollback();
+
+    openWhile("INSERT INTO child SET id = 20, pid = 2", true, again);
+    assertThatThrownBy(() -> database.command("postgresql", "INSERT INTO child (id, pid) VALUES (21, 5)")).hasStackTraceContaining(
+        "is not present in table \"parent\"");
+    database.rollback();
+  }
+
+  /** Another session adds or changes a key while a transaction that wrote to one of its tables is open (fork issue #1017). */
+  @ParameterizedTest
+  @CsvSource(delimiter = '|', value = {
+      "INSERT INTO c VALUES (2, 2) | ALTER TABLE c ADD CONSTRAINT other FOREIGN KEY (p_id) REFERENCES q",
+      "INSERT INTO c VALUES (2, 2) | ALTER TABLE c DROP CONSTRAINT fk, ADD CONSTRAINT fk FOREIGN KEY (p_id) REFERENCES q",
+      "DELETE FROM q WHERE id = 1  | ALTER TABLE c DROP CONSTRAINT fk, ADD CONSTRAINT fk FOREIGN KEY (p_id) REFERENCES q" })
+  void aKeyIsAddedWhileATransactionIsOpen(final String write, final String change) throws Exception {
+    tables();
+    openWhile(write, change);
+    assertThatThrownBy(() -> database.commit()).isInstanceOf(ConcurrentModificationException.class);
+    // the transaction runs again under the new key, which refuses it
+    assertThatThrownBy(() -> database.transaction(() -> database.command("postgresql", write).close())).hasStackTraceContaining(
+        "violates foreign key constraint");
+    assertThat(count("c")).isEqualTo(1);
+    assertThat(count("q")).isEqualTo(1);
+  }
+
+  /** What another session changes is no conflict when no key was added to a table that the transaction wrote to before. */
+  @ParameterizedTest
+  @CsvSource(delimiter = '|', value = {
+      "INSERT INTO r VALUES (2)    | ALTER TABLE c DROP CONSTRAINT fk, ADD CONSTRAINT fk FOREIGN KEY (p_id) REFERENCES q",
+      "INSERT INTO c VALUES (2, 2) | ALTER TABLE c DROP CONSTRAINT fk",
+      "INSERT INTO c VALUES (2, 2) | ALTER TABLE c RENAME CONSTRAINT fk TO other",
+      "INSERT INTO c VALUES (2, 2) | ALTER TABLE c ALTER CONSTRAINT fk DEFERRABLE",
+      "INSERT INTO c VALUES (2, 2) | ALTER TABLE c ADD COLUMN note text",
+      "INSERT INTO c VALUES (2, 2) | CREATE TABLE d (p_id integer REFERENCES q)" })
+  void aTransactionCommitsBesideAnotherChange(final String write, final String change) throws Exception {
+    tables();
+    openWhile(write, change);
+    database.commit();
+    assertThat(count("c") + count("r")).isEqualTo(2);
+  }
+
+  /** The first write to the table comes after the key was added, so the transaction has noted it. */
+  @Test
+  void aTransactionWritesToTheTableAfterTheKeyWasAdded() throws Exception {
+    tables();
+    openWhile("INSERT INTO r VALUES (2)", "ALTER TABLE c DROP CONSTRAINT fk, ADD CONSTRAINT fk FOREIGN KEY (p_id) REFERENCES q");
+    database.command("postgresql", "INSERT INTO c VALUES (2, 1)").close();
+    database.commit();
+    assertThat(count("c")).isEqualTo(2);
+  }
+
+  /** A transaction that adds a key itself has checked what it wrote before. */
+  @Test
+  void aTransactionAddsTheKeyItself() {
+    tables();
+    database.begin();
+    database.command("postgresql", "DELETE FROM p WHERE id = 2").close();
+    database.command("postgresql", "ALTER TABLE r ADD COLUMN p_id integer").close();
+    database.command("postgresql", "ALTER TABLE r ADD CONSTRAINT rfk FOREIGN KEY (p_id) REFERENCES p").close();
+    database.commit();
+    assertThat(count("p")).isEqualTo(1);
+  }
+
+  /**
+   * The key is in the schema before ADD CONSTRAINT reads the rows, so a transaction that commits while they are read is refused: as a
+   * conflict when it wrote before the key was there, else by the key.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = { true, false })
+  void aRowIsCommittedWhileAddConstraintReadsTheTable(final boolean wroteBefore) throws Exception {
+    tables();
+    database.command("postgresql", "ALTER TABLE c DROP CONSTRAINT fk").close();
+    final ExecutorService other = Executors.newSingleThreadExecutor();
+    final List<Throwable> refused = new ArrayList<>();
+    final AtomicBoolean asked = new AtomicBoolean();
+    final AfterRecordReadListener reading = record -> {
+      if (asked.compareAndSet(false, true))
+        try {
+          other.submit(() -> {
+            try {
+              if (!wroteBefore)
+                begin("INSERT INTO c VALUES (2, 7)");
+              database.commit();
+            } catch (final RuntimeException e) {
+              refused.add(e);
+              if (database.isTransactionActive())
+                database.rollback();
+            }
+          }).get(60, TimeUnit.SECONDS);
+        } catch (final Exception e) {
+          throw new IllegalStateException(e);
+        }
+      return record;
+    };
+    try {
+      if (wroteBefore)
+        other.submit(() -> begin("INSERT INTO c VALUES (2, 7)")).get(60, TimeUnit.SECONDS);
+      database.getSchema().getType("c").getEvents().registerListener(reading);
+      database.command("postgresql", "ALTER TABLE c ADD CONSTRAINT fk FOREIGN KEY (p_id) REFERENCES p").close();
+    } finally {
+      database.getSchema().getType("c").getEvents().unregisterListener(reading);
+      other.shutdownNow();
+    }
+    assertThat(asked).isTrue();
+    assertThat(refused).hasSize(1);
+    assertThat(refused.getFirst()).hasStackTraceContaining(wroteBefore ? "was added or changed while this transaction" : "violates foreign key");
+    assertThat(count("c")).isEqualTo(1);
+  }
+
+  /** The table c refers to p, which has the rows 1 and 2. The table q has the row 1 alone. */
+  private void tables() {
+    for (final String each : List.of("CREATE TABLE p (id integer PRIMARY KEY)", "CREATE TABLE q (id integer PRIMARY KEY)",
+        "CREATE TABLE r (id integer PRIMARY KEY)", "INSERT INTO p VALUES (1), (2)", "INSERT INTO q VALUES (1)",
+        "CREATE TABLE c (id integer PRIMARY KEY, p_id integer, CONSTRAINT fk FOREIGN KEY (p_id) REFERENCES p)", "INSERT INTO c VALUES (1, 1)"))
+      database.command("postgresql", each).close();
+  }
+
+  private void begin(final String statement) {
+    database.begin();
+    database.command("postgresql", statement).close();
+  }
+
+  /** Begins a transaction with {@code statement}, and lets another session run {@code change} before it goes on. */
+  private void openWhile(final String statement, final String change) throws Exception {
+    begin(statement);
+    final ExecutorService other = Executors.newSingleThreadExecutor();
+    try {
+      other.submit(() -> database.command("postgresql", change).close()).get(60, TimeUnit.SECONDS);
+    } finally {
+      other.shutdownNow();
+    }
   }
 
   /** Begins a transaction with {@code statement}, and lets another session run {@code others} before it goes on. */

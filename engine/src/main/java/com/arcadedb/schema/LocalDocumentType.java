@@ -72,6 +72,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.IntPredicate;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 
 public class LocalDocumentType implements DocumentType {
@@ -4352,12 +4353,13 @@ public class LocalDocumentType implements DocumentType {
     checkForSchemaMutation();
     if (SchemaValueNesting.isTooDeep(value))
       throw SchemaValueNesting.refusal("the custom value '" + key + "' of type '" + name + "'");
-    return recordFileChanges(() -> {
+    final Supplier<Object> change = () -> {
       final Map<String, Object> copy = new HashMap<>(custom);
       final Object previous = value == null ? copy.remove(key) : copy.put(key, value);
       custom = Collections.unmodifiableMap(copy);
       return previous;
-    });
+    };
+    return recordFileChanges(() -> ForeignKey.CUSTOM_KEY.equals(key) ? schema.changingForeignKeys(change) : change.get());
   }
 
   /**
@@ -4374,10 +4376,11 @@ public class LocalDocumentType implements DocumentType {
         throw SchemaValueNesting.refusal("the custom value '" + entry.getKey() + "' of type '" + name + "'");
     if (values.isEmpty())
       return;
-    recordFileChanges(() -> {
+    final Supplier<Object> change = () -> {
       custom = AbstractProperty.withCustomValues(custom, values);
       return null;
-    });
+    };
+    recordFileChanges(() -> values.containsKey(ForeignKey.CUSTOM_KEY) ? schema.changingForeignKeys(change) : change.get());
   }
 
   @Override
