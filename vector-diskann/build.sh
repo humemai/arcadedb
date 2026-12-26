@@ -30,6 +30,17 @@ rm -rf -- "$O/module"; mkdir -p "$O/module"
 "$J/javac" -J-Xmx1g --release 22 --add-modules jdk.incubator.vector -proc:none -Xlint:all,-incubating -d "$O/module" -cp "$O/arcadedb-engine.jar:$CP" $(find "$M/src/main/java" -name '*.java')
 cp -r "$M/src/main/resources/." "$O/module/"
 "$J/jar" --create --file "$O/arcadedb-vector-diskann.jar" -C "$O/module" .
+# what each part was built from: the commit checked out, and the last one that changed the part's own sources
+part() { # NAME PATHSPEC...
+    local name="$1" dirty=""; shift
+    [ -z "$(git -C "$W" status --porcelain -- "$@")" ] || dirty=" WITH UNCOMMITTED CHANGES"
+    echo "$name: built at $(git -C "$W" rev-parse HEAD)$dirty, sources last changed in $(git -C "$W" log -1 --format=%H -- "$@")"
+}
+KIT=vector-diskann/src/main/java/com/arcadedb/index/vector/diskann/kit; SIZES=vector-diskann/src/main/java/com/arcadedb/index/vector/VectorIndexSizes.java
+{ part "engine (arcadedb-engine.jar)" engine
+  part "native library (libarcadedb_diskann.so, ABI $(sed -n 's/^pub const DG_ABI_VERSION: u32 = \([0-9]*\);.*/\1/p' "$M/native/src/lib.rs"))" vector-diskann/native
+  part "Java binding (arcadedb-vector-diskann.jar)" vector-diskann/src/main ":(exclude)$KIT" ":(exclude)$SIZES"
+  part "measuring code (arcadedb-vector-diskann.jar)" "$KIT" "$SIZES"; } > "$O/parts"
 [ "${2:-}" = test ] || exit 0
 rm -rf -- "$O/test"; mkdir -p "$O/test/classes" "$O/test/tmp"
 "$J/javac" -J-Xmx1g --release 25 -proc:none -nowarn -d "$O/test/classes" -cp "$O/arcadedb-vector-diskann.jar:$O/arcadedb-engine.jar:$CP" $(find "$M/src/test/java" -name '*.java') ${RUNNER:?a main class that runs named JUnit classes}
