@@ -610,6 +610,11 @@ class GrowingRecordsStressTest extends TestHelper {
         expected.put(key, last.type.equals("e") ? last.rid + " " + last.from + ">" + last.to :
             changes.getFirst().rid + " version " + last.version + " by " + writers.get(key).get(last.version) + " length " + last.length);
     });
+    // the delete of a vertex takes the edges that it has then, also one that was committed after the model listed them (READ_COMMITTED)
+    history.forEach((key, changes) -> {
+      if (key.type.equals("e") && !(expected.containsKey(new Key("v", changes.getFirst().from)) && expected.containsKey(new Key("v", changes.getFirst().to))))
+        expected.remove(key);
+    });
     return expected;
   }
 
