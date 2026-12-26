@@ -27,6 +27,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.QueryEngineManager;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.utility.IntHashSet;
 import com.arcadedb.utility.Pair;
@@ -55,6 +56,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Phaser;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -267,6 +269,48 @@ final class NativeGraphPath {
     } catch (final RuntimeException e) {
       discard(current, "insert", e);
     }
+  }
+
+  /**
+   * {@link #insert} for every row of a commit; a null vector is left out. The rows go in side by side, as in a build. The calling thread
+   * works too and waits only for helpers that have begun, so a commit never depends on a free worker.
+   */
+  void insertAll(final int[] ids, final float[][] vectors) {
+    final AtomicInteger next = new AtomicInteger();
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    final Runnable work = () -> {
+      try {
+        for (int i = next.getAndIncrement(); i < ids.length && failure.get() == null; i = next.getAndIncrement())
+          if (vectors[i] != null)
+            insert(ids[i], vectors[i]);
+      } catch (final Throwable e) {
+        failure.compareAndSet(null, e);
+      }
+    };
+    final Phaser running = new Phaser(1);
+    // an insert takes far longer than handing it over, so two rows are worth a thread
+    for (int helpers = Math.min(threads(), ids.length / 2) - 1; helpers > 0; helpers--)
+      QueryEngineManager.getInstance().getExecutorService().execute(() -> {
+        // negative: the commit went on without this one
+        if (running.register() >= 0)
+          try {
+            work.run();
+          } finally {
+            running.arriveAndDeregister();
+          }
+      });
+    work.run();
+    running.arriveAndDeregister();
+    running.awaitAdvance(0);
+    if (failure.get() instanceof RuntimeException e)
+      throw e;
+    if (failure.get() instanceof Error e)
+      throw e;
+  }
+
+  private int threads() {
+    final int threads = index.getDatabase().getConfiguration().getValueAsInteger(GlobalConfiguration.VECTOR_INDEX_GRAPH_BUILD_PARALLELISM);
+    return threads > 0 ? threads : Runtime.getRuntime().availableProcessors();
   }
 
   void delete(final int[] ids, final int count) {
@@ -537,9 +581,7 @@ final class NativeGraphPath {
   private Filled fill(final NativeVectorGraph built, final int[] ids, final WorkGuard guard) {
     // the workers see the deadline and a cancel; an interrupt is the caller's
     final WorkGuard theirs = guard.withoutInterrupt();
-    int threads = index.getDatabase().getConfiguration().getValueAsInteger(GlobalConfiguration.VECTOR_INDEX_GRAPH_BUILD_PARALLELISM);
-    if (threads <= 0)
-      threads = Runtime.getRuntime().availableProcessors();
+    final int threads = threads();
     final boolean workersRead = index.getDatabase().getEmbedded() instanceof LocalDatabase local && !local.isLockedByCurrentThread();
     final AtomicReference<Throwable> failure = new AtomicReference<>();
     // ids a worker could not read: the caller tries them once more

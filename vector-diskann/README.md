@@ -10,7 +10,7 @@ A DiskANN3 graph behind ArcadeDB's `LSM_VECTOR` index, to measure it beside JVec
 
 An index whose metadata says `graphImplementation: diskann` keeps its live writes and searches in the DiskANN3 graph. The default, `jvector`, is unchanged. It needs the module jar and `-Darcadedb.diskann.library=<path of libarcadedb_diskann.so>`; without them the index uses JVector and a warning says so once. Quantization, `INT8` vectors, `DOT_PRODUCT`, and replicated databases also stay on JVector.
 
-- A committed put is in the graph when put returns. A delete leaves the graph once the commit can no longer be undone. A failed commit takes its inserts back.
+- A committed put is in the graph when put returns; the rows of one commit go in side by side, on the query workers and the committing thread. A delete leaves the graph once the commit can no longer be undone. A failed commit takes its inserts back.
 - There is no delta buffer and no rebuild. A search walks the graph, drops ids that are no longer live, and ranks on the stored vectors.
 - A search with a filter that lets at most 40,000 rows pass compares the codes of all of them, without the graph, so it misses none before the ranking. Above that it walks the graph with a beam that is wider the fewer rows pass, and compares codes after all when that finds too few. A `where` without an index for it is walked too, and tests only the rows the walk meets.
 - A walk that ends with fewer than k live rows is followed by a scan.

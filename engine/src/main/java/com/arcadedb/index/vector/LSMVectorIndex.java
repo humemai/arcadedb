@@ -6512,6 +6512,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       return null;
     final boolean built = graph.isBuilt();
     final int[] ids = new int[keysList.size()];
+    final float[][] vectors = new float[ids.length][];
     Arrays.fill(ids, -1);
     for (int i = 0; i < ids.length; i++) {
       final Object[] keys = keysList.get(i);
@@ -6530,9 +6531,17 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         continue;
       }
       ids[i] = allocateVectorId();
-      graph.insert(ids[i], vector);
+      vectors[i] = vector;
     }
-    return built ? ids : null;
+    if (!built)
+      return null;
+    try {
+      graph.insertAll(ids, vectors);
+    } catch (final RuntimeException | Error e) {
+      dropUnpublished(ids);
+      throw e;
+    }
+    return ids;
   }
 
   /** Takes out of the native graph the ids that a write which failed never published. */

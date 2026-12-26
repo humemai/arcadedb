@@ -1220,6 +1220,33 @@ class DiskAnnIndexTest {
   }
 
   @Test
+  void theRowsOfALargeCommitGoInSideBySide() {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
+        final Database db = create(factory, data, rids, NATIVE)) {
+      search(db, data[0]);
+      FaultyProvider.INSERTERS.clear();
+      final float[][] more = vectors(400, 62_000);
+      final List<RID> added = new ArrayList<>();
+      db.transaction(() -> {
+        for (final float[] v : more)
+          added.add(db.newDocument("Doc").set("vector", v).save().getIdentity());
+      });
+      assertThat(FaultyProvider.INSERTERS).contains(Thread.currentThread());
+      if (Runtime.getRuntime().availableProcessors() > 1)
+        assertThat(FaultyProvider.INSERTERS).hasSizeGreaterThan(1);
+      int missed = 0;
+      for (int i = 0; i < more.length; i++)
+        if (!search(db, more[i]).contains(added.get(i)))
+          missed++;
+      assertThat(missed).isLessThanOrEqualTo(4);
+      assertThat(reader(db).nativeWalk().live()).isEqualTo(ROWS + 400);
+      assertThat(stat(db, "nativeGraphBuilds")).isEqualTo(1);
+    }
+  }
+
+  @Test
   void withoutMemoryTheGraphIsNotBuiltAgainUntilItCouldFit() {
     final float[][] data = vectors(ROWS, 1);
     final List<RID> rids = new ArrayList<>();

@@ -3,6 +3,8 @@ package com.arcadedb.index.vector.diskann;
 import com.arcadedb.index.vector.NativeVectorGraph;
 
 import java.nio.file.Path;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * What the engine sees in this test run: {@link DiskAnnProvider}, with two faults the tests can switch on. It answers to the same name and
@@ -15,6 +17,8 @@ public final class FaultyProvider implements NativeVectorGraph.Provider {
   static volatile boolean noRoom;
   /** The first search with a wider beam panics; 0 for none. */
   static volatile int     panicAbove;
+  /** The threads that inserted a row. */
+  static final Set<Thread> INSERTERS = ConcurrentHashMap.newKeySet();
   /** The widest beam a search had. */
   static volatile int     widest;
 
@@ -43,6 +47,7 @@ public final class FaultyProvider implements NativeVectorGraph.Provider {
       public void insert(final long id, final float[] vector) {
         if (noRoom)
           throw new NativeVectorGraph.NoRoomException("no memory, says the test");
+        INSERTERS.add(Thread.currentThread());
         graph.insert(id, vector);
       }
 
