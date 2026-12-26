@@ -70,6 +70,14 @@ class PostgreSQLUniquePartialTest extends PostgreSQLSideBySideTestBase {
         sameValues(postgres, arcade, "SELECT pg_relation_size('u_live') > 0");
         assertThat(failures).as(String.join("\n", failures)).isEmpty();
 
+        // an index of a message that fails is taken back, also where another has the same condition over another column
+        both(postgres, arcade, "CREATE TABLE w (a int, b int, gone int)");
+        both(postgres, arcade, "CREATE UNIQUE INDEX w_a ON w (a) WHERE gone IS NULL");
+        sameError(postgres, arcade, "CREATE UNIQUE INDEX w_b ON w (b) WHERE gone IS NULL; SELECT 1/0", "22012");
+        both(postgres, arcade, "INSERT INTO w VALUES (1, 7, NULL), (2, 7, NULL)");
+        sameValues(postgres, arcade, "SELECT indexname FROM pg_indexes WHERE tablename = 'w' ORDER BY indexname");
+        assertThat(failures).as(String.join("\n", failures)).isEmpty();
+
         // a transaction moves a key from one row to another
         for (final Connection connection : List.of(postgres, arcade)) {
           connection.setAutoCommit(false);

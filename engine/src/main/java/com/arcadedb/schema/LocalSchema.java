@@ -3465,7 +3465,7 @@ public class LocalSchema implements Schema {
       // bucketId -1: the per-bucket builder binds each sub-index during create().
       final IndexMetadata metadata = sourceMetadata.copy(newTypeName, properties, -1);
       // an index with a condition cannot go without a name, and two indexes cannot share one
-      metadata.typeIndexName = metadata.where == null ? null : index.getTypeIndex().getName() + "_" + newTypeName;
+      metadata.typeIndexName = metadata.where == null ? null : index.getName() + "_" + newTypeName;
       builder.withMetadata(metadata);
     }
 

@@ -2463,6 +2463,10 @@ public class LocalDocumentType implements DocumentType {
       for (final TypeIndex index : getSubTypeIndexesOnProperty(propertyName))
         if (!indexes.contains(index))
           indexes.add(index);
+      // the partial ones are not among those of a property that a reader asks for (fork issue #978)
+      for (final TypeIndex index : partialIndexes.values())
+        if (index.getPropertyNames().contains(propertyName) && !indexes.contains(index))
+          indexes.add(index);
 
       final List<String> indexNames = new ArrayList<>(indexes.size());
       for (final TypeIndex index : indexes)

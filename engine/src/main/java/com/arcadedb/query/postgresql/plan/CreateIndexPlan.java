@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.plan;
 
+import com.arcadedb.exception.SchemaException;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.AlreadyExistsException;
@@ -111,6 +112,7 @@ public final class CreateIndexPlan {
   /** The name in the engine of the partial index built, and its condition. */
   private String       builtPartial;
   private String       builtCondition;
+  private List<String>  builtColumns;
 
   public CreateIndexPlan(final Database database, final RelationalCatalog catalog, final CreateIndexStatement statement) {
     this.database = database;
@@ -139,7 +141,7 @@ public final class CreateIndexPlan {
       Comments.setIndex(changed, recorded, commentBefore);
       // a partial index stays while another name stands for its key and condition
       if (builtPartial != null && schema.existsIndex(builtPartial) && DeclaredIndexes.of(changed).values().stream()
-          .noneMatch(index -> index.partial() && builtCondition.equals(index.predicate())))
+          .noneMatch(index -> index.partial() && builtCondition.equals(index.predicate()) && index.columns().equals(builtColumns)))
         schema.dropIndex(builtPartial);
       if (built != null && DeclaredIndexes.of(changed).values().stream()
           .noneMatch(index -> index.engine() && !index.partial() && index.columns().equals(List.of(built)))) {
@@ -338,7 +340,8 @@ public final class CreateIndexPlan {
           || columns.size() == 2 && columns.get(0).kind() == Column.Kind.SOURCE && columns.get(1).kind() == Column.Kind.TARGET
           && type instanceof EdgeType edge && edge.isUnique();
       if (partial)
-        throw unsupported("A unique index with a WHERE clause over an end of an edge or a record id", statement.position());
+        throw new PostgreSQLFeatureNotSupportedException("A unique index with a WHERE clause over an end of an edge or a record id is not"
+            + " supported by the postgresql language (" + statement.position() + ")", "Index columns of the table");
       if (statement.unique() && !uniqueAlready)
         throw unsupported("A unique index over an end of an edge or a record id that is not unique already", statement.position());
       return false;
@@ -384,8 +387,9 @@ public final class CreateIndexPlan {
     try {
       CheckExpression.of(type, type, condition);
     } catch (final RuntimeException e) {
-      throw unsupported("A unique index with a WHERE clause that needs more than the columns of a row",
-          statement.predicate().position());
+      throw new PostgreSQLFeatureNotSupportedException("A unique index with a WHERE clause that needs more than the columns of a row is"
+          + " not supported by the postgresql language (" + statement.predicate().position() + ")",
+          "Write the condition over the columns of the table alone");
     }
     // the condition is kept with the index as it is written, and would not follow a rename of the table
     if (CheckExpression.qualifies(condition))
@@ -395,23 +399,41 @@ public final class CreateIndexPlan {
     // a name of the engine is one for the whole database, and stays when ALTER INDEX renames the one that is shown
     final String given = statement.name() != null ? statement.name().value() : type.getName() + "_partial";
     String engineName = given;
-    for (int next = 1; database.getSchema().existsIndex(engineName); next++)
-      engineName = given + "_" + next;
-    try {
-      database.getSchema().buildTypeIndex(type.getName(), properties)
-          .withNullsDistinct(properties.length > 1 && ((DatabaseInternal) database).getWrappedDatabaseInstance().canPublishIndexRules())
-          .withCondition(condition).withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(true).withIndexName(engineName)
-          .withCallback(StatementGuard.current().perRecord()).create();
-    } catch (final RuntimeException e) {
-      // an index that could not be built over the rows is not left behind
-      final String left = engineName;
-      if (database.getSchema().existsIndex(left))
-        StatementGuard.unstopped(() -> database.getSchema().dropIndex(left));
-      throw duplicatedOr(table, e);
+    for (int next = 1;;) {
+      while (database.getSchema().existsIndex(engineName))
+        engineName = given + "_" + next++;
+      try {
+        database.getSchema().buildTypeIndex(type.getName(), properties)
+            .withNullsDistinct(properties.length > 1 && ((DatabaseInternal) database).getWrappedDatabaseInstance().canPublishIndexRules())
+            .withCondition(condition).withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(true).withIndexName(engineName)
+            .withCallback(StatementGuard.current().perRecord()).create();
+        break;
+      } catch (final RuntimeException e) {
+        // another statement took the name between the look and the build: that index is its own, and may serve this one too
+        if (nameTaken(e, engineName)) {
+          if (DeclaredIndexes.partialIndexOf(type, List.of(properties), condition) != null)
+            return true;
+          continue;
+        }
+        // an index that could not be built over the rows is not left behind
+        final String left = engineName;
+        if (database.getSchema().existsIndex(left))
+          StatementGuard.unstopped(() -> database.getSchema().dropIndex(left));
+        throw duplicatedOr(table, e);
+      }
     }
     builtPartial = engineName;
+    builtColumns = List.of(properties);
     builtCondition = condition;
     return true;
+  }
+
+  /** Whether the build was refused because an index of the name is there. */
+  private static boolean nameTaken(final RuntimeException failure, final String name) {
+    for (Throwable cause = failure; cause != null; cause = cause.getCause())
+      if (cause instanceof SchemaException && cause.getMessage().contains("'" + name + "' because it already exists"))
+        return true;
+    return false;
   }
 
   /** The error of a build: {@code 23505} when the rows hold a key twice. */

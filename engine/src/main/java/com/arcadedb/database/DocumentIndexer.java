@@ -843,7 +843,7 @@ public class DocumentIndexer {
     return new DetachedDocument(document, values);
   }
 
-  /** Whether one of {@code indexes} reads its key from one of the root properties {@code names}. */
+  /** Whether one of {@code indexes} reads its key, or its condition, from one of the root properties {@code names}. */
   boolean isAnyRead(final List<IndexInternal> indexes, final Document record, final Set<String> names) {
     if (names.isEmpty())
       return false;
@@ -853,6 +853,7 @@ public class DocumentIndexer {
     return isAnyIndexed(indexes, names);
   }
 
+  /** Whether one of {@code indexes} reads its key from one of the root properties {@code names}. */
   static boolean isAnyIndexed(final List<IndexInternal> indexes, final Set<String> names) {
     if (names.isEmpty())
       return false;

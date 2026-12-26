@@ -61,6 +61,10 @@ class PartialUniqueIndexTest extends TestHelper {
     // a row outside the condition conflicts with nothing
     run("INSERT INTO account VALUES (5, 'a', '2026-03-03') ON CONFLICT (email) WHERE deleted_at IS NULL DO NOTHING");
     assertThat(values("SELECT id AS v FROM account ORDER BY id")).containsExactly("2", "4", "5");
+    // the condition is the same with its names quoted, or with the table before them
+    run("INSERT INTO account VALUES (9, 'a', NULL) ON CONFLICT (email) WHERE \"deleted_at\" IS NULL DO NOTHING");
+    run("INSERT INTO account VALUES (9, 'a', NULL) ON CONFLICT (email) WHERE account.deleted_at IS NULL DO NOTHING");
+    assertThat(values("SELECT id AS v FROM account ORDER BY id")).containsExactly("2", "4", "5");
     // two rows of one statement
     run("INSERT INTO account VALUES (6, 'b', NULL), (7, 'b', NULL), (8, 'b', '2026-03-03')"
         + " ON CONFLICT (email) WHERE deleted_at IS NULL DO NOTHING");

@@ -1108,12 +1108,6 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
     builder.create();
   }
 
-  /**
-   * Recreates an {@code LSM_SPARSE_VECTOR} index from its exported schema definition (issue #5650), mirroring
-   * {@link #loadVectorIndex}. Unlike LSM_VECTOR, the persisted definition of a sparse index does carry
-   * {@code unique}/{@code nullStrategy} (see {@code LSMSparseVectorIndex.toJSON()}), so those are still applied
-   * explicitly; everything else (dimensions, modifier, weightQuantization) comes back through the dedicated builder.
-   */
   /** One entry per bucket describes the same partial index: the first makes it, under its own name. */
   private void loadPartialIndex(final DatabaseInternal database, final Schema databaseSchema, final String typeName, final String[] fields,
       final JSONObject idx) {
@@ -1127,6 +1121,12 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
         .create().setNullStrategy(NULL_STRATEGY.valueOf(idx.getString("nullStrategy")));
   }
 
+  /**
+   * Recreates an {@code LSM_SPARSE_VECTOR} index from its exported schema definition (issue #5650), mirroring
+   * {@link #loadVectorIndex}. Unlike LSM_VECTOR, the persisted definition of a sparse index does carry
+   * {@code unique}/{@code nullStrategy} (see {@code LSMSparseVectorIndex.toJSON()}), so those are still applied
+   * explicitly; everything else (dimensions, modifier, weightQuantization) comes back through the dedicated builder.
+   */
   /** Recreates a {@code COLUMNAR} index from its exported definition, with the settings its metadata carries. */
   private void loadColumnarIndex(final Schema databaseSchema, final String typeName, final String[] fields, final JSONObject idx) {
     final TypeColumnarIndexBuilder builder = databaseSchema.buildTypeIndex(typeName, fields)

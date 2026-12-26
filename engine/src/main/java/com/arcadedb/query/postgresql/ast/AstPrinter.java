@@ -32,6 +32,7 @@ import java.util.stream.Collectors;
  */
 public final class AstPrinter {
   /** True while a fingerprint is printed: every number and text literal is then written as {@code ?}. */
+  private static final ThreadLocal<Boolean> BARE_COLUMNS  = ThreadLocal.withInitial(() -> Boolean.FALSE);
   private static final ThreadLocal<Boolean> MASK_LITERALS = ThreadLocal.withInitial(() -> Boolean.FALSE);
 
   private AstPrinter() {
@@ -185,9 +186,8 @@ public final class AstPrinter {
     if (!create.parameters().isEmpty())
       text.append(create.parameters().stream().map(parameter -> print(parameter.name()) + " = " + parameter.value())
           .collect(Collectors.joining(", ", " WITH (", ")")));
-    // the tree keeps the text of the condition too, which is part of what has to read back; a fingerprint has no literal of it
     if (create.predicate() != null)
-      text.append(" WHERE ").append(MASK_LITERALS.get() ? print(create.predicate()) : create.predicateText());
+      text.append(" WHERE ").append(print(create.predicate()));
     return text.toString();
   }
 
@@ -275,9 +275,17 @@ public final class AstPrinter {
     return text.append(printReturning(insert.returning())).toString();
   }
 
-  /** The canonical text of an expression: two that are written alike but for spaces, case of key words, and parentheses agree. */
-  public static String printed(final Expression expression) {
-    return print(expression);
+  /**
+   * The canonical text of an expression of one table, to compare two: they agree when they differ only in spaces, the case of key
+   * words, parentheses, the quotes around a name, and a table written before a column.
+   */
+  public static String bare(final Expression expression) {
+    BARE_COLUMNS.set(Boolean.TRUE);
+    try {
+      return print(expression);
+    } finally {
+      BARE_COLUMNS.remove();
+    }
   }
 
   private static String print(final UpdateStatement update) {
@@ -527,6 +535,7 @@ public final class AstPrinter {
       case Expression.BooleanLiteral literal -> literal.value() ? "TRUE" : "FALSE";
       case Expression.NullLiteral ignored -> "NULL";
       case Expression.ParameterRef parameter -> "$" + parameter.index();
+      case Expression.ColumnRef column when BARE_COLUMNS.get() -> '"' + column.column().value().replace("\"", "\"\"") + '"';
       case Expression.ColumnRef column -> {
         final String qualifier = column.qualifier().stream().map(AstPrinter::print).collect(Collectors.joining("."));
         yield (qualifier.isEmpty() ? "" : qualifier + ".") + print(column.column());

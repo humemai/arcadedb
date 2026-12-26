@@ -23,6 +23,7 @@ import com.arcadedb.database.MutableDocument;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.Test;
@@ -179,6 +180,30 @@ class UniquePartialIndexTest extends TestHelper {
     check();
     database.command("sql", "DROP TYPE account UNSAFE").close();
     assertThat(database.getSchema().existsIndex(INDEX)).isFalse();
+  }
+
+  @Test
+  void aCopyOfTheTypeHasItsOwnOne() {
+    create();
+    insert(1, "a", false);
+    insert(2, "a", true);
+    database.getSchema().copyType("account", "copied", LocalDocumentType.class, 1, 65_536, 1_000);
+    assertThat(database.getSchema().getType("copied").getMaintainedIndexes(false)).extracting(index -> index.getCondition())
+        .containsExactly("deleted = false");
+    assertThatThrownBy(
+        () -> database.transaction(() -> database.newDocument("copied").set("id", 3).set("email", "a").set("deleted", false).save()))
+        .isInstanceOf(DuplicatedKeyException.class);
+    assertNoDamage();
+  }
+
+  @Test
+  void aForcedDropOfTheKeyPropertyTakesTheIndex() {
+    create();
+    assertThatThrownBy(() -> database.command("sql", "DROP PROPERTY account.email").close()).hasStackTraceContaining(INDEX);
+    database.command("sql", "DROP PROPERTY account.email FORCE").close();
+    assertThat(database.getSchema().existsIndex(INDEX)).isFalse();
+    insert(1, "a", false);
+    insert(2, "a", false);
   }
 
   @Test

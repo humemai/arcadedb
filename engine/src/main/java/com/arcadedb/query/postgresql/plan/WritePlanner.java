@@ -2157,7 +2157,7 @@ public final class WritePlanner {
         left.push(operation.left());
         left.push(operation.right());
       } else
-        found.add(AstPrinter.printed(each));
+        found.add(AstPrinter.bare(each));
     }
     return found;
   }

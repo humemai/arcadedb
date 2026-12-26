@@ -155,7 +155,6 @@ class CreateIndexTest extends TestHelper {
       "CREATE INDEX ON person (tags)", "CREATE INDEX ON person (id, id)", "CREATE INDEX ON person ((id + 1))",
       "CREATE INDEX ON person (lower(name))", "CREATE INDEX ON person (name COLLATE \"en_US\")",
       "CREATE INDEX ON person (id NULLS FIRST)", "CREATE INDEX ON person (id DESC NULLS LAST)",
-      "CREATE UNIQUE INDEX ON person (id) WHERE id > 1",
       "CREATE UNIQUE INDEX ON person (id) NULLS NOT DISTINCT", "CREATE INDEX ON information_schema.tables (table_name)",
       "CREATE INDEX ON person (id) TABLESPACE pg_default", "DROP INDEX CONCURRENTLY memory_pkey" })
   void whatTheEngineCannotDoIsNotSupportedWithItsPosition(final String statement) {
