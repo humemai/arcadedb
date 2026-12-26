@@ -387,7 +387,7 @@ final class PostgresLanguageAnswer {
    * @param typeName the name of the type, which for an array carries the element type ({@code _text})
    */
   static long parameterOid(final PgType type, final String typeName) {
-    if ("regclass".equals(typeName) || "regtype".equals(typeName))
+    if ("regclass".equals(typeName) || "regtype".equals(typeName) || "regnamespace".equals(typeName) || "oid".equals(typeName))
       return PostgresType.byName(typeName).code;
     return switch (type) {
       case BOOL, INT2, INT4, INT8, NUMERIC, FLOAT4, FLOAT8, TEXT, VARCHAR, BPCHAR, DATE, TIME, TIMESTAMP, TIMESTAMPTZ, JSONB, JSON,

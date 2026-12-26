@@ -707,7 +707,7 @@ Each function below gives PostgreSQL 18's answers, in a side-by-side test agains
 | `to_char` of a `date`, a `timestamp`, a `timestamptz`, an `interval`, or a number (fork issue [#242](https://github.com/humemai/arcadedb/issues/242), `PostgreSQLToCharTest` and `PostgreSQLToCharIntervalTest`) | every pattern | the same text for every date pattern, and for the number patterns `9`, `0`, `.`, `D`, `,`, `G`, `S`, `MI`, `PL`, `SG`, and `FM`, with `.` and `,` as in the C locale. The number patterns `PR`, `EEEE`, `RN`, `V`, `L`, `TH`, `B`, `C`, and `SP` are `0A000` with what to write. `TZ` writes the abbreviation of the time zone database of PostgreSQL 18, from the list that `.github/scripts/pg_catalog_list.sh` writes, for the offsets that a named zone has now and from the time they held on: an earlier instant, such as one in Amsterdam in 1930, is `0A000` (write `OF`). An `interval` writes its fields as PostgreSQL does, and the patterns of a calendar date and of a time zone are `22007`, as in PostgreSQL |
 | `regexp_replace(source, pattern, replacement [, flags])` and `regexp_replace(source, pattern, replacement, start [, N [, flags]])` (fork issue [#242](https://github.com/humemai/arcadedb/issues/242), `PostgreSQLRegexpReplaceTest`) | every flag | the same text with the flags `g`, `i`, and `c` (`s` and `t` change nothing, as in PostgreSQL), `\1` to `\9`, `\&`, and `\\` in the replacement, and a start position and the number of the match. The pattern reads as `~` reads it: a form that Java reads otherwise and that has no translation is `0A000`. The flags that change how the pattern reads (`x`, `n`, `q`, `b`, `e`, `p`, `w`, and `m`) are `0A000` with what to write; a letter that PostgreSQL does not know is `22023`, as in PostgreSQL |
 
-## `to_regclass` and `regclass`
+## `oid`, `regclass`, `regtype`, and `regnamespace`
 
 `to_regclass('public.users')` and `'users'::regclass` find a table, a view, an index that `CREATE INDEX` named, or the sequence of a `serial` column, as PostgreSQL 18 does (`PostgreSQLRegclassTest`, fork issue [#247](https://github.com/humemai/arcadedb/issues/247)). A name that names none is NULL for `to_regclass` and `42P01` for the cast.
 
@@ -717,8 +717,12 @@ The tables of a run of inner joins (a comma list, `INNER JOIN`, `CROSS JOIN`) ar
 
 | | PostgreSQL 18 | `postgresql` |
 | --- | --- | --- |
-| The value | an OID that prints as the name | the name as PostgreSQL prints it, and the type of the result column is `text`: the language has no OIDs, so `::oid` of it and a `regclass` of a number are `0A000` |
-| `'x'::name`, `'int4'::regtype` | `name` cut to 63 bytes; `regtype` an OID that prints as the type name | `name` is cut to 63 bytes at a character boundary, and `regtype` is the name that `format_type` writes (`integer`, `character varying`); both are the text value with the type name `name` or `regtype` (OIDs 19 and 2206 on the wire), an unknown type name is `42704`, and a value of another type is `42846` (`name`) or `0A000` (`regtype`). A column declared `name`, `regtype` or `regclass` is still refused (fork issue [#560](https://github.com/humemai/arcadedb/issues/560)) |
+| A value of `regclass`, `regtype`, or `regnamespace` | an OID that prints as the name | the same: it prints as the name, casts to `oid`, `integer`, and `bigint`, and compares as its OID, with the numbers that `pg_class`, `pg_type`, and `pg_namespace` list (`ObjectIdentifierTypeTest`, fork issue [#1011](https://github.com/humemai/arcadedb/issues/1011)). As in PostgreSQL, a literal beside it is read as an `oid`, so `'users'::regclass = 'users'` is `22P02`, and a text beside it has no operator (`42883`) |
+| `ORDER BY`, `min`, and `max` of such a value | by the OID | by the name; cast it to `oid` for the order of the OIDs |
+| An array of `oid`, `regclass`, `regtype`, or `regnamespace` | a type of its own | `ARRAY['a'::regclass]` is an array of `text`, and `::oid[]` is `0A000` |
+| `regproc` | the OID of a function | `0A000`: the functions of the language have no OIDs |
+| A column declared `oid`, `regclass`, `regtype`, `name`, or `regnamespace` | stored | refused |
+| `'x'::name` | `name` cut to 63 bytes | cut to 63 bytes at a character boundary, the text value with the type name `name` (OID 19 on the wire); a value of another type is `42846` (fork issue [#560](https://github.com/humemai/arcadedb/issues/560)) |
 | A relation of PostgreSQL's catalog (`pg_class`, `information_schema.tables`) | found | `0A000` in a statement of the language. A query that reads the catalog (`FROM pg_class`) finds it |
 | `obj_description('users'::regclass)` | the comment | the comment that `COMMENT ON` gave (`CommentTest`, fork issue [#852](https://github.com/humemai/arcadedb/issues/852)) |
 

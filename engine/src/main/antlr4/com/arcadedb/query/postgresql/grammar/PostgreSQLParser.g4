@@ -1094,6 +1094,7 @@ aExpr
   | aExpr NOT? SIMILAR TO pattern=aExpr                                       # similarExpr
   | l=aExpr op=(LT | GT | EQ | LE | GE | NE) quantifier=(ANY | SOME | ALL) LPAREN selectStmt RPAREN   # quantifiedSubqueryExpr
   | l=aExpr op=(LT | GT | EQ | LE | GE | NE) quantifier=(ANY | SOME | ALL) LPAREN r=aExpr RPAREN      # quantifiedArrayExpr
+  | l=aExpr opr=operatorName quantifier=(ANY | SOME | ALL) LPAREN r=aExpr RPAREN                        # operatorQuantifiedExpr
   | aExpr unsupportedQuantifiedComparison                                     # unsupportedQuantifiedExpr
   | l=aExpr OVERLAPS r=aExpr                                                  # overlapsExpr
   | l=aExpr op=(LT | GT | EQ | LE | GE | NE) r=aExpr                          # comparisonExpr
@@ -1117,7 +1118,7 @@ bExpr
   | l=bExpr op=(PLUS | MINUS) r=bExpr                                         # bAdditiveExpr
   | TILDE bExpr                                                               # bBitNotExpr
   | unsupportedPrefixOperator bExpr                                           # bUnsupportedPrefixExpr
-  | l=bExpr op=(OP | TILDE) r=bExpr                                           # bOperatorExpr
+  | l=bExpr opr=operatorName r=bExpr                                          # bOperatorExpr
   | l=bExpr op=(LT | GT | EQ | LE | GE | NE) r=bExpr                          # bComparisonExpr
   ;
 

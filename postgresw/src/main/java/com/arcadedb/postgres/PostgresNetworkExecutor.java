@@ -7209,7 +7209,8 @@ public class PostgresNetworkExecutor extends Thread {
     long type = portal.parameterTypes.get(index);
     if (type == 0L && portal.statement != null)
       type = inferredParameterType(portal.statement, index);
-    return type == PostgresType.REGCLASS.code ? PostgresType.REGCLASS : type == PostgresType.REGTYPE.code ? PostgresType.REGTYPE : null;
+    return type == PostgresType.REGCLASS.code ? PostgresType.REGCLASS : type == PostgresType.REGTYPE.code ? PostgresType.REGTYPE
+        : type == PostgresType.REGNAMESPACE.code ? PostgresType.REGNAMESPACE : null;
   }
 
   /** The text of a parameter of the type {@code regclass} or {@code regtype} as sent: its OID, when the format is binary. */

@@ -71,9 +71,9 @@ public final class Parameters {
         owner.arrayNames.putIfAbsent(index, typeName);
     }
 
-    /** A context converts the parameter to {@code regclass} or {@code regtype}, which are {@code text} to every operator. */
-    void inferObject(final String typeName) {
-      if (owner.fromContext.putIfAbsent(index, PgType.TEXT) == null)
+    /** A context converts the parameter to an object type, {@code regclass} and its kind, which is held as {@code type}. */
+    void inferObject(final PgType type, final String typeName) {
+      if (owner.fromContext.putIfAbsent(index, type) == null)
         owner.arrayNames.put(index, typeName);
     }
 

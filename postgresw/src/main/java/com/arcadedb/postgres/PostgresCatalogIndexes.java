@@ -18,6 +18,7 @@
  */
 package com.arcadedb.postgres;
 
+import com.arcadedb.query.postgresql.catalog.CatalogOids;
 import com.arcadedb.query.postgresql.catalog.NotValidConstraints;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.log.LogManager;
@@ -192,7 +193,7 @@ final class PostgresCatalogIndexes {
    * @param typeOids the OIDs the types already have, which an index must not take
    */
   static List<Info> of(final List<DocumentType> types, final ToIntFunction<DocumentType> tableOid,
-      final Function<DocumentType, List<String>> columnNames, final Set<Integer> typeOids, final int firstOid, final int oidSpace) {
+      final Function<DocumentType, List<String>> columnNames, final Set<Integer> typeOids) {
     final Set<Integer> used = new HashSet<>(typeOids);
     final List<Info> infos = new ArrayList<>();
 
@@ -208,7 +209,7 @@ final class PostgresCatalogIndexes {
         numbers.put(column, ++ordinal);
 
       for (final TypeIndex index : indexes) {
-        final Info info = describe(index, type, tableOid.applyAsInt(type), numbers, used, firstOid, oidSpace);
+        final Info info = describe(index, type, tableOid.applyAsInt(type), numbers, used);
         if (info != null)
           infos.add(info);
       }
@@ -217,7 +218,7 @@ final class PostgresCatalogIndexes {
   }
 
   private static Info describe(final TypeIndex index, final DocumentType type, final int tableOid, final Map<String, Integer> numbers,
-      final Set<Integer> used, final int firstOid, final int oidSpace) {
+      final Set<Integer> used) {
     final String name;
     final boolean unique;
     final boolean ready;
@@ -245,9 +246,9 @@ final class PostgresCatalogIndexes {
     for (final int attnum : attnums)
       expression |= attnum == 0;
 
-    final int oid = freeOid("index:" + name, used, firstOid, oidSpace);
+    final int oid = CatalogOids.free("index:" + name, used);
     // a unique index over an expression enforces uniqueness without being a constraint, which PostgreSQL defines over columns
-    final int constraintOid = unique && !expression ? freeOid("constraint:" + name, used, firstOid, oidSpace) : 0;
+    final int constraintOid = unique && !expression ? CatalogOids.free("constraint:" + name, used) : 0;
     return new Info(name, type, tableOid, oid, constraintOid, unique, ready, method, columns, attnums,
         attributeNames(columns, attnums), false, false, null);
   }
@@ -369,120 +370,27 @@ final class PostgresCatalogIndexes {
    * @param typeOids the OIDs the types already have, which an index must not take
    */
   static Keys ofRelational(final List<DocumentType> types, final Map<String, com.arcadedb.query.postgresql.catalog.Table> tables,
-      final ToIntFunction<DocumentType> tableOid, final Set<Integer> typeOids, final int firstOid, final int oidSpace) {
+      final ToIntFunction<DocumentType> tableOid, final Set<Integer> typeOids) {
     final Set<Integer> used = new HashSet<>(typeOids);
     final List<Info> infos = new ArrayList<>();
     final Map<String, Map<List<String>, Info>> keyIndexes = new HashMap<>();
+    final Map<String, Map<String, Integer>> numbersByType = new HashMap<>();
 
-    for (final DocumentType type : types) {
-      final com.arcadedb.query.postgresql.catalog.Table table = tables.get(type.getName());
-      if (table == null)
+    for (final CatalogOids.Index index : CatalogOids.indexes(types, tables, used)) {
+      final DocumentType type = index.type();
+      final Map<String, Integer> numbers = numbersByType.computeIfAbsent(type.getName(), name -> {
+        final Map<String, Integer> result = new HashMap<>();
+        int ordinal = 0;
+        for (final com.arcadedb.query.postgresql.catalog.Column column : tables.get(name).listedColumns())
+          result.put(column.name(), ++ordinal);
+        return result;
+      });
+      final Info info = describeRelational(index, tableOid.applyAsInt(type), numbers, tables.get(type.getName()));
+      if (info == null)
         continue;
-
-      final Map<String, Integer> numbers = new HashMap<>();
-      final Map<String, String> shownByProperty = new HashMap<>();
-      int ordinal = 0;
-      for (final com.arcadedb.query.postgresql.catalog.Column column : table.listedColumns()) {
-        numbers.put(column.name(), ++ordinal);
-        if (column.property() != null)
-          shownByProperty.put(column.property(), column.name());
-      }
-      // the endpoints of a UNIQUE edge type are backed by an index over the two properties the view does not list as columns
-      shownByProperty.put("@out", com.arcadedb.query.postgresql.catalog.Column.SOURCE_ID);
-      shownByProperty.put("@in", com.arcadedb.query.postgresql.catalog.Column.TARGET_ID);
-
-      final List<TypeIndex> indexes = new ArrayList<>(type.getAllIndexes(false));
-      indexes.sort(Comparator.comparing(TypeIndex::getName));
-
-      final List<com.arcadedb.query.postgresql.catalog.Table.Key> keys = new ArrayList<>();
-      if (table.primaryKey() != null)
-        keys.add(table.primaryKey());
-      keys.addAll(table.uniqueKeys());
-
-      // the unique index behind each key, by the columns it covers
-      final Map<List<String>, TypeIndex> backing = new HashMap<>();
-      final Set<TypeIndex> backs = new HashSet<>();
-      for (final TypeIndex index : indexes)
-        try {
-          if (!index.isUniqueIfPresent()
-              || index.getType() != Schema.INDEX_TYPE.LSM_TREE && index.getType() != Schema.INDEX_TYPE.HASH)
-            continue;
-          final List<String> shown = new ArrayList<>();
-          for (final String property : index.getPropertyNames()) {
-            final String column = shownByProperty.get(property);
-            if (column == null) {
-              shown.clear();
-              break;
-            }
-            shown.add(column);
-          }
-          if (!shown.isEmpty() && keys.stream().anyMatch(key -> key.columns().equals(shown)) && backing.putIfAbsent(shown, index) == null)
-            backs.add(index);
-        } catch (final RuntimeException e) {
-          // an index that a concurrent statement is creating or dropping is not a key of this snapshot
-        }
-
-      final Map<List<String>, Info> byColumns = new HashMap<>();
-      keyIndexes.put(type.getName(), byColumns);
-      for (final com.arcadedb.query.postgresql.catalog.Table.Key key : keys) {
-        final TypeIndex index = backing.get(key.columns());
-        final String[] columns = key.columns().toArray(new String[0]);
-        final int[] attnums = new int[columns.length];
-        for (int k = 0; k < columns.length; k++)
-          attnums[k] = numbers.getOrDefault(columns[k], 0);
-        boolean ready = true;
-        AccessMethod method = BTREE;
-        if (index != null)
-          try {
-            ready = index.isOnline();
-            method = accessMethodOf(index.getType());
-          } catch (final RuntimeException e) {
-            // being dropped: the key stays, as a plain one
-          }
-        final boolean primary = key == table.primaryKey();
-        final int oid = freeOid("index:" + key.name(), used, firstOid, oidSpace);
-        final int constraintOid = freeOid("constraint:" + key.name(), used, firstOid, oidSpace);
-        final Info info = new Info(key.name(), type, tableOid.applyAsInt(type), oid, constraintOid, true, ready, method, columns,
-            attnums, attributeNames(columns, attnums), primary, index == null, null);
-        infos.add(info);
-        byColumns.put(key.columns(), info);
-      }
-
-      final List<ForeignKey> foreign = declaredForeignKeys(type);
-      final Collection<DeclaredIndexes.Index> named = DeclaredIndexes.of(type).values();
-      for (final TypeIndex index : indexes) {
-        if (backs.contains(index) || madeForForeignKey(index, foreign, named))
-          continue;
-        final Info info = describeRelational(index, type, tableOid.applyAsInt(type), numbers, shownByProperty, used, firstOid,
-            oidSpace, DeclaredIndexes.of(type));
-        if (info != null)
-          infos.add(info);
-      }
-      // a partial unique index is kept apart from the indexes of the type, so it is found by the name that made it (fork issue #978)
-      for (final Map.Entry<String, DeclaredIndexes.Index> each : DeclaredIndexes.of(type).entrySet()) {
-        final DeclaredIndexes.Index declared = each.getValue();
-        if (!declared.partial())
-          continue;
-        final TypeIndex index = DeclaredIndexes.partialIndexOf(type, declared.columns(), declared.predicate());
-        if (index == null || !index.getTypeName().equals(type.getName()))
-          continue;
-        final Info info = describeRelational(index, type, tableOid.applyAsInt(type), numbers, shownByProperty, used, firstOid,
-            oidSpace, Map.of(each.getKey(), declared));
-        if (info != null)
-          infos.add(info);
-      }
-      // a gin index over jsonb columns is a name with no index of the engine behind it (fork issue #411)
-      for (final Map.Entry<String, DeclaredIndexes.Index> each : DeclaredIndexes.of(type).entrySet()) {
-        final DeclaredIndexes.Index declared = each.getValue();
-        if (!declared.declaredOnly())
-          continue;
-        final String[] columns = declared.columns().toArray(new String[0]);
-        final int[] attnums = new int[columns.length];
-        for (int k = 0; k < columns.length; k++)
-          attnums[k] = numbers.getOrDefault(columns[k], 0);
-        infos.add(new Info(each.getKey(), type, tableOid.applyAsInt(type), freeOid("index:" + each.getKey(), used, firstOid,
-            oidSpace), 0, false, true, GIN, columns, attnums, attributeNames(columns, attnums), false, true, declared));
-      }
+      infos.add(info);
+      if (index.key() != null)
+        keyIndexes.computeIfAbsent(type.getName(), name -> new HashMap<>()).put(index.key().columns(), info);
     }
 
     final List<Reference> references = new ArrayList<>();
@@ -499,8 +407,8 @@ final class PostgresCatalogIndexes {
         final int[] attnums = numbersOf(table, columns);
         final int[] referencedAttnums = numbersOf(referenced, referencedColumns);
         final Info target = keyIndexes.getOrDefault(referenced.name(), Map.of()).get(key.referencedColumns());
-        references.add(new Reference(key.name(), type, tableOid.applyAsInt(type), freeOid("constraint:" + key.name(), used, firstOid,
-            oidSpace), columns, attnums, referenced.documentType(), tableOid.applyAsInt(referenced.documentType()),
+        references.add(new Reference(key.name(), type, tableOid.applyAsInt(type), CatalogOids.free("constraint:" + key.name(), used),
+            columns, attnums, referenced.documentType(), tableOid.applyAsInt(referenced.documentType()),
             referencedColumns, referencedAttnums, target == null ? 0 : target.oid(), key.deleteRule(), key.updateRule(),
             key.enforced(), key.deferral()));
       }
@@ -513,7 +421,7 @@ final class PostgresCatalogIndexes {
         continue;
       for (final CheckClause.Declared check : CheckClause.declaredOn(type))
         checks.add(new Check(tableOid.applyAsInt(type),
-            freeOid("check:" + type.getName() + ":" + check.name(), used, firstOid, oidSpace),
+            CatalogOids.free("check:" + type.getName() + ":" + check.name(), used),
             numbersOf(table, check.columns().toArray(new String[0])), type, check));
     }
     final List<NotNull> notNulls = new ArrayList<>();
@@ -523,7 +431,7 @@ final class PostgresCatalogIndexes {
         continue;
       for (final NotNullConstraints.NotNull notNull : NotNullConstraints.of(table))
         notNulls.add(new NotNull(tableOid.applyAsInt(type),
-            freeOid("notnull:" + type.getName() + ":" + notNull.name(), used, firstOid, oidSpace),
+            CatalogOids.free("notnull:" + type.getName() + ":" + notNull.name(), used),
             numbersOf(table, new String[] { notNull.column() })[0], type, notNull));
     }
     return new Keys(infos, references, checks, notNulls);
@@ -542,88 +450,42 @@ final class PostgresCatalogIndexes {
     return numbers;
   }
 
-  /** {@link #describe} for an index that is no key of the view: its keys are the columns of the view, named as it names them. */
-  private static Info describeRelational(final TypeIndex index, final DocumentType type, final int tableOid,
-      final Map<String, Integer> numbers, final Map<String, String> shownByProperty, final Set<Integer> used, final int firstOid,
-      final int oidSpace, final Map<String, DeclaredIndexes.Index> named) {
-    final String engineName;
-    final boolean unique;
-    final boolean ready;
-    final AccessMethod method;
-    final List<String> properties;
-    final String condition;
-    try {
-      engineName = index.getName();
-      condition = index.getCondition();
-      unique = index.isUniqueIfPresent();
-      ready = index.isOnline();
-      method = accessMethodOf(index.getType());
-      properties = index.getPropertyNames();
-    } catch (final RuntimeException e) {
-      LogManager.instance().log(PostgresCatalogIndexes.class, Level.FINE, "Index of type '%s' left out of the catalog: %s", null,
-          type.getName(), e.getMessage());
-      return null;
-    }
-
-    // the first CREATE INDEX over these columns gives the name (fork issue #424) and says how the definition reads: DESC, an
-    // operator class, a condition (#380). The name of the engine's index stays internal; one that no CREATE INDEX names keeps it
-    final Map.Entry<String, DeclaredIndexes.Index> first = named.entrySet().stream()
-        .filter(each -> each.getValue().engine() && each.getValue().columns().equals(properties)
-            && (condition == null ? !each.getValue().partial() : condition.equals(each.getValue().predicate())))
-        .findFirst().orElse(null);
-    final DeclaredIndexes.Index declared = first == null ? null : first.getValue();
-    final String name = first == null ? engineName : first.getKey();
-
-    final String[] columns = new String[properties.size()];
+  /** What a row of the catalog says of an index of the relational view, {@code null} for one that is being dropped. */
+  private static Info describeRelational(final CatalogOids.Index index, final int tableOid, final Map<String, Integer> numbers,
+      final com.arcadedb.query.postgresql.catalog.Table table) {
+    final DeclaredIndexes.Index declared = index.declared();
+    final String[] columns = index.shown().toArray(new String[0]);
     final int[] attnums = new int[columns.length];
-    boolean expression = false;
-    for (int k = 0; k < columns.length; k++) {
-      final String shown = shownByProperty.get(properties.get(k));
-      // a property the view does not list is an expression, as in the other view of the catalog
-      columns[k] = shown != null ? shown : properties.get(k);
-      attnums[k] = shown != null ? numbers.getOrDefault(shown, 0) : 0;
-      expression |= attnums[k] == 0;
-    }
-
-    final int oid = freeOid("index:" + name, used, firstOid, oidSpace);
-    // a partial index is no constraint, as in PostgreSQL, which has no unique constraint over some of the rows
-    final int constraintOid = unique && !expression && condition == null ? freeOid("constraint:" + name, used, firstOid, oidSpace) : 0;
-    return new Info(name, type, tableOid, oid, constraintOid, unique, ready, method, columns, attnums,
-        attributeNames(columns, attnums), false, false, declared);
-  }
-
-  /** The foreign keys that {@code CREATE TABLE} or {@code ALTER TABLE} of the language declared on the type. */
-  private static List<ForeignKey> declaredForeignKeys(final DocumentType type) {
-    final Object value = type.getCustomValue(ForeignKey.CUSTOM_KEY);
-    if (value == null)
-      return List.of();
-    try {
-      return ForeignKey.fromJson(value.toString());
-    } catch (final RuntimeException e) {
-      // someone changed the value by hand: the view of the tables ignores it too
-      return List.of();
-    }
-  }
-
-  /**
-   * Whether the index is the one that the language made over the referring columns of a foreign key, and that no
-   * {@code CREATE INDEX} of it names (fork issue #379). PostgreSQL has no index there, so the view lists none: a tool that
-   * compares the schema with its models would propose to drop it, which {@code DROP INDEX} refuses.
-   */
-  private static boolean madeForForeignKey(final TypeIndex index, final List<ForeignKey> foreign,
-      final Collection<DeclaredIndexes.Index> named) {
-    if (foreign.isEmpty())
-      return false;
-    try {
-      if (index.isUniqueIfPresent() || index.getType() != Schema.INDEX_TYPE.LSM_TREE)
-        return false;
-      final List<String> properties = index.getPropertyNames();
-      return foreign.stream().anyMatch(key -> Set.copyOf(key.columns()).equals(Set.copyOf(properties)))
-          && named.stream().noneMatch(name -> name.engine() && !name.partial() && name.columns().equals(properties));
-    } catch (final RuntimeException e) {
-      // being created or dropped: described, or left out, as any other index
-      return false;
-    }
+    for (int k = 0; k < columns.length; k++)
+      attnums[k] = numbers.getOrDefault(columns[k], 0);
+    boolean unique = true;
+    boolean ready = true;
+    AccessMethod method = BTREE;
+    if (index.key() != null) {
+      if (index.index() != null)
+        try {
+          ready = index.index().isOnline();
+          method = accessMethodOf(index.index().getType());
+        } catch (final RuntimeException e) {
+          // being dropped: the key stays, as a plain one
+        }
+    } else if (index.index() == null) {
+      unique = false;
+      method = GIN;
+    } else
+      try {
+        unique = index.index().isUniqueIfPresent();
+        ready = index.index().isOnline();
+        method = accessMethodOf(index.index().getType());
+      } catch (final RuntimeException e) {
+        LogManager.instance().log(PostgresCatalogIndexes.class, Level.FINE, "Index of type '%s' left out of the catalog: %s", null,
+            index.type().getName(), e.getMessage());
+        return null;
+      }
+    final boolean primary = index.key() != null && index.key() == table.primaryKey();
+    return new Info(index.name(), index.type(), tableOid, index.oid(), index.constraintOid(), unique, ready, method, columns, attnums,
+        attributeNames(columns, attnums), primary, index.index() == null,
+        declared);
   }
 
   /**
@@ -660,13 +522,6 @@ final class PostgresCatalogIndexes {
         expressions.append(quoteIdentifier(index.columns()[k]));
       }
     return expressions.toString();
-  }
-
-  private static int freeOid(final String key, final Set<Integer> used, final int firstOid, final int oidSpace) {
-    int oid = firstOid + Math.floorMod(key.hashCode(), oidSpace);
-    while (!used.add(oid))
-      oid = firstOid + (oid - firstOid + 1) % oidSpace;
-    return oid;
   }
 
   static AccessMethod accessMethodOf(final Schema.INDEX_TYPE type) {

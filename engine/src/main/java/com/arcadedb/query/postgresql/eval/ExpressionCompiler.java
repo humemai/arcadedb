@@ -182,6 +182,8 @@ public final class ExpressionCompiler {
   private final Parameters parameters;
   /** The correlated subqueries compiled so far that can look at the rows that come: a comparison takes those of its operands. */
   private final List<SubqueryPlanner.CorrelatedRows> lookingAhead = new ArrayList<>();
+  /** The OIDs that the statement has read, {@code null} until it reads one. */
+  private ObjectNumbers objectNumbers;
   /** The subqueries compiled so far that read a row around them. */
   private final Set<Expression>                      correlatedSubqueries = Collections.newSetFromMap(new IdentityHashMap<>());
   /** The root of the last chain of more than 6 subscripts, whose number has been checked. */
@@ -969,7 +971,12 @@ public final class ExpressionCompiler {
     case DIVIDE:
     case MODULO:
     case POWER:
-      return arithmetic(operator, compile(e.left()), compile(e.right()));
+      final Evaluable first = compile(e.left());
+      final Evaluable second = compile(e.right());
+      // an oid is held as a bigint and has no arithmetic
+      if ("oid".equals(objectKind(first)) || "oid".equals(objectKind(second)))
+        throw noObjectOperator(operator.symbol(), first, second);
+      return arithmetic(operator, first, second);
     default:
       throw PostgreSQLEvaluationException.unsupported(
           "The operator " + operator.symbol() + " is not supported by the postgresql language yet");
@@ -979,6 +986,8 @@ public final class ExpressionCompiler {
   private Unified unify(final String operator, final Evaluable left, final Evaluable right) {
     final PgType a = left.type();
     final PgType b = right.type();
+    if (objectKind(left) != null || objectKind(right) != null)
+      return unifyObject(operator, left, right);
     if (a == PgType.ENUM || b == PgType.ENUM)
       return unifyEnum(operator, left, right);
     final PgType common;
@@ -2664,7 +2673,10 @@ public final class ExpressionCompiler {
       throw PostgreSQLEvaluationException.noOperator(e.operator().symbol(), compiledOperand.type(), element);
     final Evaluable array = from == PgType.UNKNOWN ? arrayOfUntyped(compiled, element) : compiled;
     // the comparison of the operand with an element, typed as PostgreSQL types "operand op element"
-    final Evaluable compare = comparison(e.operator(), new Evaluable.Slot(operand.type(), operand.typeName(), 0),
+    final String kind = objectKind(operand);
+    final boolean names = kind != null && !"oid".equals(kind) && element.isText();
+    final Evaluable compare = comparison(e.operator(),
+        new Evaluable.Slot(operand.type(), names ? operand.type().typeName() : operand.typeName(), 0),
         elements != null ? new Evaluable.Slot(element, elements.name(), 1) : new Evaluable.Slot(element, 1));
     // as for one value: a text of a written or bound array that a column of record ids is compared with is a record id
     if (isWritten(e.array()) && array.isConstant()) {
@@ -2680,7 +2692,9 @@ public final class ExpressionCompiler {
     final boolean all = e.all();
     // = ANY and <> ALL over an array that no row changes are a lookup in a set
     final boolean membership = e.operator() == (all ? Expression.BinaryOperator.NOT_EQUAL : Expression.BinaryOperator.EQUAL);
-    final Function<Object, Object> key = membership && array.isConstant() ? hashKey(operand.type(), elementType) : null;
+    // the number of a name is read by the comparison, not by a lookup of the value
+    final Function<Object, Object> key = membership && array.isConstant() && (kind == null || "oid".equals(kind) || names)
+        ? hashKey(operand.type(), elementType) : null;
     if (key != null) {
       final List<Object> items = elements(array.eval(new Object[0]), elementType);
       final Set<Object> keys = new HashSet<>();
@@ -3047,16 +3061,11 @@ public final class ExpressionCompiler {
 
   private Evaluable cast(final Expression.Cast e) {
     final TypeName name = e.type();
-    if (isRegclass(name)) {
-      final Evaluable operand = objectOperand(compile(e.operand()), "regclass");
-      return isOf(operand, "regclass") ? operand : readNow(e, regclass("regclass", operand, true));
-    }
+    for (final String kind : OBJECT_TYPES)
+      if (isCatalogType(name, kind))
+        return objectCast(e, kind);
     if (isCatalogType(name, "name"))
       return nameCast(compile(e.operand()));
-    if (isCatalogType(name, "regtype")) {
-      final Evaluable operand = objectOperand(compile(e.operand()), "regtype");
-      return isOf(operand, "regtype") ? operand : readNow(e, regtypeCast(operand));
-    }
     final EnumTypes enumType = enumTypeOf(name);
     if (enumType != null)
       return enumCast(e, enumType);
@@ -3076,22 +3085,26 @@ public final class ExpressionCompiler {
       throw PostgreSQLEvaluationException.unsupported(
           "The type " + String.join(".", name.name()) + " is not supported by the postgresql language");
     final int[] typmod = typeModifiers(name, target);
-    final Evaluable operand = compile(e.operand());
+    Evaluable operand = compile(e.operand());
+    final String kind = objectKind(operand);
+    if (kind != null && target.isNumber())
+      operand = numberOfObject(kind, operand, target);
     // a Java value bound as a parameter takes the type of the cast, as a text parameter does
     if (e.operand() instanceof Expression.ParameterRef && operand instanceof Evaluable.Constant constant && constant.value() != null
         && (target == PgType.JSONB && constant.type() == PgType.ARRAY || target == PgType.VECTOR && constant.type() == PgType.ARRAY))
       return new Evaluable.Constant(target,
           target == PgType.JSONB ? ValueInput.toJson(constant.value()) : Casts.cast(constant.value(), PgType.ARRAY, target, typmod));
-    final PgType from = operand.type();
+    final Evaluable read = operand;
+    final PgType from = read.type();
     if (from == PgType.ARRAY && target.isText()) {
       // the text that array_out writes, of one or two dimensions (fork issue #417)
-      final PgType element = ValueInput.elementType(operand.typeName());
+      final PgType element = ValueInput.elementType(read.typeName());
       if (element == null)
-        throw new PostgreSQLEvaluationException("42846", "cannot cast type " + operand.typeName() + " to " + target.displayName());
+        throw new PostgreSQLEvaluationException("42846", "cannot cast type " + read.typeName() + " to " + target.displayName());
       return new Evaluable.Node(target, row -> {
-        final Object value = operand.eval(row);
+        final Object value = read.eval(row);
         return value == null ? null : Casts.cast(arrayText(value, element), PgType.TEXT, target, typmod);
-      }, operand);
+      }, read);
     }
     final boolean betweenJson = from == PgType.JSON && target == PgType.JSONB || from == PgType.JSONB && target == PgType.JSON;
     final boolean possible = from == target || (target == PgType.VECTOR && from == PgType.ARRAY) || from == PgType.UNKNOWN
@@ -3109,10 +3122,10 @@ public final class ExpressionCompiler {
     // text, and a string literal, is read by the input function of any type; another type has no cast to jsonb or bytea
     if (!possible || (target.isOpaque() && from != target && from != PgType.UNKNOWN && !from.isText() && !betweenJson))
       throw new PostgreSQLEvaluationException("42846", "cannot cast type " + from.displayName() + " to " + target.displayName());
-    inferParameter(operand, target);
-    if (operand instanceof Evaluable.Constant constant)
+    inferParameter(read, target);
+    if (read instanceof Evaluable.Constant constant)
       return new Evaluable.Constant(target, Casts.cast(constant.value(), from, target, typmod));
-    final Evaluable.Node result = new Evaluable.Node(target, row -> Casts.cast(operand.eval(row), from, target, typmod), operand);
+    final Evaluable.Node result = new Evaluable.Node(target, row -> Casts.cast(read.eval(row), from, target, typmod), read);
     // the text of a date, and a date in a text, can need the clock or a setting of the session
     final boolean plainFrom = from.isNumber() || from == PgType.BOOL || from.isText();
     final boolean plainTarget = target.isNumber() || target == PgType.BOOL || target.isText();
@@ -3559,21 +3572,139 @@ public final class ExpressionCompiler {
     }, arguments);
   }
 
-  /** A parameter that nothing has typed yet and that is cast to {@code regclass} or {@code regtype} is of that type. */
-  private static Evaluable objectOperand(final Evaluable operand, final String typeName) {
-    if (operand instanceof Evaluable.Constant constant && constant.parameter() != null)
-      constant.parameter().inferObject(typeName);
-    return operand;
+  // ---- oid, regclass, regtype, and regnamespace ----
+
+  /**
+   * The types whose values name an object of the database. An {@code oid} is held as a {@code bigint}, a value of the other
+   * three as the name that PostgreSQL prints; the type name of the expression tells them apart (fork issue #1011).
+   */
+  private static final String[] OBJECT_TYPES = { "oid", "regclass", "regtype", "regnamespace" };
+
+  /** The type of {@link #OBJECT_TYPES} that the expression has, {@code null} for none. */
+  private static String objectKind(final Evaluable expression) {
+    final PgType type = expression.type();
+    if (type != PgType.TEXT && type != PgType.INT8)
+      return null;
+    final String name = expression.typeName();
+    return switch (name) {
+      case "oid" -> type == PgType.INT8 ? name : null;
+      case "regclass", "regtype", "regnamespace" -> type == PgType.TEXT ? name : null;
+      default -> null;
+    };
   }
 
-  /** A parameter of this type already holds what PostgreSQL prints, which its cast to the type keeps as it is. */
-  private static boolean isOf(final Evaluable operand, final String typeName) {
-    return operand instanceof Evaluable.Constant constant && typeName.equals(constant.arrayName());
+  private ObjectNumbers objectNumbers() {
+    if (objectNumbers == null)
+      objectNumbers = new ObjectNumbers(scope.catalog(), this::regtypeName);
+    return objectNumbers;
   }
 
-  /** Whether a type name is {@code regclass}, bare or in {@code pg_catalog}, and no array of it. */
-  private static boolean isRegclass(final TypeName name) {
-    return isCatalogType(name, "regclass");
+  private Evaluable objectCast(final Expression.Cast e, final String kind) {
+    final boolean oid = "oid".equals(kind);
+    final Evaluable operand = compile(e.operand());
+    final PgType from = operand.type();
+    if (operand instanceof Evaluable.Constant constant && constant.parameter() != null && from == PgType.UNKNOWN)
+      constant.parameter().inferObject(oid ? PgType.INT8 : PgType.TEXT, kind);
+    final String source = operand instanceof Evaluable.Constant constant && kind.equals(constant.arrayName()) ? kind
+        : objectKind(operand);
+    if (kind.equals(source))
+      return operand;
+    if (source != null) {
+      if (oid)
+        return numberOfObject(source, operand, PgType.INT8);
+      if (!"oid".equals(source))
+        throw new PostgreSQLEvaluationException("42846", "cannot cast type " + source + " to " + kind);
+      return objectOfNumber(kind, operand);
+    }
+    if (from.isInteger())
+      return objectOfNumber(kind, operand);
+    if (from != PgType.UNKNOWN && !from.isText())
+      throw new PostgreSQLEvaluationException("42846", "cannot cast type " + from.displayName() + " to " + kind);
+    if (oid) {
+      final Evaluable[] a = arguments(kind, new Evaluable[] { operand }, PgType.TEXT);
+      return readNow(e, strictCall(PgType.INT8, kind, a, v -> oidOfText((String) v[0])));
+    }
+    final Evaluable[] a = arguments(kind, new Evaluable[] { operand }, PgType.TEXT);
+    return switch (kind) {
+      case "regclass" -> readNow(e, regclass("regclass", operand, true));
+      case "regtype" -> readNow(e, strictCall(PgType.TEXT, kind, a, v -> {
+        final String text = ((String) v[0]).strip();
+        return "-".equals(text) ? "-" : ObjectNumbers.isNumber(text) ? objectNumbers().name(kind, oidOfText(text))
+            : regtypeName((String) v[0]);
+      }));
+      default -> readNow(e, strictCall(PgType.TEXT, kind, a, v -> objectNumbers().namespaceName((String) v[0])));
+    };
+  }
+
+  /** What {@code oidin} reads: a number from 0 to 4294967295, or one below zero, which wraps as in PostgreSQL. */
+  private static long oidOfText(final String written) {
+    final String text = written.strip();
+    final boolean negative = text.startsWith("-");
+    if (!ObjectNumbers.isNumber(negative ? text.substring(1) : text))
+      throw new PostgreSQLEvaluationException("22P02", "invalid input syntax for type oid: \"" + written + "\"");
+    final long number = Long.parseLong(text);
+    if (number > 0xFFFF_FFFFL || number < Integer.MIN_VALUE)
+      throw new PostgreSQLEvaluationException("22003", "value \"" + written + "\" is out of range for type oid");
+    return number & 0xFFFF_FFFFL;
+  }
+
+  /** An integer as a value of an object type. */
+  private Evaluable objectOfNumber(final String kind, final Evaluable operand) {
+    final boolean oid = "oid".equals(kind);
+    final boolean wide = operand.type() == PgType.INT8;
+    return strictCall(oid ? PgType.INT8 : PgType.TEXT, kind, new Evaluable[] { operand }, v -> {
+      long number = ((Number) v[0]).longValue();
+      // an int2 or int4 below zero wraps, as PostgreSQL's cast of the four bytes does; a bigint has to be in range
+      if (!wide)
+        number &= 0xFFFF_FFFFL;
+      else if (number < 0 || number > 0xFFFF_FFFFL)
+        throw new PostgreSQLEvaluationException("22003", "OID out of range");
+      return oid ? (Object) number : objectNumbers().name(kind, number);
+    });
+  }
+
+  /** The number of a value of an object type, as {@code int4}, {@code int8}, or the {@code oid} that another such type casts to. */
+  private Evaluable numberOfObject(final String kind, final Evaluable operand, final PgType target) {
+    if (target != PgType.INT4 && target != PgType.INT8)
+      throw new PostgreSQLEvaluationException("42846", "cannot cast type " + kind + " to " + target.displayName());
+    final boolean named = !"oid".equals(kind);
+    return new Evaluable.Node(target, row -> {
+      final Object value = operand.eval(row);
+      if (value == null)
+        return null;
+      final long number = named ? objectNumbers().oid(kind, (String) value) : ((Number) value).longValue();
+      return target == PgType.INT4 ? (Object) (int) number : (Object) number;
+    }, operand);
+  }
+
+  /** The {@code 42883} that names the object type, which the type that holds its value does not. */
+  private static PostgreSQLEvaluationException noObjectOperator(final String operator, final Evaluable left, final Evaluable right) {
+    final String a = objectKind(left);
+    final String b = objectKind(right);
+    return new PostgreSQLEvaluationException("42883", "operator does not exist: " + (a != null ? a : left.type().displayName()) + " "
+        + operator + " " + (b != null ? b : right.type().displayName()));
+  }
+
+  /**
+   * A comparison with an object type is one of OIDs, as in PostgreSQL, where {@code regclass} and its kind have no operators of
+   * their own and are cast to {@code oid}: the other side is another object type, an integer, or a literal or a parameter that
+   * is read as an {@code oid}. So {@code 'person'::regclass = 'person'} is {@code 22P02}, and text has no such operator.
+   */
+  private Unified unifyObject(final String operator, final Evaluable left, final Evaluable right) {
+    return new Unified(PgType.INT8, oidSide(operator, left, left, right), oidSide(operator, right, left, right));
+  }
+
+  private Evaluable oidSide(final String operator, final Evaluable side, final Evaluable left, final Evaluable right) {
+    final String kind = objectKind(side);
+    if (kind != null)
+      return "oid".equals(kind) ? side : numberOfObject(kind, side, PgType.INT8);
+    if (side.type().isInteger())
+      return implicit(side, PgType.INT8);
+    if (side.type() != PgType.UNKNOWN || !(side instanceof Evaluable.Constant constant))
+      throw noObjectOperator(operator, left, right);
+    if (constant.parameter() != null)
+      constant.parameter().inferObject(PgType.INT8, "oid");
+    return new Evaluable.Constant(PgType.INT8, constant.value() == null ? null : oidOfText((String) constant.value()));
   }
 
   /** Whether a type name is this type of {@code pg_catalog}, written bare or with the schema, and no array of it. */
@@ -3624,19 +3755,6 @@ public final class ExpressionCompiler {
     return cast;
   }
 
-  /**
-   * {@code x::regtype} (fork issue #560): the name of a type of the language as PostgreSQL's {@code format_type} writes it
-   * ({@code 'int4'::regtype} is {@code integer}), or that of an enum type. The language has no OIDs, so the value is that name; a name
-   * that is no type is {@code 42704}, as in PostgreSQL, and a type that only PostgreSQL has is not supported.
-   */
-  private Evaluable regtypeCast(final Evaluable operand) {
-    if (operand.type() != PgType.UNKNOWN && !operand.type().isText())
-      throw PostgreSQLEvaluationException.unsupported("A regtype of a " + operand.type().displayName()
-          + " value is not supported: the language has no OIDs. Hint: Write the name of the type as text, as in 'integer'::regtype");
-    final Evaluable[] a = arguments("regtype", new Evaluable[] { operand }, PgType.TEXT);
-    return strictCall(PgType.TEXT, "regtype", a, v -> regtypeName((String) v[0]));
-  }
-
   /** The types of PostgreSQL that the language lacks. */
   private static final Set<String> LACKING_TYPES = Set.of(("aclitem bit box char cid cidr circle datemultirange daterange gtsvector inet int2vector "
       + "int4multirange int4range int8multirange int8range jsonpath line lseg macaddr macaddr8 money nummultirange numrange oid oidvector path "
@@ -3652,7 +3770,7 @@ public final class ExpressionCompiler {
       text = text.substring(0, text.length() - 2).trim();
     final String shown;
     switch (text) {
-    case "name", "regtype", "regclass", "double precision", "character varying", "timestamp without time zone",
+    case "name", "oid", "regtype", "regclass", "regnamespace", "double precision", "character varying", "timestamp without time zone",
         "timestamp with time zone":
       shown = text;
       break;
@@ -3724,7 +3842,11 @@ public final class ExpressionCompiler {
       throw PostgreSQLEvaluationException.unsupported("A regclass of a " + operand.type().displayName()
           + " value is not supported: the language has no OIDs, write the name of the relation as text");
     final Evaluable[] a = arguments(name, new Evaluable[] { operand }, PgType.TEXT);
-    return strictCall(PgType.TEXT, "regclass", a, v -> RegClass.lookup(catalog, (String) v[0], required));
+    return strictCall(PgType.TEXT, "regclass", a, v -> {
+      final String text = ((String) v[0]).strip();
+      return "-".equals(text) || ObjectNumbers.isNumber(text) ? objectNumbers().name("regclass", oidOfText(text.equals("-") ? "0" : text))
+          : RegClass.lookup(catalog, (String) v[0], required);
+    });
   }
 
   /**
@@ -4258,7 +4380,7 @@ public final class ExpressionCompiler {
           throw PostgreSQLEvaluationException.unsupported("pg_typeof of an array whose element type is not known is not supported"
               + " by the postgresql language. Hint: Cast the array to a type with its element type, as in pg_typeof(x::int[])");
         typeName = elementType == null ? ValueInput.shownType(element) : elementType.displayName() + "[]";
-      } else if (Set.of("name", "regtype", "regclass").contains(args[0].typeName()))
+      } else if (Set.of("name", "oid", "regtype", "regclass", "regnamespace").contains(args[0].typeName()))
         typeName = args[0].typeName();
       else
         typeName = given.displayName();

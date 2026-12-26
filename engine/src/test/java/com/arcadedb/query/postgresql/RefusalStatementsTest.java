@@ -181,8 +181,6 @@ class RefusalStatementsTest extends TestHelper {
             "over a connection of the PostgreSQL protocol", ""), //
         Arguments.of("SELECT 1::int4::bytea", "A cast of an integer to bytea", "decode(lpad(to_hex(x), 8, '0'), 'hex')",
             "SELECT decode(lpad(to_hex(258), 8, '0'), 'hex')"), //
-        Arguments.of("SELECT 1::regclass", "A regclass of a integer value", "Write the name of the relation as text",
-            "SELECT 'person'::regclass"), //
         Arguments.of("SELECT 'a.b.c'::regclass", "A regclass of a name with a database", "Leave the database out",
             "SELECT 'public.person'::regclass"), //
         Arguments.of("SELECT 'pg_catalog.pg_class'::regclass", "A regclass of a relation of PostgreSQL's catalog",

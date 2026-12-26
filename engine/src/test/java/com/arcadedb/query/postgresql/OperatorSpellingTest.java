@@ -81,6 +81,17 @@ class OperatorSpellingTest extends TestHelper {
     assertThat(names("name !~~ '%a%'")).containsExactly("Bob");
     assertThat(names("name ~~* 'b%'")).containsExactly("Bob");
     assertThat(names("name !~~* '%A%'")).containsExactly("Bob");
+    assertThat(names("name ~~ ANY (ARRAY['a%', 'c%'])")).containsExactly("anna", "carl");
+    assertThat(names("name !~~ ALL (ARRAY['a%', 'c%'])")).containsExactly("Bob");
+    assertThat(names("name OPERATOR(pg_catalog.~~*) ANY (ARRAY['b%'])")).containsExactly("Bob");
+    assertThatThrownBy(() -> names("name || ANY (ARRAY['a'])")).hasMessageContaining("operator that is not a comparison");
+  }
+
+  /** The bounds of BETWEEN are {@code b_expr} of the grammar. */
+  @Test
+  void anOperatorWithItsSchemaInABound() {
+    people();
+    assertThat(names("age BETWEEN 1 OPERATOR(pg_catalog.+) 1 AND 2 OPERATOR(pg_catalog.*) 1")).containsExactly("Bob");
   }
 
   @Test
