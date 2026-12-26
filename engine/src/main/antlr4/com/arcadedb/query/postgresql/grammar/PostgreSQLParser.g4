@@ -1068,6 +1068,7 @@ aExpr
   | aExpr IS NOT? NULL                                                        # isNullExpr
   | aExpr op=(ISNULL | NOTNULL)                                               # isNullPostfixExpr
   | l=aExpr IS NOT? DISTINCT FROM r=aExpr                                     # isDistinctExpr
+  | aExpr IS NOT? truth=(TRUE | FALSE | UNKNOWN)                              # booleanTestExpr
   | aExpr unsupportedIsForm                                                   # unsupportedIsExpr
   | NOT aExpr                                                                 # notExpr
   | l=aExpr AND r=aExpr                                                       # andExpr
@@ -1105,7 +1106,7 @@ unsupportedQuantifiedComparison
   ;
 
 unsupportedIsForm
-  : IS NOT? (TRUE | FALSE | UNKNOWN | DOCUMENT | NORMALIZED | NFC | NFD | NFKC | NFKD | OF parenGroup | JSON)
+  : IS NOT? (DOCUMENT | NORMALIZED | NFC | NFD | NFKC | NFKD | OF parenGroup | JSON)
   ;
 
 cExpr

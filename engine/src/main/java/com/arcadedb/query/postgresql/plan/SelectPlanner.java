@@ -2272,6 +2272,9 @@ public class SelectPlanner {
           splitResidual(binary.right(), sides, innerLeaves, outerLeaves));
     if (term instanceof Expression.UnaryOp unary)
       return new Expression.UnaryOp(position, unary.operator(), splitResidual(unary.operand(), sides, innerLeaves, outerLeaves));
+    if (term instanceof Expression.BooleanTest test)
+      return new Expression.BooleanTest(position, splitResidual(test.operand(), sides, innerLeaves, outerLeaves), test.truth(),
+          test.negated());
     if (term instanceof Expression.IsNull isNull)
       return new Expression.IsNull(position, splitResidual(isNull.operand(), sides, innerLeaves, outerLeaves), isNull.negated());
     throw new PostgreSQLFeatureNotSupportedException("A correlated subquery is supported in EXISTS and NOT EXISTS when a term of its "

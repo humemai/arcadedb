@@ -62,6 +62,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.regex.Matcher;
@@ -235,6 +236,7 @@ public final class ExpressionCompiler {
       case Expression.BinaryOp e -> binary(e);
       case Expression.Subscript e -> subscript(e);
       case Expression.IsNull e -> isNull(e);
+      case Expression.BooleanTest e -> booleanTest(e);
       case Expression.InList e -> inList(e);
       case Expression.InSubquery e -> inSubquery(e);
       case Expression.Quantified e -> quantified(e);
@@ -458,6 +460,7 @@ public final class ExpressionCompiler {
         out.add(e.upper());
     }
     case Expression.IsNull e -> out.add(e.operand());
+    case Expression.BooleanTest e -> out.add(e.operand());
     case Expression.InList e -> {
       out.add(e.operand());
       out.addAll(e.values());
@@ -2276,6 +2279,13 @@ public final class ExpressionCompiler {
     final Evaluable operand = compile(e.operand());
     final boolean negated = e.negated();
     return Evaluable.Node.pure(PgType.BOOL, row -> (operand.eval(row) == null) != negated, operand);
+  }
+
+  private Evaluable booleanTest(final Expression.BooleanTest e) {
+    final Evaluable operand = booleanOperand(compile(e.operand()), e.test());
+    final Boolean truth = e.truth();
+    final boolean negated = e.negated();
+    return Evaluable.Node.pure(PgType.BOOL, row -> Objects.equals(operand.eval(row), truth) != negated, operand);
   }
 
   /**

@@ -74,6 +74,8 @@ final class SameExpressions {
           && same(subscript.base(), other.base()) && same(subscript.index(), other.index()) && same(subscript.upper(), other.upper());
       case Expression.IsNull test -> right instanceof Expression.IsNull other && test.negated() == other.negated()
           && same(test.operand(), other.operand());
+      case Expression.BooleanTest test -> right instanceof Expression.BooleanTest other && test.test().equals(other.test())
+          && same(test.operand(), other.operand());
       case Expression.InList in -> right instanceof Expression.InList other && in.negated() == other.negated()
           && same(in.operand(), other.operand()) && sameAll(in.values(), other.values());
       // the operand is of this query, the subquery is compared as written

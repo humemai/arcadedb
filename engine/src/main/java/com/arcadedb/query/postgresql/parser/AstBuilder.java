@@ -1835,6 +1835,10 @@ final class AstBuilder {
           expression(e.l), expression(e.r));
     if (context instanceof IsNullExprContext e)
       return new Expression.IsNull(position(e.getStart()), expression(e.aExpr()), has(e, PostgreSQLParser.NOT));
+    if (context instanceof BooleanTestExprContext e)
+      return new Expression.BooleanTest(position(e.getStart()), expression(e.aExpr()),
+          e.truth.getType() == PostgreSQLParser.UNKNOWN ? null : e.truth.getType() == PostgreSQLParser.TRUE,
+          has(e, PostgreSQLParser.NOT));
     if (context instanceof IsNullPostfixExprContext e)
       return new Expression.IsNull(position(e.getStart()), expression(e.aExpr()), e.op.getType() == PostgreSQLParser.NOTNULL);
     if (context instanceof NotExprContext e)
