@@ -145,8 +145,8 @@ final class InnerConditions {
   }
 
   /**
-   * The query with the {@code ORDER BY} and the {@code LIMIT} of the query around it, when each of its rows is made of one row of a table by columns:
-   * an index that has the rows in that order then gives the first ones alone. The query around sorts them again.
+   * The query with the {@code ORDER BY} and the {@code LIMIT} of the query around it, when it has a row for each row that it reads: an
+   * index that has the rows in that order then gives the first ones alone. The query around sorts them again.
    */
   private static SelectStatement firstOf(final SelectStatement select, final SelectPlan plan, final FirstRows first) {
     if (!plan.isProjection())

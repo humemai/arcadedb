@@ -89,6 +89,7 @@ class InnerConditionsTest extends TestHelper {
       "2|1|SELECT q.b FROM o LEFT JOIN (SELECT x + 1 AS b, id AS a FROM (SELECT * FROM k WHERE x >= 0) p) q ON q.a = o.id WHERE o.id = 5",
       "2|0|SELECT q.x FROM o JOIN (SELECT * FROM k WHERE x > 5) q ON q.id = o.id WHERE o.id = 5",
       "2|1|WITH w AS (SELECT id, x FROM k) SELECT w.x FROM o JOIN w ON w.id = o.id WHERE o.id = 5",
+      "3|1|WITH w AS NOT MATERIALIZED (SELECT id, x FROM k) SELECT w.x FROM o JOIN w ON w.id = o.id JOIN w u ON u.id = o.id WHERE o.id = 5",
       GROUP + 1 + "|20|SELECT q.x FROM o JOIN v q ON q.g = o.id WHERE o.id = 5",
       "3|3|SELECT x FROM v WHERE g = 5 ORDER BY id LIMIT 3",
       "5|3|SELECT x FROM (SELECT * FROM v) q WHERE g = 5 ORDER BY id DESC OFFSET 2 LIMIT 3",
@@ -146,6 +147,8 @@ class InnerConditionsTest extends TestHelper {
     reads(GROUP, 3, "SELECT x FROM v WHERE g = 5 AND random() >= 0 ORDER BY id LIMIT 3");
     reads(GROUP, 1, "SELECT n FROM (SELECT g, count(*) AS n FROM k GROUP BY g) q WHERE g = 5 ORDER BY g LIMIT 3");
     reads(GROUP, 3, "SELECT DISTINCT g, x FROM v WHERE g = 5 ORDER BY x LIMIT 3");
+    reads(GROUP, 3, "SELECT x FROM v WHERE g = 5 ORDER BY id LIMIT 3 + floor(random())::int");
+    reads(GROUP, GROUP - 1, "SELECT x FROM v WHERE g = 5 ORDER BY id LIMIT 9223372036854775807 OFFSET 1");
     reads(GROUP, 1, "SELECT count(*) FROM v WHERE g = 5 ORDER BY 1 LIMIT 3");
     assertThat(rows("SELECT x FROM v WHERE g = 5 ORDER BY id DESC LIMIT 2 OFFSET 1").toString()).contains("1805", "1705").doesNotContain("1905", "1605");
   }

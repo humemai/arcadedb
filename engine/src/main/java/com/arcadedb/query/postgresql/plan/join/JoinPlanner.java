@@ -1224,7 +1224,7 @@ public final class JoinPlanner {
 
   private RelationSource leafSource(final Leaf leaf, final List<Conjunct> pushed) {
     if (leaf.table == null) {
-      // a part of an OR may raise an error that the rest of the OR guards it from
+      // not a part of an OR, which may raise an error that the rest of the OR guards it from
       final RelationSource source = tables.within(leaf.source,
           pushed.stream().filter(term -> !term.derived()).map(Conjunct::expression).toList(), scope(leaf));
       return pushed.isEmpty() ? source : filtered(leaf, source, pushed);

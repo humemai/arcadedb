@@ -174,7 +174,7 @@ final class MaterializedSource implements RelationSource {
 
   @Override
   public RowsOfTable rowsOfTable() {
-    // the rows of a query with several readers are kept, and read from there
+    // only a query that keeps its rows for several readers is not read through its table
     return (isOnly || inner != null) && plan() instanceof SelectPlan select ? select.rowsOfTable() : null;
   }
 

@@ -1118,13 +1118,17 @@ public class SelectPlanner {
     return kept.of(query, subqueries);
   }
 
-  /** The rows that {@code ORDER BY} and {@code LIMIT} keep, {@code null} when a key is no column of the source or the count is not known here. */
+  /**
+   * The rows that {@code ORDER BY} and {@code LIMIT} keep, {@code null} when a key is no column of the source. A count that is computed could be
+   * another one the second time, so only one that is written, or a parameter, goes in.
+   */
   private static InnerConditions.FirstRows firstRows(final SelectStatement select, final List<SelectPlan.SortKey> keys, final KeyTargets targets,
       final RelationScope scope) {
-    final Expression most = select.offset() == null ? select.limit()
+    final Expression most = select.offset() == null ? select.limit() instanceof Expression.IntegerLiteral
+        || select.limit() instanceof Expression.ParameterRef ? select.limit() : null
         : select.limit() instanceof Expression.IntegerLiteral limit && select.offset() instanceof Expression.IntegerLiteral offset
             ? new Expression.IntegerLiteral(limit.position(), limit.value().add(offset.value())) : null;
-    if (most == null || keys.isEmpty())
+    if (most == null || most instanceof Expression.IntegerLiteral count && count.value().bitLength() > 63 || keys.isEmpty())
       return null;
     final List<Integer> columns = new ArrayList<>(keys.size());
     for (final SelectPlan.SortKey key : keys) {
