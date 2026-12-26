@@ -173,11 +173,18 @@ class EnumColumnTest extends TestHelper {
     command("INSERT INTO e VALUES (1, 'happy', 'x', 1), (2, 'sad', 'sad', 2), (3, NULL, NULL, 3)");
     command("INSERT INTO c SELECT id, v FROM e");
     command("INSERT INTO c SELECT 4, 'ok'::mood");
+    // a type of this name is no type that is not known yet
+    command("CREATE TYPE \"enum\" AS ENUM ('sad')");
+    failsWith("INSERT INTO c SELECT 8, 'sad'::\"enum\"", "column \"v\" is of type mood but expression is of type enum");
+    command("DELETE FROM c WHERE id = 1");
+    command("INSERT INTO c SELECT id, (SELECT e.v) FROM e WHERE id = 1");
     command("INSERT INTO c SELECT 5, 'sad'::mood UNION ALL SELECT 6, 'ok' UNION ALL SELECT 7, NULL");
     assertThat(column("SELECT v FROM c ORDER BY id")).containsExactly(new EnumValue("mood", "happy", 2), new EnumValue("mood", "sad", 0), null,
         new EnumValue("mood", "ok", 1), new EnumValue("mood", "sad", 0), new EnumValue("mood", "ok", 1), null);
     final String mismatch = "column \"v\" is of type mood but expression is of type ";
     failsWith("INSERT INTO c SELECT 8, o FROM e", mismatch + "other");
+    failsWith("INSERT INTO c SELECT 8, (SELECT e.o) FROM e WHERE id = 2", mismatch + "other");
+    failsWith("UPDATE e SET v = (SELECT e.o)", mismatch + "other");
     failsWith("INSERT INTO c SELECT 8, 'sad'::text", mismatch + "text");
     failsWith("INSERT INTO c SELECT 8, n FROM e", mismatch + "integer");
     failsWith("INSERT INTO c SELECT 8, ARRAY[1]", mismatch + "integer[]");

@@ -122,7 +122,7 @@ public final class CreateTableAsPlan {
 
   /** The column type that the engine writes for the type name of a column of the query. */
   private static TypeName typeOf(final SourcePosition position, final String name, final PgType kind) {
-    // the name of an enum type may be the one of a type of PostgreSQL, or begin as the one of an array
+    // the name of an enum type may begin as the one of an array
     if (kind == PgType.ENUM)
       return new TypeName(position, List.of("public", name), List.of(), null, 0);
     // a string literal or NULL in the select list has no type until it meets one: PostgreSQL makes it text

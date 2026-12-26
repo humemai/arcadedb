@@ -391,6 +391,9 @@ public final class WritePlanner {
       // the types of the plan and not the names of them: the name of an enum type is no type of the language (fork issue #1015). An
       // unknown output (a string literal or NULL) takes the type of the column it goes into
       selectTypes = selectPlan.outputTypes().toArray(PgType[]::new);
+      for (int i = 0; i < width; i++)
+        if (isDescribedEnum(selectTypes[i], selectPlan.columns().get(i).typeName()))
+          selectTypes[i] = PgType.UNKNOWN;
       steps.add("INSERT INTO " + table.name() + " FROM");
       for (final String line : selectPlan.steps())
         steps.add("  " + line);
@@ -901,6 +904,11 @@ public final class WritePlanner {
     return type.isText() || type.isOpaque() || type == PgType.VECTOR;
   }
 
+  /** A parameter of a described statement that took the type of an enum column: it knows that it is an enum, and not which one. */
+  private boolean isDescribedEnum(final PgType type, final String typeName) {
+    return parameters.isDescribing() && type == PgType.ENUM && PgType.ENUM.typeName().equals(typeName);
+  }
+
   /** The checks of one value against its column that need no row: {@code id}, the types the language does not write yet, the cast. */
   private static void checkSlot(final Column column, final Evaluable value, final PgType type,
       final InsertStatement.Overriding overriding) {
@@ -1135,7 +1143,7 @@ public final class WritePlanner {
       final String typeName = selectPlan.columns().get(next).typeName();
       types[i] = given.get(next++);
       // a bare parameter, NULL or string literal takes the type of its column, as in the SET list of a plain UPDATE
-      if (parameterColumns.contains(i) && takesColumnType(types[i]))
+      if (parameterColumns.contains(i) && (takesColumnType(types[i]) || isDescribedEnum(types[i], typeName)))
         types[i] = PgType.UNKNOWN;
       Assignments.check(types[i], typeName, columns.get(i));
     }
@@ -1842,7 +1850,7 @@ public final class WritePlanner {
         final String typeName = plan.columns().get(branch.slots[i]).typeName();
         branch.types[i] = given.get(branch.slots[i]);
         // a bare parameter, NULL or string literal takes the type of its column, as in the SET list of a plain UPDATE
-        if (branch.parameterColumns.contains(i) && takesColumnType(branch.types[i]))
+        if (branch.parameterColumns.contains(i) && (takesColumnType(branch.types[i]) || isDescribedEnum(branch.types[i], typeName)))
           branch.types[i] = PgType.UNKNOWN;
         Assignments.check(branch.types[i], typeName, branch.columns.get(i));
       }

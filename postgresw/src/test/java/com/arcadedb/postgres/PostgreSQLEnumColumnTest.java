@@ -169,7 +169,9 @@ class PostgreSQLEnumColumnTest extends PostgreSQLSideBySideTestBase {
             "INSERT INTO c SELECT 7, 'sad'::mood UNION SELECT 8, 'ok'::mood", "INSERT INTO c SELECT 9, 'sad'::mood UNION ALL SELECT 10, 'ok'",
             "INSERT INTO c SELECT 11, v FROM e WHERE id = 1 UNION ALL SELECT 12, NULL", "INSERT INTO c SELECT 13, max(v) FROM e",
             "INSERT INTO c SELECT 14, coalesce(v, 'ok'::mood) FROM e WHERE id = 3", "INSERT INTO c SELECT 15, t::mood FROM e WHERE id = 2",
-            "INSERT INTO c SELECT 16, (SELECT v FROM e WHERE id = 1)", "INSERT INTO c WITH w AS (SELECT v FROM e WHERE id = 2) SELECT 17, v FROM w",
+            "INSERT INTO c SELECT 16, (SELECT v FROM e WHERE id = 1)",
+            "INSERT INTO c SELECT 19, (SELECT e.v) FROM e WHERE id = 1", "DELETE FROM c WHERE id = 19",
+            "INSERT INTO c WITH w AS (SELECT v FROM e WHERE id = 2) SELECT 17, v FROM w",
             "INSERT INTO c SELECT 18, v FROM (SELECT DISTINCT v FROM e WHERE v > 'sad') s",
             "INSERT INTO e (id, t) SELECT 20, v FROM e WHERE id = 1", "INSERT INTO e (id, t) SELECT 21, 'e'::name",
             "INSERT INTO c SELECT id, v FROM e WHERE id < 4 ON CONFLICT (id) DO UPDATE SET v = greatest(excluded.v, 'ok'::mood)",
@@ -198,7 +200,8 @@ class PostgreSQLEnumColumnTest extends PostgreSQLSideBySideTestBase {
               failures.add(write + "\n  " + (connection == postgres ? "PostgreSQL: " : "ArcadeDB:   ") + e.getSQLState() + " " + e.getMessage());
             }
         sameValues(postgres, arcade, "SELECT id, v FROM c ORDER BY id");
-        for (final String query : new String[] { "SELECT 30, o FROM e", "SELECT 30, t FROM e", "SELECT 30, n FROM e", "SELECT 30, true",
+        for (final String query : new String[] { "SELECT 30, o FROM e", "SELECT 30, (SELECT e.o) FROM e", "SELECT 30, t FROM e",
+            "SELECT 30, n FROM e", "SELECT 30, true",
             "SELECT 30, ARRAY['sad']", "SELECT 30, 'sad'::name", "SELECT 30, o FROM e UNION ALL SELECT 31, 'x'" })
           sameError(postgres, arcade, "INSERT INTO c " + query, "42804");
         sameError(postgres, arcade, "INSERT INTO c SELECT 30, 'angry'", "22P02");
