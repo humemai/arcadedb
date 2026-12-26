@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# run_ab.sh LABEL: kit f, DiskANN3 beside JVector inside ArcadeDB. A label runs once and gives LABEL/summary.md (verdict on its last line),
+# run_ab.sh LABEL: kit g, DiskANN3 beside JVector inside ArcadeDB. A label runs once and gives LABEL/summary.md (verdict on its last line),
 # LABEL/results.jsonl, and one log per process.
 #
 # LABEL is SIZE-GROUP[-OPTION...]-rN, for example 100k-build-r1; `smoke` alone runs every group on 2,000 rows.
@@ -14,7 +14,10 @@
 #           filter   searches that 1, 10, and 50 percent of the rows pass
 #           all      all of them, not at 10m
 #           clean    deletes what build and buildw of this size and repetition keep in store/
-#   OPTION  float, 8bit, 4bit, 2bit, 1bit   only the arms whose walk is scored on that (several may be given)
+#   OPTION  caselaw, sift   another set of vectors than Cohere Wikipedia (768 dimensions, cosine): Caselaw (1,536, cosine; up to 1m), SIFT (128,
+#                           Euclidean; the first rows of BIGANN, so at 1m not the set called SIFT1M)
+#           half       the rows hold 16-bit vectors (FLOAT16)
+#           float, 8bit, 4bit, 2bit, 1bit   only the arms whose walk is scored on that (several may be given)
 #           noinline   without the arms that keep the vectors in the JVector graph file
 #           bNNN       a build beam of NNN for every arm (100 without it)
 #           native     JVector with its native library (arcadedb.vectorIndex.nativeVectorization)
@@ -29,7 +32,7 @@
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"; OUT="${1:-${OUT:-}}"
 J="${JAVA:-$HOME/build-scratch/study-106-20261123/jdk25/bin}"
-DATA="${DATA:-$HOME/build-scratch/mmdb-data/vectors/wiki-cohere-768}"
+DATA="${DATA:-$HOME/build-scratch/mmdb-data/vectors}"; SET=cohere; ROW_BITS=32
 BITS_KEY="${BITS_KEY:-graphCodeBits}"
 DEGREE=32; BEAM=100; BUILD_THREADS=4; REP=1; NATIVE=false; INLINE=true; WIDTHS=""; GROUP=""
 usage() { echo "label $OUT: $1. See the head of run_ab.sh" >&2; exit 2; }
@@ -41,6 +44,8 @@ for part in "${parts[@]:1}"; do
         r[1-9]) REP="${part#r}" ;;
         float) WIDTHS+=" float" ;;
         [1248]bit) WIDTHS+=" ${part%bit}" ;;
+        caselaw|sift) SET="$part" ;;
+        half) ROW_BITS=16 ;;
         noinline) INLINE=false ;;
         native) NATIVE=true ;;
         t[1248]) BUILD_THREADS="${part#t}" ;;
@@ -73,13 +78,22 @@ case "$GROUP" in
     *) GROUPS_RUN="$GROUP" ;;
 esac
 HEAP="${HEAP:-$heap}"; MEM="${MEM:-$mem}"; LIMIT="${LIMIT:-$limit}"
-BASE="$DATA/wikipedia_base_prefix10M.bin"; [ "$SIZE" != smoke ] || BASE="$DATA/wikipedia_base_prefix1M.bin"
-QUERIES="$DATA/wikipedia_query.bin"
-STORE="$HERE/store/$N-b$BEAM-t$BUILD_THREADS-r$REP"
+SIMILARITY=COSINE
+case "$SET" in
+    cohere) DIM=768; BASE="$DATA/wiki-cohere-768/wikipedia_base_prefix10M.bin"; [ "$SIZE" != smoke ] || BASE="$DATA/wiki-cohere-768/wikipedia_base_prefix1M.bin"
+        QUERIES="$DATA/wiki-cohere-768/wikipedia_query.bin"; ABOUT="768 dimensions (Cohere Wikipedia, cosine)" ;;
+    caselaw) [ "$SIZE" != 10m ] || usage "Caselaw has 7.4 million rows"
+        DIM=1536; BASE="$DATA/caselaw-1536/caselaw_base_embeddings.bin"; [ "$SIZE" != smoke ] || BASE="$DATA/caselaw-1536/caselaw_base_prefix1M.bin"
+        QUERIES="$DATA/caselaw-1536/caselaw_query_embeddings.bin"; ABOUT="1,536 dimensions (Caselaw, cosine)" ;;
+    sift) DIM=128; SIMILARITY=EUCLIDEAN; BASE="$DATA/bigann-128/base_prefix10M.u8bin"
+        QUERIES="$DATA/bigann-128/query.public.10K.u8bin"; ABOUT="128 dimensions (SIFT, the first rows of BIGANN, Euclidean)" ;;
+esac
+ABOUT+=", $ROW_BITS-bit floats in the rows"
+STORE="$HERE/store/$SET$ROW_BITS-$N-b$BEAM-t$BUILD_THREADS-r$REP"
 O="$HERE/$OUT"; [ ! -e "$O" ] || { echo "$O exists: a label runs once" >&2; exit 2; }
 if [ "$GROUP" = clean ]; then
     mkdir -p "$O" || exit 2
-    { echo "# clean $OUT"; echo; for s in "$STORE" $([ "$SIZE" != 10m ] || echo "$HERE/store/8000000-b$BEAM-t$BUILD_THREADS-r$REP"); do
+    { echo "# clean $OUT"; echo; for s in "$STORE" $([ "$SIZE" != 10m ] || echo "$HERE/store/$SET$ROW_BITS-8000000-b$BEAM-t$BUILD_THREADS-r$REP"); do
         if [ -d "$s" ]; then du -sh "$s" && rm -rf -- "$s" && echo "deleted"; else echo "$s is not there"; fi; done; echo; echo "VALID $OUT"; } > "$O/summary.md"
     tail -1 "$O/summary.md"; exit 0
 fi
@@ -103,9 +117,9 @@ for (( i = 0; i < ${#all[@]}; i++ )); do
     arms+=("$a")
 done
 
-# 3.3 KB a row in the rows, up to 3.3 KB more in an index; the kept databases of a build, one copy at work, and the rows
+# with 768 dimensions 3.3 KB a row in the rows, up to 3.3 KB more in an index; the kept databases of a build, one copy at work, and the rows
 copies=3; [[ " $GROUPS_RUN " != *" build "* ]] || copies=$(( ${#arms[@]} + 2 ))
-need=$(( N / 1000 * 5 * copies / 1000 + 2 )); free=$(df -BG --output=avail "$HERE" | tail -1 | tr -dc 0-9)
+need=$(( N / 1000 * (5 * DIM / 768 + 1) * copies / 1000 + 2 )); free=$(df -BG --output=avail "$HERE" | tail -1 | tr -dc 0-9)
 [ "$free" -gt "$need" ] || { echo "$need GB of disk needed, $free free" >&2; exit 2; }
 mkdir -p "$O" "$W/tmp" || exit 2
 trap 'rm -rf -- "$W"' EXIT
@@ -130,7 +144,7 @@ kit() {
     local name=$1 mode=$2 start=$SECONDS code verdict; shift 2
     systemd-run --user --scope -q ${SCOPE_SLICE:+--slice="$SCOPE_SLICE"} -p MemoryMax="$MEM" -p MemorySwapMax=0 -- timeout -k 30 "$LIMIT" "$J/java" -Xms"$HEAP" -Xmx"$HEAP" \
         -XX:+AlwaysPreTouch -XX:ActiveProcessorCount=4 "${options[@]}" -cp "$CP" com.arcadedb.index.vector.diskann.kit.KitE "$mode" out="$R" base="$BASE" queries="$QUERIES" \
-        threads=4 q=$Q warm=$WARM seconds=$SECS n=$N degree=$DEGREE beam=$BEAM bits_key="$BITS_KEY" selfsample=$SELF "$@" > "$O/$name.log" 2>&1
+        threads=4 q=$Q warm=$WARM seconds=$SECS n=$N degree=$DEGREE beam=$BEAM bits_key="$BITS_KEY" similarity=$SIMILARITY row_bits=$ROW_BITS selfsample=$SELF "$@" > "$O/$name.log" 2>&1
     code=$?
     case "$code" in
         0) verdict=ok ;;
@@ -203,6 +217,8 @@ run() {
                 for one in $OPENS; do
                     end="${one%-*}"
                     settle=$SETTLE; [ "$SIZE" != 1m ] || [ "$one" = kill-100000 ] || settle=0
+                    # JVector leaves so few rows outside its graph for good, and scans them in every search
+                    [ "$one" != kill-1000 ] || settle=0
                     for a in "${writers[@]}"; do
                         get_arm "$a" "" && fresh "$DB" && kit "prepare-$a-$one" prepare arm="$a" db="$W/db" rids="$ROWS/rids" added="$W/added" end="$end" rows="${one#*-}" &&
                             cold "$W/db" && kit "open-$a-$one" open arm="$a" db="$W/db" rids="$ROWS/rids" added="$W/added" end="$end" rows="${one#*-}" settle=$settle right=$((LIMIT / 2))
@@ -222,7 +238,7 @@ T1=$(throttled); ELAPSED=$((SECONDS - S0)); [ "$ELAPSED" -gt 0 ] || ELAPSED=1
 PCT=$(awk -v d=$((T1 - T0)) -v s=$ELAPSED 'BEGIN { printf "%.1f", d / (s * 10) }')
 cp "$ST" "$ST.final"
 HEAP_WAS=$HEAP; HEAP=1g
-kit summary summary summary="$O/summary.md" label="$OUT" groups="${GROUPS_RUN// /,}" arms="$start_arms" host="$O/host.txt" statuses="$ST.final" throttled="$PCT" elapsed="$ELAPSED" \
+kit summary summary set="$ABOUT" summary="$O/summary.md" label="$OUT" groups="${GROUPS_RUN// /,}" arms="$start_arms" host="$O/host.txt" statuses="$ST.final" throttled="$PCT" elapsed="$ELAPSED" \
     heap="$HEAP_WAS" memory="$MEM" build_threads=$BUILD_THREADS rep="$REP" opens="${OPENS// /,}" points=$POINTS ||
     { echo "# $OUT"; echo; cat "$ST"; echo; echo "INVALID $OUT (the summary failed, see summary.log)"; } > "$O/summary.md"
 tail -1 "$O/summary.md"

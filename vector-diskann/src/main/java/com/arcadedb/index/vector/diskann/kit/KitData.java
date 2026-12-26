@@ -46,12 +46,16 @@ final class KitData {
   private KitData() {
   }
 
-  /** A file of float vectors: two little-endian ints (rows, dimensions), then the rows. Mapped, so it is not anonymous memory. */
+  /**
+   * A file of vectors: two little-endian ints (rows, dimensions), then the rows, as floats, or as unsigned bytes in a file named *.u8bin. Mapped,
+   * so it is not anonymous memory.
+   */
   static final class Vectors implements AutoCloseable {
     private static final ValueLayout.OfFloat FLOAT = ValueLayout.JAVA_FLOAT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
 
     private final Arena         arena = Arena.ofShared();
     private final MemorySegment map;
+    private final boolean       bytes;
     final         int           dimensions;
     final         int           rows;
 
@@ -60,12 +64,17 @@ final class KitData {
         map = channel.map(FileChannel.MapMode.READ_ONLY, 0, channel.size(), arena);
       }
       dimensions = map.get(ValueLayout.JAVA_INT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN), 4);
+      bytes = file.toString().endsWith(".u8bin");
       // from the size: a prefix of a file keeps the header of the whole one
-      rows = Math.toIntExact((map.byteSize() - 8) / (4L * dimensions));
+      rows = Math.toIntExact((map.byteSize() - 8) / ((bytes ? 1L : 4L) * dimensions));
     }
 
     void read(final long row, final float[] into, final int at) {
-      MemorySegment.copy(map, FLOAT, 8 + row * 4 * dimensions, into, at, dimensions);
+      if (bytes)
+        for (int i = 0; i < dimensions; i++)
+          into[at + i] = map.get(ValueLayout.JAVA_BYTE, 8 + row * dimensions + i) & 0xFF;
+      else
+        MemorySegment.copy(map, FLOAT, 8 + row * 4 * dimensions, into, at, dimensions);
     }
 
     float[] row(final long row) {
@@ -179,14 +188,18 @@ final class KitData {
     return (h & 0x7fffffff) % 100 < percent;
   }
 
-  /** The rows of the file nearest by cosine to queries {@code from..from+count}, among the live ids that {@code wanted} takes: exact. */
-  static int[][] truth(final Vectors base, final int[] rowOf, final int ids, final IntPredicate wanted, final Vectors queries, final int from,
+  /**
+   * The rows of the file nearest to queries {@code from..from+count}, by cosine or by Euclidean distance, among the live ids that {@code wanted}
+   * takes: exact.
+   */
+  static int[][] truth(final boolean cosine, final Vectors base, final int[] rowOf, final int ids, final IntPredicate wanted, final Vectors queries, final int from,
       final int count, final int threads) {
     final int d = base.dimensions;
-    final float[] unit = new float[count * d];
+    final float[] wantedVectors = new float[count * d];
     for (int q = 0; q < count; q++) {
-      queries.read(from + q, unit, q * d);
-      normalize(unit, q * d, d);
+      queries.read(from + q, wantedVectors, q * d);
+      if (cosine)
+        normalize(wantedVectors, q * d, d);
     }
     final int block = 64;
     final float[][][] scores = new float[threads][count][K];
@@ -209,13 +222,15 @@ final class KitData {
           for (int id = first; id < end; id++) {
             if (rowOf[id] >= 0 && (wanted == null || wanted.test(id))) {
               base.read(rowOf[id], vectors, filled * d);
-              normalize(vectors, filled * d, d);
+              if (cosine)
+                normalize(vectors, filled * d, d);
               blockRows[filled++] = rowOf[id];
             }
             if (filled == block || id == end - 1) {
               for (int q = 0; q < count; q++)
                 for (int i = 0; i < filled; i++)
-                  insert(myScores[q], myRows[q], dot(unit, q * d, vectors, i * d, d), blockRows[i]);
+                  insert(myScores[q], myRows[q], cosine ? dot(wantedVectors, q * d, vectors, i * d, d) : -squaredDistance(wantedVectors, q * d, vectors, i * d, d),
+                      blockRows[i]);
               filled = 0;
             }
           }
@@ -255,6 +270,19 @@ final class KitData {
     float sum = s0.add(s1).reduceLanes(VectorOperators.ADD);
     for (; i < d; i++)
       sum += a[aAt + i] * b[bAt + i];
+    return sum;
+  }
+
+  private static float squaredDistance(final float[] a, final int aAt, final float[] b, final int bAt, final int d) {
+    FloatVector total = FloatVector.zero(SPECIES);
+    int i = 0;
+    for (; i + SPECIES.length() <= d; i += SPECIES.length()) {
+      final FloatVector apart = FloatVector.fromArray(SPECIES, a, aAt + i).sub(FloatVector.fromArray(SPECIES, b, bAt + i));
+      total = apart.fma(apart, total);
+    }
+    float sum = total.reduceLanes(VectorOperators.ADD);
+    for (; i < d; i++)
+      sum += (a[aAt + i] - b[bAt + i]) * (a[aAt + i] - b[bAt + i]);
     return sum;
   }
 

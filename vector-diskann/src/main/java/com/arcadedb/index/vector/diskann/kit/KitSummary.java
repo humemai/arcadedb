@@ -168,8 +168,8 @@ final class KitSummary {
 
   private String compose() throws IOException {
     final List<String> groups = Arrays.asList(args.get("groups").split(","));
-    say("# DiskANN3 beside JVector inside ArcadeDB (kit f): " + args.get("label") + "\n");
-    say("A prototype. " + args.get("n") + " rows of 768 dimensions (wiki-cohere, cosine), one bucket. Groups: " + args.get("groups") + ".\n");
+    say("# DiskANN3 beside JVector inside ArcadeDB (kit g): " + args.get("label") + "\n");
+    say("A prototype. " + args.get("n") + " rows of " + args.get("set") + ", one bucket. Groups: " + args.get("groups") + ".\n");
     say(Files.readString(Path.of(args.get("host"))));
     statuses();
     settings();

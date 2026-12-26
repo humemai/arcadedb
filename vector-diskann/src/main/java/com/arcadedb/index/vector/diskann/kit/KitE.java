@@ -30,6 +30,7 @@ import com.arcadedb.index.vector.diskann.kit.KitData.Vectors;
 import com.arcadedb.index.vector.diskann.kit.KitMeasure.Latencies;
 import com.arcadedb.index.vector.diskann.kit.KitMeasure.Memory;
 import com.arcadedb.index.vector.diskann.kit.KitMeasure.Usage;
+import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.Pair;
@@ -167,13 +168,17 @@ public final class KitE {
 
   // ---------------------------------------------------------------- arms
 
+  private boolean cosine() {
+    return text("similarity").equals("COSINE");
+  }
+
   private boolean diskann() {
     return arm.startsWith("diskann");
   }
 
   /** The METADATA of the arm's index. */
   private JSONObject metadata(final int dimensions) {
-    final JSONObject json = new JSONObject().put("dimensions", dimensions).put("similarity", "COSINE").put("maxConnections", number("degree"))
+    final JSONObject json = new JSONObject().put("dimensions", dimensions).put("similarity", text("similarity")).put("maxConnections", number("degree"))
         .put("beamWidth", number("beam"));
     if (diskann()) {
       json.put("graphImplementation", "diskann");
@@ -274,7 +279,9 @@ public final class KitE {
       final var type = db.getSchema().buildDocumentType().withName("Doc").withTotalBuckets(1).create();
       type.createProperty("id", Type.INTEGER);
       type.createProperty("row", Type.INTEGER);
-      type.createProperty("vector", Type.ARRAY_OF_FLOATS);
+      final Property vector = type.createProperty("vector", Type.ARRAY_OF_FLOATS);
+      if (number("row_bits") == 16)
+        vector.setEncoding("FLOAT16");
       places.writeInt(type.getBuckets(false).getFirst().getFileId());
       places.writeInt(n);
       final long start = System.nanoTime();
@@ -295,7 +302,7 @@ public final class KitE {
       for (int i = 0; i < n; i++)
         rowOf[i] = i;
       final long start = System.nanoTime();
-      KitData.writeTruth(Path.of(text("truth")), KitData.truth(base, rowOf, n, null, queries, 0, number("q"), number("threads")));
+      KitData.writeTruth(Path.of(text("truth")), KitData.truth(cosine(), base, rowOf, n, null, queries, 0, number("q"), number("threads")));
       emit(line("truth").put("n", n).put("queries", number("q")).put("seconds", KitMeasure.seconds(System.nanoTime() - start)));
     }
   }
@@ -905,7 +912,7 @@ public final class KitE {
       final Live live, final int effort) throws IOException {
     line.put("not_in_graph", diskann() ? 0 : stat(index, "deltaVectorsCount")).put("rows_expected", live.live)
         .put("rows_counted", db.countType("Doc", false));
-    final int[][] truth = KitData.truth(base, live.rowOf, live.ids, null, queries, 0, Math.min(1000, number("q")), number("threads"));
+    final int[][] truth = KitData.truth(cosine(), base, live.rowOf, live.ids, null, queries, 0, Math.min(1000, number("q")), number("threads"));
     line.put("recall", recall(index, queries, live, 0, truth, effort, null));
     final int sample = Math.min(live.live, number("selfsample"));
     final int[] ids = pick(live, new Random(3), sample, 0);
@@ -982,7 +989,7 @@ public final class KitE {
       final int last = live.ids - 1;
       final float[] query = base.row(live.rowOf[last]);
       // before the clock starts: it takes the cores a rebuild would run on
-      final int[][] truth = KitData.truth(base, live.rowOf, live.ids, null, queries, 0, 500, number("threads"));
+      final int[][] truth = KitData.truth(cosine(), base, live.rowOf, live.ids, null, queries, 0, 500, number("threads"));
       System.gc();
       memory.reset();
       final Usage start = Usage.now();
@@ -1101,7 +1108,7 @@ public final class KitE {
           if (KitData.passes(id, percent))
             allowed.add(live.rid(id));
         final int count = 200;
-        final int[][] truth = KitData.truth(base, live.rowOf, live.ids, id -> KitData.passes(id, percent), queries, 0, count, number("threads"));
+        final int[][] truth = KitData.truth(cosine(), base, live.rowOf, live.ids, id -> KitData.passes(id, percent), queries, 0, count, number("threads"));
         // from the effort of the plain searches upwards, until the answers are as good as exact ones
         double before = -1;
         for (int effort = working; ; effort *= 2) {
