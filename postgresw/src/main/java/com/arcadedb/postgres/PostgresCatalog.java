@@ -4332,17 +4332,22 @@ public class PostgresCatalog {
   }
 
   /**
-   * The OIDs of the array types of the enum types, tables, and views of {@code database}. It walks the whole schema, so a statement
-   * asks once (fork issue #993).
+   * The array types of the enum types, tables, and views of {@code database} by their OID, each with whether it is the array of an
+   * enum type. It walks the whole schema, so a statement asks once (fork issue #993).
    */
-  static Set<Long> schemaArrayOids(final Database database) {
+  static Map<Long, Boolean> schemaArrayOids(final Database database) {
     final Runnable hook = TEST_SCHEMA_ARRAY_OIDS_BUILD;
     if (hook != null)
       hook.run();
-    final Set<Long> oids = new HashSet<>();
-    for (final Map<String, Object> type : rowTypes(database))
-      if ((Integer) type.get("typelem") != 0)
-        oids.add(((Integer) type.get("oid")).longValue());
+    final Set<Integer> enums = new HashSet<>();
+    for (final EnumTypes type : EnumTypes.all(database))
+      enums.add(enumTypeOidOf(type.name()));
+    final Map<Long, Boolean> oids = new HashMap<>();
+    for (final Map<String, Object> type : rowTypes(database)) {
+      final int element = (Integer) type.get("typelem");
+      if (element != 0)
+        oids.put(((Integer) type.get("oid")).longValue(), enums.contains(element));
+    }
     return oids;
   }
 

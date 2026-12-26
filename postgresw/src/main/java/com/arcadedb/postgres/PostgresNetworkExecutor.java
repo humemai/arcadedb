@@ -2637,6 +2637,10 @@ public class PostgresNetworkExecutor extends Thread {
           parameters[i] = PostgresLanguageAnswer.instants(portal.parameterTypes.get(i), text);
         else if (parameters[i] instanceof String text && portal.parameterTypes.get(i) == PostgresType.INTERVAL.code)
           parameters[i] = PgInterval.parse(text, null);
+        else if (parameters[i] instanceof List && portal.statement != null && portal.statement.enumArrayParameters != null
+            && portal.statement.enumArrayParameters.get(i))
+          // sent in binary: a text[], also with no element or only NULLs
+          parameters[i] = PostgresLanguageAnswer.typedArray(PostgresType.ARRAY_TEXT.code, parameters[i]);
         else if (portal.parameterTypes.get(i) == PostgresType.UUID.code || portal.parameterTypes.get(i) == PostgresType.ARRAY_UUID.code)
           // the wire reads a uuid as its canonical text, for every language (issue #11838); the language types it as the uuid it is
           // (fork issue #225), and a uuid[] by its elements
@@ -5419,10 +5423,11 @@ public class PostgresNetworkExecutor extends Thread {
 
       // a parameter declared as the array of an enum type or a row type (fork issue #952) is one of no type: the language has no
       // such value, and reads the array literal that a client sends by the context of the parameter
-      forgetSchemaArrayTypes(declaredTypes);
+      final BitSet enumArrayParameters = forgetSchemaArrayTypes(declaredTypes);
 
       final PostgresPortal portal = new PostgresPortal(query.query, query.language);
       portal.queryOffset = errorQueryOffset;
+      portal.enumArrayParameters = enumArrayParameters;
       // Counted on the text the engine lexes, where a $N is resolved: the wire text still carries PostgreSQL's literals, whose
       // backslashes mean something else under standard_conforming_strings (issue #11018 review). Reused for the parse below
       final String engineText = toEngineText(query.language, query.query);
@@ -7238,19 +7243,29 @@ public class PostgresNetworkExecutor extends Thread {
   }
 
   /**
-   * Makes each declared type that is the array of a type of the schema no type (0). The schema is walked at most once, however many
-   * parameters there are (fork issue #993).
+   * Makes each declared type that is the array of a type of the schema no type (0), and answers which parameters were declared as
+   * the array of an enum type, {@code null} for none. The schema is walked at most once, however many parameters there are (fork
+   * issue #993).
    */
-  private void forgetSchemaArrayTypes(final long[] declaredTypes) {
-    Set<Long> arrays = null;
+  private BitSet forgetSchemaArrayTypes(final long[] declaredTypes) {
+    Map<Long, Boolean> arrays = null;
+    BitSet ofEnums = null;
     for (int i = 0; i < declaredTypes.length && database != null; i++) {
       if (!PostgresCatalog.mayBeSchemaTypeOid(declaredTypes[i]))
         continue;
       if (arrays == null)
         arrays = PostgresCatalog.schemaArrayOids(database);
-      if (arrays.contains(declaredTypes[i]))
-        declaredTypes[i] = 0L;
+      final Boolean ofEnum = arrays.get(declaredTypes[i]);
+      if (ofEnum == null)
+        continue;
+      declaredTypes[i] = 0L;
+      if (ofEnum) {
+        if (ofEnums == null)
+          ofEnums = new BitSet();
+        ofEnums.set(i);
+      }
     }
+    return ofEnums;
   }
 
   /**
@@ -7262,6 +7277,10 @@ public class PostgresNetworkExecutor extends Thread {
   private long bindParameterType(final PostgresPortal portal, final int index, final int formatCode) {
     final long declared = portal.parameterTypes != null && index < portal.parameterTypes.size() ? portal.parameterTypes.get(index) : 0L;
     final PostgresPortal statement = portal.statement;
+    // the language has no array of an enum type: in the binary format its elements are their labels (fork issue #994)
+    if (declared == 0L && formatCode == 1 && statement != null && statement.enumArrayParameters != null
+        && statement.enumArrayParameters.get(index))
+      return PostgresType.ARRAY_TEXT.code;
     if (declared != 0L || formatCode != 1 || statement == null || statement.catalogQuery || statement.ignoreExecution
         || !PostgresQueryLanguages.POSTGRESQL.equals(statement.language))
       return declared;

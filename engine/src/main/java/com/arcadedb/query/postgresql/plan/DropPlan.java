@@ -606,8 +606,20 @@ public final class DropPlan {
     byType.forEach((type, names) -> {
       final List<ForeignKey> left = declaredKeys(type).stream().filter(key -> !names.contains(key.name())).toList();
       setCustomValue(type, ForeignKey.CUSTOM_KEY, left.isEmpty() ? null : ForeignKey.toJson(left), undo);
-      names.forEach(name -> setCustomValue(type, Comments.constraintKey(name), null, undo));
+      names.forEach(name -> {
+        setCustomValue(type, Comments.constraintKey(name), null, undo);
+        forgetBelow(type, name, undo);
+      });
     });
+  }
+
+  // a table below keeps its own comment on a constraint that it had from the type (fork issue #994)
+  private static void forgetBelow(final DocumentType type, final String constraint, final Deque<Runnable> undo) {
+    for (final DocumentType below : type.getSubTypes()) {
+      if (!AlterTablePlan.constraintNames(below).contains(constraint))
+        setCustomValue(below, Comments.constraintKey(constraint), null, undo);
+      forgetBelow(below, constraint, undo);
+    }
   }
 
   private static void setCustomValue(final DocumentType type, final String key, final Object value, final Deque<Runnable> undo) {
