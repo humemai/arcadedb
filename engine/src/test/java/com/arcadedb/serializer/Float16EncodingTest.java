@@ -25,6 +25,9 @@ import com.arcadedb.database.RID;
 import com.arcadedb.engine.Dictionary;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.GraphBatch;
+import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
@@ -192,6 +195,33 @@ class Float16EncodingTest extends TestHelper {
     assertNearestIsItself(vectors);
     reopenDatabase();
     assertNearestIsItself(vectors);
+  }
+
+  @Test
+  void graphBatchEdgesAreStoredInTheEncoding() {
+    database.getSchema().createVertexType("Node");
+    database.getSchema().createEdgeType("Link").createProperty("v", Type.ARRAY_OF_FLOATS).setEncoding("float16");
+    final float[] vector = randomVector(new Random(5), 64);
+    final RID[] nodes = new RID[2];
+    database.transaction(() -> {
+      nodes[0] = database.newVertex("Node").save().getIdentity();
+      nodes[1] = database.newVertex("Node").save().getIdentity();
+    });
+    try (final GraphBatch batch = database.batch().build()) {
+      batch.newEdge(nodes[0], "Link", nodes[1], "v", vector);
+    }
+    database.transaction(() -> {
+      final Edge edge = nodes[0].asVertex().getEdges(Vertex.DIRECTION.OUT, "Link").iterator().next();
+      assertThat((float[]) edge.get("v")).containsExactly(rounded(vector));
+      assertThat(storedSize(edge.getIdentity())).isLessThan(64 * 2 + 30);
+    });
+  }
+
+  @Test
+  void aRenamedPropertyKeepsTheEncoding() {
+    createType("Doc", true);
+    database.command("sql", "ALTER PROPERTY Doc.v name w");
+    assertThat(database.getSchema().getType("Doc").getProperty("w").getEncoding()).isEqualTo("float16");
   }
 
   @Test
