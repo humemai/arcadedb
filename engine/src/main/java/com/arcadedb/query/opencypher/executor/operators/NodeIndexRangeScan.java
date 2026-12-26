@@ -922,6 +922,10 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
         else {
           // A function of one, datetime($from). What cannot be a bound of the keys is left to the comparison, which is evaluated on
           // every node read: it raises the error of a value that cannot be computed, and only when there is a node to compare
+          // The plan can be older than a function an application registered over a built-in one. Asked before the evaluation: the scan
+          // must not call such a function at all, as it need not answer the same twice, neither a key nor a null
+          if (!RowIndependentValues.isRangeBound(expression))
+            continue;
           final Object key;
           try {
             value = RowIndependentValues.resolve(expression, context);
@@ -931,10 +935,6 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
           } catch (final RuntimeException e) {
             continue;
           }
-          // The plan can be older than a function an application registered over a built-in one, which need not answer the same twice.
-          // Asked after the evaluation, which keeps the function it looked up for the comparison too
-          if (!RowIndependentValues.isRangeBound(expression))
-            continue;
           // A bound the caller passed on the same side is kept: which of the two is tighter is not known here
           if (key == null || (predicate.isLowerBound() ? lowerBound : upperBound) != null)
             continue;

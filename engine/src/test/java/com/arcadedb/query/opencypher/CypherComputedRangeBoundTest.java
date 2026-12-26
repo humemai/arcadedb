@@ -291,19 +291,33 @@ class CypherComputedRangeBoundTest extends TestHelper {
   @Test
   void aFunctionRegisteredOverABuiltInAfterThePlanIsLeftToTheFilter() {
     createTypes("NOTUNIQUE");
-    final String statement = "MATCH (n:I_INTEGER) WHERE n.p > coalesce($first, toIntegerOrNull($digits)) RETURN n.id AS id ORDER BY id LIMIT 2";
-    PARAMETERS.put("first", 18);
-    assertThat(run(statement)).isEqualTo("rows [19, 20]");
-    PARAMETERS.put("first", null);
-    // the first call answers past every key, a later one below them
-    final CountingFunction function = new CountingFunction("tointegerornull", 1_000_000, -1_000_000);
-    CypherFunctionRegistry.register(function);
-    try {
-      assertThat(run(statement)).isEqualTo("rows [1, 2]");
-      assertThat(function.calls).as("calls of the registered function").isGreaterThan(1);
-    } finally {
-      CypherFunctionRegistry.unregister(function.getName());
-      FunctionRegistry.unregister(function.getName());
+    // the first call answers past every key, a later one below them: only the first node the filter reads is rejected
+    assertAnswersAsWithoutTheIndex(1_000_000, -1_000_000);
+  }
+
+  /** A null from the first call does not say that the bound is null for every node. */
+  @Test
+  void aFunctionRegisteredOverABuiltInThatAnswersNullOnceIsLeftToTheFilter() {
+    createTypes("NOTUNIQUE");
+    assertAnswersAsWithoutTheIndex(null, 0);
+  }
+
+  /** The replaced function is called by the filter alone, so both types answer the same, call by call. */
+  private void assertAnswersAsWithoutTheIndex(final Integer first, final long step) {
+    for (final String type : new String[] { "N_INTEGER", "I_INTEGER" }) {
+      final String statement = "MATCH (n:" + type + ") WHERE n.p > coalesce($first, toIntegerOrNull($digits)) RETURN n.id AS id ORDER BY id LIMIT 2";
+      PARAMETERS.put("first", 18);
+      assertThat(run(statement)).as(type).isEqualTo("rows [19, 20]");
+      PARAMETERS.put("first", null);
+      final CountingFunction function = new CountingFunction("tointegerornull", first, step);
+      CypherFunctionRegistry.register(function);
+      try {
+        assertThat(run(statement)).as(type).isEqualTo("rows [2, 3]");
+        assertThat(function.calls).as("calls of the registered function").isGreaterThan(1);
+      } finally {
+        CypherFunctionRegistry.unregister(function.getName());
+        FunctionRegistry.unregister(function.getName());
+      }
     }
   }
 
@@ -405,11 +419,12 @@ class CypherComputedRangeBoundTest extends TestHelper {
 
   private static class CountingFunction implements StatelessFunction {
     private final String name;
-    private final long   first;
+    /** Null for a first call that answers null, the later ones then counting from zero. */
+    private final Integer first;
     private final long   step;
     private long         calls;
 
-    private CountingFunction(final String name, final long first, final long step) {
+    private CountingFunction(final String name, final Integer first, final long step) {
       this.name = name;
       this.first = first;
       this.step = step;
@@ -437,7 +452,10 @@ class CypherComputedRangeBoundTest extends TestHelper {
 
     @Override
     public Object execute(final Object[] args, final CommandContext context) {
-      return first + step * calls++;
+      final long call = calls++;
+      if (first == null)
+        return call == 0 ? null : step * call;
+      return first + step * call;
     }
   }
 }
