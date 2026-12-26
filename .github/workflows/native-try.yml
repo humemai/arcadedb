@@ -12,12 +12,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { runner: ubuntu-latest, march: x86-64-v3 }
-          - { runner: ubuntu-24.04-arm, march: armv8-a }
           - { runner: windows-latest, march: x86-64-v3 }
-          - { runner: macos-15, march: armv8-a }
-          - { runner: ubuntu-latest, march: x86-64-v1 }
-          - { runner: ubuntu-latest, march: compatibility }
           - { runner: windows-latest, march: compatibility }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
