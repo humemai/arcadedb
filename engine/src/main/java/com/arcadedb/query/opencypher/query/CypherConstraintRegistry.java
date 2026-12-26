@@ -695,6 +695,7 @@ final class CypherConstraintRegistry {
     return !property.isMandatory() && !property.isNotNull() && !property.isReadonly() && !property.isHidden()
         && property.getDefaultValueDefinition() == null && property.getMin() == null && property.getMax() == null
         && property.getRegexp() == null && !property.isExternal() && "none".equalsIgnoreCase(property.getCompression())
+        && property.getEncoding() == null
         && property.getCustomKeys().isEmpty();
   }
 

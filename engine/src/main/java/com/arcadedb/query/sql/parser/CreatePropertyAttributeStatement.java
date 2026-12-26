@@ -36,8 +36,8 @@ public class CreatePropertyAttributeStatement extends SimpleNode {
    * Every attribute {@code CREATE PROPERTY ... ( <name> <value> )} accepts, in lower case. The regression test of issue #10099 walks
    * this list to prove each one reads the SQL literal {@code null} as {@code ALTER PROPERTY} does.
    */
-  public static final List<String> ATTRIBUTES = List.of("readonly", "mandatory", "notnull", "hidden", "external", "compression", "max",
-      "min", "default", "regexp");
+  public static final List<String> ATTRIBUTES = List.of("readonly", "mandatory", "notnull", "hidden", "external", "compression", "encoding",
+      "max", "min", "default", "regexp");
 
   public Identifier settingName;
   public Expression settingValue;
@@ -99,6 +99,7 @@ public class CreatePropertyAttributeStatement extends SimpleNode {
       case "external" -> internalProp.setExternal(PropertyAttributeValues.asBoolean(attrName, attrValue));
       // null clears, as ALTER PROPERTY does: the text "null" is not the value of anything (issue #10099)
       case "compression" -> internalProp.setCompression(PropertyAttributeValues.asText(attrValue));
+      case "encoding" -> internalProp.setEncoding(PropertyAttributeValues.asText(attrValue));
       case "max" -> internalProp.setMax(PropertyAttributeValues.asText(attrValue));
       case "min" -> internalProp.setMin(PropertyAttributeValues.asText(attrValue));
       case "regexp" -> internalProp.setRegexp(PropertyAttributeValues.asText(attrValue));

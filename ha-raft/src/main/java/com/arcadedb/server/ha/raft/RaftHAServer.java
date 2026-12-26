@@ -4746,6 +4746,10 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
     return capabilityMonitor.canWriteDownsampledGranularity();
   }
 
+  public boolean canWriteHalfFloatArrays() {
+    return capabilityMonitor.canWriteHalfFloatArrays();
+  }
+
   public boolean canWriteFixedWidthFloatArrays() {
     return capabilityMonitor.canWriteFixedWidthFloatArrays();
   }
@@ -4886,6 +4890,10 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
   // Asked on every write of a float or double array, so the same short-lived, membership-aware verdict as the two above
   final TxPreparedAtCapabilityCache fixedWidthFloatArraysCapability = new TxPreparedAtCapabilityCache(
       () -> capabilityMonitor.allPeersSupportOnceAsked(PeerCapabilities.FIXED_WIDTH_FLOAT_ARRAYS, false), System::currentTimeMillis, 1_000L);
+
+  // Asked on every write of an array of a FLOAT16 property
+  final TxPreparedAtCapabilityCache halfFloatArraysCapability = new TxPreparedAtCapabilityCache(
+      () -> capabilityMonitor.allPeersSupportOnceAsked(PeerCapabilities.HALF_FLOAT_ARRAYS, false), System::currentTimeMillis, 1_000L);
 
   /** Whether this node states the index a transaction was prepared at on the entries it replicates (issue #8686). */
   public boolean isTxSchemaCheckEnabled() {

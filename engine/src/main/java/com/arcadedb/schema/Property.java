@@ -180,6 +180,16 @@ public interface Property {
 
   String getCompression();
 
+  /**
+   * How the record stores the values of an {@code ARRAY_OF_FLOATS} property: {@code null} (also written {@code none} or
+   * {@code float32}) as 32-bit floats, {@code float16} as 16-bit halves. The values are rounded when they are set and are still
+   * read as {@code float[]}. Records stored before a change keep their form until they are updated. {@code float16} is refused over
+   * stored values that rounding would change. In a document embedded in another record the values are rounded and stored as 32-bit floats.
+   */
+  Property setEncoding(String encoding);
+
+  String getEncoding();
+
   Property setMax(String max);
 
   String getMax();

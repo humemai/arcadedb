@@ -22,6 +22,8 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DocumentValidator;
 import com.arcadedb.database.DocumentValidator.RegexpUsability;
+import com.arcadedb.database.ExistingRecordsCheck;
+import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.timeseries.ColumnDefinition;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.log.LogManager;
@@ -29,6 +31,7 @@ import com.arcadedb.query.sql.parser.Expression;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.json.JSONObject;
 
+import java.io.IOException;
 import java.util.*;
 import java.util.function.BiConsumer;
 import java.util.logging.Level;
@@ -367,6 +370,53 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
     }
     forgetUnrestoredAttribute("external");
     return this;
+  }
+
+  @Override
+  public Property setEncoding(final String encoding) {
+    checkForSchemaMutation();
+    final String normalized;
+    if (encoding == null || "none".equalsIgnoreCase(encoding) || "float32".equalsIgnoreCase(encoding))
+      normalized = null;
+    else if ("float16".equalsIgnoreCase(encoding))
+      normalized = "float16";
+    else
+      throw new SchemaException("Unsupported encoding '" + encoding + "' (supported: none, float32, float16)");
+    if (normalized != null && type != Type.ARRAY_OF_FLOATS)
+      throw new SchemaException("Cannot set the encoding of property '" + owner.getName() + "." + name
+          + "': only an ARRAY_OF_FLOATS property has one, this is " + type);
+    if (normalized != null)
+      prepareForHalfFloats();
+    if (!Objects.equals(this.encoding, normalized))
+      publish(() -> this.encoding = normalized);
+    forgetUnrestoredAttribute("encoding");
+    return this;
+  }
+
+  /**
+   * A declaration is refused over stored values that rounding would change, and while a server of the cluster does not know the
+   * encoding. A schema loaded from file states one already accepted, on this node or on the leader: there only the label is due.
+   */
+  private void prepareForHalfFloats() {
+    final LocalSchema localSchema = owner.getSchema().getEmbedded();
+    final DatabaseInternal database = (DatabaseInternal) localSchema.getDatabase();
+    final String what = "the FLOAT16 encoding of property '" + owner.getName() + "." + name + "'";
+    final boolean loading = localSchema.isReadingFromFile();
+    if (!loading && encoding == null) {
+      if (!database.getWrappedDatabaseInstance().canWriteHalfFloatArrays())
+        throw new SchemaException("Cannot set " + what + ": a server of the cluster does not know it yet. Upgrade every server first");
+      ExistingRecordsCheck.requireValues(database.getWrappedDatabaseInstance(), owner, this,
+          DocumentValidator.StoredValueConstraints.float16Only(), what);
+    }
+    if (database.getMode() == ComponentFile.MODE.READ_WRITE)
+      try {
+        localSchema.getDictionary().fenceHalfFloatArrays();
+      } catch (final IOException e) {
+        if (!loading)
+          throw new SchemaException("Cannot set " + what + ": the dictionary cannot be relabelled", e);
+        LogManager.instance().log(this, Level.SEVERE, "Database '%s': cannot relabel the dictionary for %s, an older build could still open it",
+            e, database.getName(), what);
+      }
   }
 
   @Override
@@ -813,6 +863,7 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
     copy.hidden = hidden;
     copy.external = external;
     copy.compression = compression;
+    copy.encoding = encoding;
     copy.max = max;
     copy.min = min;
     copy.regexp = regexp;

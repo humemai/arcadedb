@@ -881,6 +881,7 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
 
     final Property property = type.getPolymorphicPropertyIfExists(name);
     if (property != null) {
+      final Object converted;
       // A TIMESERIES column is converted once, by ColumnDefinition.storableValue at the append, the contract every ingestion
       // surface shares: converting it here first would hand that contract a value already coerced to the declared class
       // (issue #10137)
@@ -896,13 +897,15 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
         // A MAP DESTINED FOR AN EMBEDDED PROPERTY NEVER REACHES HERE: setTransformValue(), WHICH EVERY CALLER RUNS
         // FIRST, HAS ALREADY MATERIALISED IT INTO A MutableEmbeddedDocument (OR REFUSED IT), SO THE TYPE RESOLUTION
         // AND THE "ofType" CONSTRAINT LIVE IN ONE PLACE RATHER THAN IN TWO THAT COULD ONLY EVER DISAGREE (#6819).
-        return Type.convert(database, value, javaImplementation, property);
+        converted = Type.convert(database, value, javaImplementation, property);
       } catch (final Exception e) {
         throw new IllegalArgumentException(
             "Cannot convert type '" + value.getClass() + "' to '" + property.getType().name() + "' found in property " +
                 "'" + name
                 + "'", e);
       }
+      // the record holds what it will read back: the values of the property's encoding
+      return property.getEncoding() != null && converted instanceof float[] floats ? Type.roundToFloat16(floats, property) : converted;
     }
 
     // An undeclared property stores a java.time.Duration or Period as the CypherDuration a declared DURATION property converts it
@@ -923,6 +926,9 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
    */
   public Object convertCollectionElement(final String name, final Object element) {
     final Property property = type != null ? type.getPolymorphicPropertyIfExists(name) : null;
+    // SET v[0] = x writes into the array of an encoded property: round it, as a whole-value write does
+    if (element instanceof Number && property != null && property.getEncoding() != null)
+      return Type.roundToFloat16(new float[] { (Float) Type.convert(database, element, Float.class, property) }, property)[0];
     if (element == null || property == null || property.getOfType() == null)
       return element;
 

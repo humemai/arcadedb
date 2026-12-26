@@ -156,6 +156,8 @@ public class FetchFromSchemaTypesStep extends AbstractFetchFromSchemaListStep {
             final String cmp = property.getCompression();
             if (cmp != null && !"none".equalsIgnoreCase(cmp))
               propRes.setProperty("compression", cmp);
+            if (property.getEncoding() != null)
+              propRes.setProperty("encoding", property.getEncoding());
             if (property.getMin() != null)
               propRes.setProperty("min", property.getMin());
             if (property.getMax() != null)

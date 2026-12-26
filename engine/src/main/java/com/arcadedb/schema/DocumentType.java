@@ -195,6 +195,7 @@ public interface DocumentType {
     applyAttribute(prop, "hidden", onRefusedAttribute, () -> p.setHidden(prop.getBoolean("hidden")));
     applyAttribute(prop, "external", onRefusedAttribute, () -> p.setExternal(prop.getBoolean("external")));
     applyAttribute(prop, "compression", onRefusedAttribute, () -> p.setCompression(prop.getString("compression")));
+    applyAttribute(prop, "encoding", onRefusedAttribute, () -> p.setEncoding(prop.getString("encoding")));
     applyAttribute(prop, "max", onRefusedAttribute, () -> p.setMax(prop.getString("max")));
     applyAttribute(prop, "min", onRefusedAttribute, () -> p.setMin(prop.getString("min")));
     applyAttribute(prop, "regexp", onRefusedAttribute, () -> p.setRegexp(prop.getString("regexp")));

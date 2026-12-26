@@ -210,8 +210,11 @@ public class GraphBatch implements AutoCloseable {
   /** {@link #declaredPropertyFlags}: the edge type declares at least one property, own or inherited. */
   private static final int TYPE_DECLARES_PROPERTIES = 1;
 
-  /** {@link #declaredPropertyFlags}: the edge type declares an EXTERNAL property, own or inherited (issue #9814). */
-  private static final int TYPE_DECLARES_EXTERNAL = 2;
+  /**
+   * {@link #declaredPropertyFlags}: the edge type declares a property only the record serializer writes right, own or inherited:
+   * an EXTERNAL one (issue #9814) or one with an encoding.
+   */
+  private static final int TYPE_NEEDS_SAVE = 2;
 
   /**
    * Test-only fault-injection hook. Invoked just before each {@link #createVertices} commit with
@@ -1618,7 +1621,7 @@ public class GraphBatch implements AutoCloseable {
     // place that honors Property.isExternal(): an EXTERNAL value written that way is stored INLINE and the paired bucket stays
     // empty, silently breaking the contract of small primary records (issue #9814). Such a type takes the ordinary save() path,
     // the one a multi-type flush already takes.
-    if (singleBucket && (bucketTypeFlags.get(firstBucket) & TYPE_DECLARES_EXTERNAL) == 0) {
+    if (singleBucket && (bucketTypeFlags.get(firstBucket) & TYPE_NEEDS_SAVE) == 0) {
       // Asked again before the buffer is serialized: the user bound to the thread when the edges were buffered is not
       // necessarily the one flushing them
       database.checkPermissionsOnFile(firstBucket, SecurityDatabaseUser.ACCESS.CREATE_RECORD);
@@ -1686,14 +1689,14 @@ public class GraphBatch implements AutoCloseable {
 
   /**
    * What the type owning {@code bucketId} declares, as {@code TYPE_DECLARES_*} flags: any property at all (polymorphically,
-   * so inherited ones count) and, among them, an EXTERNAL one (issue #9814). Evaluated once per bucket per flush.
+   * so inherited ones count) and, among them, an EXTERNAL (issue #9814) or encoded one. Evaluated once per bucket per flush.
    */
   private int declaredPropertyFlags(final int bucketId) {
     int flags = 0;
     for (final Property property : database.getSchema().getTypeByBucketId(bucketId).getPolymorphicProperties()) {
       flags |= TYPE_DECLARES_PROPERTIES;
-      if (property.isExternal())
-        return flags | TYPE_DECLARES_EXTERNAL;
+      if (property.isExternal() || property.getEncoding() != null)
+        return flags | TYPE_NEEDS_SAVE;
     }
     return flags;
   }

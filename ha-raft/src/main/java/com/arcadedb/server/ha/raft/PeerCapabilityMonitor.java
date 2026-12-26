@@ -542,9 +542,10 @@ final class PeerCapabilityMonitor {
     ha.fullTextCorpusDeltaCapability.invalidate();
   }
 
-  /** Drops the cached {@link #canWriteFixedWidthFloatArrays} answer; called when the membership changes. */
+  /** Drops the cached answers about the float array forms; called when the membership changes. */
   void invalidateFixedWidthFloatArraysCapability() {
     ha.fixedWidthFloatArraysCapability.invalidate();
+    ha.halfFloatArraysCapability.invalidate();
   }
 
   /**
@@ -563,6 +564,11 @@ final class PeerCapabilityMonitor {
    */
   public boolean canWriteDownsampledGranularity() {
     return allPeersSupportOnceAsked(PeerCapabilities.TS_DOWNSAMPLED_GRANULARITY, false);
+  }
+
+  /** Whether every peer reads an array of 16-bit floats; until then the 32-bit form of the same values is written. */
+  public boolean canWriteHalfFloatArrays() {
+    return ha.halfFloatArraysCapability.isCapable();
   }
 
   /** Substitutes how a capability probe is made, so the fan-out can be driven without a network. */

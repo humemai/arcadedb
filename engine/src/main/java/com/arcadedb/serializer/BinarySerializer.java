@@ -38,6 +38,7 @@ import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.Dictionary;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.engine.PageManager;
@@ -80,6 +81,7 @@ import org.locationtech.spatial4j.shape.Point;
 import org.locationtech.spatial4j.shape.Rectangle;
 import org.locationtech.spatial4j.shape.Shape;
 
+import java.io.IOException;
 import java.lang.reflect.Array;
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -1182,6 +1184,12 @@ public class BinarySerializer {
       content.putFloatArray(floats);
       break;
     }
+    case BinaryTypes.TYPE_ARRAY_OF_FLOATS_HALF: {
+      final float[] floats = (float[]) value;
+      content.putUnsignedNumber(floats.length);
+      content.putHalfFloatArray(floats);
+      break;
+    }
     case BinaryTypes.TYPE_ARRAY_OF_DOUBLES_FIXED: {
       final double[] doubles = value instanceof double[] array ? array : unbox((Double[]) value);
       content.putUnsignedNumber(doubles.length);
@@ -1446,6 +1454,9 @@ public class BinarySerializer {
     case BinaryTypes.TYPE_ARRAY_OF_FLOATS_FIXED:
       value = content.getFloatArray(checkDeserializedCount(content.getUnsignedNumber(), content));
       break;
+    case BinaryTypes.TYPE_ARRAY_OF_FLOATS_HALF:
+      value = content.getHalfFloatArray(checkDeserializedCount(content.getUnsignedNumber(), content));
+      break;
     case BinaryTypes.TYPE_ARRAY_OF_DOUBLES_FIXED:
       value = content.getDoubleArray(checkDeserializedCount(content.getUnsignedNumber(), content));
       break;
@@ -1607,7 +1618,26 @@ public class BinarySerializer {
       final String propertyName = validNames[i];
       Object value = validValues[i];
       // INLINE AND EXTERNAL ALIKE: THE EXTERNAL BLOB CARRIES THE SAME TYPE BYTE (issue #10856)
-      byte type = storageTypeOf(validTypes[i]);
+      byte type = validTypes[i];
+      // NOT INSIDE ANOTHER RECORD: THE CHECK OF THE STORED VALUES THAT ACCEPTED THE ENCODING DOES NOT SEE THOSE
+      if (type == BinaryTypes.TYPE_ARRAY_OF_FLOATS && validDefs[i] != null && validDefs[i].getEncoding() != null
+          && !(record instanceof EmbeddedDocument)) {
+        // A VALUE SET THROUGH THE RECORD IS ROUNDED ALREADY: THIS REFUSES ONE THAT WAS NOT AND DOES NOT FIT
+        value = Type.roundToFloat16(value instanceof float[] floats ? floats : unbox((Float[]) value), validDefs[i]);
+        // A READ WRITES NOTHING TO DISK, SO IT NEITHER NEEDS THE FORM NOR MAY LABEL THE DATABASE
+        final DatabaseInternal internal = (DatabaseInternal) database;
+        if (!readOnly && internal.getMode() == ComponentFile.MODE.READ_WRITE && internal.getWrappedDatabaseInstance().canWriteHalfFloatArrays()) {
+          try {
+            dictionary.fenceHalfFloatArrays();
+          } catch (final IOException e) {
+            throw new SerializationException("Cannot write property '" + propertyName + "' in the FLOAT16 form: the dictionary cannot be "
+                + "relabelled", e);
+          }
+          type = BinaryTypes.TYPE_ARRAY_OF_FLOATS_HALF;
+        } else
+          type = storageTypeOf(type);
+      } else
+        type = storageTypeOf(type);
 
       // WRITE PROPERTY ID FROM THE DICTIONARY
       header.putUnsignedNumber(dictionary.getIdByName(propertyName, true));

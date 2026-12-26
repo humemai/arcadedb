@@ -113,6 +113,11 @@ public abstract class BasePage {
     this.content.getFloatArrayAt(PAGE_HEADER_SIZE + index, values, count);
   }
 
+  /** The half twin of {@link #readFloatArray(int, float[], int)}. */
+  public void readHalfFloatArray(final int index, final float[] values, final int count) {
+    this.content.getHalfFloatArrayAt(PAGE_HEADER_SIZE + index, values, count);
+  }
+
   /**
    * Reads a signed variable-length number. Allocates the returned pair on every call: a hot path uses
    * {@link #readNumber(int)} and {@link #readNumberSize(int)} instead.

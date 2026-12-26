@@ -69,6 +69,8 @@ public abstract class AbstractProperty implements Property {
   // normalises "none" / null / "" all to null on write. Direct field reads from outside this class would see
   // null when the user wrote "none"; always use the getter.
   protected volatile     String              compression     = null;
+  // "float16" or null, the 32-bit default
+  protected volatile     String              encoding        = null;
   protected volatile     String              max             = null;
   protected volatile     String              min             = null;
   // the pattern and its compiled form, published as one value so a reader never pairs one with the other's predecessor
@@ -447,6 +449,11 @@ public abstract class AbstractProperty implements Property {
   }
 
   @Override
+  public String getEncoding() {
+    return encoding;
+  }
+
+  @Override
   public String getMax() {
     return max;
   }
@@ -542,6 +549,8 @@ public abstract class AbstractProperty implements Property {
       json.put("external", external);
     if (compression != null && !"none".equalsIgnoreCase(compression))
       json.put("compression", compression);
+    if (encoding != null)
+      json.put("encoding", encoding);
     if (max != null)
       json.put("max", max);
     if (min != null)

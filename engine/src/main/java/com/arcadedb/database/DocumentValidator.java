@@ -454,7 +454,7 @@ public class DocumentValidator {
    * @param regexp    pattern the value has to match, or null
    */
   public record StoredValueConstraints(boolean checkType, String min, String max, String regexp, Pattern pattern,
-                                       long regexTimeoutMs) {
+                                       long regexTimeoutMs, boolean float16) {
     /**
      * Compiles the pattern once, so the scan over a whole type does not compile it per record, and refuses an invalid one
      * up front rather than only when the first record is read.
@@ -469,11 +469,17 @@ public class DocumentValidator {
       }
       // read once per scan, not per record
       return new StoredValueConstraints(checkType, min, max, regexp, pattern,
-          regexp != null ? GlobalConfiguration.COMMAND_REGEX_TIMEOUT.getValueAsLong(database) : 0L);
+          regexp != null ? GlobalConfiguration.COMMAND_REGEX_TIMEOUT.getValueAsLong(database) : 0L, false);
     }
 
     public static StoredValueConstraints of(final Database database, final Property p) {
-      return of(database, true, p.getMin(), p.getMax(), p.getRegexp());
+      final StoredValueConstraints c = of(database, true, p.getMin(), p.getMax(), p.getRegexp());
+      return p.getEncoding() == null ? c : new StoredValueConstraints(true, c.min, c.max, c.regexp, c.pattern, c.regexTimeoutMs, true);
+    }
+
+    /** What the FLOAT16 encoding about to be set asks of the stored values, and nothing else. */
+    public static StoredValueConstraints float16Only() {
+      return new StoredValueConstraints(false, null, null, null, null, 0L, true);
     }
 
     /**
@@ -483,8 +489,18 @@ public class DocumentValidator {
     public boolean canBeViolatedOn(final Property p) {
       final Type type = p.getType();
       return checkType && (isScalarType(type) || type == Type.STRING || isShapeCheckedType(type)) || min != null || max != null
-          || regexp != null;
+          || regexp != null || float16;
     }
+  }
+
+  /** Whether the stored value is an array of floats that 16 bits hold as they are. */
+  private static boolean isExactInFloat16(final Object value) {
+    if (!(value instanceof float[] floats))
+      return false;
+    for (final float f : floats)
+      if (Float.compare(Float.float16ToFloat(Float.floatToFloat16(f)), f) != 0)
+        return false;
+    return true;
   }
 
   /**
@@ -507,6 +523,10 @@ public class DocumentValidator {
       return;
 
     final Type type = p.getType();
+    if (constraints.float16() && !isExactInFloat16(stored))
+      throwValidationException(document.getType(), p, ValidationException.Kind.TYPE,
+          "cannot have the FLOAT16 encoding over a stored value that is not an array of floats 16 bits hold exactly (create a new property with the "
+              + "encoding and copy the values into it): " + truncatedValue(stored));
     // Every value has a string form, so converting cannot be what accepts it: an index on the property compares its keys as
     // text, while a scan compares the stored number, date or boolean natively, and the two disagree on ranges and order
     // (issue #10204)

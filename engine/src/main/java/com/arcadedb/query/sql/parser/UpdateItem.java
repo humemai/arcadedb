@@ -146,7 +146,7 @@ public class UpdateItem extends SimpleNode {
       // MutableDocument.set() (issue #14979). Only for a modifier that writes an element of that collection (an index or a range
       // of a List, a key of a Map): a write the target refuses or ignores keeps the error it had
       Object element = newValue;
-      if (writesCollectionElement(val) && doc.isElement() && doc.toElement() instanceof MutableDocument record)
+      if ((writesCollectionElement(val) || val instanceof float[]) && doc.isElement() && doc.toElement() instanceof MutableDocument record)
         element = record.convertCollectionElement(propName, newValue);
       leftModifier.setValue(doc, val, element, context);
       // SET m.k = v / SET l[0] = v reach into the Map or List the record already holds and write into it, without

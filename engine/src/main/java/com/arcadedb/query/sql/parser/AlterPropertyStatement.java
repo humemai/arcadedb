@@ -43,7 +43,7 @@ import java.util.Set;
 public class AlterPropertyStatement extends DDLStatement {
   /** The settings ALTER PROPERTY can change, in the order its documentation lists them. */
   private static final List<String> SUPPORTED_SETTINGS = List.of("name", "readonly", "mandatory", "notnull", "hidden", "external",
-      "compression", "max", "min", "default", "regexp");
+      "compression", "encoding", "max", "min", "default", "regexp");
 
   /**
    * The settings that are flags: a statement that names one of them without a value turns it on, as the same flag in
@@ -140,6 +140,9 @@ public class AlterPropertyStatement extends DDLStatement {
         oldValue = property.getCompression();
         // null clears, as in CREATE PROPERTY: the text "null" is not a compression (issue #10099)
         property.setCompression(PropertyAttributeValues.asText(finalValue));
+      } else if ("encoding".equalsIgnoreCase(setting)) {
+        oldValue = property.getEncoding();
+        property.setEncoding(PropertyAttributeValues.asText(finalValue));
       } else if ("max".equalsIgnoreCase(setting)) {
         oldValue = property.getMax();
         requireStoredValuesWithin(db, typez, property, finalValue, null, "" + finalValue, null, "MAX " + finalValue);
