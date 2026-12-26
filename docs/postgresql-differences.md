@@ -610,7 +610,7 @@ COPY (SELECT id, name FROM person ORDER BY id) TO STDOUT WITH (FORMAT csv, HEADE
 COPY person FROM STDIN WITH (FORMAT csv, HEADER MATCH);
 ```
 
-`COPY ... TO STDOUT` and `COPY ... FROM STDIN` run in the text and the CSV format, with the older spelling without parentheses too, over both protocols, so `\copy` of `psql`, `copy()` of psycopg, `CopyManager` of pgjdbc, and the data of a `pg_dump` file work (`PostgreSQLCopyTest`, against PostgreSQL 18). A value is written in the text that an answer has, and is read as a string constant of `INSERT ... VALUES` is, so types, defaults, identity columns, constraints, foreign keys, and permissions are those of an `INSERT`. An error names the line, and a load that fails or that the client gives up keeps no row. The rows of a load go to the transaction one by one and are not held as text.
+`COPY ... TO STDOUT` and `COPY ... FROM STDIN` run in the text and the CSV format, with the older spelling without parentheses too, over both protocols, so `\copy` of `psql`, `copy()` of psycopg, `CopyManager` of pgjdbc, and the data of a `pg_dump` file work (`PostgreSQLCopyTest`, against PostgreSQL 18). A value is written in the text that an answer has, and is read as a string constant of `INSERT ... VALUES` is, so types, defaults, identity columns, constraints, foreign keys, and permissions are those of an `INSERT`. Without a column list, the record id `rid` that a type made in `sql` shows is left out both ways. An error names the line, and a load that fails or that the client gives up keeps no row. The rows of a load go to the transaction one by one and are not held as text.
 
 | topic | PostgreSQL 18 | `postgresql` |
 | --- | --- | --- |

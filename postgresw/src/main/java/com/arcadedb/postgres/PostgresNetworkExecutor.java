@@ -114,6 +114,7 @@ import com.arcadedb.query.sql.parser.SelectStatement;
 import com.arcadedb.query.sql.parser.Statement;
 import com.arcadedb.query.sql.parser.UpdateStatement;
 import com.arcadedb.query.sql.parser.WhereClause;
+import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
@@ -2008,7 +2009,8 @@ public class PostgresNetworkExecutor extends Thread {
       if (PostgresCopyStatement.isCopy(query.query)) {
         final PostgresCopyStatement copy = parseCopy(query.language, query.query);
         final Statement inner = "sql".equalsIgnoreCase(query.language) ? parseStatement(copy.getQuery()) : null;
-        beginSimpleQueryBlock(query, false);
+        // what the query of a COPY TO does, not the COPY around it, says which isolation its autocommit transaction has
+        beginSimpleQueryBlock(copy.isFrom() ? query : new Query(query.language, copy.getQuery(), query.offset), false);
         final int rows = copy.isFrom() ? copyIn(copy, query.language) : copyOut(copy, query.language, NO_PARAMETERS, inner, profile);
         // Unlike the ordinary path below, the CopyData/CopyDone are already sent when this commits, so a failed
         // commit is reported after them - the same order as PostgreSQL, whose finish_xact_command() follows DoCopy()
@@ -4334,6 +4336,8 @@ public class PostgresNetworkExecutor extends Thread {
           PostgresCopyStatement.SQLSTATE_FEATURE_NOT_SUPPORTED);
     applySessionToLanguage(language);
     blockRanStatement = true;
+    // a position in a statement made for the load would point nowhere in the one the client sent
+    errorQueryText = null;
     final PostgreSQLQueryEngine engine = (PostgreSQLQueryEngine) database.getQueryEngine(language);
 
     try (final RunningStatement statement = startStatement(language, copy.getQuery())) {
@@ -4342,8 +4346,8 @@ public class PostgresNetworkExecutor extends Thread {
       final String insert;
       try (final QueryAdmissionGate.Ticket ignored = QueryAdmissionGate.getInstance().admit()) {
         if (columns.isEmpty()) {
-          names = engine.describe("SELECT * FROM ONLY " + copy.getTable()).stream().map(PostgreSQLResultSet.Column::name).toList();
-          columns = names.stream().map(name -> '"' + name.replace("\"", "\"\"") + '"').toList();
+          names = copyColumnsOfTable(engine, copy);
+          columns = names.stream().map(PostgresNetworkExecutor::quoteColumn).toList();
         }
         // OVERRIDING SYSTEM VALUE: PostgreSQL's COPY writes what the data says into an identity column too
         insert = "INSERT INTO " + copy.getTable() + " (" + String.join(", ", columns) + ") OVERRIDING SYSTEM VALUE VALUES ("
@@ -4402,6 +4406,24 @@ public class PostgresNetworkExecutor extends Thread {
     }
   }
 
+  /**
+   * The columns of a COPY that lists none. {@code SELECT *} of a type made in {@code sql} has its record id, {@code rid}, too,
+   * which no {@code INSERT} can write: it is left out, unless the type declares a property of that name.
+   */
+  private List<String> copyColumnsOfTable(final PostgreSQLQueryEngine engine, final PostgresCopyStatement copy) {
+    final List<String> names = engine.describe("SELECT * FROM ONLY " + copy.getTable()).stream().map(PostgreSQLResultSet.Column::name)
+        .toList();
+    final Schema schema = database.getSchema();
+    if (names.contains("rid") && schema.existsType(copy.getTableName()) && !schema.getType(copy.getTableName())
+        .existsPolymorphicProperty("rid"))
+      return names.stream().filter(name -> !name.equals("rid")).toList();
+    return names;
+  }
+
+  private static String quoteColumn(final String name) {
+    return '"' + name.replace("\"", "\"\"") + '"';
+  }
+
   private static String abbreviate(final String line) {
     return line.length() <= 100 ? line : line.substring(0, 100) + "...";
   }
@@ -4437,6 +4459,8 @@ public class PostgresNetworkExecutor extends Thread {
           }
         }
         case 'c' -> {
+          // a CopyDone has no body; one that declares some is read past, so that the next message is found
+          channel.getDataInput().skipNBytes(length);
           try (final QueryAdmissionGate.Ticket ignored = QueryAdmissionGate.getInstance().admit()) {
             reader.finish();
           }
@@ -4513,16 +4537,21 @@ public class PostgresNetworkExecutor extends Thread {
   private int copyOutAdmitted(final PostgresCopyStatement copy, final String language, final Object[] parameters,
       final Statement parsed, final QueryProfile profile) throws IOException {
     blockRanStatement = true;
-    final String queryText = copy.getQuery();
+    String queryText = copy.getQuery();
     final long engineStart = System.nanoTime();
 
     Map<String, PostgresType> columns = "sql".equalsIgnoreCase(language) ? getColumnsFromQuerySchema(queryText, parsed) : null;
 
     if (PostgresQueryLanguages.POSTGRESQL.equals(language)) {
       applySessionToLanguage(language);
+      errorQueryText = null;
+      final PostgreSQLQueryEngine engine = (PostgreSQLQueryEngine) database.getQueryEngine(language);
+      if (copy.getTable() != null && copy.getColumns().isEmpty())
+        queryText = "SELECT " + String.join(", ", copyColumnsOfTable(engine, copy).stream().map(PostgresNetworkExecutor::quoteColumn).toList())
+            + " FROM ONLY " + copy.getTable();
       checkReadOnlyBlock(language, queryText);
       // asked of the plan first: a write or a DROP without rows to copy must not run and then be refused
-      if (((PostgreSQLQueryEngine) database.getQueryEngine(language)).describe(toEngineText(language, queryText)).isEmpty())
+      if (engine.describe(toEngineText(language, queryText)).isEmpty())
         throw new PostgresCopyStatement.CopyException("COPY query must have a RETURNING clause", "0A000");
       final PostgresLanguageAnswer answer = PostgresLanguageAnswer.of(
           database.command(language, toEngineText(language, queryText), server.getConfiguration(), parameters), database);

@@ -21,6 +21,7 @@ package com.arcadedb.postgres;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CharsetDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -55,6 +56,10 @@ final class PostgresCopyReader {
   private final byte                  quote;
   private final byte                  escape;
 
+  private final CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder();
+
+  // where a field is put together from its line
+  private byte[]  field = new byte[256];
   private byte[]  line = new byte[256];
   private int     length;
   private long    lineNumber;
@@ -86,9 +91,9 @@ final class PostgresCopyReader {
     return lineNumber;
   }
 
-  /** The text of the line being read, for the message of an error. */
+  /** The start of the text of the line being read, for the message of an error: a line can be very long. */
   String lineText() {
-    return new String(line, 0, length, StandardCharsets.UTF_8);
+    return new String(line, 0, Math.min(length, 512), StandardCharsets.UTF_8);
   }
 
   void feed(final byte[] data, final int count) throws IOException {
@@ -197,8 +202,10 @@ final class PostgresCopyReader {
       rows.row(fields);
     length = 0;
     // a line that made the buffer grow is not kept for the ones after it
-    if (line.length > 64 * 1024)
+    if (line.length > 64 * 1024) {
       line = new byte[256];
+      field = new byte[256];
+    }
     heap.endRow();
   }
 
@@ -215,7 +222,9 @@ final class PostgresCopyReader {
 
   private List<String> textFields() {
     final List<String> fields = new ArrayList<>();
-    final byte[] value = new byte[length];
+    if (field.length < length)
+      field = new byte[line.length];
+    final byte[] value = field;
     int i = 0;
     while (true) {
       final int start = i;
@@ -259,7 +268,9 @@ final class PostgresCopyReader {
 
   private List<String> csvFields() {
     final List<String> fields = new ArrayList<>();
-    final byte[] value = new byte[length];
+    if (field.length < length)
+      field = new byte[line.length];
+    final byte[] value = field;
     int i = 0;
     while (true) {
       final int start = i;
@@ -297,12 +308,17 @@ final class PostgresCopyReader {
     return Arrays.equals(line, start, end, nullBytes, 0, nullBytes.length);
   }
 
-  private static String decode(final byte[] value, final int size) {
-    for (int i = 0; i < size; i++)
+  private String decode(final byte[] value, final int size) {
+    boolean ascii = true;
+    for (int i = 0; i < size; i++) {
       if (value[i] == 0)
         throw new PostgresCopyStatement.CopyException("invalid byte sequence for encoding \"UTF8\": 0x00", "22021");
+      ascii &= value[i] > 0;
+    }
+    if (ascii)
+      return new String(value, 0, size, StandardCharsets.ISO_8859_1);
     try {
-      return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(value, 0, size)).toString();
+      return decoder.decode(ByteBuffer.wrap(value, 0, size)).toString();
     } catch (final CharacterCodingException e) {
       throw new PostgresCopyStatement.CopyException("invalid byte sequence for encoding \"UTF8\"", "22021");
     }

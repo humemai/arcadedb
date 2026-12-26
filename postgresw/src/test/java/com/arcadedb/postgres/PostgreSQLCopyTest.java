@@ -125,6 +125,8 @@ class PostgreSQLCopyTest extends PostgreSQLSideBySideTestBase {
       new Load("COPY item (name, code) FROM STDIN (FORMAT csv)", "a,x\rb,y"),
       new Load("COPY item (name) FROM STDIN", "a\rb\n"),
       // the errors: none of them leaves a row
+      new Load("COPY item (name, code) FROM STDIN (DELIMITER 'n')", "anb\n"),
+      new Load("COPY item (name, code) FROM STDIN (FORMAT csv, FORCE_NULL code)", "a,\n"),
       new Load("COPY item (name, code) FROM STDIN (FORMAT csv, FORCE_NOT_NULL (cdoe))", "a,\n"),
       new Load("COPY item (name, code) FROM STDIN (FORMAT csv, FORCE_NULL (qty))", "a,\n"),
       new Load("COPY item (name, qty) FROM STDIN", "a\t1\nb\tmany\n"),
@@ -257,6 +259,32 @@ class PostgreSQLCopyTest extends PostgreSQLSideBySideTestBase {
         load.endCopy();
       }).isInstanceOfSatisfying(SQLException.class, e -> assertThat(e.getSQLState()).isEqualTo("22P02"));
       assertThat(count(connection)).isZero();
+    }
+  }
+
+  @Test
+  void aTypeOfSqlIsCopiedWithoutItsRecordId() throws Exception {
+    try (final Connection connection = arcade("")) {
+      getServerDatabase(0, getDatabaseName()).command("sql", "CREATE DOCUMENT TYPE made");
+      getServerDatabase(0, getDatabaseName()).command("sql", "CREATE PROPERTY made.name STRING");
+      assertThat(in(connection, "COPY made FROM STDIN", "a\n")).isEqualTo("    1 rows\n");
+      assertThat(out(connection, "COPY made TO STDOUT")).isEqualTo("a\n");
+    }
+  }
+
+  @Test
+  void anErrorOfACopyHasNoPositionInAStatementTheClientNeverSent() throws Exception {
+    try (final Connection connection = arcade("")) {
+      run(connection, "CREATE TABLE t (id int PRIMARY KEY)");
+      for (final String copy : List.of("COPY (SELECT nosuch FROM t) TO STDOUT", "COPY t (nosuch) TO STDOUT", "COPY t (nosuch) FROM STDIN")) {
+        try (final Statement statement = connection.createStatement()) {
+          statement.execute(copy);
+          throw new AssertionError("ran: " + copy);
+        } catch (final PSQLException e) {
+          assertThat(e.getSQLState()).as(copy).isEqualTo("42703");
+          assertThat(e.getServerErrorMessage().getPosition()).as(copy).isZero();
+        }
+      }
     }
   }
 

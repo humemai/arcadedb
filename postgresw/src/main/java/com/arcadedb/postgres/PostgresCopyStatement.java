@@ -95,6 +95,7 @@ public final class PostgresCopyStatement {
   // COPY ... FROM STDIN, which the postgresql language alone runs (fork issue #959)
   private boolean           from;
   private String            table;
+  private String            tableName;
   private List<String>      columns     = Collections.emptyList();
   private List<String>      columnNames = Collections.emptyList();
   private boolean           headerMatch;
@@ -133,6 +134,11 @@ public final class PostgresCopyStatement {
   /** The table of a COPY of the {@code postgresql} language, as SQL writes it, or {@code null} for the query form. */
   String getTable() {
     return table;
+  }
+
+  /** The name of {@link #getTable} without its schema, as the schema has it: an unquoted one folded to lower case. */
+  String getTableName() {
+    return tableName;
   }
 
   /** The columns the statement lists, as SQL writes them; empty for all of them. */
@@ -215,7 +221,11 @@ public final class PostgresCopyStatement {
    * names as the client wrote them, and {@code FROM STDIN} is read instead of refused.
    */
   static PostgresCopyStatement parseForLanguage(final String text) {
-    return parse(text, true);
+    final PostgresCopyStatement copy = parse(text, true);
+    // as PostgreSQL: such a character is written behind a backslash, where it means something else to the reader
+    if (copy != null && copy.format == Format.TEXT && "\\.abcdefghijklmnopqrstuvwxyz0123456789".indexOf(copy.delimiter) >= 0)
+      throw new CopyException("COPY delimiter cannot be \"" + copy.delimiter + '"', "22023");
+    return copy;
   }
 
   private static PostgresCopyStatement parse(final String text, final boolean language) {
@@ -254,9 +264,11 @@ public final class PostgresCopyStatement {
     final StringBuilder qualified = new StringBuilder();
     String table = identifier(tokens, i++);
     qualified.append(asWritten(tokens.get(i - 1)));
+    String folded = foldedName(tokens.get(i - 1));
     while (i + 1 < tokens.size() && tokens.get(i).isSymbol(".")) {
       table = identifier(tokens, i + 1);
       qualified.append('.').append(asWritten(tokens.get(i + 1)));
+      folded = foldedName(tokens.get(i + 1));
       i += 2;
     }
 
@@ -300,6 +312,7 @@ public final class PostgresCopyStatement {
     final PostgresCopyStatement copy = parseTail(source, tokens, i, false, language);
     if (language) {
       copy.table = qualified.toString();
+      copy.tableName = folded;
       copy.columns = written;
       copy.columnNames = names;
     }
@@ -674,6 +687,8 @@ public final class PostgresCopyStatement {
         } else if (name.equals("force_null") && (all || list != null)) {
           forceNullAll = all;
           forceNullColumns = list;
+        } else if (name.equals("force_not_null") || name.equals("force_null")) {
+          throw new CopyException("argument to option \"" + name + "\" must be a list of column names", "22023");
         } else if (!name.equals("on_error") || !requireValue(name, value).equalsIgnoreCase("stop"))
           throw new CopyException("COPY " + name.toUpperCase(Locale.ENGLISH) + " is not supported by this server",
               SQLSTATE_FEATURE_NOT_SUPPORTED);
