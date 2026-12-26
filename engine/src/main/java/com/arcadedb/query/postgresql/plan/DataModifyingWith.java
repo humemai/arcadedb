@@ -223,7 +223,8 @@ final class DataModifyingWith implements QueryPlan {
       if (own)
         transactions.commit();
       return answer;
-    } catch (final RuntimeException e) {
+    } catch (final RuntimeException | StackOverflowError thrown) {
+      final RuntimeException e = WriteErrors.asException(thrown);
       if (own && database.isTransactionActive()) {
         try {
           transactions.rollback();

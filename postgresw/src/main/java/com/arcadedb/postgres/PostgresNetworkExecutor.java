@@ -207,6 +207,8 @@ public class PostgresNetworkExecutor extends Thread {
    */
   static final String SQLSTATE_PROTOCOL_VIOLATION = "08P01";
   static final String SQLSTATE_PROGRAM_LIMIT_EXCEEDED = "54000";
+  static final String SQLSTATE_STATEMENT_TOO_COMPLEX  = "54001";
+  private static final String STACK_DEPTH_EXCEEDED    = "stack depth limit exceeded";
   static final String SQLSTATE_INVALID_PARAMETER_VALUE = "22023";
   static final String SQLSTATE_FEATURE_NOT_SUPPORTED = "0A000";
 
@@ -221,6 +223,11 @@ public class PostgresNetworkExecutor extends Thread {
   static final String SQLSTATE_INVALID_CATALOG_NAME = "3D000";
 
   private static final int                                            BUFFER_LENGTH    = 32 * 1024;
+  /**
+   * The stack of a session's thread. A statement is read, compiled, and evaluated by recursion over its tree, so a very
+   * long expression needs more than the default stack of a thread (fork issue #998). The memory is taken as it is used.
+   */
+  private static final long                                           STACK_SIZE       = 4L * 1024 * 1024;
   /**
    * The cap PostgreSQL itself puts on a startup packet ({@code PQ_STARTUP_MSG_LIMIT} in {@code pqcomm.c}).
    */
@@ -457,6 +464,7 @@ public class PostgresNetworkExecutor extends Thread {
 
   public PostgresNetworkExecutor(final ArcadeDBServer server, final Socket socket, final Database database,
       final PreAuthConnectionGate.Ticket preAuthTicket, final PostgresSslHelper sslHelper) throws IOException {
+    super(null, null, Constants.PRODUCT + "-postgres", STACK_SIZE);
     setName(Constants.PRODUCT + "-postgres/" + socket.getInetAddress());
     this.server = server;
     this.channel = new ChannelBinaryServer(socket, server.getConfiguration());
@@ -687,24 +695,28 @@ public class PostgresNetworkExecutor extends Thread {
               if (type != 'X' && (!revalidateUser() || !rebindReplacedDatabase()))
                 return;
 
-              switch (type) {
-              case 'P' -> parseCommand(length);
-              case 'B' -> bindCommand(length);
-              case 'E' -> executeCommand(length);
-              case 'Q' -> queryCommand(length);
-              case 'S' -> syncCommand();
-              case 'D' -> describeCommand(length);
-              case 'C' -> closeCommand(length);
-              case 'H' -> flushCommand();
-              // CopyData, CopyDone and CopyFail outside a COPY: a client that is still sending a COPY's data after the server failed it. PostgreSQL
-              // reads and ignores them, and the client then reads the error that ended the COPY; closing the connection lost that error.
-              case 'd', 'c', 'f' -> ignoreCopyMessage(type, length);
-              case 'X' -> {
-                // TERMINATE
-                shutdown = true;
-                return;
-              }
-              default -> throw new PostgresProtocolException("Message '" + type + "' not managed");
+              try {
+                switch (type) {
+                case 'P' -> parseCommand(length);
+                case 'B' -> bindCommand(length);
+                case 'E' -> executeCommand(length);
+                case 'Q' -> queryCommand(length);
+                case 'S' -> syncCommand();
+                case 'D' -> describeCommand(length);
+                case 'C' -> closeCommand(length);
+                case 'H' -> flushCommand();
+                // CopyData, CopyDone and CopyFail outside a COPY: a client that is still sending a COPY's data after the server failed it. PostgreSQL
+                // reads and ignores them, and the client then reads the error that ended the COPY; closing the connection lost that error.
+                case 'd', 'c', 'f' -> ignoreCopyMessage(type, length);
+                case 'X' -> {
+                  // TERMINATE
+                  shutdown = true;
+                  return;
+                }
+                default -> throw new PostgresProtocolException("Message '" + type + "' not managed");
+                }
+              } catch (final StackOverflowError tooDeep) {
+                failTooDeep(tooDeep, false);
               }
 
             }, NO_LENGTH_LIMIT, 'P', 'B', 'E', 'Q', 'S', 'D', 'C', 'H', 'X', 'd', 'c', 'f'))
@@ -1860,6 +1872,8 @@ public class PostgresNetworkExecutor extends Thread {
           break;
         statementStart = System.nanoTime();
       }
+    } catch (final StackOverflowError tooDeep) {
+      failTooDeep(tooDeep, true);
     } finally {
       messageLanguage = null;
       multiStatementQuery = false;
@@ -5184,7 +5198,7 @@ public class PostgresNetworkExecutor extends Thread {
 
       writeMessage("bind complete", null, '2', 4);
 
-    } catch (final Exception e) {
+    } catch (final Exception | StackOverflowError e) {
       // Best-effort drain of the remaining Bind message so the channel stays aligned
       // for the next message in the pipelined client request (Describe, Execute, Sync).
       boolean drainedCleanly = true;
@@ -5230,7 +5244,11 @@ public class PostgresNetworkExecutor extends Thread {
         drainedCleanly = false;
       }
       setExtendedProtocolError();
-      writeError(ERROR_SEVERITY.ERROR, clientMessage("Error on parsing bind message: " + e.getMessage(), e), sqlStateFor(e));
+      if (e instanceof final Exception failure)
+        writeError(ERROR_SEVERITY.ERROR, clientMessage("Error on parsing bind message: " + failure.getMessage(), failure),
+            sqlStateFor(failure));
+      else
+        writeError(ERROR_SEVERITY.ERROR, STACK_DEPTH_EXCEEDED, SQLSTATE_STATEMENT_TOO_COMPLEX);
       if (!drainedCleanly)
         shutdown = true;
     }
@@ -7733,6 +7751,22 @@ public class PostgresNetworkExecutor extends Thread {
 
   private void portalSuspendedResponse() {
     writeMessage("portal suspended response", null, 's', 4);
+  }
+
+  /**
+   * Answers a statement that is too deep for the stack of the thread with the error that PostgreSQL gives, {@code 54001}, and leaves
+   * the session as any other error of the message does. Whatever ran out of stack, reading the statement, planning it, or computing a
+   * row, has unwound up to here. A simple query calls this from {@code queryCommand()}, ahead of its ReadyForQuery.
+   */
+  private void failTooDeep(final StackOverflowError tooDeep, final boolean simpleQuery) {
+    // with the stack, which tells a deep statement from a recursion of the server that does not end
+    LogManager.instance().log(this, Level.FINE, "PSQL: stack depth limit exceeded", tooDeep);
+    if (simpleQuery)
+      failSimpleQuery(STACK_DEPTH_EXCEEDED, SQLSTATE_STATEMENT_TOO_COMPLEX);
+    else {
+      setExtendedProtocolError();
+      writeError(ERROR_SEVERITY.ERROR, STACK_DEPTH_EXCEEDED, SQLSTATE_STATEMENT_TOO_COMPLEX);
+    }
   }
 
   private void setErrorInTx() {

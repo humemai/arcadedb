@@ -93,7 +93,8 @@ public final class WritePlan {
       if (own)
         transactions.commit();
       return result;
-    } catch (final RuntimeException e) {
+    } catch (final RuntimeException | StackOverflowError thrown) {
+      final RuntimeException e = WriteErrors.asException(thrown);
       if (own && database.isTransactionActive()) {
         try {
           transactions.rollback();

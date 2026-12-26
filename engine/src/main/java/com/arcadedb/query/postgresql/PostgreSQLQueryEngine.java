@@ -1385,7 +1385,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       if (!(statement instanceof WithStatement with && with.modifiesData()))
         StatementGuard.current().check();
       return answer.outliveStatement();
-    } catch (final RuntimeException e) {
+    } catch (final RuntimeException | StackOverflowError thrown) {
+      final RuntimeException e = WriteErrors.asException(thrown);
       // not for a statement of a nested transaction, which is rolled back by itself, as to a savepoint (fork issue #751). The block
       // is the outermost transaction: BEGIN opens none inside another. A nested one that changed the schema fails the block when
       // it is rolled back, see owed()
@@ -2352,6 +2353,10 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     final Statement statement;
     try {
       statement = StatementParser.parse(query);
+    } catch (final StackOverflowError tooDeep) {
+      // the tree is built by recursion: a very long expression on a thread with a small stack (fork issue #998). Here and not
+      // in the parser, which also reads the stored expressions of a table, where an error is not to be kept as its state
+      throw new PostgreSQLEvaluationException("54001", "stack depth limit exceeded", tooDeep);
     } catch (final PostgreSQLFeatureNotSupportedException e) {
       if (e.getStatement().isEmpty())
         throw e;
