@@ -169,7 +169,6 @@ public final class CreateTablePlan {
     SERIAL, ALWAYS, BY_DEFAULT
   }
 
-  /** A column as it will be made. */
   /** The {@code START} of an identity column, which has to fit its type. */
   static long startValue(final long start, final long maximum) {
     if (start > maximum)
@@ -178,6 +177,7 @@ public final class CreateTablePlan {
     return start;
   }
 
+  /** A column as it will be made. */
   static final class Spec {
     final String           name;
     final SourcePosition   position;

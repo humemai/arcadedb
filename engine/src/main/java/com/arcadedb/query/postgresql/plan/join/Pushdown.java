@@ -427,7 +427,8 @@ public final class Pushdown {
    */
   private static boolean compares(final Expression expression) {
     return ExpressionCompiler.children(expression).stream().noneMatch(Expression.StringLiteral.class::isInstance)
-        && (expression instanceof Expression.InList || expression instanceof Expression.Quantified || expression instanceof Expression.Between || expression instanceof Expression.IsNull || expression instanceof Expression.BooleanTest
+        && (expression instanceof Expression.InList || expression instanceof Expression.Quantified || expression instanceof Expression.Between
+        || expression instanceof Expression.IsNull || expression instanceof Expression.BooleanTest
         || expression instanceof Expression.BinaryOp op && switch (op.operator()) {
           case EQUAL, NOT_EQUAL, LESS, LESS_OR_EQUAL, GREATER, GREATER_OR_EQUAL, IS_DISTINCT_FROM, IS_NOT_DISTINCT_FROM -> true;
           default -> false;

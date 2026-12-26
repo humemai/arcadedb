@@ -285,7 +285,8 @@ public final class InformationSchema {
             a.numericPrecision(), a.numericPrecisionRadix(), a.numericScale(),
             a.datetimePrecision(), null, null, null, null, null, null, null, null, null, null, null, db, column.type() == ColumnType.ENUM ? RelationalCatalog.SCHEMA : PG_CATALOG, a.udtName(), null,
             null, null, null, Integer.toString(position), "NO", yesNo(generation != null), generation,
-            counted ? Long.toString(start) : null, counted ? "1" : null, counted ? largest(column.type()) : null, counted ? "1" : null, "NO", "NEVER", null, "YES"));
+            counted ? Long.toString(start) : null, counted ? "1" : null, counted ? largest(column.type()) : null, counted ? "1" : null,
+            "NO", "NEVER", null, "YES"));
       }
     }
     for (final Views stored : catalog.views()) {

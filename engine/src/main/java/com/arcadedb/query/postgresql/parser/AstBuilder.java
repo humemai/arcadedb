@@ -757,8 +757,9 @@ final class AstBuilder {
   }
 
   /**
-   * An identity column counts from 1 in steps of 1 and does not start over (fork issue #221): an option of its sequence other than {@code START} (fork issue #954) is taken
-   * when it says that, and refused otherwise. {@code SEQUENCE NAME} is read by the caller.
+   * An identity column counts in steps of 1 and does not start over (fork issue #221). Its {@code START} is read (fork issue #954); another
+   * option of its sequence is taken when it says what the column does anyway, and refused otherwise. {@code SEQUENCE NAME} is read by the
+   * caller.
    */
   private static Long identityStart(final List<IdentityOptionContext> written) {
     final List<SequenceOptionContext> options = new ArrayList<>();
