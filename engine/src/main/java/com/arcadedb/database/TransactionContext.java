@@ -1326,7 +1326,8 @@ public class TransactionContext implements Transaction {
 
   /**
    * Sets a savepoint: {@link #rollbackToSavepoint} takes the records and the index entries of the transaction back to this moment.
-   * Schema changes are not taken back: after a schema statement the rollback is refused, and one made through the Java schema API
+   * Schema changes are not taken back here: after a schema statement that was reported (see {@link #reportSchemaChange()}) the
+   * rollback is refused; a query language that reports none takes its own back. One made through the Java schema API
    * is not noticed.
    * Savepoints stack and a name may repeat, the newest one being meant. There is no limit on their number or on what is changed
    * under them: what it takes to undo the changes is memory of the transaction, like the pages it writes, held until the savepoint
