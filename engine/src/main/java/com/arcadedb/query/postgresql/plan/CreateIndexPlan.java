@@ -51,6 +51,7 @@ import com.arcadedb.security.SecurityDatabaseUser;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Set;
 import java.util.Map;
 import java.util.function.Consumer;
 
@@ -161,9 +162,10 @@ public final class CreateIndexPlan {
 
   private PostgreSQLResultSet create(final Table table, final Consumer<DocumentType> permitted) {
     final String given = statement.name() == null ? null : statement.name().value();
-    if (given != null)
-      PostgreSQLQueryEngine.requireNameNotHeld(database, given);
-    if (given != null && AlterTablePlan.relationNamed(database, given)) {
+    // a dropped type does not hold the name of an index: PostgreSQL gives no row type to an index
+    if (given != null && PostgreSQLQueryEngine.isRelationNameHeld(database, given))
+      throw PostgreSQLEvaluationException.heldName(given);
+    if (given != null && AlterTablePlan.relationThere(database, given, null, Set.of())) {
       if (statement.ifNotExists())
         return answer("CREATE INDEX " + given + ": the relation exists, nothing to do");
       throw PostgreSQLEvaluationException.duplicateRelation(
