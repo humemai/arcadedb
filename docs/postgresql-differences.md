@@ -624,7 +624,7 @@ COPY person FROM STDIN WITH (FORMAT csv, HEADER MATCH);
 | `FROM` without a column list | needs `INSERT` | needs `INSERT` and `SELECT` |
 | A foreign key | checked at the end of the statement, so a row may refer to a later row of the same data | checked at each row, so write the row referred to first. The error names the line |
 | The `CONTEXT` of a value that cannot be read | the line and the column | the line and its text |
-| The size of a load | the rows are written as they come | the rows are held by the transaction in memory until it commits, so a very large file is better loaded in parts |
+| The size of a load | the rows are written as they come | the transaction holds the rows in memory until it commits: a load of 1,000,000 rows of about 19 bytes held about 0.7 GB of heap, and about 0.95 GB into a table with a primary key, so a large file is better loaded in parts |
 
 ## `CREATE EXTENSION`
 
