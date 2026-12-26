@@ -937,6 +937,16 @@ public final class CreateTablePlan {
         Character.toUpperCase(instead.charAt(0)) + instead.substring(1));
   }
 
+  /**
+   * Whether the modifier is {@code timestamp(6)} or {@code timestamptz(6)}, or more, which PostgreSQL reduces to 6: the precision that
+   * every such column keeps, so there is nothing to keep beside the type.
+   */
+  private static boolean isMicrosecondPrecision(final String name, final TypeName type) {
+    return ("timestamp".equals(name) || "timestamptz".equals(name)) && type.modifiers().size() == 1
+        && type.modifiers().get(0) instanceof Expression.IntegerLiteral precision && precision.value().signum() > 0
+        && precision.value().intValue() >= 6;
+  }
+
   private static PostgreSQLFeatureNotSupportedException refusedReference(final SourcePosition position) {
     return unsupported("A foreign key other than the two ends of an edge table (source_id and target_id, each NOT NULL and"
         + " referring to a unique column of a table, or text NOT NULL REFERENCES a table (rid) ON DELETE CASCADE)", position);
@@ -995,7 +1005,7 @@ public final class CreateTablePlan {
     final boolean array = type.arrayDimensions() == 1;
     if (type.intervalFields() != null)
       throw unsupported("A column of type interval with fields (" + type.intervalFields() + ")", type.position());
-    if (!type.modifiers().isEmpty()) {
+    if (!type.modifiers().isEmpty() && !isMicrosecondPrecision(name, type)) {
       // fork issue #226: the length of a varchar and the precision and scale of a numeric, which every write keeps
       if (!array && ("varchar".equals(name) || "numeric".equals(name))) {
         final PgType base = "numeric".equals(name) ? PgType.NUMERIC : PgType.VARCHAR;
@@ -1009,6 +1019,9 @@ public final class CreateTablePlan {
       if (!array && "bpchar".equals(name))
         return new Mapped(ColumnType.BPCHAR, Type.STRING, null, 0,
             TypeModifier.blankPadded(ExpressionCompiler.typeModifiers(type, PgType.BPCHAR)[0]));
+      // a write rounds to no smaller precision than the column keeps (fork issue #1003)
+      if (name.startsWith("timestamp"))
+        throw unsupported("A precision under 6 on a column of type " + name + (array ? "[]" : ""), type.position());
       // the other modifier that writes keep: the dimensions of a vector
       if (array || !"vector".equals(name) || type.modifiers().size() != 1
           || !(type.modifiers().get(0) instanceof Expression.IntegerLiteral size))

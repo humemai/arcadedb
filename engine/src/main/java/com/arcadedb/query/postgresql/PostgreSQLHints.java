@@ -113,6 +113,8 @@ public final class PostgreSQLHints {
     rule("A foreign key to a column of type", "Refer to a unique column of a type such as bigint, text or date");
     rule("The referential action SET DEFAULT", "Write ON DELETE SET NULL or CASCADE");
     rule("A column list after SET NULL", "Leave the column list out: SET NULL sets every referring column");
+    rule("A precision under 6 on a column", "Write timestamp or timestamp(6), which keeps microseconds, and round the value where"
+        + " you write it, as in now()::timestamp(0)");
     rule("A type modifier on a column", "Leave the modifier out: declare text or numeric, whose length and precision are not checked");
     rule("A column of type timestamptz[]", "Declare timestamp[] and keep its times in UTC");
     rule("A column of type uuid", "Declare the column text and send the UUID as text");
