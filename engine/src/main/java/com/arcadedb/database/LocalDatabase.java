@@ -2601,7 +2601,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         final Document original = getOriginalDocument(record);
         // #15897: AN EXTERNAL VALUE IS OVERWRITTEN IN ITS SLOT BY THE WRITE BELOW, SO THE ONE THE INDEX HOLDS IS READ BEFORE IT
         final Document originalRecord =
-            DocumentIndexer.isAnyIndexed(indexes, serializer.findExistingExternalRids(this, original).keySet()) ?
+            indexer.isAnyRead(indexes, original, serializer.findExistingExternalRids(this, original).keySet()) ?
                 DocumentIndexer.withValuesLoaded(original) :
                 original;
 

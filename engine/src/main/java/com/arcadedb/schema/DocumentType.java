@@ -339,6 +339,14 @@ public interface DocumentType {
 
   Collection<TypeIndex> getAllIndexes(boolean polymorphic);
 
+  /**
+   * Every index that a write or a change of the schema has to keep: those of {@link #getAllIndexes} and the partial ones, which
+   * hold some of the records only and are therefore not listed there, where a reader would take them for indexes of all.
+   */
+  default Collection<TypeIndex> getMaintainedIndexes(final boolean polymorphic) {
+    return getAllIndexes(polymorphic);
+  }
+
   List<IndexInternal> getPolymorphicBucketIndexByBucketId(int bucketId, List<String> filterByProperties);
 
   /**

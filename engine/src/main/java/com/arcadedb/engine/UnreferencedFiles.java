@@ -293,7 +293,7 @@ public class UnreferencedFiles {
         }
       }
 
-      for (final Index index : type.getAllIndexes(true))
+      for (final Index index : type.getMaintainedIndexes(true))
         if (index instanceof IndexInternal internal)
           for (final int fileId : internal.getFileIds())
             claim(claimed, fileId);

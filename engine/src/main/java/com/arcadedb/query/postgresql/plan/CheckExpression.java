@@ -122,6 +122,11 @@ public final class CheckExpression {
     return Boolean.FALSE.equals(condition.eval(row(record)));
   }
 
+  /** Whether the expression is true for the record, which is what a partial index asks of its condition. */
+  public boolean isTrueFor(final Document record) {
+    return Boolean.TRUE.equals(condition.eval(row(record)));
+  }
+
   /** The value that a generated column has in the record, as the record holds it. */
   public Object valueFor(final Document record) {
     final Object value = Assignments.convert(condition.eval(row(record)), condition.type(), target);

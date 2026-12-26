@@ -447,6 +447,7 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
     if (collationsJSON != null)
       metadata.collations = collationsJSON.toListOfStrings();
     metadata.nullsDistinct = indexJSON.getBoolean("nullsDistinct", false);
+    metadata.where = indexJSON.getString("where", null);
 
     // #12160, #12233: the entry of a plain LSM_TREE index an older build wrote has no marker, and its entries may still spell a key
     // as that build did. The kinds stored in an LSM tree of their own (full-text, geospatial...) key it by tokens, which no build
@@ -624,6 +625,8 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
       json.put("collations", metadata.collations);
     if (metadata.nullsDistinct)
       json.put("nullsDistinct", true);
+    if (metadata.where != null)
+      json.put("where", metadata.where);
     if (!mayHoldLegacyKeys)
       json.put(CANONICAL_KEYS, true);
     return json;

@@ -66,7 +66,7 @@ public final class RelationSizes {
     if (!"pg_indexes_size".equals(function))
       size += ofRows(database, type);
     if ("pg_indexes_size".equals(function) || "pg_total_relation_size".equals(function))
-      for (final TypeIndex index : type.getAllIndexes(false))
+      for (final TypeIndex index : type.getMaintainedIndexes(false))
         size += ofIndex(database, "pg_relation_size", index);
     return size;
   }

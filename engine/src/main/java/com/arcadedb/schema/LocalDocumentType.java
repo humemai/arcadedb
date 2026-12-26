@@ -143,6 +143,11 @@ public class LocalDocumentType implements DocumentType {
    */
   private final   Map<List<String>, TypeIndex>      fullTextIndexesByProperties  = new ConcurrentHashMap<>();
   /**
+   * The partial indexes (fork issue #978), by name: several may sit on the same properties, next to an index of every record.
+   * A map of their own, so that no reader takes one for an index of all records.
+   */
+  private final   Map<String, TypeIndex>             partialIndexes               = new ConcurrentHashMap<>();
+  /**
    * Final review C-M3: {@link #getAllIndexes(boolean) getAllIndexes(false)} once the type has a COLUMNAR index (or a FULL_TEXT one
    * next to a key index), every map in one unmodifiable list, so the per-commit and per-query callers allocate nothing; rebuilt by
    * {@link #refreshOwnIndexes()} after every change of any map, null while there is none (the key map's own view is answered then,
@@ -770,7 +775,7 @@ public class LocalDocumentType implements DocumentType {
         continue;
       toVisit.addAll(type.subTypes);
 
-      for (final TypeIndex index : type.getAllIndexes(false))
+      for (final TypeIndex index : type.getMaintainedIndexes(false))
         for (final String indexProperty : index.getPropertyNames()) {
           final String property = Index.basePropertyName(indexProperty);
           final Property before = type.getPolymorphicPropertyIfExists(property);
@@ -894,7 +899,7 @@ public class LocalDocumentType implements DocumentType {
       return;
 
     final Set<Integer> stillCovered = new HashSet<>(type.getBucketIds(true));
-    for (final TypeIndex typeIndex : type.getAllIndexes(false))
+    for (final TypeIndex typeIndex : type.getMaintainedIndexes(false))
       for (final IndexInternal subIndex : typeIndex.getIndexesOnBuckets())
         if (!stillCovered.contains(subIndex.getAssociatedBucketId())) {
           orphans.add(subIndex.getName());
@@ -1216,7 +1221,7 @@ public class LocalDocumentType implements DocumentType {
     final List<Integer> ownBucketIds = getBucketIds(false);
     // The sub-indexes on this type's own buckets, of the indexes it declares and of the ones it inherits: those are the ones a
     // rename moves, and the ones on the buckets of a sub type are that sub type's files (issue #10317)
-    for (final TypeIndex index : getAllIndexes(true))
+    for (final TypeIndex index : getMaintainedIndexes(true))
       for (final IndexInternal subIndex : index.getIndexesOnBuckets())
         if (ownBucketIds.contains(subIndex.getAssociatedBucketId()))
           for (final Integer fileId : subIndex.getFileIds())
@@ -1250,7 +1255,7 @@ public class LocalDocumentType implements DocumentType {
     // A default-named index takes the name derived from the new type name, which a manually named index of another type may hold
     // already: refused here, before anything changes, rather than taking the name over and leaving that index unreachable by it
     // (issue #10751)
-    for (final TypeIndex idx : getAllIndexes(false)) {
+    for (final TypeIndex idx : getMaintainedIndexes(false)) {
       final String indexName = idx.nameUnderType(newName);
       final IndexInternal holder = schema.lookupIndex(indexName);
       if (holder != null && holder != idx)
@@ -1300,7 +1305,7 @@ public class LocalDocumentType implements DocumentType {
 
       // Registered before the call, not after: updateTypeName() walks the index's own per-bucket sub-indexes, so a
       // failure part way through leaves that index half renamed and it has to be rolled back too.
-      final Collection<TypeIndex> ownIndexes = getAllIndexes(false);
+      final Collection<TypeIndex> ownIndexes = getMaintainedIndexes(false);
       for (TypeIndex idx : ownIndexes) {
         renamedIndexes.add(idx);
         idx.updateTypeName(newName);
@@ -1309,7 +1314,7 @@ public class LocalDocumentType implements DocumentType {
       // THE INDEXES A SUPER TYPE DECLARES HAVE A SUB-INDEX ON EACH BUCKET OF THIS TYPE TOO, NAMING THIS TYPE AND NAMED AFTER IT. They
       // belong to the index of the super type, not to one of this type's own, so the loop above never reached them: a DROP TYPE of
       // the super type then could not find the type they named (issue #10317). Registered before the call, as above
-      for (final TypeIndex idx : getAllIndexes(true))
+      for (final TypeIndex idx : getMaintainedIndexes(true))
         if (!ownIndexes.contains(idx)) {
           renamedInheritedIndexes.add(idx);
           idx.updateTypeNameOfSubIndexesOn(this, newName);
@@ -2149,7 +2154,7 @@ public class LocalDocumentType implements DocumentType {
 
   /** As {@link #findIndexOnProperty(String)}, passing over the indexes in {@code ignored}. */
   private TypeIndex findIndexOnProperty(final String propertyName, final Collection<TypeIndex> ignored) {
-    for (final TypeIndex index : getAllIndexes(true))
+    for (final TypeIndex index : getMaintainedIndexes(true))
       if (index.getPropertyNames().contains(propertyName) && !ignored.contains(index))
         return index;
     for (final TypeIndex index : getSubTypeIndexesOnProperty(propertyName))
@@ -2193,7 +2198,7 @@ public class LocalDocumentType implements DocumentType {
       if (!visited.add(subType))
         continue;
 
-      for (final TypeIndex index : subType.getAllIndexes(false))
+      for (final TypeIndex index : subType.getMaintainedIndexes(false))
         if (index.getPropertyNames().contains(propertyName) && !result.contains(index))
           result.add(index);
 
@@ -3220,6 +3225,20 @@ public class LocalDocumentType implements DocumentType {
     return Collections.unmodifiableSet(set);
   }
 
+  @Override
+  public Collection<TypeIndex> getMaintainedIndexes(final boolean polymorphic) {
+    final Collection<TypeIndex> all = getAllIndexes(polymorphic);
+    final LocalDocumentType[] lineage = polymorphic && !superTypes.isEmpty() ? getLineage() : new LocalDocumentType[] { this };
+    List<TypeIndex> result = null;
+    for (final LocalDocumentType type : lineage)
+      if (!type.partialIndexes.isEmpty()) {
+        if (result == null)
+          result = new ArrayList<>(all);
+        result.addAll(type.partialIndexes.values());
+      }
+    return result == null ? all : Collections.unmodifiableList(result);
+  }
+
   private Collection<TypeIndex> combinedOwnIndexes() {
     final List<TypeIndex> own = new ArrayList<>(
         indexesByProperties.size() + columnarIndexesByProperties.size() + fullTextIndexesByProperties.size());
@@ -3679,6 +3698,8 @@ public class LocalDocumentType implements DocumentType {
    * the type that declares the index, which may not have minted it yet).
    */
   TypeIndex typeIndexFor(final IndexInternal index, final String[] propertyNames) {
+    if (index.getCondition() != null)
+      return partialTypeIndexFor(index.getMetadata().typeIndexName);
     final List<String> propertyList = Arrays.asList(propertyNames);
     // Routed by the type of the BUCKET index: the TypeIndex has none until its first sub-index is added
     final Map<List<String>, TypeIndex> indexes = indexMapOf(index.getType(), propertyList);
@@ -3721,6 +3742,22 @@ public class LocalDocumentType implements DocumentType {
     return propIndex;
   }
 
+  /** As {@link #typeIndexFor} for a partial index, which has a name of its own and is found by it. */
+  private TypeIndex partialTypeIndexFor(final String indexName) {
+    TypeIndex index = partialIndexes.get(indexName);
+    if (index != null && index.isDropped()) {
+      partialIndexes.remove(indexName);
+      schema.removeIndexDuringLoad(indexName);
+      index = null;
+    }
+    if (index == null) {
+      index = new TypeIndex(indexName, this, true);
+      schema.publishIndexDuringLoad(indexName, index);
+      partialIndexes.put(indexName, index);
+    }
+    return index;
+  }
+
   public void removeTypeIndexInternal(final TypeIndex index) {
     // This type and every type above it, once each, from the links as they are now
     for (final LocalDocumentType type : collectLineage(this, false))
@@ -3738,6 +3775,9 @@ public class LocalDocumentType implements DocumentType {
       refreshOwnIndexes();
     } else if (removeByIdentity(columnarIndexesByProperties, index) || removeByIdentity(fullTextIndexesByProperties, index))
       refreshOwnIndexes();
+
+    // by identity, as above
+    partialIndexes.values().removeIf(each -> each == index);
 
     for (final IndexInternal idx : index.getIndexesOnBuckets())
       removeBucketIndexInternal(idx);
@@ -3836,7 +3876,7 @@ public class LocalDocumentType implements DocumentType {
       setNeedsRepartition(true);
 
     // AUTOMATICALLY CREATES THE INDEX ON THE NEW BUCKET (INCLUDING INHERITED INDEXES FROM PARENT TYPES)
-    final Collection<TypeIndex> existentIndexes = getAllIndexes(true);
+    final Collection<TypeIndex> existentIndexes = getMaintainedIndexes(true);
 
     if (!existentIndexes.isEmpty()) {
       // ONE TRANSACTION OF ITS OWN, and unlike the sibling propagation in addSuperType() this one does NOT have to
@@ -4143,7 +4183,7 @@ public class LocalDocumentType implements DocumentType {
     // Their files are probed, and their locks taken once, before anything changes; the drops below re-acquire what is held
     final List<Integer> subIndexFiles = new ArrayList<>();
     final List<IndexInternal> subIndexes = new ArrayList<>();
-    for (final TypeIndex idx : getAllIndexes(true))
+    for (final TypeIndex idx : getMaintainedIndexes(true))
       for (final IndexInternal subIndex : idx.getIndexesOnBuckets())
         if (subIndex.getAssociatedBucketId() == bucket.getFileId()) {
           subIndexFiles.addAll(subIndex.getFileIds());
@@ -4184,7 +4224,7 @@ public class LocalDocumentType implements DocumentType {
     bucketSelectionStrategy.setType(this);
 
     // AUTOMATICALLY DROP THE INDEX ON THE REMOVED BUCKET (INCLUDING INHERITED INDEXES FROM PARENT TYPES)
-    final Collection<TypeIndex> existentIndexes = getAllIndexes(true);
+    final Collection<TypeIndex> existentIndexes = getMaintainedIndexes(true);
 
     if (!existentIndexes.isEmpty()) {
       schema.getDatabase().transaction(() -> {
@@ -4409,7 +4449,7 @@ public class LocalDocumentType implements DocumentType {
       type.put("needsRepartition", true);
 
     final Map<String, JSONObject> indexesByFileName = new TreeMap<>();
-    for (final TypeIndex i : getAllIndexes(false)) {
+    for (final TypeIndex i : getMaintainedIndexes(false)) {
       // Persist a user-supplied TypeIndex name once per bucket entry (issue #4139). Stored on the
       // bucket-level JSON because that is what {@link LocalSchema#load} iterates and feeds back to
       // {@link #addIndexInternal} via setMetadata. Kept on the TypeIndex itself so any non-LSM
@@ -4722,8 +4762,8 @@ public class LocalDocumentType implements DocumentType {
     // A declaration already seen adds nothing, unless the link brings an index on its name this type does not reach yet: that index
     // is about to be propagated over the buckets of this type and of the types below it, which have to hold its kind
     final Set<String> newlyIndexedNames = new HashSet<>();
-    final Collection<TypeIndex> reachedAlready = getAllIndexes(true);
-    for (final TypeIndex index : superType.getAllIndexes(true))
+    final Collection<TypeIndex> reachedAlready = getMaintainedIndexes(true);
+    for (final TypeIndex index : superType.getMaintainedIndexes(true))
       if (!reachedAlready.contains(index))
         for (final String indexedName : index.getPropertyNames())
           newlyIndexedNames.add(Index.basePropertyName(indexedName));
@@ -5127,8 +5167,8 @@ public class LocalDocumentType implements DocumentType {
     // 2. CREATE INDEXES AUTOMATICALLY ON PROPERTIES DEFINED IN SUPER TYPES. The schema-load path passes
     // createIndexes=false: the sub-indexes are already on disk and are read back with the schema.
     if (createIndexes) {
-      final Collection<TypeIndex> indexes = new ArrayList<>(getAllIndexes(true));
-      indexes.removeAll(getAllIndexes(false));
+      final Collection<TypeIndex> indexes = new ArrayList<>(getMaintainedIndexes(true));
+      indexes.removeAll(getMaintainedIndexes(false));
       propagateSuperTypeIndexes(superType, indexes, created);
     }
 

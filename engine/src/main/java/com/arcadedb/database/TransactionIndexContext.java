@@ -990,7 +990,7 @@ public class TransactionIndexContext {
         final String typeName = index.getTypeName();
         if (typeName != null) {
           final DocumentType type = schema.getType(typeName);
-          for (final TypeIndex typeIndex : type.getAllIndexes(true))
+          for (final TypeIndex typeIndex : type.getMaintainedIndexes(true))
             if (typeIndex.isUniqueIfPresent())
               for (final IndexInternal idx : typeIndex.getIndexesOnBuckets())
                 modifiedFiles.add(idx.getFileId());

@@ -440,6 +440,19 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
       throw new DatabaseMetadataException(
           "Cannot create index on type '" + metadata.typeName + "': only an LSM_TREE index can hold two NULLs distinct");
 
+    if (isPartial()) {
+      if (indexType != Schema.INDEX_TYPE.LSM_TREE || !unique)
+        throw new DatabaseMetadataException(
+            "Cannot create index on type '" + metadata.typeName + "': only a unique LSM_TREE index can have a condition");
+      // a definition that is created again brings its name in the metadata
+      if ((indexName == null || indexName.isEmpty()) && metadata.typeIndexName == null)
+        throw new DatabaseMetadataException(
+            "Cannot create index on type '" + metadata.typeName + "': an index with a condition needs a name of its own");
+      // refused here, before anything is written, rather than at the first record of the build
+      final LocalSchema embedded = database.getSchema().getEmbedded();
+      embedded.getCheckConstraints().indexCondition(embedded.getType(metadata.typeName), metadata.where);
+    }
+
     // The index is built by SCANNING the buckets, so everything the async executor has been asked to write has to be
     // committed first, or the build simply does not see it and the records end up with no entry at all - a silent
     // wrong answer on every lookup, not a slow one (issue #6281).
@@ -459,7 +472,8 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
     // typeName + "[propertyNames]" form is used (issue #4139). Only a name that differs from the derived one travels (issue #12774):
     // a REBUILD hands the derived name back, and the metadata outlives a rename of the type.
     if (indexName != null && !indexName.isEmpty())
-      metadata.typeIndexName = LocalDocumentType.manualIndexName(metadata.typeName, metadata.propertyNames, indexType, indexName);
+      metadata.typeIndexName = isPartial() ? indexName
+          : LocalDocumentType.manualIndexName(metadata.typeName, metadata.propertyNames, indexType, indexName);
 
     final LocalSchema schema = database.getSchema().getEmbedded();
 
@@ -601,7 +615,8 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
     final boolean sortedBuild = buildMode == IndexBuildMode.SORTED || isSortedBuildChosenFor(buckets);
     // A large UNIQUE index the sorted build cannot take (a replicated database, a transaction with pending writes to its buckets) checks its keys
     // once, over the finished index, instead of at every commit (issue #10349)
-    final boolean deferredUniqueCheck = !sortedBuild && isUniqueCheckDeferredFor(buckets);
+    // the deferred check and the marker below go by the properties, which a partial index shares with other indexes
+    final boolean deferredUniqueCheck = !sortedBuild && !isPartial() && isUniqueCheckDeferredFor(buckets);
     final SortedIndexBuildRecoveryMarker[] recoveryMarker = new SortedIndexBuildRecoveryMarker[1];
     final SortedIndexBuildMetrics[] sortedBuildMetrics = new SortedIndexBuildMetrics[1];
     final long sortedBuildStarted = sortedBuild ? System.nanoTime() : 0L;
@@ -652,7 +667,8 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
     // transaction makes up its own entries at its commit (issue #10588, LocalSchema#reconcileIndexesRegisteredSince).
     // Registered from here to the end of the build: the index is visible to the planners bucket by bucket while it is
     // populated, and until it is complete it must not answer a query (issue #9331)
-    type.beginIndexConstruction(metadata.propertyNames, indexType);
+    if (!isPartial())
+      type.beginIndexConstruction(metadata.propertyNames, indexType);
     // Whether this build still holds the deferral: set under the write lock below, given back under it once the final pass has run
     final boolean[] deferralHeld = new boolean[1];
     // Whether the clean-up of a failed build already ran inside the schema session, and with what outcome (issue #10506)
@@ -692,7 +708,7 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
         try {
           if (pendingDefinition != null)
             checkPendingDefinitionIsCurrent(schema, type);
-          else
+          else if (!isPartial())
             // a definition another thread is creating the index of is not replaced under it (issue #14339)
             schema.checkNoClaimedDefinitionReplacedBy(type, metadata.propertyNames, indexType);
           checkUnderSchemaLock(type, current);
@@ -795,7 +811,7 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
 
         // THE DEFINITION A TRUNCATE KEPT FOR THIS INDEX, OR FOR ONE OF ITS FAMILY ON THESE PROPERTIES, IS REPLACED BY IT: REMOVED IN THE
         // SAVE THAT PUBLISHES THE INDEX, SO NO schema.json HOLDS BOTH (issue #14339)
-        final TypeIndex built = type.getIndexByProperties(metadata.propertyNames, indexType);
+        final TypeIndex built = createdIndex(type);
         if (built != null)
           schema.pendingIndexCreated(built);
 
@@ -834,7 +850,7 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
       }
 
       if (builtConcurrently[0] == null && refusedOverConcurrent[0] == null) {
-        created = type.getIndexByProperties(metadata.propertyNames, indexType);
+        created = createdIndex(type);
         built = true;
         // A sorted build writes its pages outside any transaction (see the sortedBuild branch above), so nothing of it
         // is left queued on the caller's even when the caller had pending writes
@@ -875,7 +891,8 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
       // being cleaned up, and giving the check back only costs the commits that reach it meanwhile a lookup
       if (deferralHeld[0])
         type.resumeUniqueCheck(metadata.propertyNames);
-      type.endIndexConstruction(metadata.propertyNames, indexType);
+      if (!isPartial())
+        type.endIndexConstruction(metadata.propertyNames, indexType);
     }
 
     // Thrown outside the build's try, so a refusal reaches the caller exactly as it does when the index was there before
@@ -937,6 +954,12 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
    * type only (see {@link #withReplayOfOwnIndex}).
    */
   private TypeIndex findIndexOnProperties(final LocalDocumentType type) {
+    if (isPartial()) {
+      // never answered by another index, and never replaced: only its name can be in the way
+      if (database.getSchema().existsIndex(metadata.typeIndexName))
+        throw new SchemaException("Cannot create the index '" + metadata.typeIndexName + "' because it already exists");
+      return null;
+    }
     final TypeIndex own = type.getIndexByProperties(metadata.propertyNames, indexType);
     return own != null || replayOfOwnIndex ? own : type.getPolymorphicIndexByProperties(metadata.propertyNames, indexType);
   }
@@ -1487,6 +1510,26 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
     } catch (final Throwable cleanupError) {
       originalError.addSuppressed(cleanupError);
     }
+  }
+
+  /**
+   * Makes the index partial: only the records for which the condition is true have an entry, see {@link IndexMetadata#where}.
+   * Such an index is a unique {@code LSM_TREE} one with a name of its own.
+   */
+  public TypeIndexBuilder withCondition(final String condition) {
+    metadata.where = condition;
+    return this;
+  }
+
+  private boolean isPartial() {
+    return metadata.where != null;
+  }
+
+  /** The index this builder creates, once it is there. */
+  private TypeIndex createdIndex(final LocalDocumentType type) {
+    if (isPartial())
+      return database.getSchema().getEmbedded().lookupIndex(metadata.typeIndexName) instanceof TypeIndex index ? index : null;
+    return type.getIndexByProperties(metadata.propertyNames, indexType);
   }
 
   /**
