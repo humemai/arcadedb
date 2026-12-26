@@ -52,6 +52,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.stream.Stream;
@@ -992,11 +993,29 @@ public final class KitE {
         int tries = 0;
         boolean right = false;
         Usage answered = null;
+        // when every row is in the graph, seen from the first answer on, whatever else goes on: 0 until then
+        final AtomicLong complete = new AtomicLong();
+        final VectorIndexSizes sizes = new VectorIndexSizes(index);
+        final Thread ready = new Thread(() -> {
+          for (long since = 0; complete.get() == 0; LockSupport.parkNanos(5_000_000)) {
+            final long now = System.nanoTime();
+            if (diskann() ? stat(index, "nativeGraphBytes") == 0 : sizes.rebuilding() || stat(index, "mutationsSinceRebuild") != 0)
+              since = 0;
+            else if (since == 0)
+              since = now;
+            // a rebuild that is about to start shows within this
+            else if (now - since >= 50_000_000)
+              complete.set(since);
+          }
+        });
+        ready.setDaemon(true);
         while (!right && System.nanoTime() < until) {
           tries++;
           final List<Pair<RID, Float>> found = index.findNeighborsFromVector(query, K, effort);
-          if (answered == null)
+          if (answered == null) {
             answered = Usage.now();
+            ready.start();
+          }
           right = !found.isEmpty() && (found.getFirst().getFirst().getPosition() == live.positionOf[last]
               || found.stream().anyMatch(f -> f.getFirst().getPosition() == live.positionOf[last] && f.getSecond() < 1e-5f));
         }
@@ -1014,15 +1033,20 @@ public final class KitE {
         memory.peaks(line);
         final long pause = System.nanoTime();
         Memory.held(line);
-        final double paused = KitMeasure.seconds(System.nanoTime() - pause);
+        final long paused = System.nanoTime() - pause;
         if (diskann())
           line.put("graph_loaded", stat(index, "nativeGraphLoads")).put("graph_load_ms", stat(index, "nativeGraphLoadMillis")).put("graph_built", stat(index, "nativeGraphBuilds"))
               .put("rows_inserted_at_load", stat(index, "nativeGraphLoadInserted"));
         line.put("recall", recall(index, queries, live, 0, truth, effort, null)).put("rows_expected", live.live)
             .put("rows_counted", db.countType("Doc", false));
-        final boolean settled = settle(index);
-        line.put("caught_up", settled).put("caught_up_seconds", diskann() ? correct.since(start).wall() : Usage.now().since(start).wall() - paused)
-            .put("rebuilds", diskann() ? 0 : new VectorIndexSizes(index).rebuilds());
+        final long latest = System.nanoTime() + (long) (real("settle") * 1e9);
+        while (complete.get() == 0 && System.nanoTime() < latest)
+          LockSupport.parkNanos(5_000_000);
+        final long at = complete.getAndSet(-1); // -1 ends the thread
+        join(ready);
+        // without the garbage collections above, where it came after them
+        line.put("caught_up", at > 0).put("caught_up_seconds", at <= 0 ? -1 : KitMeasure.seconds(at - start.nanos() - (at > pause ? paused : 0)))
+            .put("rebuilds", diskann() ? 0 : sizes.rebuilds());
         emit(line);
       }
     }

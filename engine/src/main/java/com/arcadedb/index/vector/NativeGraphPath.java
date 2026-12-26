@@ -894,7 +894,7 @@ final class NativeGraphPath {
       // rows no path of the graph reaches, or a graph that went away: score what is left, as a JVector search does. What a graph that failed
       // answered before is no reason to stop, however many rows it was
       final boolean scan = ranking.results.size() < k || gathered == Gathered.FAILED;
-      if (ranking.filtered)
+      if (ranking.filtered && k > 0)
         (scan ? scored : byCodes ? compared : walked).increment();
       if (scan)
         if (listed != null)
