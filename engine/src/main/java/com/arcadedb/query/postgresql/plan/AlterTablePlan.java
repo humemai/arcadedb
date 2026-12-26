@@ -42,6 +42,7 @@ import com.arcadedb.query.postgresql.ast.SourcePosition;
 import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.ColumnType;
 import com.arcadedb.query.postgresql.catalog.Comments;
+import com.arcadedb.query.postgresql.catalog.CommitWitnesses;
 import com.arcadedb.query.postgresql.catalog.DeclaredIndexes;
 import com.arcadedb.query.postgresql.catalog.EdgeEndpoints;
 import com.arcadedb.query.postgresql.catalog.Identifier;
@@ -460,7 +461,7 @@ public final class AlterTablePlan {
       throw PostgreSQLEvaluationException.duplicateRelation(
           database.getSchema().existsType(to) || other != null ? AlreadyExistsException.Kind.TYPE : AlreadyExistsException.Kind.INDEX,
           to);
-    if (Sequences.TYPE_NAME.equals(to) || to.startsWith("@"))
+    if (Sequences.TYPE_NAME.equals(to) || CommitWitnesses.TYPE_NAME.equals(to) || to.startsWith("@"))
       throw refused("A table renamed to " + to, statement.position(), "Give the table another name");
 
     // a NOT NULL without a written name is called after the table, and keeps that name, which goes with its column

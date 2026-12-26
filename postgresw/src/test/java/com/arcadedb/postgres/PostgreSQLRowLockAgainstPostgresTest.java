@@ -132,6 +132,33 @@ class PostgreSQLRowLockAgainstPostgresTest extends PostgreSQLSessionAgainstPostg
           "b:SELECT id FROM t WHERE id = 1 FOR KEY SHARE NOWAIT", "b:SELECT id FROM t WHERE id = 2 FOR SHARE NOWAIT",
           "b:SELECT id FROM t WHERE id = 3 FOR SHARE NOWAIT",
           "b:SELECT id FROM item WHERE id = 10 FOR UPDATE NOWAIT", "a:ROLLBACK"),
+      // the queue in one statement: a subquery that locks, and what is locked when the write looks at nothing or stops
+      List.of("a:BEGIN", "a:UPDATE t SET note = 'taken' WHERE id = (SELECT id FROM t WHERE n < 90 ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *",
+          "b:BEGIN", "b:UPDATE t SET note = 'taken' WHERE id = (SELECT id FROM t WHERE n < 90 ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *",
+          "b:UPDATE t SET note = 'taken' WHERE id IN (SELECT id FROM t ORDER BY id LIMIT 2 FOR UPDATE SKIP LOCKED)",
+          "a:SELECT id FROM t ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 3", "a:ROLLBACK", "b:ROLLBACK",
+          "a:SELECT count(*) FROM t WHERE note = 'taken'"),
+      List.of("a:BEGIN", "a:DELETE FROM t WHERE id IN (SELECT id FROM t ORDER BY id LIMIT 2 FOR UPDATE SKIP LOCKED)",
+          "b:DELETE FROM t WHERE id = (SELECT id FROM t ORDER BY id LIMIT 1 FOR UPDATE NOWAIT)",
+          "b:DELETE FROM t WHERE id = (SELECT id FROM t ORDER BY id LIMIT 1 FOR UPDATE)", "b:BEGIN",
+          "b:DELETE FROM t WHERE n > 0 AND (SELECT id FROM t ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) = id RETURNING id", "b:ROLLBACK", "a:ROLLBACK"),
+      List.of("a:BEGIN", "a:UPDATE t SET n = 0 WHERE false AND id = (SELECT id FROM t WHERE id = 2 FOR UPDATE)",
+          "b:SELECT id FROM t WHERE id = 2 FOR UPDATE NOWAIT",
+          "a:EXPLAIN UPDATE t SET n = 0 WHERE id = (SELECT id FROM t WHERE id = 3 FOR UPDATE)", "b:SELECT id FROM t WHERE id = 3 FOR UPDATE NOWAIT",
+          "a:UPDATE t SET n = 0 WHERE id = (SELECT id FROM t FOR UPDATE)", "a:ROLLBACK",
+          "a:UPDATE t SET n = 0 WHERE id = (SELECT id FROM t WHERE id = 77 FOR UPDATE)", "a:UPDATE t SET n = 0 WHERE id IN (SELECT id, n FROM t FOR UPDATE)"),
+      // a query of a WITH locks when something reads it, and once
+      List.of("a:BEGIN", "a:WITH next AS (SELECT id FROM t ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) UPDATE t SET note = 'taken' FROM next"
+          + " WHERE t.id = next.id RETURNING t.id, t.note",
+          "b:WITH next AS (SELECT id FROM t ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) SELECT x.id, y.id FROM next AS x, next AS y",
+          "b:WITH next AS (SELECT id FROM t WHERE id = 1 FOR UPDATE NOWAIT) SELECT * FROM next",
+          "b:WITH next AS (SELECT id FROM t WHERE id = 1 FOR UPDATE NOWAIT) SELECT 1",
+          "b:WITH next AS (SELECT id FROM t WHERE id = 1 FOR UPDATE NOWAIT), more AS (SELECT * FROM next) SELECT 1",
+          "b:WITH next AS (SELECT id FROM t WHERE id = 1 FOR UPDATE NOWAIT), more AS (SELECT * FROM next) SELECT * FROM more", "a:ROLLBACK"),
+      List.of("a:BEGIN", "a:WITH next AS (SELECT id FROM t WHERE id = 2 FOR UPDATE), gone AS (DELETE FROM t USING next WHERE t.id = next.id"
+          + " RETURNING t.id) INSERT INTO nokey SELECT id + 50 FROM gone", "b:SELECT id FROM t WHERE id = 2 FOR UPDATE NOWAIT",
+          "a:SELECT n FROM nokey WHERE n = 52", "a:ROLLBACK", "a:BEGIN", "a:WITH kept AS (SELECT id FROM t WHERE id = 3 FOR SHARE) SELECT * FROM kept",
+          "b:SELECT id FROM t WHERE id = 3 FOR SHARE NOWAIT", "b:SELECT id FROM t WHERE id = 3 FOR UPDATE NOWAIT", "a:COMMIT"),
       List.of("a:BEGIN", "a:EXPLAIN SELECT n FROM t WHERE id = 1 FOR UPDATE", "b:SELECT n FROM t WHERE id = 1 FOR UPDATE", "a:COMMIT"),
       // what PostgreSQL refuses too
       List.of("a:SELECT DISTINCT n FROM t FOR UPDATE", "a:SELECT DISTINCT ON (n) n FROM t FOR UPDATE", "a:SELECT n FROM t GROUP BY n FOR UPDATE",
@@ -171,7 +198,7 @@ class PostgreSQLRowLockAgainstPostgresTest extends PostgreSQLSessionAgainstPostg
         final List<String> expected = play(postgres, simple);
         assertThat(play(arcade, simple)).as("simple=" + simple).containsExactlyElementsOf(expected);
         // the scenarios wait where they are meant to
-        assertThat(expected.stream().filter(line -> line.endsWith("55P03")).count()).isEqualTo(65);
+        assertThat(expected.stream().filter(line -> line.endsWith("55P03")).count()).isEqualTo(71);
       });
   }
 

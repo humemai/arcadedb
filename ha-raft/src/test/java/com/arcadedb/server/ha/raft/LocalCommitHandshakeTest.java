@@ -117,6 +117,10 @@ class LocalCommitHandshakeTest {
         ((Runnable) inv.getArgument(2)).run();
         return null;
       }).when(proxied).endTransactionAndItsSchemaChanges(any(), anyBoolean(), any());
+      doAnswer(inv -> {
+        ((Runnable) inv.getArgument(1)).run();
+        return null;
+      }).when(proxied).rollbackTransactionAndItsSchemaChanges(any(), any());
 
       broker = new FakeRaftTransactionBroker();
       raftServer = FakeRaftHAServer.detached();
@@ -955,6 +959,10 @@ class LocalCommitHandshakeTest {
         ((Runnable) inv.getArgument(2)).run();
         return null;
       }).when(proxied).endTransactionAndItsSchemaChanges(any(), anyBoolean(), any());
+      doAnswer(inv -> {
+        ((Runnable) inv.getArgument(1)).run();
+        return null;
+      }).when(proxied).rollbackTransactionAndItsSchemaChanges(any(), any());
 
       broker = new FakeRaftTransactionBroker();
       raftServer = FakeRaftHAServer.detached();

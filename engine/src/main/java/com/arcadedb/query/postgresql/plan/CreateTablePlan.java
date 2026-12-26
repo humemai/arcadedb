@@ -36,6 +36,7 @@ import com.arcadedb.query.postgresql.ast.TypeName;
 import com.arcadedb.query.postgresql.catalog.ClockDefault;
 import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.ColumnType;
+import com.arcadedb.query.postgresql.catalog.CommitWitnesses;
 import com.arcadedb.query.postgresql.catalog.EdgeEndpoints;
 import com.arcadedb.query.postgresql.catalog.Identifier;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
@@ -240,8 +241,9 @@ public final class CreateTablePlan {
     // are, and IF NOT EXISTS would answer for a table that is there (fork issue #357)
     ((DatabaseInternal) database).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     final String table = tableName(statement.table(), statement.position());
-    if (Sequences.TYPE_NAME.equals(table) || Views.TYPE_NAME.equals(table) || EnumTypes.TYPE_NAME.equals(table))
-      throw unsupported("A table named " + table + ", which holds the counters of serial and identity columns,",
+    if (Sequences.TYPE_NAME.equals(table) || Views.TYPE_NAME.equals(table) || EnumTypes.TYPE_NAME.equals(table)
+        || CommitWitnesses.TYPE_NAME.equals(table))
+      throw unsupported("A table named " + table + ", in which the postgresql language keeps data of its own,",
           statement.position());
     if (com.arcadedb.query.postgresql.catalog.TablesSetAside.isSetAside(table))
       throw new PostgreSQLFeatureNotSupportedException("A table named " + table + ", a name that the tables set aside by a DROP TABLE"

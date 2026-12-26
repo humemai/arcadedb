@@ -24,6 +24,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.database.async.DatabaseAsyncExecutorImpl;
 import com.arcadedb.exception.CauseChain;
@@ -31,7 +32,9 @@ import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.LockTimeoutException;
+import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.TransactionCommittedRemotelyException;
+import com.arcadedb.exception.TransactionException;
 import com.arcadedb.exception.TransactionOutcomeUnknownException;
 import com.arcadedb.exception.WALVersionGapException;
 import com.arcadedb.log.LogManager;
@@ -77,6 +80,7 @@ import com.arcadedb.query.postgresql.ast.WithStatement;
 import com.arcadedb.query.postgresql.ast.WithWriteStatement;
 import com.arcadedb.query.postgresql.ast.WriteStatement;
 import com.arcadedb.query.postgresql.catalog.Column;
+import com.arcadedb.query.postgresql.catalog.CommitWitnesses;
 import com.arcadedb.query.postgresql.catalog.Identifier;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Sequences;
@@ -143,6 +147,7 @@ import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -237,6 +242,11 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   protected PostgreSQLQueryEngine(final DatabaseInternal database) {
     this.database = database;
     this.statements = new StatementCache(database.getConfiguration().getValueAsInteger(GlobalConfiguration.POSTGRESQL_STATEMENT_CACHE));
+    // what a server that stopped left behind (fork issue #899), before the first statement, as what a transaction owes
+    final long openedAt = System.currentTimeMillis();
+    if (database.getSchema().existsType(CommitWitnesses.TYPE_NAME))
+      ended.add(new Steps(new ArrayDeque<>(List.of(
+          new Step(null, () -> CommitWitnesses.deleteLeftovers(database.getWrappedDatabaseInstance(), openedAt))))));
   }
 
   /** The catalog as it was built, and the number of schema changes of the database that it was built after. */
@@ -302,9 +312,15 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     return statement instanceof WriteStatement write ? write.returning().isEmpty() : isCommand(statement);
   }
 
-  /** Whether the statement is a query that locks its rows: {@link #analyze} calls it a read, and a read-only transaction refuses it. */
+  /** Whether a query of the statement locks its rows: {@link #analyze} can call it a read, and a read-only transaction refuses it. */
   public boolean locksRows(final String query) {
-    return parse(query) instanceof LockingSelectStatement;
+    return locksRows(parse(query));
+  }
+
+  private static boolean locksRows(final Statement statement) {
+    // an EXPLAIN only plans its statement
+    return !(statement instanceof ExplainStatement || statement instanceof ExplainWriteStatement)
+        && LockingSelectStatement.placesIn(statement).stream().anyMatch(LockingSelectStatement.class::isInstance);
   }
 
   /** Whether the statement is a {@code FETCH}, whose columns are those of the cursor that is open when it runs. */
@@ -334,7 +350,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       return new StatementCache.Effects(false, Set.of());
     final Set<String> tables = new HashSet<>();
     final boolean changes = callsChangingFunction(statement, tables) || statement instanceof DeclareStatement
-        || statement instanceof FetchStatement || statement instanceof CloseStatement || statement instanceof LockingSelectStatement
+        || statement instanceof FetchStatement || statement instanceof CloseStatement || locksRows(statement)
         || statement instanceof DiscardSequencesStatement || statement instanceof MaintenanceStatement;
     return new StatementCache.Effects(changes, tables);
   }
@@ -701,6 +717,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     private       boolean            concluded;
     /** what is left to do, {@code null} for nothing */
     private       Steps              steps;
+    /** what tells whether a commit of high availability happened, {@code null} when nothing hangs on it */
+    private       RID                witness;
 
     private Owed(final TransactionContext transaction, final Owed outer) {
       this.transaction = transaction;
@@ -742,7 +760,13 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       // the cluster committed it and this node failed to apply it, which drops the callbacks
       if (!ended && failure instanceof TransactionCommittedRemotelyException)
         committed = true;
-      if (!committed && (failure instanceof Error || CauseChain.contains(failure, TransactionOutcomeUnknownException.class))) {
+      if (!committed && failure != null && isUnknownOutcome(failure)) {
+        if (witness != null) {
+          concluded = true;
+          database.getWrappers().put(UNSETTLED, (BooleanSupplier) () -> PostgreSQLQueryEngine.this.unsettled.get() > 0);
+          PostgreSQLQueryEngine.this.ended.add(new Steps(new ArrayDeque<>(List.of(new Step(null, new Unsettled(this))))).unsettled(true));
+          return;
+        }
         // no take-back will run that could need the names that this level dropped
         for (final Change change : changes)
           if (change.back() instanceof Release release)
@@ -757,6 +781,56 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       // neither: the commit is in the log of a database that has to be opened again
       if (committed || ended)
         conclude();
+    }
+
+    /** What is to do for the changes, now that it is known whether the outermost transaction committed. */
+    private Deque<Step> owedSteps() {
+      final Deque<Step> left = new ArrayDeque<>();
+      for (final Change change : changes) {
+        final Runnable work = committed ? change.finish() : change.back();
+        if (work != null)
+          if (committed)
+            left.addLast(new Step(change.table(), work));
+          else
+            // the last change first
+            left.addFirst(new Step(change.table(), work));
+      }
+      if (witness != null) {
+        final RID told = witness;
+        left.addLast(new Step(null, () -> CommitWitnesses.delete(database.getWrappedDatabaseInstance(), told)));
+      }
+      return left;
+    }
+
+    /**
+     * Before a commit of high availability that writes, and whose outcome decides what happens to the schema (fork issue #899). When
+     * the record cannot be committed, the commit fails before anything of it is sent.
+     */
+    private void witnessCommit() {
+      final boolean decides = changes.stream().anyMatch(change -> change.back() != change.finish());
+      // the marker of a table set aside is written only when the commit starts
+      if (!decides || !transaction.hasChanges()
+          && changes.stream().noneMatch(change -> change.table() != null && TablesSetAside.isSetAside(change.table().getName())))
+        return;
+      final long commits = transaction.getCommitCount();
+      try {
+        final Database wrapped = database.getWrappedDatabaseInstance();
+        // one for the transaction, also where an earlier commit of it failed and left it open
+        final RID made = witness != null ? witness : CommitWitnesses.pending(wrapped);
+        witness = made;
+        transaction.addBeforeCommitCallbackIfAbsent(CommitWitnesses.TYPE_NAME, () -> CommitWitnesses.markCommitted(wrapped, made));
+      } catch (final RuntimeException e) {
+        // an unknown outcome of the record must not pass for one of the commit
+        final RuntimeException failure = e instanceof NeedRetryException ? e : new TransactionException(
+            "Nothing of the transaction was sent, because the record that would tell its outcome cannot be committed: "
+                + e.getMessage());
+        transaction.addBeforeCommitCallbackIfAbsent(CommitWitnesses.TYPE_NAME, () -> {
+          throw failure;
+        });
+      } finally {
+        // no work of the caller: a retry loop that counted it would not run its block again
+        transaction.disownCommitsSince(commits);
+      }
     }
 
     /** Leaves the changes to the transaction around this one, or queues what is to do for them. */
@@ -775,21 +849,37 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         changes.forEach(change -> outer.changes.add(committed ? change.ofCommittedLevel() : change));
         return;
       }
-      final Deque<Step> left = new ArrayDeque<>();
-      for (final Change change : changes) {
-        final Runnable work = committed ? change.finish() : change.back();
-        if (work != null)
-          if (committed)
-            left.addLast(new Step(change.table(), work));
-          else
-            // the last change first
-            left.addFirst(new Step(change.table(), work));
-      }
+      final Deque<Step> left = owedSteps();
       // nothing to do, such as after a commit of CREATE TABLE: no reason to wait for what others do
       if (!left.isEmpty()) {
         steps = new Steps(left);
         PostgreSQLQueryEngine.this.ended.add(steps);
       }
+    }
+  }
+
+  /**
+   * What is left of a transaction whose commit has an unknown outcome: ask the record that tells it. What that outcome asks for is
+   * then owed as after a commit or a rollback that told.
+   */
+  private final class Unsettled implements Runnable {
+    private final Owed owed;
+
+    private Unsettled(final Owed owed) {
+      this.owed = owed;
+    }
+
+    @Override
+    public void run() {
+      owed.committed = CommitWitnesses.hasCommitted(database.getWrappedDatabaseInstance(), owed.witness);
+      PostgreSQLQueryEngine.this.ended.add(new Steps(owed.owedSteps()).unsettled(false));
+    }
+
+    /** When it is given up: no take-back is left that could need the names. */
+    private void releaseNames() {
+      for (final Change change : owed.changes)
+        if (change.back() instanceof Release release)
+          release.run();
     }
   }
 
@@ -806,9 +896,20 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     private final Deque<Step> left;
     private       int         failures;
     private       long        pausedAt;
+    /** whether it is, or comes from, a commit of unknown outcome, which keeps the database open until it is done */
+    private       boolean     counted;
+    /** whether it asks for an outcome, which only the start of a statement does */
+    private       boolean     asks;
 
     private Steps(final Deque<Step> steps) {
       this.left = steps;
+    }
+
+    private Steps unsettled(final boolean asks) {
+      this.counted = true;
+      this.asks = asks;
+      PostgreSQLQueryEngine.this.unsettled.incrementAndGet();
+      return this;
     }
 
     private boolean isDue() {
@@ -817,6 +918,13 @@ public class PostgreSQLQueryEngine implements QueryEngine {
 
     /** Answers whether there is something left to try again. */
     private boolean run() {
+      final boolean again = runSteps();
+      if (!again && counted)
+        PostgreSQLQueryEngine.this.unsettled.decrementAndGet();
+      return again;
+    }
+
+    private boolean runSteps() {
       final boolean due = isDue();
       final List<Step> failed = new ArrayList<>();
       RuntimeException failure = null;
@@ -849,6 +957,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         for (final Step step : left)
           if (step.work() instanceof Release release)
             release.run();
+          else if (step.work() instanceof Unsettled unsettled)
+            unsettled.releaseNames();
       pausedAt = System.nanoTime();
       return ++failures < TRIES;
     }
@@ -888,6 +998,20 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     }
   }
 
+  /** How many commits of unknown outcome are not settled yet. */
+  private final AtomicInteger unsettled = new AtomicInteger();
+
+  /** The key under which the database holds what tells whether its engine has {@link #unsettled} commits. */
+  private static final String UNSETTLED = "postgresql:unsettled";
+
+  /**
+   * Whether a commit of unknown outcome waits to be settled. What it owes the schema is held in memory only, so the database is not to
+   * be closed for idleness before (fork issue #899).
+   */
+  public static boolean holdsUnsettled(final DatabaseInternal database) {
+    return database.getWrappers().get(UNSETTLED) instanceof BooleanSupplier holds && holds.getAsBoolean();
+  }
+
   /** Held while {@link #ended} is worked off, so that no session goes on while another still does what it owed (fork issue #751). */
   private final ReentrantLock settling = new ReentrantLock();
 
@@ -906,7 +1030,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     // what current_user and current_database() answer for the statements of this thread from now on (fork issue #242)
     SessionIdentity.set(database.getName(), database.getCurrentUserName());
     // a transaction that the caller ended itself left its schema changes to this statement (fork issues #229 and #230)
-    settle(false);
+    // the one place that asks for the outcome of a commit: not the call in which it failed, whose cluster may not answer
+    settle(false, true);
     final Block state = block();
     if (state.open && (!database.isTransactionActive() || DatabaseContext.INSTANCE.getContext(database.getDatabasePath())
         .getTransactionAt(0).getAttachment(BLOCK) != state)) {
@@ -1271,41 +1396,70 @@ public class PostgreSQLQueryEngine implements QueryEngine {
    * told after that, once the database lock is released, what the call threw, or {@code null}.
    *
    * @param replicated whether a {@code commit()} of high availability ends it
+   * @param commits whether a {@code commit()} ends it, and not a {@code rollback()}
    * @param now asked then, whether the caller can do what is owed, which is left to a later statement otherwise
    *
-   * @return {@code null} when {@code transaction} changed no schema, or when a call around this one ends it
+   * @return {@code null} when nothing is to be told: {@code transaction} and those around it changed no schema, or a call around this
+   * one ends it
    */
   public static Consumer<Throwable> endOf(final TransactionContext transaction, final boolean replicated,
-      final BooleanSupplier now) {
-    keepBesideRows(transaction);
+      final boolean commits, final BooleanSupplier now) {
+    final Consumer<Throwable> rows = commits ? keepBesideRows(transaction) : null;
     if (!(transaction.getAttachment(OWED) instanceof Owed owed) || owed.driven)
-      return null;
+      return rows;
     owed.driven = true;
     owed.replicated = replicated;
     if (owed.outer != null)
       owed.changes.replaceAll(change -> change.withRowsOf(transaction));
-    return failure -> owed.end(failure, now);
+    else if (replicated) {
+      boolean witnessed = false;
+      try {
+        owed.witnessCommit();
+        witnessed = true;
+      } finally {
+        // an Error: the commit does not run, so nothing will tell how it ended, and the rollback has to do
+        if (!witnessed) {
+          owed.driven = false;
+          owed.replicated = false;
+        }
+      }
+    }
+    final Consumer<Throwable> end = failure -> owed.end(failure, now);
+    return rows == null ? end : rows.andThen(end);
   }
 
   /**
    * The rows that a nested level commits are there for good, whatever the transaction around it does. So what an enclosing level
-   * changed of their table has to stay beside them (fork issue #899), as what the level changed itself does.
+   * changed of their table has to stay beside them (fork issue #899), as what the level changed itself does. It stays unless the
+   * level is known not to have committed.
+   *
+   * @return what to tell how the commit of {@code transaction} ended, {@code null} when no enclosing level has anything to keep
    */
-  private static void keepBesideRows(final TransactionContext transaction) {
+  private static Consumer<Throwable> keepBesideRows(final TransactionContext transaction) {
     final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(
         transaction.getDatabase().getDatabasePath());
     if (context == null)
-      return;
+      return null;
+    // what the level wrote can only be asked while it is open
+    final Map<Owed, Map<Change, Change>> kept = new IdentityHashMap<>();
     for (int level = context.getTransactionDepth() - 2; level >= 0; level--)
-      if (context.getTransactionAt(level).getAttachment(OWED) instanceof Owed enclosing) {
-        // what the level wrote can only be asked while it is open, and counts only once it has committed
-        final Map<Change, Change> kept = new IdentityHashMap<>();
+      if (context.getTransactionAt(level).getAttachment(OWED) instanceof Owed enclosing)
         for (final Change change : enclosing.changes)
           if (change.hasRowsOf(transaction))
-            kept.put(change, change.staying());
-        if (!kept.isEmpty())
-          transaction.addAfterCommitCallback(() -> enclosing.changes.replaceAll(change -> kept.getOrDefault(change, change)));
-      }
+            kept.computeIfAbsent(enclosing, owed -> new IdentityHashMap<>()).put(change, change.staying());
+    if (kept.isEmpty())
+      return null;
+    // a callback of another that fails after the commit makes the commit throw as well
+    final boolean[] committed = new boolean[1];
+    transaction.addAfterCommitCallback(() -> committed[0] = true);
+    return failure -> {
+      if (committed[0] || failure == null || failure instanceof TransactionCommittedRemotelyException || isUnknownOutcome(failure))
+        kept.forEach((enclosing, changes) -> enclosing.changes.replaceAll(change -> changes.getOrDefault(change, change)));
+    };
+  }
+
+  private static boolean isUnknownOutcome(final Throwable failure) {
+    return failure instanceof Error || CauseChain.contains(failure, TransactionOutcomeUnknownException.class);
   }
 
   /**
@@ -1384,6 +1538,11 @@ public class PostgreSQLQueryEngine implements QueryEngine {
 
   /** Does what ended transactions owe the schema, that of the transaction that ended last first. */
   private void settle(final boolean early) {
+    settle(early, false);
+  }
+
+  /** @param asks whether to ask for the outcome of commits that did not tell it */
+  private void settle(final boolean early, final boolean asks) {
     // empty is read first: a thread that took the last entry holds the lock until it has run it
     if (database.isTransactionActive() || ended.isEmpty() && !settling.isLocked())
       return;
@@ -1403,7 +1562,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       try {
         Steps next;
         while ((next = ended.pollLast()) != null)
-          if (early || next.isDue())
+          if ((asks || !next.asks) && (early || next.isDue()))
             runOrKeep(next, later::add);
           else
             later.add(next);

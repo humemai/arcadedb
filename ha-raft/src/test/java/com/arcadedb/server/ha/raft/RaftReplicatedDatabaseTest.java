@@ -629,6 +629,10 @@ class RaftReplicatedDatabaseTest {
         ((Runnable) inv.getArgument(2)).run();
         return null;
       }).when(proxied).endTransactionAndItsSchemaChanges(any(), anyBoolean(), any());
+      doAnswer(inv -> {
+        ((Runnable) inv.getArgument(1)).run();
+        return null;
+      }).when(proxied).rollbackTransactionAndItsSchemaChanges(any(), any());
 
       // The race this issue is about: RaftHAServer.stop() has already cleared the broker, but this
       // RaftReplicatedDatabase's own (final) reference to the RaftHAServer instance is still non-null, so

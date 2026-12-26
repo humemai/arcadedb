@@ -58,8 +58,9 @@ public final class PostgreSQLHints {
     rule("ON CONFLICT ON CONSTRAINT", "Name the columns of the key instead, as in ON CONFLICT (column)");
     rule("An index predicate in the target", "Leave the WHERE of the ON CONFLICT target out");
     rule("An expression in the target", "Name the columns of a unique index");
-    rule("A locking clause", "Lock the rows of tables with a SELECT of its own, as in SELECT ... FROM t WHERE ... FOR UPDATE, and read the"
-        + " rest in another statement of the transaction");
+    rule("A locking clause", "Lock the rows of tables with a SELECT of its own, as in SELECT ... FROM t WHERE ... FOR UPDATE, in a query of"
+        + " the WITH of the statement, or in UPDATE t SET ... WHERE id IN (SELECT id FROM t ... FOR UPDATE), and read the rest in another"
+        + " statement of the transaction");
     rule("A multiple-column assignment", "Assign one column at a time");
     rule("RETURNING of MERGE", "Read the rows with a SELECT before or after the MERGE, or use INSERT ... ON CONFLICT ... RETURNING");
     rule("A cross-database", "Leave the database name out: a connection reads one database");

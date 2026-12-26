@@ -36,6 +36,8 @@ import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
 import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.function.Predicate;
 
 /**
  * Locks the rows of a query (fork issue #854). A row can change between its read and its lock, so each locked row is compared
@@ -92,6 +94,21 @@ final class LockRowsPlan implements QueryPlan {
 
   @Override
   public PostgreSQLResultSet execute(final Database db) {
+    return untilLocked(run -> {
+      final boolean[] asRead = { true };
+      final PostgreSQLResultSet answer = PostgreSQLResultSet.stored(columns(), new PostgreSQLResultSet.Plan(steps()), warnings(),
+          rows -> asRead[0] = run.test(rows), db, files);
+      if (asRead[0])
+        return answer;
+      answer.close();
+      return null;
+    });
+  }
+
+  /**
+   * @param attempt gives a run a place for its rows, and answers {@code null} when the run says that they are not the committed ones
+   */
+  private <T> T untilLocked(final Function<Predicate<Consumer<Object[]>>, T> attempt) {
     final RowLocks locks = RowLocks.asked(database);
     // a lock makes the writers wait, so it takes the right to write, as in PostgreSQL
     for (final Target target : targets)
@@ -105,14 +122,10 @@ final class LockRowsPlan implements QueryPlan {
     final long[] asked = { wanted };
     return locks.untilLocked(() -> {
       final long written = files.written();
-      final boolean[] asRead = { true };
-      final PostgreSQLResultSet answer = PostgreSQLResultSet.stored(columns(), new PostgreSQLResultSet.Plan(steps()), warnings(),
-          rows -> asRead[0] = skips ? lockFree(locks, asked, wanted, offset, rows) : lock(locks, limit, offset, rows), db, files);
-      if (asRead[0])
-        return answer;
-      answer.close();
-      files.forgetWrittenSince(written);
-      return null;
+      final T answer = attempt.apply(rows -> skips ? lockFree(locks, asked, wanted, offset, rows) : lock(locks, limit, offset, rows));
+      if (answer == null)
+        files.forgetWrittenSince(written);
+      return answer;
     });
   }
 
@@ -211,6 +224,14 @@ final class LockRowsPlan implements QueryPlan {
 
   @Override
   public List<Object[]> rows(final BuildMemory memory) {
-    throw new IllegalStateException("A query that locks its rows is no part of another one");
+    final long before = memory.used();
+    return untilLocked(run -> {
+      memory.releaseTo(before);
+      final List<Object[]> rows = new ArrayList<>();
+      return run.test(row -> {
+        memory.charge(row);
+        rows.add(row);
+      }) ? rows : null;
+    });
   }
 }
