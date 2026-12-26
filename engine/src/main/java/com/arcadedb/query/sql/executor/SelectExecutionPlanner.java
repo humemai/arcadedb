@@ -1565,8 +1565,9 @@ public class SelectExecutionPlanner {
    * projection drops: a record attribute ({@code @rid}), a record-level function ({@code out()}), a field read only inside
    * a method or index argument ({@code a[b]}) or a {@code CASE}. Any other operand reads the projected row, and every
    * field it is seen to read is brought into the projection the way a bare field is; when the row is projected from a
-   * record (no aggregation), the projection also carries that record under {@link UnwindStep#RECORD_ALIAS}, and the
+   * record (no split aggregation), the projection also carries that record under {@link UnwindStep#RECORD_ALIAS}, and the
    * UNWIND evaluates the operand on the row laid over it, so a name the row lacks is read off the record (issue #11563).
+   * In a GROUP BY without an aggregate the record is one of the group, the one its other values are taken from.
    */
   private static void addUnwindProjections(final QueryPlanningInfo info, final CommandContext context) {
     if (info.unwind == null || info.unwind.getItems() == null || info.unwind.getItems().isEmpty()
@@ -1580,7 +1581,7 @@ public class SelectExecutionPlanner {
     final List<ProjectionItem> earlyOperandProjections = new ArrayList<>();
     final List<String> unwindAliases = new ArrayList<>();
 
-    // an aggregated row is not a record, so no operand can be evaluated against the record there
+    // the row a split aggregation answers is not a record, so no operand can be evaluated against the record there
     final Set<String> lateNames = info.preAggregateProjection == null ? namesReadOnlyAfterProjection(info, true) : null;
     boolean[] overRecord = null;
 
@@ -1682,6 +1683,11 @@ public class SelectExecutionPlanner {
         if (info.preAggregateProjection != null) {
           info.preAggregateProjection.getItems().add(item);
           info.aggregateProjection.getItems().add(projectionFromAlias(item.getAlias()));
+          info.projection.getItems().add(projectionFromAlias(item.getAlias()));
+        } else if (info.groupBy != null && info.aggregateProjection != null) {
+          // THE UNSPLIT GROUP BY: ITS AGGREGATED ROW HOLDS ONLY THE KEYS, SO WHAT THE UNWIND READS IS TAKEN FROM A RECORD OF THE GROUP BY
+          // THE AGGREGATION, AS IT IS WITH AN AGGREGATE IN THE PROJECTION, OR THE UNWIND WOULD READ NULL
+          info.aggregateProjection.getItems().add(item);
           info.projection.getItems().add(projectionFromAlias(item.getAlias()));
         } else {
           info.projection.getItems().add(item);
