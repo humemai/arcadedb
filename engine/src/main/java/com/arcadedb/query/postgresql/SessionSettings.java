@@ -145,7 +145,8 @@ public final class SessionSettings {
       } else
         name.append(c);
     }
-    return currentSchemas(names, schema, null);
+    // the database name stands for the schema, as in the catalog of a connection
+    return currentSchemas(names, schema, SessionIdentity.databaseOrNull());
   }
 
   /**

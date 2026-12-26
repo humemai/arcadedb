@@ -47,7 +47,15 @@ final class PostgresStatementText {
    * statements are read by the wire itself, word by word, and PostgreSQL reads no comment as a word (fork issue #1002).
    */
   static String withoutSessionComments(final String text) {
-    if (text.indexOf("--") < 0 && text.indexOf("/*") < 0 || !isSessionStatement(text, PostgresTransactionStatement.firstWord(text)))
+    return isSessionStatement(text, PostgresTransactionStatement.firstWord(text)) ? withoutComments(text) : text;
+  }
+
+  /**
+   * The statement with each comment replaced by a space, trimmed and without a trailing {@code ;}. Strings and quoted identifiers
+   * are kept as they are. A text with a dollar quote or an unterminated quote or comment is given back as it is.
+   */
+  static String withoutComments(final String text) {
+    if (text.indexOf("--") < 0 && text.indexOf("/*") < 0)
       return text;
     final StringBuilder kept = new StringBuilder(text.length());
     int depth = 0;
@@ -68,7 +76,7 @@ final class PostgresStatementText {
         while (i + 1 < text.length() && text.charAt(i + 1) != '\n' && text.charAt(i + 1) != '\r')
           ++i;
         kept.append(' ');
-      } else if (c == '\'' || c == '"') {
+      } else if (c == '\'' || c == '"' || c == '`') {
         final boolean escapes = c == '\'' && i > 0 && (text.charAt(i - 1) == 'e' || text.charAt(i - 1) == 'E');
         int end = i + 1;
         while (end < text.length() && text.charAt(end) != c)
@@ -78,7 +86,7 @@ final class PostgresStatementText {
         // a doubled quote starts the next quoted part
         kept.append(text, i, end + 1);
         i = end;
-      } else if (c == '$')
+      } else if (c == '$' && (i == 0 || !Character.isLetterOrDigit(text.charAt(i - 1)) && text.charAt(i - 1) != '_'))
         return text;
       else
         kept.append(c);

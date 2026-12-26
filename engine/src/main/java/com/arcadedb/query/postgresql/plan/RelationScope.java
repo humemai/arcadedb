@@ -73,7 +73,8 @@ public final class RelationScope implements ExpressionCompiler.Scope {
   /** The positions of the row that the expressions compiled with this scope read (fork issue #85). */
   private final BitSet                     used = new BitSet();
   private final BitSet                     converted = new BitSet();
-  // the references of a * to columns that share a name, by instance: their position says which one each reads
+  // the references of a * to columns that share a name, and the position in the rows that each of them reads: by instance, as two
+  // such references are equal
   private final Map<Expression.ColumnRef, Integer> starred = new IdentityHashMap<>();
   /** True once an expression of this scope asked for a subquery: what such an expression reads of the row is not tracked here. */
   private boolean                          subqueryAsked;
@@ -456,6 +457,9 @@ public final class RelationScope implements ExpressionCompiler.Scope {
   private RelationSource.Field fieldOf(final Expression expression) {
     if (!(expression instanceof Expression.ColumnRef reference) || reference.qualifier().size() > 2)
       return null;
+    final Integer expanded = starred.get(reference);
+    if (expanded != null)
+      return fields.get(expanded);
     final Name relation = reference.qualifier().isEmpty() ? null : reference.qualifier().get(reference.qualifier().size() - 1);
     final List<RelationSource.Field> found = new ArrayList<>(1);
     // as resolve reads a name: the column of exactly that name, and only without one a column of another case
@@ -606,6 +610,11 @@ public final class RelationScope implements ExpressionCompiler.Scope {
     return pass == 0 ? actual.equals(name.value()) : !name.quoted() && actual.equalsIgnoreCase(name.value());
   }
 
+  /** Whether this reference of a {@code *} reads a column whose name another column of its relation has. */
+  boolean sharesItsName(final Expression.ColumnRef reference) {
+    return starred.containsKey(reference);
+  }
+
   /**
    * The column references that {@code *} or {@code relation.*} stands for, in the order of the columns. They are quoted
    * references, so they resolve to exactly the column they were made from.
@@ -650,11 +659,13 @@ public final class RelationScope implements ExpressionCompiler.Scope {
    */
   private Expression.ColumnRef expanded(final SelectItem.Star star, final int index) {
     final RelationSource.Field field = fields.get(index);
+    boolean shared = false;
+    for (int i = 0; i < fields.size() && !shared; i++)
+      shared = i != index && fields.get(i).name().equals(field.name()) && fields.get(i).relation().equals(field.relation());
     final Expression.ColumnRef reference = new Expression.ColumnRef(star.position(),
         List.of(new Name(star.position(), field.relation(), true)), new Name(star.position(), field.name(), true));
-    for (int i = 0; i < fields.size(); i++)
-      if (i != index && fields.get(i).name().equals(field.name()) && fields.get(i).relation().equals(field.relation()))
-        starred.put(reference, index);
+    if (shared)
+      starred.put(reference, index);
     return reference;
   }
 }

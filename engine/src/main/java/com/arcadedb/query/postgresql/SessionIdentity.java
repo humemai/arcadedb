@@ -48,6 +48,11 @@ public final class SessionIdentity {
   }
 
   /** The name of the database, which {@code current_database()} and {@code current_catalog} answer. */
+  public static String databaseOrNull() {
+    final Session session = SESSION.get();
+    return session == null ? null : session.database();
+  }
+
   public static String database() {
     final Session session = SESSION.get();
     if (session == null)

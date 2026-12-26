@@ -866,6 +866,8 @@ public class SelectPlanner {
           outputs.add(listCompiler.compile(reference));
           names.add(reference.column().value());
           asts.add(reference);
+          if (scope.sharesItsName(reference))
+            same.keepApart(reference);
         }
       } else if (item instanceof SelectItem.Projection projection) {
         if (groupingScope != null)

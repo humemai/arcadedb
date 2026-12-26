@@ -39,8 +39,13 @@ class OrmStatementTest extends TestHelper {
     database.command("postgresql",
         "INSERT INTO u (i, t, b) SELECT * FROM unnest(ARRAY[1, 2], ARRAY['a', NULL], ARRAY[true, false])").close();
     assertThat(rows("SELECT i, t, b FROM u ORDER BY i")).containsExactly("1|a|true", "2|null|false");
-    // the name alone stays ambiguous
-    assertThatThrownBy(() -> rows("SELECT unnest FROM unnest(ARRAY[1], ARRAY['a'])")).hasMessageContaining("ambiguous");
+    // the name alone stays ambiguous, in the select list and as a key
+    for (final String sql : new String[] { "SELECT unnest FROM unnest(ARRAY[1], ARRAY['a'])",
+        "SELECT * FROM unnest(ARRAY[2, 1], ARRAY['a', 'b']) ORDER BY unnest",
+        "SELECT DISTINCT ON (unnest) * FROM unnest(ARRAY[2, 1], ARRAY['a', 'b'])" })
+      Answers.assertRefused(database, sql, "42702", "ambiguous");
+    assertThat(rows("SELECT * FROM unnest(ARRAY[2, 1], ARRAY['b', 'a']) ORDER BY 2")).containsExactly("1|a", "2|b");
+    assertThat(rows("SELECT * FROM (SELECT 'a'::text AS x, 'b'::text AS x) s")).containsExactly("a|b");
   }
 
   @Test
