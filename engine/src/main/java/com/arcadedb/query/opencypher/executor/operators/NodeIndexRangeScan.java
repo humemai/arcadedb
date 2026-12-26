@@ -929,6 +929,9 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
           final Object key;
           try {
             value = RowIndependentValues.resolve(expression, context);
+            // Asked again: another thread can register one between the first question and the evaluation
+            if (!RowIndependentValues.isRangeBound(expression))
+              continue;
             if (value == null)
               return null; // a comparison with null is true for no node
             key = computedBound(typeIndex, value, predicate.isLowerBound());
