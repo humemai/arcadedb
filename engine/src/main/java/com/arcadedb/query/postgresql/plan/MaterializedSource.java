@@ -19,6 +19,8 @@
 package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.query.postgresql.StatementGuard;
+import com.arcadedb.query.postgresql.ast.Statement;
+import com.arcadedb.query.postgresql.eval.Subquery;
 import com.arcadedb.query.postgresql.eval.TemporaryFiles;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 import com.arcadedb.query.postgresql.plan.join.RowSize;
@@ -27,6 +29,8 @@ import com.arcadedb.query.postgresql.plan.join.RowStore;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
+import java.util.function.BiFunction;
 
 /**
  * The rows of a derived table or of a common table expression: the answer of a query, computed the first time a reader opens it
@@ -133,12 +137,45 @@ final class MaterializedSource implements RelationSource {
   private final String          description;
   /** Whether this is the one reference to the query, and it is read once: the recursive term of a query is read each round. */
   private final boolean         isOnly;
+  /** What plans the query again with conditions in it, {@code null} for a query that takes none from the reader. */
+  private final Inner           inner;
 
-  MaterializedSource(final Materialization materialization, final List<Field> columns, final String description, final boolean isOnly) {
+  /**
+   * The query of a source that can be planned again for one reader (fork issue #990).
+   *
+   * @param replan     plans another form of the query, with the same columns, and with the plans of the subqueries that came with conditions
+   * @param unfinished whether the plan of the source is one of {@link SelectPlanner.Reads#outline} that left out conditions further inside
+   */
+  record Inner(Statement query, BiFunction<Statement, Map<Statement, SelectPlanner.Planned<Subquery>>, Materialization> replan, boolean unfinished) {
+  }
+
+  MaterializedSource(final Materialization materialization, final List<Field> columns, final String description, final boolean isOnly,
+      final Inner inner) {
     this.materialization = materialization;
     this.isOnly = isOnly;
+    this.inner = inner;
     this.columns = List.copyOf(columns);
     this.description = description;
+  }
+
+  /** {@code null} for a source whose query stays as it is. */
+  Inner inner() {
+    return inner;
+  }
+
+  QueryPlan plan() {
+    return materialization.plan();
+  }
+
+  /** The same rows, or fewer, from this form of the query, which no one else reads. */
+  MaterializedSource of(final Statement query, final Map<Statement, SelectPlanner.Planned<Subquery>> subqueries) {
+    return new MaterializedSource(inner.replan().apply(query, subqueries), columns, description, true, null);
+  }
+
+  @Override
+  public RowsOfTable rowsOfTable() {
+    // the rows of a query with several readers are kept, and read from there
+    return (isOnly || inner != null) && plan() instanceof SelectPlan select ? select.rowsOfTable() : null;
   }
 
   @Override

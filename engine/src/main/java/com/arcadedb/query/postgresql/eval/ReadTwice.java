@@ -69,7 +69,12 @@ public final class ReadTwice {
    * reads a value of the session that the statement may have changed since.
    */
   public static boolean mayChange(final Expression expression) {
-    return hasSubquery(expression) || calls(expression, SESSION);
+    return hasSubquery(expression) || readsSession(expression);
+  }
+
+  /** Whether the expression reads a value of the session that the statement may change, outside a subquery. */
+  public static boolean readsSession(final Expression expression) {
+    return calls(expression, SESSION);
   }
 
   /**

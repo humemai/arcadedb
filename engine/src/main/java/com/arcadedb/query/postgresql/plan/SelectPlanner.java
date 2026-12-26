@@ -99,6 +99,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
@@ -140,6 +141,9 @@ public class SelectPlanner {
   private final Map<Statement, Planned<Subquery>> planned = new IdentityHashMap<>();
   /** The same for {@code EXISTS}, as what gives the test for the rows that a compiler compiles for. */
   private final Map<Statement, Planned<Function<ExpressionCompiler, Evaluable>>> plannedExists = new IdentityHashMap<>();
+  /** The two for a plan that may be made again with conditions in it ({@link Reads#outline}). */
+  private final Map<Statement, Planned<Subquery>> outlined = new IdentityHashMap<>();
+  private final Map<Statement, Planned<Function<ExpressionCompiler, Evaluable>>> outlinedExists = new IdentityHashMap<>();
   /**
    * Closes the parallel scans of the statement; {@code null} for scans that are all sequential, as those of a correlated subquery,
    * which is planned and run again for each row of the query around it (fork issue #695). So a planner that has it plans a query that
@@ -198,6 +202,13 @@ public class SelectPlanner {
     boolean                                              bounded;
     /** The rows of the subqueries with a locking clause (fork issue #854): one run for the statement, wherever it is planned from. */
     final Map<Statement, MaterializedSource.Materialization> locking = new IdentityHashMap<>();
+    /**
+     * Whether the query that is planned now is planned for its columns first (fork issue #990): conditions then stay outside the derived tables
+     * in it, and are counted in {@link #leftOut}. Only one plan of a query puts its conditions in, so nested queries are not planned
+     * twice at each level.
+     */
+    boolean                                              outline;
+    int                                                  leftOut;
     /** Whether the statement writes: a subquery of it then never keeps an answer for keys that nothing asked for yet. */
     boolean                                              writes;
 
@@ -225,7 +236,7 @@ public class SelectPlanner {
    * A part of the statement that was planned, and what that told the recursive queries around it: the kept rows of
    * {@link Reads#rounds} that it read, and those that it made of them.
    */
-  private record Planned<T>(T what, List<MaterializedSource.Materialization> read, List<MaterializedSource.Materialization> made) {
+  record Planned<T>(T what, List<MaterializedSource.Materialization> read, List<MaterializedSource.Materialization> made) {
   }
 
   private Mark mark() {
@@ -261,7 +272,11 @@ public class SelectPlanner {
    * @param timed whether it matters when it runs, see {@link #dependsOnItsTime}
    */
   private record Cte(Name name, QueryPlan plan, MaterializedSource.Materialization rows, List<String> names, List<PgType> types,
-                     List<String> typeNames, boolean timed) {
+                     List<String> typeNames, boolean timed, MaterializedSource.Inner inner) {
+    /** The same for a name whose one reader has the query for itself, as in PostgreSQL ({@code inline_cte}). */
+    Cte inlined(final MaterializedSource.Inner alone) {
+      return new Cte(name, plan, rows, names, types, typeNames, timed, alone);
+    }
   }
 
   public SelectPlanner(final Database database, final Parameters parameters) {
@@ -458,6 +473,11 @@ public class SelectPlanner {
       public TableSource narrow(final TableSource table, final List<Expression> terms, final ExpressionCompiler compiler) {
         return chooseAccessPath(table, terms, compiler, true);
       }
+
+      @Override
+      public RelationSource within(final RelationSource source, final List<Expression> terms, final RelationScope scope) {
+        return withConditions(source, terms, scope, null);
+      }
     };
   }
 
@@ -477,7 +497,7 @@ public class SelectPlanner {
         reads.ctes.add(cte.name().value());
         if (reads.rounds.contains(cte.rows()))
           reads.readOfRound(cte.rows());
-        return cteSource(cte, reference.alias() != null ? reference.alias().value() : cte.name().value());
+        return cteSource(cte, reference.alias() != null ? reference.alias().value() : cte.name().value(), reads.scope != null);
       }
     }
     final RelationSource view = InformationSchema.resolve(reference, catalog, database);
@@ -504,7 +524,9 @@ public class SelectPlanner {
   private RelationSource planView(final TableReference.Table reference, final Views view) {
     final SelectPlanner inner = new SelectPlanner(database, catalog.asMade(), parameters, joinMemoryCap, Map.of(), null, reads);
     inner.scans = scans;
-    final QueryPlan plan = inner.planQuery(StatementParser.parse(view.query()), false);
+    final Statement query = StatementParser.parse(view.query());
+    final int leftOut = reads.leftOut;
+    final QueryPlan plan = inner.outlineOf(query);
     if (plan.columns().size() < view.columns().size())
       throw new PostgreSQLEvaluationException("55000", "the view \"" + view.name() + "\" reads a column that no longer exists."
           + " Hint: drop the view and create it again: DROP VIEW " + view.name());
@@ -514,7 +536,8 @@ public class SelectPlanner {
     for (int i = 0; i < view.columns().size(); i++)
       fields.add(passedOn(relation, view.columns().get(i), plan.outputTypes().get(i), plan.columns().get(i).typeName(), plan, i));
     return new MaterializedSource(keptSource(plan, "a view"), fields,
-        "SCAN VIEW " + view.name() + (relation.equals(view.name()) ? "" : " AS " + relation), reads.scope == null);
+        "SCAN VIEW " + view.name() + (relation.equals(view.name()) ? "" : " AS " + relation), reads.scope == null,
+        inner.replanned(query, "a view", 0, reads.leftOut > leftOut));
   }
 
   /** What the planning has read so far: every table and every view, in the order they were read, each once. */
@@ -936,6 +959,10 @@ public class SelectPlanner {
     final Evaluable limit = countOf(select.limit(), "LIMIT", constants);
     final Evaluable offset = countOf(select.offset(), "OFFSET", constants);
 
+    if (joined == null)
+      source = withConditions(source, where == null || never ? List.of() : conjuncts(whereClause), scope,
+          limit == null || grouping || select.distinct() || distinctOn || !windowScope.isEmpty() ? null : firstRows(select, sortKeys, targets, scope));
+
     // ORDER BY <distance> LIMIT k: an index search when an LSM_VECTOR index of the metric exists, else the exact scan and sort
     String exactReason = null;
     final VectorDistance nearest = nearestNeighbourKey(select, grouping, sortKeys, outputs, extras);
@@ -1001,10 +1028,112 @@ public class SelectPlanner {
       }
     }
 
+    final GroupBy groups = groupBy;
     return new SelectPlan(source, gate, filter, group, having, outputs.toArray(new Evaluable[0]), extras.toArray(new Evaluable[0]),
         columns,
         select.distinct(), sortKeys, distinctKeys, indexOrder, limit, offset, steps, warnings, windows, recordIds, parameters.temporaryFiles(),
-        scans, joinMemoryCap);
+        scans, joinMemoryCap, () -> takesConditions(select, asts, groups, windowScope, distinctKeys, targets));
+  }
+
+  // ---- conditions from outside ----
+
+  /**
+   * By output column, the expression that a condition of the query around can test in the {@code WHERE} of this one, {@code null} for none
+   * (fork issue #990). A row that a {@code LIMIT} counts, that an aggregate or a window function reads, or that {@code DISTINCT ON}
+   * prefers must not be dropped, so only a value that is the same for all rows of its group, partition, or {@code DISTINCT ON} key gives one. A
+   * volatile value is computed once for each row, in the select list.
+   */
+  private static List<Expression> takesConditions(final SelectStatement select, final List<Expression> asts, final GroupBy groupBy,
+      final WindowScope windows, final int[] distinctKeys, final KeyTargets targets) {
+    final List<Expression> out = new ArrayList<>(Collections.nCopies(asts.size(), null));
+    // a query that groups without a key has a row from no row, and one with grouping sets has rows without their keys
+    if (select.limit() != null || select.offset() != null || groupBy != null && (groupBy.keys().isEmpty() || groupBy.sets() != null))
+      return out;
+    for (int i = 0; i < asts.size(); i++) {
+      final Expression value = asts.get(i);
+      if (!ReadTwice.callsVolatile(value) && !ReadTwice.mayChange(value) && !ExpressionCompiler.containsAggregate(value) && !hasWindow(value)
+          // these have no type of their own
+          && !(value instanceof Expression.ParameterRef) && !(value instanceof Expression.NullLiteral)
+          && windows.arePartitionedBy(value) && (distinctKeys.length == 0 || isKey(i, distinctKeys, targets)))
+        out.set(i, value);
+    }
+    return out;
+  }
+
+  private static boolean isKey(final int output, final int[] distinctKeys, final KeyTargets targets) {
+    return Arrays.stream(distinctKeys).anyMatch(
+        key -> key == output || targets.same().same(targets.asts().get(key), targets.asts().get(output)));
+  }
+
+  /** The plan of a query in {@code FROM} before it is known which conditions of the query around go into it. */
+  private QueryPlan outlineOf(final Statement query) {
+    final boolean before = reads.outline;
+    // the recursive term of a query keeps its conditions where they are written, as each round reads its sources again
+    reads.outline |= reads.scope == null;
+    try {
+      return planQuery(query, false);
+    } finally {
+      reads.outline = before;
+    }
+  }
+
+  /**
+   * How to plan the query of a source again, {@code null} for one in a recursive term.
+   *
+   * @param unnamed the count of subqueries without a name when it was planned first, as its columns can carry such a name
+   */
+  private MaterializedSource.Inner replanned(final Statement query, final String holder, final int unnamed, final boolean unfinished) {
+    return reads.scope != null ? null : new MaterializedSource.Inner(query, (other, subqueries) -> {
+      // the subqueries of a condition keep the plan of where they are written, and run once
+      planned.putAll(subqueries);
+      final int before = unnamedSubqueries;
+      unnamedSubqueries = unnamed;
+      try {
+        return keptSource(planQuery(other, false), holder);
+      } finally {
+        unnamedSubqueries = before;
+      }
+    }, unfinished);
+  }
+
+  /** The source with those of the terms in its query that it can take there; the caller still tests all of them. */
+  private RelationSource withConditions(final RelationSource source, final List<Expression> terms, final RelationScope scope,
+      final InnerConditions.FirstRows first) {
+    if (!(source instanceof MaterializedSource kept) || kept.inner() == null || parameters.isDescribing())
+      return source;
+    final MaterializedSource.Inner inner = kept.inner();
+    final List<InnerConditions.Condition> conditions = terms.stream().map(term -> InnerConditions.Condition.of(term, scope,
+        subquery -> planned().containsKey(subquery) && !dependsOnItsTime(subquery))).filter(Objects::nonNull).toList();
+    final Statement query = InnerConditions.into(inner.query(), kept.plan(), conditions, conditions.size() == terms.size() ? first : null);
+    if (query == inner.query() && !inner.unfinished())
+      return source;
+    if (reads.outline) {
+      ++reads.leftOut;
+      return source;
+    }
+    final Map<Statement, Planned<Subquery>> subqueries = new IdentityHashMap<>();
+    for (final InnerConditions.Condition condition : conditions)
+      for (final Statement subquery : condition.subqueries())
+        subqueries.put(subquery, planned.get(subquery));
+    return kept.of(query, subqueries);
+  }
+
+  /** The rows that {@code ORDER BY} and {@code LIMIT} keep, {@code null} when a key is no column of the source or the count is not known here. */
+  private static InnerConditions.FirstRows firstRows(final SelectStatement select, final List<SelectPlan.SortKey> keys, final KeyTargets targets,
+      final RelationScope scope) {
+    final Expression most = select.offset() == null ? select.limit()
+        : select.limit() instanceof Expression.IntegerLiteral limit && select.offset() instanceof Expression.IntegerLiteral offset
+            ? new Expression.IntegerLiteral(limit.position(), limit.value().add(offset.value())) : null;
+    if (most == null || keys.isEmpty())
+      return null;
+    final List<Integer> columns = new ArrayList<>(keys.size());
+    for (final SelectPlan.SortKey key : keys) {
+      final int column = targets.asts().get(key.position()) instanceof Expression.ColumnRef reference ? scope.positionOf(reference) : -1;
+      if (column < 0)
+        return null;
+      columns.add(column);
+    }
+    return new InnerConditions.FirstRows(columns, select.orderBy(), most);
   }
 
   // ---- the keys of ORDER BY and DISTINCT ON ----
@@ -1489,8 +1618,12 @@ public class SelectPlanner {
     reads.locking.values().forEach(MaterializedSource.Materialization::rows);
   }
 
+  private Map<Statement, Planned<Subquery>> planned() {
+    return reads.outline ? outlined : planned;
+  }
+
   private Subquery planSubquery(final Statement query) {
-    final Planned<Subquery> known = planned.get(query);
+    final Planned<Subquery> known = planned().get(query);
     if (known != null && useAgain(known))
       return known.what();
     final Mark mark = mark();
@@ -1524,7 +1657,7 @@ public class SelectPlanner {
         kept.onReset(reset);
       }
     };
-    planned.put(query, planned(subquery, mark));
+    planned().put(query, planned(subquery, mark));
     return subquery;
   }
 
@@ -1551,11 +1684,12 @@ public class SelectPlanner {
    * @throws PostgreSQLFeatureNotSupportedException for any other correlation
    */
   private Evaluable planExists(final Statement written, final ExpressionCompiler outer) {
-    Planned<Function<ExpressionCompiler, Evaluable>> exists = plannedExists.get(written);
+    final Map<Statement, Planned<Function<ExpressionCompiler, Evaluable>>> known = reads.outline ? outlinedExists : plannedExists;
+    Planned<Function<ExpressionCompiler, Evaluable>> exists = known.get(written);
     if (exists == null || !useAgain(exists)) {
       final Mark mark = mark();
       exists = planned(existsFor(written, outer), mark);
-      plannedExists.put(written, exists);
+      known.put(written, exists);
     }
     return exists.what().apply(outer);
   }
@@ -2531,7 +2665,7 @@ public class SelectPlanner {
     for (final PostgreSQLResultSet.Column column : plan.columns())
       typeNames.add(column.typeName());
     return new Cte(definition.name(), plan, keptSource(plan, "a common table expression"), names, plan.outputTypes(), typeNames,
-        dependsOnItsTime(definition.query()));
+        dependsOnItsTime(definition.query()), null);
   }
 
   /** A common table expression that is a query, planned by this planner with the names of {@code scope}, the ones before it. */
@@ -2562,9 +2696,29 @@ public class SelectPlanner {
       final String name = definition.name().value();
       if (!defined.add(name))
         throw PostgreSQLReferenceException.duplicateAlias(name);
-      scope.put(name, scoped.queryCte(definition, scope, with.recursive()));
+      final int unnamed = scoped.unnamedSubqueries;
+      // the names after this one are not for its query
+      final Map<String, Cte> before = Map.copyOf(scope);
+      final Cte cte = scoped.queryCte(definition, scope, with.recursive());
+      scope.put(name, isInlined(definition, cte, with) ? cte.inlined(new SelectPlanner(database, catalog, parameters, joinMemoryCap, before,
+          outerScope, reads).scanningInParallel(scans).replanned(definition.query(), "a common table expression", unnamed, false)) : cte);
     }
     return scoped;
+  }
+
+  /**
+   * Whether the reader of a name has its query for itself: it is no recursive one, runs the same at any time, and is read once, or is
+   * {@code NOT MATERIALIZED}. A name that a query inside takes for something else counts as read.
+   */
+  private static boolean isInlined(final WithStatement.Cte definition, final Cte cte, final WithStatement with) {
+    if (Boolean.TRUE.equals(definition.materialized()) || cte.timed() || cte.plan() instanceof RecursiveCtePlan)
+      return false;
+    if (Boolean.FALSE.equals(definition.materialized()))
+      return true;
+    final int[] read = new int[1];
+    final Predicate<Record> isRead = node -> node instanceof TableReference.Table table && table.name().size() == 1
+        && identifier(table.name().get(0)).equals(identifier(definition.name())) && ++read[0] > 1;
+    return !Node.any(with.body(), isRead) && with.ctes().stream().noneMatch(other -> Node.any(other.query(), isRead));
   }
 
   /** A common table expression that read a round of a recursive query since {@code roundReads} must read it again each round. */
@@ -2592,7 +2746,7 @@ public class SelectPlanner {
       typeNames.add(column.typeName());
     final MaterializedSource.Materialization working = materialization(anchor, "a recursive query");
     working.set(List.of());
-    scope.put(name, new Cte(definition.name(), anchor, working, names, anchor.outputTypes(), typeNames, false));
+    scope.put(name, new Cte(definition.name(), anchor, working, names, anchor.outputTypes(), typeNames, false, null));
     final boolean read = reads.ctes.remove(name);
     final QueryPlan recursive;
     final List<MaterializedSource.Materialization> outerDependents = reads.dependents;
@@ -2666,7 +2820,7 @@ public class SelectPlanner {
     final MaterializedSource.Materialization kept = materialization(plan, "a common table expression");
     // inside the recursive term of another recursive query, the rows of this one change with the round of that one
     markIfReadingARound(kept, roundReads);
-    return new Cte(definition.name(), plan, kept, names, anchor.outputTypes(), typeNames, dependsOnItsTime(definition.query()));
+    return new Cte(definition.name(), plan, kept, names, anchor.outputTypes(), typeNames, dependsOnItsTime(definition.query()), null);
   }
 
   /** The names a reader sees: the ones of the select list, the first ones replaced by a list of names when there is one. */
@@ -2695,18 +2849,21 @@ public class SelectPlanner {
         inner.ordinal(), inner.modified());
   }
 
-  private static MaterializedSource cteSource(final Cte cte, final String relation) {
+  private static MaterializedSource cteSource(final Cte cte, final String relation, final boolean inRecursion) {
     final List<RelationSource.Field> fields = new ArrayList<>();
     for (int i = 0; i < cte.names().size(); i++)
       fields.add(passedOn(relation, cte.names().get(i), cte.types().get(i), cte.typeNames().get(i), cte.plan(), i));
     final String name = cte.name().value();
-    return new MaterializedSource(cte.rows(), fields, "SCAN CTE " + name + (relation.equals(name) ? "" : " AS " + relation), false);
+    return new MaterializedSource(cte.rows(), fields, "SCAN CTE " + name + (relation.equals(name) ? "" : " AS " + relation), false,
+        inRecursion ? null : cte.inner());
   }
 
   /** A subquery in {@code FROM}: its answer is read once, and its columns carry the alias as their relation. */
   private RelationSource planDerived(final TableReference.Subquery reference) {
     final int roundReads = reads.roundReads;
-    final QueryPlan plan = planQuery(reference.query(), false);
+    final int unnamed = unnamedSubqueries;
+    final int leftOut = reads.leftOut;
+    final QueryPlan plan = outlineOf(reference.query());
     final String relation = derivedName(reference);
     final List<String> names = columnNames(plan, reference.columns(), "table \"" + relation + "\"");
     final List<RelationSource.Field> fields = new ArrayList<>();
@@ -2715,7 +2872,8 @@ public class SelectPlanner {
     final MaterializedSource.Materialization kept = keptSource(plan, "a derived table");
     // inside the recursive term of a recursive query, a derived table that reads the rows of the round is read again each round
     markIfReadingARound(kept, roundReads);
-    return new MaterializedSource(kept, fields, "SCAN SUBQUERY " + relation, reads.scope == null);
+    return new MaterializedSource(kept, fields, "SCAN SUBQUERY " + relation, reads.scope == null,
+        replanned(reference.query(), "a derived table", unnamed, reads.leftOut > leftOut));
   }
 
   /** The type that two operands of a set operation have together in one column, with the name that tells arrays and enums apart. */
@@ -2965,7 +3123,7 @@ public class SelectPlanner {
             .map(in -> AstPrinter.print(in.operand()) + (in.one() ? " = subquery" : " IN subquery"))
             .collect(Collectors.joining(", ")) + ") when the subquery gives few values");
     for (final LaterKeys in : asked)
-      planned.get(in.query()).what().onReset(later::forget);
+      planned().get(in.query()).what().onReset(later::forget);
     return chosen.withLater(later);
   }
 
@@ -3033,7 +3191,7 @@ public class SelectPlanner {
           continue;
         final String property = table.table().columns().get(slot.index()).property();
         if (later != null) {
-          final Planned<Subquery> known = planned.get(later.query());
+          final Planned<Subquery> known = planned().get(later.query());
           // not one that a recursive query runs again in each round
           final Subquery subquery = known == null || !known.read().isEmpty() ? null : known.what();
           if (subquery == null || !hasKeysOf(slot.type(), subquery.types().get(0)) || dependsOnItsTime(later.query())
@@ -3105,7 +3263,7 @@ public class SelectPlanner {
 
   /** The different values of a subquery but {@code NULL}, which is run here, {@code null} when they are too many to look them up or an error. */
   private List<Object> fewValues(final TableSource instead, final LaterKeys in, final ExpressionCompiler compiler) {
-    final Subquery subquery = planned.get(in.query()).what();
+    final Subquery subquery = planned().get(in.query()).what();
     final List<Object[]> rows = subquery.rows();
     final long scanned = instead.rows();
     // to look through more rows than the table has costs more than its scan
@@ -4443,6 +4601,11 @@ public class SelectPlanner {
 
     boolean isEmpty() {
       return calls.isEmpty();
+    }
+
+    /** Whether the expression is a key of {@code PARTITION BY} of every window function. */
+    boolean arePartitionedBy(final Expression expression) {
+      return calls.stream().allMatch(call -> same.indexOf(call.over().partitionBy(), expression) >= 0);
     }
 
     /**

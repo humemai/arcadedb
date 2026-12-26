@@ -54,6 +54,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 import java.util.stream.IntStream;
 
 /**
@@ -132,11 +133,16 @@ public final class JoinSource implements RelationSource {
    * @param keys    the positions in the key list of the equalities that supply their values, in the order of {@code columns}; a
    *                   negative one, {@code -1 - i}, is the value {@code i} of {@code fixed}
    * @param fixed   the values that the terms on the right table alone give some of the {@code columns}, {@code null} for none
+   * @param row     the right row for a row of the table, or {@code null}, for a derived table over it (fork issue #990), {@code null} for the table
    */
   record IndexProbe(TableSource table, Column column, int key, Evaluable filter, int recordSlot, List<Column> columns, int[] keys,
-      Evaluable fixed) {
+      Evaluable fixed, UnaryOperator<Object[]> row) {
     IndexProbe(final TableSource table, final Column column, final int key, final Evaluable filter, final int recordSlot) {
-      this(table, column, key, filter, recordSlot, null, null, null);
+      this(table, column, key, filter, recordSlot, null, null, null, null);
+    }
+
+    IndexProbe of(final RelationSource.RowsOfTable derived) {
+      return new IndexProbe(table, column, key, filter, recordSlot, columns, keys, fixed, derived.row());
     }
   }
 
@@ -750,8 +756,9 @@ public final class JoinSource implements RelationSource {
           else {
             final Iterator<Object[]> candidates = recordSlot >= 0 ? lookup.openRecord(l[recordSlot]) : lookup.open();
             while (candidates.hasNext()) {
-              final Object[] r = candidates.next();
-              if (probe.filter() != null && !Boolean.TRUE.equals(probe.filter().eval(r)))
+              final Object[] found = candidates.next();
+              final Object[] r = probe.row() == null ? found : probe.row().apply(found);
+              if (r == null || probe.filter() != null && !Boolean.TRUE.equals(probe.filter().eval(r)))
                 continue;
               if (!Objects.equals(key, keyOf(r, false)))
                 continue;

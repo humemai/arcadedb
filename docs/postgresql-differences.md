@@ -779,6 +779,21 @@ Limits:
 | An array of two dimensions in one of these functions | runs | `0A000` |
 | An array literal in place of the array (`array_to_string('{a,b}', ',')`) | `42804` | `42804` |
 
+## Conditions on a query in `FROM`
+
+A condition of the outer query on a derived table, a view, or a `WITH` query that is read once moves into that query by the rules of PostgreSQL 18, and is also tested again outside, so it changes what is read and never the answer (`InnerConditionsTest`, `PostgreSQLInnerConditionsAgainstPostgresTest`, fork issue [#990](https://github.com/humemai/arcadedb/issues/990)). These cases read more than PostgreSQL does:
+
+| case | PostgreSQL 18 | `postgresql` |
+| --- | --- | --- |
+| A condition that can raise an error for a value of a column: a cast, a calculation, or a function, as in `WHERE s::int = 5` or `WHERE 10 / x > 1` | moves, and can meet a row that a join of the query would have taken away, which is then an error | stays outside, so it only meets the rows of the query |
+| A condition that also reads a column of a query around, or that has `EXISTS` | moves | stays outside |
+| A condition with a subquery on a query that has a `WITH` of its own | moves | stays outside |
+| A `WHERE` that a null-filled row of a `FULL JOIN` cannot pass | the join becomes a one-sided or an inner join and the condition moves | stays outside |
+| A join on an indexed column of a query in `FROM` whose own `WHERE` is answered by another index | the cheaper of the two indexes | the index of the `WHERE` |
+| A query in `FROM` inside the recursive term of `WITH RECURSIVE` | moves | stays outside |
+| A `WITH` in front of a write, or with a write or a locking clause in it | moves into a plain query of it that is read once | stays outside |
+| `HAVING` on a key of `GROUP BY` | tested before the grouping | tested after the grouping; write it in `WHERE` |
+
 ## Not built yet
 
 | area | state |

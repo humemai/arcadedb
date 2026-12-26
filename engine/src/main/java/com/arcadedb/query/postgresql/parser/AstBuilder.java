@@ -1175,7 +1175,8 @@ final class AstBuilder {
           throw Diagnostics.notSupported("A WITH clause on a write inside a WITH query", cte.write.getStart());
         query = write;
       }
-      ctes.add(new WithStatement.Cte(name(cte.name), columns, query));
+      final Boolean materialized = cte.cteMaterialized() == null ? null : cte.cteMaterialized().NOT() == null;
+      ctes.add(new WithStatement.Cte(name(cte.name), columns, query, materialized));
     }
     return ctes;
   }

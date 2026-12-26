@@ -24,6 +24,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 
 /**
  * <b>The seam of the join step (S5).</b> A relation source is what a {@code FROM} clause is, to everything after it: the filter,
@@ -118,6 +119,22 @@ public interface RelationSource {
   /** The columns that an unqualified name or {@code *} reads, or {@code null} for every column of {@link #columns()} in order. */
   default List<Output> outputs() {
     return null;
+  }
+
+  /**
+   * How this source makes each of its rows from one row of a table, {@code null} for one that does not: a join can then look the rows up in
+   * an index of the table (fork issue #990).
+   */
+  default RowsOfTable rowsOfTable() {
+    return null;
+  }
+
+  /**
+   * @param table   the table, read by a scan
+   * @param columns by column of the source, the number of the column of the table that it is, -1 for one that is computed
+   * @param row     the row for a row of the table, {@code null} when it has none
+   */
+  record RowsOfTable(TableSource table, int[] columns, UnaryOperator<Object[]> row) {
   }
 
   /** Starts a read: the rows, each time from the beginning. */

@@ -20,6 +20,7 @@ package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.query.postgresql.StatementGuard;
+import com.arcadedb.query.postgresql.ast.Expression;
 import com.arcadedb.query.postgresql.ast.SetOperationStatement;
 import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.eval.Casts;
@@ -146,12 +147,15 @@ public final class SelectPlan implements QueryPlan {
   private final TableScans     scans;
   /** The memory cap of {@code DISTINCT}, of the sort, and of the windows, when their rows are given one at a time. */
   private final long           capBytes;
+  /** {@link #takesConditions}, computed when it is asked for. */
+  private final Supplier<List<Expression>> takesConditions;
 
   SelectPlan(final RelationSource source, final OneTimeFilter once, final Evaluable where, final GroupStage group, final Evaluable having,
       final Evaluable[] outputs, final Evaluable[] extras, final List<PostgreSQLResultSet.Column> columns, final boolean distinct,
       final List<SortKey> sortKeys, final int[] distinctOn, final TableSource.IndexOrder indexOrder, final Evaluable limit, final Evaluable offset,
       final Supplier<List<String>> steps, final List<String> warnings, final WindowStage windows, final BitSet recordIds,
-      final TemporaryFiles temporaryFiles, final TableScans scans, final long capBytes) {
+      final TemporaryFiles temporaryFiles, final TableScans scans, final long capBytes, final Supplier<List<Expression>> takesConditions) {
+    this.takesConditions = takesConditions;
     this.temporaryFiles = temporaryFiles;
     this.scans = scans;
     this.capBytes = capBytes;
@@ -175,6 +179,14 @@ public final class SelectPlan implements QueryPlan {
     this.offset = offset;
     this.steps = SemiJoin.withPlanLines(steps, where);
     this.warnings = List.copyOf(warnings);
+  }
+
+  /**
+   * By output column, the expression that a condition on it can test in the {@code WHERE} of the query with the same answer, {@code null} where
+   * there is none ({@link InnerConditions}).
+   */
+  List<Expression> takesConditions() {
+    return takesConditions.get();
   }
 
   /** The lines of the plan, the way the source reads first. */
@@ -400,6 +412,21 @@ public final class SelectPlan implements QueryPlan {
   boolean isProjection() {
     return group == null && having == null && windows == null && !distinct && sortKeys.isEmpty() && limit == null && offset == null
         && extras.length == 0 && (where == null || where.isPure()) && Arrays.stream(outputs).allMatch(Evaluable::isPure);
+  }
+
+  /** {@link RelationSource#rowsOfTable} of the answer. */
+  RelationSource.RowsOfTable rowsOfTable() {
+    if (once != null || !isProjection())
+      return null;
+    final RelationSource.RowsOfTable inner = source instanceof TableSource scan ? scan.rowsOfTable() : source.rowsOfTable();
+    if (inner == null)
+      return null;
+    final int[] columns = Arrays.stream(outputs)
+        .mapToInt(output -> output instanceof Evaluable.Slot slot && slot.index() < inner.columns().length ? inner.columns()[slot.index()] : -1).toArray();
+    return new RelationSource.RowsOfTable(inner.table(), columns, read -> {
+      final Object[] row = inner.row().apply(read);
+      return row == null || where != null && !Boolean.TRUE.equals(where.eval(row)) ? null : project(row);
+    });
   }
 
   /** The rows of the answer of a {@link #isProjection projection} as they are read, after {@code steps}. */
