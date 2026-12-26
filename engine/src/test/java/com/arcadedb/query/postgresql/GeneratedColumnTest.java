@@ -145,6 +145,48 @@ class GeneratedColumnTest extends TestHelper {
   }
 
   @Test
+  void aNewTypeComputesTheValueAnew() {
+    run("CREATE TABLE t (id int PRIMARY KEY, price numeric(8,2), total numeric(10,0) GENERATED ALWAYS AS (price * 3) STORED)",
+        "INSERT INTO t (id, price) VALUES (1, 1.25)");
+    assertThat(rows("SELECT total FROM t")).containsExactly("[4]");
+    run("ALTER TABLE t ALTER COLUMN total TYPE numeric(10,2)");
+    assertThat(rows("SELECT total FROM t")).containsExactly("[3.75]");
+  }
+
+  @Test
+  void anEnumColumnIsReadInTheOrderOfItsLabels() {
+    run("CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')",
+        "CREATE TABLE t (id int PRIMARY KEY, m mood CHECK (m > 'sad'), better boolean GENERATED ALWAYS AS (m > 'ok') STORED,"
+            + " same mood GENERATED ALWAYS AS (greatest(m, 'ok')) STORED)",
+        "INSERT INTO t (id, m) VALUES (1, 'happy')");
+    assertThat(rows("SELECT better, same = 'happy' FROM t")).containsExactly("[true, true]");
+    assertThat(refused("INSERT INTO t (id, m) VALUES (2, 'sad')")).startsWith("23514 ");
+  }
+
+  @Test
+  void aCastThatFollowsTheTimeZoneIsNotImmutable() {
+    for (final String column : new String[] { "date GENERATED ALWAYS AS (z) STORED", "text GENERATED ALWAYS AS (z) STORED",
+        "timestamptz GENERATED ALWAYS AS (s) STORED" })
+      assertThat(refused("CREATE TABLE t (z timestamptz, s timestamp, g " + column + ")"))
+          .startsWith("42P17 generation expression is not immutable");
+    assertThat(refused("CREATE TABLE t (a int, g text GENERATED ALWAYS AS (rid) STORED)"))
+        .contains("A generated column that reads the record id");
+    assertThat(refused("CREATE TABLE t (a int, g text GENERATED ALWAYS AS (ctid) STORED)"))
+        .startsWith("42P10 cannot use system column \"ctid\" in column generation expression");
+  }
+
+  @Test
+  void theKeysOfAGeneratedColumn() {
+    run("CREATE TABLE p (a int PRIMARY KEY, k int GENERATED ALWAYS AS (a) STORED UNIQUE)",
+        "CREATE TABLE c (id int PRIMARY KEY, k int REFERENCES p (k))", "INSERT INTO p (a) VALUES (1)",
+        "INSERT INTO c VALUES (1, 1)");
+    assertThat(refused("UPDATE p SET a = 2")).startsWith("23503 ");
+    assertThat(refused("CREATE TABLE l (source_id int NOT NULL REFERENCES p (k) ON DELETE CASCADE,"
+        + " target_id int NOT NULL REFERENCES p (a) ON DELETE CASCADE)"))
+        .startsWith("0A000 A link table that refers to a generated column");
+  }
+
+  @Test
   void alterTable() {
     run("CREATE TABLE t (id int PRIMARY KEY, a int, b text)", "INSERT INTO t VALUES (1, 5, 'Ab'), (2, NULL, 'C')");
     assertThat(refused("ALTER TABLE t ADD COLUMN n int GENERATED ALWAYS AS (a) STORED NOT NULL"))

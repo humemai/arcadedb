@@ -18,6 +18,9 @@
  */
 package com.arcadedb.query.postgresql.plan;
 
+import com.arcadedb.schema.Type;
+import com.arcadedb.query.postgresql.eval.EnumValue;
+import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
@@ -123,6 +126,8 @@ public final class CheckExpression {
     final Object value = Assignments.convert(condition.eval(row(record)), condition.type(), target);
     if (value instanceof OffsetDateTime instant)
       return instant.withOffsetSameInstant(ZoneOffset.UTC).toLocalDateTime();
+    if (value instanceof EnumValue label)
+      return label.label();
     if (value == null || !StoredValues.applies(target))
       return value;
     return StoredValues.of(record.getDatabase(), record.asDocument().getType(), target, value);
@@ -170,6 +175,9 @@ public final class CheckExpression {
       return declared.apply(name);
     }, Purpose.GENERATED);
     final Evaluable value = compiled.condition;
+    // a cast from or to timestamp with time zone follows the TimeZone of the session, so the expression is not immutable
+    if (value.type() != PgType.UNKNOWN && (value.type() == PgType.TIMESTAMPTZ) != (target.type() == ColumnType.TIMESTAMPTZ))
+      throw notImmutableColumn();
     try {
       Assignments.check(value.type(), value.typeName(), target);
     } catch (final PostgreSQLEvaluationException e) {
@@ -273,7 +281,11 @@ public final class CheckExpression {
       final TypeModifier modifier = columnType == ColumnType.VARCHAR ? TypeModifier.of(property) : null;
       if (modifier != null && modifier.blank())
         return Column.declaration(name, ColumnType.BPCHAR).withModifier(modifier);
-      return Column.declaration(name, columnType);
+      // an enum column compares and orders by its labels' places, not as the text that holds it
+      final Object enumName = property.getType() == Type.STRING ? property.getCustomValue(Column.ENUM_KEY) : null;
+      final EnumTypes enumType = enumName == null ? null : EnumTypes.find(type.getSchema(), enumName.toString());
+      final Column column = Column.declaration(name, columnType);
+      return enumType == null ? column : column.withEnum(enumType);
     };
   }
 
@@ -302,7 +314,7 @@ public final class CheckExpression {
 
     final Map<String, Integer> slots = new LinkedHashMap<>();
     final List<Column> columns = new ArrayList<>();
-    final ExpressionCompiler.Scope scope = reference -> {
+    final Function<Expression.ColumnRef, Evaluable> read = reference -> {
       final String name = reference.column().value();
       final List<Name> qualifier = reference.qualifier();
       if (!qualifier.isEmpty() && (!qualifier.get(qualifier.size() - 1).value().equals(table)
@@ -315,9 +327,12 @@ public final class CheckExpression {
           if (SYSTEM_COLUMNS.contains(name))
             throw purpose == Purpose.INDEX ? new PostgreSQLEvaluationException("0A000",
                 "index creation on system columns is not supported") : new PostgreSQLEvaluationException("42P10",
-                "system column \"" + name + "\" reference in check constraint is invalid");
+                purpose == Purpose.GENERATED ? "cannot use system column \"" + name + "\" in column generation expression"
+                    : "system column \"" + name + "\" reference in check constraint is invalid");
           if ("rid".equals(name))
-            throw refused("A CHECK that reads the record id", "check a column of the table", reference.position());
+            throw purpose == Purpose.GENERATED
+                ? refused("A generated column that reads the record id", "read a column of the table", reference.position())
+                : refused("A CHECK that reads the record id", "check a column of the table", reference.position());
           throw new PostgreSQLUndefinedColumnException(name, table, List.of(), false);
         }
         slot = columns.size();
@@ -325,7 +340,20 @@ public final class CheckExpression {
         columns.add(column);
       }
       final int at = slot;
-      return new Evaluable.Node(PgType.of(columns.get(at).type()), row -> row[at]);
+      final Column column = columns.get(at);
+      return new Evaluable.Slot(PgType.of(column.type()), column.typeName(), at);
+    };
+    final ExpressionCompiler.Scope scope = new ExpressionCompiler.Scope() {
+      @Override
+      public Evaluable column(final Expression.ColumnRef reference) {
+        return read.apply(reference);
+      }
+
+      @Override
+      public EnumTypes enumType(final String name) {
+        return columns.stream().map(Column::enumType).filter(each -> each != null && each.name().equals(name)).findFirst()
+            .orElse(null);
+      }
     };
     final ExpressionCompiler compiler = new ExpressionCompiler(scope, Parameters.NONE);
     final Evaluable condition = purpose == Purpose.GENERATED ? compiler.compile(expression)

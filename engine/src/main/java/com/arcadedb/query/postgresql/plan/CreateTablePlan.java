@@ -597,7 +597,7 @@ public final class CreateTablePlan {
         if (ends.contains(column))
           throw unsupported("A CHECK that reads an end of a link table", constraint.position());
         final Spec spec = columns.get(column);
-        return spec == null ? null : Column.declaration(column, spec.mapped.type());
+        return spec == null ? null : declared(column, spec);
       });
       String name = constraint.name() == null ? null : constraint.name().value();
       if (name != null) {
@@ -833,6 +833,10 @@ public final class CreateTablePlan {
     }
     if (column.kind() != Column.Kind.PROPERTY || !RelationalCatalog.hasUniqueKey(referenced.documentType(), column.property()))
       throw noUniqueKey(referenced.name());
+    // its value changes with the columns it reads, which the rules of the ends do not watch
+    if (column.isGenerated())
+      throw new PostgreSQLFeatureNotSupportedException("A link table that refers to a generated column is not supported by the"
+          + " postgresql language (" + reference.position() + "). Hint: Refer to a plain column with a unique key");
     if (column.isLink() || !RelationalCatalog.KEY_TYPES.contains(column.type()))
       throw unsupported("A foreign key to a column of type " + column.type(), reference.position());
     final ColumnType own = spec.mapped.type();

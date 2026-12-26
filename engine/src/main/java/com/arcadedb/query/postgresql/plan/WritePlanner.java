@@ -70,7 +70,6 @@ import com.arcadedb.query.postgresql.plan.infoschema.InformationSchema;
 import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 import com.arcadedb.query.postgresql.plan.join.RowStore;
 import com.arcadedb.query.sql.executor.ResultInternal;
-import com.arcadedb.schema.GeneratedColumn;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Property;
@@ -2085,11 +2084,11 @@ public final class WritePlanner {
     return value;
   }
 
-  /** A {@code NOTNULL} or {@code MANDATORY} property with no value: {@code 23502}, as a {@code NOT NULL} column has it. */
   private static String whyNotWritten(final Column column) {
     return column.isGenerated() ? "is a generated column." : "is an identity column defined as GENERATED ALWAYS.";
   }
 
+  /** A {@code NOTNULL} or {@code MANDATORY} property with no value: {@code 23502}, as a {@code NOT NULL} column has it. */
   private static void requireValues(final Table table, final MutableDocument record) {
     // as PostgreSQL, the generated columns get their values before the row is held to its NOT NULL (fork issue #972)
     record.getDatabase().getSchema().getEmbedded().getCheckConstraints().generate(record);
@@ -2122,7 +2121,8 @@ public final class WritePlanner {
       final List<String> properties = index.getPropertyNames();
       // a generated column changes with the columns it reads
       if (changed != null && properties.stream().noneMatch(changed::contains)
-          && GeneratedColumn.of(type).stream().noneMatch(each -> properties.contains(each.property())))
+          && Collections.disjoint(properties,
+          db.getSchema().getEmbedded().getCheckConstraints().generatedColumns(type.getName())))
         continue;
       final Object[] keys = new Object[properties.size()];
       boolean complete = true;

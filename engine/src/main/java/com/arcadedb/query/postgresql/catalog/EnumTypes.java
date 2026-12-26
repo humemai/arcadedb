@@ -74,7 +74,11 @@ public record EnumTypes(String name, List<String> labels) {
 
   /** The type of that name, {@code null} when there is none. */
   public static EnumTypes find(final Database database, final String name) {
-    final Schema schema = database.getSchema();
+    return find(database.getSchema(), name);
+  }
+
+  /** As {@link #find(Database, String)}, for the schema of the database. */
+  public static EnumTypes find(final Schema schema, final String name) {
     if (!schema.existsType(TYPE_NAME))
       return null;
     final Object value = schema.getType(TYPE_NAME).getCustomValue(PREFIX + name);

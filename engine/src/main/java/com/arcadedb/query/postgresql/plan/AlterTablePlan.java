@@ -839,6 +839,14 @@ public final class AlterTablePlan {
     setCustomValue(typeName, TableDefinition.CUSTOM_KEY, new TableDefinition(definition.columns(), text, definition.primaryKey(),
         definition.uniqueKeys(), defaults, definition.foreignKeys(), instants, definition.identity(), uuids, jsons).toJson());
     setGenerated(typeName, generated);
+    // as PostgreSQL, a generated column of a new type is computed anew: the value of the old type may have lost a part of it
+    if (generated.stream().anyMatch(each -> properties.contains(each.property())))
+      for (final Iterator<Record> records = StatementGuard.over(database.iterateType(typeName, true)); records.hasNext(); ) {
+        final MutableDocument record = records.next().asDocument(true).modify();
+        database.getSchema().getEmbedded().getCheckConstraints().generate(record);
+        record.save();
+        rowsWritten = true;
+      }
 
     for (final IndexSnapshot index : indexes.values()) {
       undo.push(() -> index.dropFrom(database.getSchema(), typeName));

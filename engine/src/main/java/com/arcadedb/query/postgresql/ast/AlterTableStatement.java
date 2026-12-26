@@ -79,11 +79,11 @@ public record AlterTableStatement(SourcePosition position, List<Name> table, boo
   public record RenameConstraint(Name from, Name to) implements Action {
   }
 
-  /** {@code ALTER CONSTRAINT name} with when a foreign key is checked (fork issue #958). */
   /** {@code ALTER [COLUMN] c DROP EXPRESSION [IF EXISTS]} (fork issue #972): the column keeps its values and takes writes. */
   public record DropExpression(Name column, boolean ifExists) implements Action {
   }
 
+  /** {@code ALTER CONSTRAINT name} with when a foreign key is checked (fork issue #958). */
   public record AlterConstraint(Name name, ForeignKey.Deferral deferral) implements Action {
   }
 

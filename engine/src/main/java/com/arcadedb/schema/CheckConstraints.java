@@ -78,6 +78,16 @@ public final class CheckConstraints {
     return nothingGenerated;
   }
 
+  /** The names of the generated columns of the type, compiled once for the schema as it is. */
+  public List<String> generatedColumns(final String typeName) {
+    return nothingGenerated || !schema.existsType(typeName) ? List.of()
+        : compiled(typeName).stream().map(Generated::property).toList();
+  }
+
+  private List<Generated> compiled(final String typeName) {
+    return generatedByType.computeIfAbsent(typeName, name -> compileGenerated(schema.getType(name)));
+  }
+
   /**
    * Gives each generated column of the record its value (fork issue #972), after the modifiers of the columns it may read. A
    * value that another language wrote there is replaced.
@@ -88,7 +98,7 @@ public final class CheckConstraints {
     final String typeName = record.getTypeName();
     if (nothingGenerated || typeName == null || !schema.existsType(typeName))
       return;
-    final List<Generated> columns = generatedByType.computeIfAbsent(typeName, name -> compileGenerated(schema.getType(name)));
+    final List<Generated> columns = compiled(typeName);
     if (columns.isEmpty())
       return;
     for (final Property property : record.getType().getPolymorphicProperties())
