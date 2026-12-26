@@ -19,6 +19,7 @@
 package com.arcadedb.query.postgresql.eval;
 
 import com.arcadedb.database.RID;
+import com.arcadedb.query.postgresql.PostgreSQLAmbiguousIdentifierException;
 import com.arcadedb.query.postgresql.AdvisoryLocks;
 import com.arcadedb.query.postgresql.PostgreSQLError;
 import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
@@ -39,6 +40,11 @@ import com.arcadedb.query.postgresql.ast.Statement;
 import com.arcadedb.query.postgresql.ast.TableReference;
 import com.arcadedb.query.postgresql.ast.WithStatement;
 import com.arcadedb.query.postgresql.ast.TypeName;
+import com.arcadedb.query.postgresql.catalog.Identifiers;
+import com.arcadedb.query.postgresql.catalog.Views;
+import com.arcadedb.query.postgresql.catalog.Table;
+import com.arcadedb.query.postgresql.catalog.Identifier;
+import com.arcadedb.query.postgresql.catalog.ArrayTypeNames;
 import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.postgresql.catalog.RelationSizes;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
@@ -53,6 +59,7 @@ import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
+import java.util.HashMap;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -3551,10 +3558,10 @@ public final class ExpressionCompiler {
         final EnumTypes enumType = scope.enumType(own);
         if (enumType != null)
           return Format.quoteIdent(enumType.name()) + (array ? "[]" : "");
-        // the array type of an enum type under its own name (fork issue #952)
-        final EnumTypes element = own.startsWith("_") && !array ? scope.enumType(own.substring(1)) : null;
-        if (element != null)
-          return Format.quoteIdent(element.name()) + "[]";
+        // the row type of a table or of a view, and the array types under their own names (fork issue #952)
+        final String rowType = rowType(written, array);
+        if (rowType != null)
+          return rowType;
         if (LACKING_TYPES.contains(text))
           throw PostgreSQLEvaluationException.unsupported("The type " + written.trim() + " is not supported by the postgresql language");
         throw new PostgreSQLEvaluationException("42704", "type \"" + written + "\" does not exist");
@@ -3563,6 +3570,47 @@ public final class ExpressionCompiler {
     }
     }
     return array ? shown + "[]" : shown;
+  }
+
+  /**
+   * What {@code regtype} prints for the row type of a table or of a view, its array type, or the array type of an enum type under
+   * its own name, {@code null} when the text names none. The name is read as {@code regclass} reads it, and found as a relation is
+   * (fork issue #867): without a schema only when the {@code search_path} has that of the tables.
+   */
+  private String rowType(final String written, final boolean array) {
+    String name = written.trim();
+    if (array)
+      name = name.substring(0, name.length() - 2);
+    final List<Identifier> parts = RegClass.parse(name);
+    if (parts == null || parts.size() > 2 || parts.size() == 2 && !RelationalCatalog.SCHEMA.equals(parts.get(0).folded()))
+      return null;
+    final Identifier identifier = parts.get(parts.size() - 1);
+    final RelationalCatalog catalog = scope.catalog();
+    if (catalog == null || catalog.database() == null) {
+      final EnumTypes enumType = !array && identifier.folded().startsWith("_") ? scope.enumType(identifier.folded().substring(1)) : null;
+      return enumType == null ? null : Format.quoteIdent(enumType.name()) + "[]";
+    }
+    final boolean skipped = RegClass.searchPathSkips(catalog);
+    final boolean found = !skipped || parts.size() == 2;
+    final String schema = skipped ? RelationalCatalog.SCHEMA + "." : "";
+    final Map<String, String> relations = new HashMap<>();
+    catalog.tables().forEach(table -> relations.put(table.name(), table.name()));
+    Views.all(catalog.database()).forEach(view -> relations.put(view.name(), view.name()));
+    final String relation = found ? Identifiers.resolve(identifier, relations, PostgreSQLAmbiguousIdentifierException::table) : null;
+    if (relation != null)
+      return schema + Format.quoteIdent(relation) + (array ? "[]" : "");
+    if (array || !identifier.folded().startsWith("_"))
+      return null;
+    final List<String> elements = new ArrayList<>(relations.keySet());
+    final Set<String> enums = new HashSet<>();
+    EnumTypes.all(catalog.database()).forEach(type -> enums.add(type.name()));
+    elements.addAll(enums);
+    final Map<String, String> byArrayName = new HashMap<>();
+    ArrayTypeNames.of(elements).forEach((element, arrayName) -> byArrayName.put(arrayName, element));
+    final String element = Identifiers.resolve(identifier, byArrayName, PostgreSQLAmbiguousIdentifierException::table);
+    if (element == null || !enums.contains(element) && !found)
+      return null;
+    return (enums.contains(element) ? "" : schema) + Format.quoteIdent(element) + "[]";
   }
 
   /**

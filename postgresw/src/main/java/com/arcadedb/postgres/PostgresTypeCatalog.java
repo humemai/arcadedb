@@ -18,9 +18,7 @@
  */
 package com.arcadedb.postgres;
 
-import java.util.HashSet;
-import java.util.HashMap;
-import java.util.Collection;
+import com.arcadedb.query.postgresql.catalog.ArrayTypeNames;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -220,35 +218,10 @@ public class PostgresTypeCatalog {
   }
 
   /**
-   * The name of the array type of each of these types, by the name of the type: the name with a leading underscore, or with more
-   * while another type has it. A type with fewer underscores chooses first, so that {@code orders} and {@code _orders} have
-   * {@code __orders} and {@code ___orders}, as on PostgreSQL when they are made in that order.
-   */
-  static Map<String, String> arrayTypeNames(final Collection<String> elements) {
-    final Set<String> taken = new HashSet<>(elements);
-    final Map<String, String> names = new HashMap<>(elements.size() * 2);
-    elements.stream().sorted(Comparator.comparingInt(PostgresTypeCatalog::leadingUnderscores).thenComparing(Function.identity()))
-        .forEach(element -> {
-          String name = "_" + element;
-          while (!taken.add(name))
-            name = "_" + name;
-          names.put(element, name);
-        });
-    return names;
-  }
-
-  private static int leadingUnderscores(final String name) {
-    int count = 0;
-    while (count < name.length() && name.charAt(count) == '_')
-      count++;
-    return count;
-  }
-
-  /**
    * The {@code pg_type} columns of the array type of a row type or an enum type (fork issue #952), as PostgreSQL makes one for
    * each: {@code typelem} naming the element, whose {@code typarray} is {@code oid}.
    *
-   * @param name as {@link #arrayTypeNames} gives it
+   * @param name as {@link ArrayTypeNames#of} gives it
    */
   static Map<String, Object> arrayTypeColumns(final int oid, final Map<String, Object> element, final String name) {
     final Map<String, Object> columns = new LinkedHashMap<>(element);

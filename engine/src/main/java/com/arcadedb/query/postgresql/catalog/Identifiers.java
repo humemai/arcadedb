@@ -27,7 +27,7 @@ import java.util.function.BiFunction;
 /**
  * The lookup rule of {@link Identifier} over a set of names.
  */
-final class Identifiers {
+public final class Identifiers {
   private Identifiers() {
   }
 
@@ -39,7 +39,7 @@ final class Identifiers {
    *
    * @return the candidate, {@code null} when none matches
    */
-  static <T> T resolve(final Identifier identifier, final Map<String, T> byName,
+  public static <T> T resolve(final Identifier identifier, final Map<String, T> byName,
       final BiFunction<String, List<String>, ? extends RuntimeException> onAmbiguous) {
     final String folded = identifier.folded();
     final T exact = byName.get(folded);

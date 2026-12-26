@@ -33,6 +33,7 @@ import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.query.postgresql.plan.CheckClause;
 import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
 import com.arcadedb.query.postgresql.PostgreSQLUndefinedDatabaseException;
+import com.arcadedb.query.postgresql.catalog.ArrayTypeNames;
 import com.arcadedb.query.postgresql.catalog.Comments;
 import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.postgresql.catalog.Views;
@@ -1477,7 +1478,8 @@ public class PostgresCatalog {
       return namesAnEmulatedRelation(tokens) ? DECLINED : null;
 
     if (statement.from == null) {
-      if (!nested)
+      // a relation that only the language lists is read through a sub-select too (fork issue #946): the engine has no such relation
+      if (!nested && !(context.relational && namesALanguageRelation(tokens)))
         // A FROM-less SELECT reads a catalog relation only through a sub-select's FROM; a column alias such as
         // SELECT 1 AS pg_type reads none (issue #10695)
         return namesAnEmulatedRelation(tokens, true) ? DECLINED : null;
@@ -2477,6 +2479,19 @@ public class PostgresCatalog {
     return false;
   }
 
+  /** Whether a relation of {@link #LANGUAGE_RELATIONS} stands in a relation's place. */
+  private static boolean namesALanguageRelation(final List<PostgresCatalogToken> tokens) {
+    for (int i = 1; i < tokens.size(); i++) {
+      if (!isRelationKeyword(tokens.get(i - 1)))
+        continue;
+      final int name = i + 2 < tokens.size() && tokens.get(i).isKeyword(PG_CATALOG_SCHEMA) && tokens.get(i + 1).isSymbol(".") ? i + 2 : i;
+      if (tokens.get(name).type == PostgresCatalogToken.Type.IDENTIFIER
+          && LANGUAGE_RELATIONS.containsKey(tokens.get(name).text.toLowerCase(Locale.ENGLISH)))
+        return true;
+    }
+    return false;
+  }
+
   private static boolean isRelationKeyword(final PostgresCatalogToken token) {
     return token.isKeyword("FROM") || token.isKeyword("JOIN") || token.isKeyword("INTO") || token.isKeyword("UPDATE")
         || token.isKeyword("TABLE") || token.isKeyword("ONLY");
@@ -3172,7 +3187,7 @@ public class PostgresCatalog {
     for (final EnumTypes type : relationalEnums(context))
       taken.add(type.name());
 
-    final Map<String, String> arrayNames = PostgresTypeCatalog.arrayTypeNames(taken);
+    final Map<String, String> arrayNames = ArrayTypeNames.of(taken);
 
     // The row type of every relation (issue #10873), in the relation's own schema, carrying the relation typrelid names
     for (final DocumentType type : sortedTypes(context)) {
@@ -4332,7 +4347,7 @@ public class PostgresCatalog {
     final Set<String> taken = new HashSet<>();
     for (final Map<String, Object> rowType : rowTypes)
       taken.add((String) rowType.get("typname"));
-    final Map<String, String> arrayNames = PostgresTypeCatalog.arrayTypeNames(taken);
+    final Map<String, String> arrayNames = ArrayTypeNames.of(taken);
     for (int i = 0, elements = rowTypes.size(); i < elements; i++)
       rowTypes.add(arrayTypeColumns(rowTypes.get(i), arrayNames));
     return rowTypes;
@@ -5936,7 +5951,7 @@ public class PostgresCatalog {
         elements.add(view.name());
       for (final EnumTypes type : relationalEnums(context))
         elements.add(type.name());
-      for (final Map.Entry<String, String> array : PostgresTypeCatalog.arrayTypeNames(elements).entrySet())
+      for (final Map.Entry<String, String> array : ArrayTypeNames.of(elements).entrySet())
         if (array.getValue().equals(name))
           return ownTypeOid(array.getKey(), true, context);
       return ownTypeOid(name.substring(1), quoted, context);

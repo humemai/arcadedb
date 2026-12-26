@@ -81,6 +81,26 @@ class PostgreSQLStatisticsViewWireTest extends PostgresWireProtocolTestBase {
     }
   }
 
+  /** A view read only through a sub-select of a SELECT that has no FROM (fork issue #985). The answers are those of PostgreSQL 18. */
+  @Test
+  void aViewIsReadThroughASubSelectWithoutFrom() throws Exception {
+    final Properties properties = new Properties();
+    properties.setProperty("user", "root");
+    properties.setProperty("password", DEFAULT_PASSWORD_FOR_TESTS);
+    properties.setProperty("ssl", "false");
+    properties.setProperty("options", "-c arcadedb.language=postgresql");
+    try (final Connection connection = DriverManager.getConnection(getServerPostgresJdbcUrl(), properties);
+        final Statement statement = connection.createStatement()) {
+      statement.execute("CREATE TABLE s (id int PRIMARY KEY)");
+      statement.execute("INSERT INTO s VALUES (1), (2)");
+
+      assertThat(rows(statement, "SELECT (SELECT count(*) FROM pg_stat_user_tables WHERE relname = 's') AS a,"
+          + " (SELECT n_live_tup FROM pg_catalog.pg_stat_user_tables WHERE relname = 's') AS b")).containsExactly("1 2");
+      assertThat(rows(statement, "SELECT EXISTS (SELECT 1 FROM pg_stat_user_indexes WHERE relname = 'none') AS e,"
+          + " 1 IN (SELECT 1 FROM pg_stat_database) AS i")).containsExactly("f t");
+    }
+  }
+
   private static List<String> rows(final Statement statement, final String query) throws SQLException {
     final List<String> rows = new ArrayList<>();
     try (final ResultSet result = statement.executeQuery(query)) {
