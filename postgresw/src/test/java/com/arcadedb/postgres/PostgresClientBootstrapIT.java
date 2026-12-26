@@ -142,13 +142,13 @@ class PostgresClientBootstrapIT extends PostgresWireProtocolTestBase {
         catalog.put(resultSet.getInt("oid"), resultSet.getString("typname"));
     }
 
-    // the types this protocol produces, and the row type of every type of the database (issue #10873)
+    // the types this protocol produces, and the row type of every type of the database (issue #10873) with its array type (fork issue #952)
     final Collection<? extends DocumentType> types = getServerDatabase(0, getDatabaseName()).getSchema().getTypes();
-    assertThat(catalog).hasSize(PostgresType.values().length + types.size());
+    assertThat(catalog).hasSize(PostgresType.values().length + 2 * types.size());
     for (final PostgresType type : PostgresType.values())
       assertThat(catalog).as(type.name()).containsEntry(type.code, type.typeName);
     for (final DocumentType type : types)
-      assertThat(catalog).as(type.getName()).containsValue(type.getName());
+      assertThat(catalog).as(type.getName()).containsValue(type.getName()).containsValue("_" + type.getName());
   }
 
   // Regression: #5290
