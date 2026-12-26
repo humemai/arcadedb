@@ -847,17 +847,21 @@ public final class TableSource implements RelationSource {
     return List.<Object[]>of(indexKeys);
   }
 
+  /** The order of columns that an index has, read from its start or, for {@code DESC} on all of them, from its end (fork issue #977). */
+  record IndexOrder(List<Column> columns, boolean descending) {
+  }
+
   /**
-   * Whether an index holds the rows of this lookup of one key in the ascending order of these columns (fork issue #957): {@code state =
-   * 'new' ORDER BY id} with an index on {@code (state, id)}. Only for integers, whose order is the same in the index and in SQL, and not
-   * for a column that can be {@code NULL}, which the index has first.
+   * Whether an index holds the rows of this lookup of one key in the order of these columns (fork issue #957): {@code state = 'new' ORDER
+   * BY id} with an index on {@code (state, id)}. Only for integers, whose order is the same in the index and in SQL, and not for a column
+   * that can be {@code NULL}, which the index has first.
    */
-  boolean holdsInOrder(final List<Column> order) {
+  boolean holdsInOrder(final IndexOrder order) {
     final DocumentType type = table.documentType();
-    return order.stream().allMatch(column -> !column.nullable() && column.kind() == Column.Kind.PROPERTY && column.property() != null
+    return order.columns().stream().allMatch(column -> !column.nullable() && column.kind() == Column.Kind.PROPERTY && column.property() != null
         && type.getPropertyIfExists(column.property()) instanceof Property property && (property.getType() == Type.INTEGER
         || property.getType() == Type.LONG || property.getType() == Type.SHORT))
-        && !(key instanceof Evaluable.Constant constant && constant.value() instanceof List) && indexInOrder(order) != null;
+        && !(key instanceof Evaluable.Constant constant && constant.value() instanceof List) && indexInOrder(order.columns()) != null;
   }
 
   private TypeIndex indexInOrder(final List<Column> order) {
@@ -880,9 +884,9 @@ public final class TableSource implements RelationSource {
    * all rows: commits overlap the read, a record does not have the key of its entry any more, the rows are over the memory, or the
    * transaction is {@code REPEATABLE READ} and can hold pages of an earlier state.
    */
-  List<Object[]> firstInOrder(final List<Column> order, final Evaluable where, final long wanted, final BuildMemory memory) {
+  List<Object[]> firstInOrder(final IndexOrder order, final Evaluable where, final long wanted, final BuildMemory memory) {
     final DocumentType type = table.documentType();
-    final TypeIndex index = indexInOrder(order);
+    final TypeIndex index = indexInOrder(order.columns());
     final Object[] single = prefix == null ? singleKey(type) : null;
     final List<Object[]> keys = prefix != null ? prefixKeys(type) : single == null ? List.of() : List.<Object[]>of(single);
     final TransactionContext tx = ((DatabaseInternal) database).getTransactionIfExists();
@@ -908,11 +912,13 @@ public final class TableSource implements RelationSource {
     return null;
   }
 
-  private List<Object[]> firstEntries(final TypeIndex index, final Object[] keys, final List<Column> order, final Evaluable where,
+  private List<Object[]> firstEntries(final TypeIndex index, final Object[] keys, final IndexOrder order, final Evaluable where,
       final long wanted, final BuildMemory memory, final int[] read) {
     final List<Object[]> rows = new ArrayList<>();
     final StatementGuard guard = StatementGuard.current();
-    try (final IndexCursor cursor = index.rangeForQuery(true, bound(keys, true), true, bound(keys, false), true)) {
+    final boolean ascending = !order.descending();
+    final List<Column> columns = order.columns();
+    try (final IndexCursor cursor = index.rangeForQuery(ascending, bound(keys, ascending), true, bound(keys, !ascending), true)) {
       while (rows.size() < wanted && cursor.hasNext()) {
         guard.tick();
         final Identifiable entry = cursor.next();
@@ -926,8 +932,8 @@ public final class TableSource implements RelationSource {
           // deleted by a commit after the entry was read: no row any more
           continue;
         }
-        for (int i = 0; i < order.size(); i++)
-          if (!(record.get(order.get(i).property()) instanceof Number value && cursor.getKeys()[keys.length + i] instanceof Number held
+        for (int i = 0; i < columns.size(); i++)
+          if (!(record.get(columns.get(i).property()) instanceof Number value && cursor.getKeys()[keys.length + i] instanceof Number held
               && value.longValue() == held.longValue()))
             return null;
         final Object[] row = belongs(record) ? rowOf(record) : null;

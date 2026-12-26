@@ -968,7 +968,7 @@ public class SelectPlanner {
     final WindowStage windows = windowScope.isEmpty() ? null : windowScope.stage(group == null ? -1 : group.rowWidth(),
         groupBy == null ? List.of() : groupBy.keys());
     // a volatile call or a subquery in WHERE must not run again when the rows have to be sorted after all
-    final List<Column> indexOrder = limit == null || grouping || select.distinct() || distinctOn || windows != null || gate != null
+    final TableSource.IndexOrder indexOrder = limit == null || grouping || select.distinct() || distinctOn || windows != null || gate != null
         || where != null && !where.isPure() || !(source instanceof TableSource ordered) ? null : indexOrder(select.orderBy(), sortKeys, targets, ordered);
     // the plan lines are built when they are read (EXPLAIN, the plan of a result set): a statement is planned on every call
     final PlanSteps steps = new PlanSteps(source.planLines(), exactReason, gate != null, where, group == null ? -1 : group.keyCount(),
@@ -1010,22 +1010,29 @@ public class SelectPlanner {
 
   /**
    * The columns of {@code ORDER BY} without those that the lookup of the table gives one value, when an index has its rows in their order
-   * (fork issue #957), {@code null} otherwise.
+   * (fork issue #957), {@code null} otherwise. All of them have the same direction then.
    */
-  private static List<Column> indexOrder(final List<SortItem> items, final List<SelectPlan.SortKey> keys, final KeyTargets targets,
+  private static TableSource.IndexOrder indexOrder(final List<SortItem> items, final List<SelectPlan.SortKey> keys, final KeyTargets targets,
       final TableSource table) {
     if (table.access() != TableSource.Access.INDEX)
       return null;
-    final List<Column> order = new ArrayList<>();
+    final List<Column> columns = new ArrayList<>();
+    boolean descending = false;
     for (int i = 0; i < keys.size(); i++) {
-      if (items.get(i).direction() == SortItem.Direction.DESC || !(targets.value(keys.get(i).position()) instanceof Evaluable.Slot slot)
+      if (!(targets.value(keys.get(i).position()) instanceof Evaluable.Slot slot)
           || slot.index() >= table.table().columns().size())
         return null;
       final Column column = table.table().columns().get(slot.index());
-      if (!table.keyColumns().contains(column) && !order.contains(column))
-        order.add(column);
+      if (table.keyColumns().contains(column) || columns.contains(column))
+        continue;
+      final boolean down = items.get(i).direction() == SortItem.Direction.DESC;
+      if (!columns.isEmpty() && down != descending)
+        return null;
+      descending = down;
+      columns.add(column);
     }
-    return !order.isEmpty() && table.holdsInOrder(order) ? order : null;
+    final TableSource.IndexOrder order = new TableSource.IndexOrder(columns, descending);
+    return !columns.isEmpty() && table.holdsInOrder(order) ? order : null;
   }
 
   /**
