@@ -610,7 +610,7 @@ COPY (SELECT id, name FROM person ORDER BY id) TO STDOUT WITH (FORMAT csv, HEADE
 COPY person FROM STDIN WITH (FORMAT csv, HEADER MATCH);
 ```
 
-`COPY ... TO STDOUT` and `COPY ... FROM STDIN` run in the text and the CSV format, with the older spelling without parentheses too, over both protocols, so `\copy` of `psql`, `copy()` of psycopg, `CopyManager` of pgjdbc, and the data of a `pg_dump` file work (`PostgreSQLCopyTest`, against PostgreSQL 18). A value is written in the text that an answer has, and is read as a string constant of `INSERT ... VALUES` is, so types, defaults, identity columns, constraints, foreign keys, and permissions are those of an `INSERT`. Without a column list, the record id `rid` that a type made in `sql` shows is left out both ways. An error names the line, and a load that fails or that the client gives up keeps no row. The rows of a load go to the transaction one by one and are not held as text.
+`COPY ... TO STDOUT` and `COPY ... FROM STDIN` run in the text and the CSV format, with the older spelling without parentheses too, over both protocols, so `\copy` of `psql`, `copy()` of psycopg, `CopyManager` of pgjdbc, and the data of a `pg_dump` file work (`PostgreSQLCopyTest`, against PostgreSQL 18). A value is written in the text that an answer has, and is read as a string constant of `INSERT ... VALUES` is, so types, defaults, identity columns, constraints, foreign keys, and permissions are those of an `INSERT`. Without a column list, the record id `rid` that a type made in `sql` shows is left out both ways. An error names the line, and a load that fails or that the client gives up keeps no row. The rows of a load go to the transaction one by one and are not held as text. `pgbench -i` runs with all its default steps, and so do the built-in scripts of `pgbench`. Transactions that change the same rows do not wait for each other, so some of them fail with `40001` at `COMMIT`: run `pgbench` with `--max-tries` when it has several clients.
 
 | topic | PostgreSQL 18 | `postgresql` |
 | --- | --- | --- |
@@ -622,7 +622,7 @@ COPY person FROM STDIN WITH (FORMAT csv, HEADER MATCH);
 | `COPY view TO STDOUT` | `42809` | reads the view |
 | `COPY view FROM STDIN` | `42809` | `55000`, as `INSERT` |
 | `FROM` without a column list | needs `INSERT` | needs `INSERT` and `SELECT` |
-| A foreign key | checked at the end of the statement, so a row may refer to a later row of the same data | checked at each row, so write the row referred to first. The error names the line |
+| A foreign key | checked at the end of the statement, so a row may refer to a later row of the same data | checked at each row, so write the row referred to first. The error names the line. A key that waits for the `COMMIT` (`DEFERRABLE INITIALLY DEFERRED`) is checked there in both, so its parents may be loaded later in the same block |
 | The `CONTEXT` of a value that cannot be read | the line and the column | the line and its text |
 | The size of a load | the rows are written as they come | the transaction holds the rows in memory until it commits: a load of 1,000,000 rows of about 19 bytes held about 0.7 GB of heap, and about 0.95 GB into a table with a primary key, so a large file is better loaded in parts |
 

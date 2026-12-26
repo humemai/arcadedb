@@ -374,6 +374,45 @@ class PostgreSQLCopyTest extends PostgreSQLSideBySideTestBase {
     }
   }
 
+  /** The children load ahead of their parents, in one block, into a key that is checked at its commit. */
+  @Test
+  void rowsLoadAheadOfTheRowsADeferredKeyRefersTo() throws Exception {
+    try (final GenericContainer<?> container = startPostgres(); final Connection postgres = postgres(container, "");
+        final Connection arcade = arcade("")) {
+      both(postgres, arcade, "CREATE TABLE parent (id int PRIMARY KEY)");
+      both(postgres, arcade, "CREATE TABLE child (id int PRIMARY KEY, parent_id int REFERENCES parent DEFERRABLE INITIALLY DEFERRED, "
+          + "elder int REFERENCES child DEFERRABLE INITIALLY DEFERRED)");
+      for (final String parents : List.of("7\n8\n", "7\n")) {
+        for (final Connection connection : List.of(postgres, arcade))
+          connection.setAutoCommit(false);
+        compare("children", in(postgres, "COPY child FROM STDIN", "1\t7\t2\n2\t8\t\\N\n"),
+            in(arcade, "COPY child FROM STDIN", "1\t7\t2\n2\t8\t\\N\n"));
+        compare("parents " + parents, in(postgres, "COPY parent FROM STDIN", parents), in(arcade, "COPY parent FROM STDIN", parents));
+        // with a parent missing the commit is refused, and keeps nothing of the block
+        compare("commit " + parents, committed(postgres), committed(arcade));
+        for (final Connection connection : List.of(postgres, arcade))
+          connection.setAutoCommit(true);
+        same(postgres, arcade, "SELECT id, parent_id, elder FROM child ORDER BY id");
+        same(postgres, arcade, "SELECT id FROM parent ORDER BY id");
+        both(postgres, arcade, "DELETE FROM child");
+        both(postgres, arcade, "DELETE FROM parent");
+      }
+      // outside a block the COPY is its own transaction, checked at its end
+      compare("alone", in(postgres, "COPY child FROM STDIN", "1\t7\t\\N\n"), in(arcade, "COPY child FROM STDIN", "1\t7\t\\N\n"));
+      same(postgres, arcade, "SELECT count(*) FROM child");
+      assertThat(failures).isEmpty();
+    }
+  }
+
+  private static String committed(final Connection connection) {
+    try {
+      connection.commit();
+      return "committed";
+    } catch (final SQLException e) {
+      return "error " + e.getSQLState();
+    }
+  }
+
   /** psql, with {@code \copy}, COPY data in a script, the extended protocol, pg_dump's own file, and psycopg. */
   @Test
   void psqlAndPsycopgLoadAndRead() throws Exception {
