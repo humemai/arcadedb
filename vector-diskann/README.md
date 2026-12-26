@@ -23,7 +23,7 @@ The start point is a copy of one row, the closest to the mean of 1,000 sampled r
 
 ## Code widths
 
-`graphCodeBits` in the index metadata sets the bits per dimension of the codes the graph holds and walks: 8 (default), 4, 2, or 1. Every quantizer is `diskann-quantization`'s: MinMax at 8 bits, spherical (its RaBitQ variant) below. MinMax gives every row its own range, so codes stay good when the data moves away from the first rows; only a center and a scale are taken from the sample, once. A search then ranks `graphRerankFactor` rows per wanted row on the stored vectors; 0, the default, means 3, or 10 at 1 bit, and the `rerank` option of `vector.neighbors` sets it for one query. A saved graph of another width is not loaded but built again.
+`graphCodeBits` in the index metadata sets the bits per dimension of the codes the graph holds and walks: 8 (default), 4, 2, or 1. Every quantizer is `diskann-quantization`'s: MinMax at 8 bits, spherical (its RaBitQ variant) below. MinMax gives every row its own range, so codes stay good when the data moves away from the first rows; only a center and a scale are taken from the sample, once. Distances are summed exactly: the `f32` sums of the library can put another row before an equal one. A search then ranks `graphRerankFactor` rows per wanted row on the stored vectors; 0, the default, means 3, or 10 at 1 bit, and the `rerank` option of `vector.neighbors` sets it for one query. A saved graph of another width is not loaded but built again.
 
 recall@10 at search beam 96, factor 1 / default factor, and bytes per row in memory without the id map (100,000 rows, 500 queries, cosine; Cohere Wikipedia 768d and caselaw 1536d):
 

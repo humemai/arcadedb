@@ -8,13 +8,14 @@ use diskann_quantization::algorithms::transforms::{
     NullTransform, TargetDim, Transform, TransformKind,
 };
 use diskann_quantization::alloc::{GlobalAllocator, Poly, ScopedAllocator};
-use diskann_quantization::bits::{BitSlice, Unsigned};
-use diskann_quantization::minmax::{Data, DataMutRef, DataRef, MinMaxQuantizer};
+use diskann_quantization::minmax::{Data, DataMutRef, MinMaxQuantizer};
 use diskann_quantization::spherical::{PreScale, SphericalQuantizer, SupportedMetric, iface};
-use diskann_quantization::{CompressInto, distances, num::Positive};
+use diskann_quantization::{CompressInto, num::Positive};
+use diskann_utils::ReborrowMut;
 use diskann_utils::views::rowmajor::{self, Matrix};
-use diskann_vector::PreprocessedDistanceFunction;
-use diskann_vector::distance::Metric;
+use diskann_vector::distance::{self, Metric};
+use diskann_vector::{MathematicalValue, PreprocessedDistanceFunction};
+use diskann_wide::{Architecture, arch::Target2};
 use rand::SeedableRng;
 use std::num::NonZeroUsize;
 
@@ -43,15 +44,15 @@ pub fn kind(width: u32) -> Option<Kind> {
 
 /// The rows around the middle of the sample whose mean is the center.
 const AROUND: usize = 8;
-/// The largest number, up or down, that is coded: a distance multiplies two of them, once for each dimension, in `f32`.
+/// The largest number, up or down, that is coded: a distance is the square of two of them, once for each dimension, in `f32`.
 const LARGEST: f64 = 1e15;
 
 /// 8 bits per dimension, each row with a range of its own: a row far from the first ones is coded as well as they are, so the codes stay
 /// good while the data moves, and nothing is ever trained again.
 ///
-/// The code is of the row minus `center`, a point in the middle of the first rows, times `scale`, which makes the usual distance from it 1. The
-/// distances are sums of `f32` products, which keep little of the difference between rows that are far from zero and close to each other, and
-/// the library tells no numbers apart that are within 1e-8. Both are chosen once, when the graph is made. A row more than [`LARGEST`] times as
+/// The code is of the row minus `center`, a point in the middle of the first rows, times `scale`, which makes the usual distance from it 1: a
+/// range that takes in the way to zero leaves few steps for what rows far from it differ in, and the library tells no numbers apart that are
+/// within 1e-8. Both are chosen once, when the graph is made. A row more than [`LARGEST`] times as
 /// far out as is usual is coded as one that is not so far.
 ///
 /// Cosine is l2 here: for rows of length 1 the squared distance is twice the cosine distance, so the order is the same.
@@ -119,7 +120,7 @@ impl PerRow8 {
     }
 
     fn code_bytes(&self) -> usize {
-        Data::<8>::canonical_bytes(self.center.len())
+        Head::BYTES + self.center.len()
     }
 
     fn encode(&self, out: &mut [u8], v: &[f32]) -> ANNResult<()> {
@@ -131,11 +132,22 @@ impl PerRow8 {
                 x.clamp(-LARGEST, LARGEST) as f32
             })
             .collect();
-        let code =
-            DataMutRef::<8>::from_canonical_front_mut(out, self.center.len()).map_err(err)?;
+        // the library's own form: its sums, then the steps
+        let mut coded = vec![0; Data::<8>::canonical_bytes(v.len())];
+        let mut row =
+            DataMutRef::<8>::from_canonical_front_mut(&mut coded, v.len()).map_err(err)?;
         self.quantizer
-            .compress_into(v.as_slice(), code)
+            .compress_into(v.as_slice(), row.reborrow_mut())
             .map_err(err)?;
+        let meta = row.meta();
+        let (head, steps) = out
+            .split_first_chunk_mut::<{ Head::BYTES }>()
+            .ok_or_else(|| err("no room for a code"))?;
+        if steps.len() != v.len() {
+            return Err(err("wrong length of a code"));
+        }
+        steps.copy_from_slice(&coded[coded.len() - v.len()..]);
+        *head = Head::of(meta.b, meta.a, steps).to_bytes();
         Ok(())
     }
 
@@ -143,28 +155,106 @@ impl PerRow8 {
     fn between(&self, x: &[u8], y: &[u8]) -> Option<f32> {
         // the instructions of the CPU this runs on
         between(self.center.len(), x, y, |x, y| {
-            diskann_wide::arch::dispatch2(distances::InnerProduct, x, y)
+            diskann_wide::arch::dispatch2(Product, x, y)
         })
     }
 }
 
-type Bits<'a> = BitSlice<'a, 8, Unsigned>;
+/// In front of the steps of a row: a number is `low + step * its u8`. The library keeps `f32` sums of these instead, too coarse to tell a row
+/// from one that is close to it: at 3,072 dimensions it can put another row before the equal one, or give a squared distance below zero.
+#[derive(Clone, Copy)]
+struct Head {
+    low: f32,
+    step: f32,
+    /// of the `u8`s, and of their squares, which fit for the 65,536 dimensions a graph can have
+    sum: u32,
+    squares: u32,
+}
 
-/// The library's `MinMaxL2Squared`, but for one thing: that uses the instructions of the CPU that the program is compiled for, which is any
-/// x86-64, and here the caller says how the product of the two codes is made.
+impl Head {
+    const BYTES: usize = 16;
+
+    fn of(low: f32, step: f32, steps: &[u8]) -> Self {
+        Self {
+            low,
+            step,
+            sum: steps.iter().map(|x| u32::from(*x)).sum(),
+            squares: steps.iter().map(|x| u32::from(*x).pow(2)).sum(),
+        }
+    }
+
+    fn to_bytes(self) -> [u8; Self::BYTES] {
+        let words = [
+            self.low.to_bits(),
+            self.step.to_bits(),
+            self.sum,
+            self.squares,
+        ];
+        let mut out = [0; Self::BYTES];
+        for (to, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+            *to = word.to_le_bytes();
+        }
+        out
+    }
+
+    #[inline]
+    fn read(bytes: &[u8; Self::BYTES]) -> Self {
+        let words = bytes.as_chunks::<4>().0;
+        let word = |i: usize| u32::from_le_bytes(words[i]);
+        Self {
+            low: f32::from_bits(word(0)),
+            step: f32::from_bits(word(1)),
+            sum: word(2),
+            squares: word(3),
+        }
+    }
+}
+
+/// The sum of the products of two rows of `u8`, exact. The library's own is an `f32`, which is exact up to 2^24.
+struct Product;
+
+impl Product {
+    /// 256 * 255 * 255 is less than 2^24
+    const EXACT: usize = 256;
+}
+
+impl<A> Target2<A, u64, &[u8], &[u8]> for Product
+where
+    A: Architecture,
+    distance::InnerProduct: for<'a> Target2<A, MathematicalValue<f32>, &'a [u8], &'a [u8]>,
+{
+    #[inline(always)]
+    fn run(self, arch: A, x: &[u8], y: &[u8]) -> u64 {
+        // a loop and no closures, which the compiler may leave outside of the code that has the instructions of `arch`
+        let mut sum = 0;
+        for (x, y) in x.chunks(Self::EXACT).zip(y.chunks(Self::EXACT)) {
+            sum += distance::InnerProduct {}.run(arch, x, y).into_inner() as u64;
+        }
+        sum
+    }
+}
+
+/// The squared distance of the rows that two codes stand for.
 #[inline]
 fn between(
     dim: usize,
     x: &[u8],
     y: &[u8],
-    product: impl FnOnce(Bits<'_>, Bits<'_>) -> distances::MathematicalResult<u32>,
+    product: impl FnOnce(&[u8], &[u8]) -> u64,
 ) -> Option<f32> {
-    let x = DataRef::<8>::from_canonical_front(x, dim).ok()?;
-    let y = DataRef::<8>::from_canonical_front(y, dim).ok()?;
-    let product = product(x.vector(), y.vector()).ok()?.into_inner() as f32;
-    let (x, y) = (x.meta(), y.meta());
-    let product = (x.a * y.a) * product + x.n * y.b + y.n * x.b + (x.b * y.b) * dim as f32;
-    Some(-2.0 * product + x.norm_squared + y.norm_squared)
+    let (a, x) = x.split_first_chunk::<{ Head::BYTES }>()?;
+    let (b, y) = y.split_first_chunk::<{ Head::BYTES }>()?;
+    if x.len() != dim || y.len() != dim {
+        return None;
+    }
+    let (a, b) = (Head::read(a), Head::read(b));
+    let low = f64::from(a.low) - f64::from(b.low);
+    let (s, t) = (f64::from(a.step), f64::from(b.step));
+    // the sum over the dimensions of (low + s * x - t * y) squared
+    let squares = s * s * f64::from(a.squares) + t * t * f64::from(b.squares)
+        - 2.0 * s * t * product(x, y) as f64;
+    let sums = 2.0 * low * (s * f64::from(a.sum) - t * f64::from(b.sum));
+    Some((squares + sums + low * low * dim as f64).max(0.0) as f32)
 }
 
 enum Inner {
@@ -370,9 +460,7 @@ impl Coder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use diskann_quantization::minmax::MinMaxL2Squared;
-    use diskann_vector::PureDistanceFunction;
-    use diskann_wide::{Architecture, arch::Scalar};
+    use diskann_wide::arch::Scalar;
 
     fn row(r: usize, dim: usize) -> Vec<f32> {
         let x = |d: usize| ((r * 7919 + d * 104_729) % 1009) as f32 / 500.0 - 1.0;
@@ -385,23 +473,64 @@ mod tests {
         c
     }
 
+    /// The squared distance of the rows that two codes stand for, dimension by dimension.
+    fn of_the_decoded(x: &[u8], y: &[u8]) -> f64 {
+        let decoded = |c: &[u8]| -> Vec<f64> {
+            let (head, steps) = c.split_first_chunk().unwrap();
+            let h = Head::read(head);
+            let number = |x: &u8| f64::from(h.low) + f64::from(h.step) * f64::from(*x);
+            steps.iter().map(number).collect()
+        };
+        let (x, y) = (decoded(x), decoded(y));
+        x.iter().zip(&y).map(|(x, y)| (x - y).powi(2)).sum()
+    }
+
     #[test]
-    fn a_distance_is_the_one_of_the_library_on_every_cpu() {
-        for dim in [1, 7, 31, 32, 33, 384, 768, 1536] {
+    fn a_distance_is_the_one_of_the_decoded_rows_on_every_cpu() {
+        for dim in [1, 7, 31, 32, 33, 256, 257, 384, 768, 1536, 3072] {
             let p = PerRow8::new(vec![0.0; dim], 1.0).unwrap();
             let codes: Vec<_> = (0..20).map(|r| code(&p, &row(r, dim))).collect();
             for x in &codes {
                 for y in &codes {
-                    let of = |c| DataRef::<8>::from_canonical_front(c, dim).unwrap();
-                    let library: distances::Result<f32> = MinMaxL2Squared::evaluate(of(x), of(y));
-                    let plain = between(dim, x, y, |x, y| {
-                        Scalar::new().run2(distances::InnerProduct, x, y)
-                    });
-                    assert_eq!(p.between(x, y), library.ok(), "{dim}");
-                    assert_eq!(p.between(x, y), plain, "{dim}");
+                    let d = p.between(x, y).unwrap();
+                    let plain = between(dim, x, y, |x, y| Scalar::new().run2(Product, x, y));
+                    assert_eq!(Some(d), plain, "{dim}");
+                    let decoded = of_the_decoded(x, y);
+                    assert!(
+                        (f64::from(d) - decoded).abs() <= 1e-6 * decoded + 1e-9,
+                        "{dim}: {d} {decoded}"
+                    );
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_row_is_closer_to_itself_than_to_one_that_is_almost_the_same() {
+        let dim = 3072;
+        let p = PerRow8::new(vec![0.0; dim], 1.0).unwrap();
+        let v = |second: f32| {
+            let mut v = vec![0.0; dim];
+            (v[0], v[1]) = (-1.0, second / 255.0);
+            code(&p, &v)
+        };
+        let (x, y) = (v(-1.0), v(-5.0));
+        assert!(p.between(&x, &x).unwrap() < 1e-9);
+        assert!(p.between(&x, &y).unwrap() > 1e-4);
+    }
+
+    #[test]
+    fn the_largest_sums_fit() {
+        let dim = 65_536;
+        let p = PerRow8::new(vec![0.0; dim], 1.0).unwrap();
+        // all but one of the numbers have the largest code
+        let mut v = vec![0.0; dim];
+        v[0] = -1.0;
+        let x = code(&p, &v);
+        assert_eq!(p.between(&x, &x), Some(0.0));
+        v[1] = -1.0;
+        let d = p.between(&x, &code(&p, &v)).unwrap();
+        assert!((d - 1.0).abs() < 1e-3, "{d}");
     }
 
     #[test]

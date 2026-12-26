@@ -31,7 +31,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use store::Store;
 
-pub const DG_ABI_VERSION: u32 = 4;
+pub const DG_ABI_VERSION: u32 = 5;
 pub const DG_OK: c_int = 0;
 pub const DG_E_ARG: c_int = -1;
 pub const DG_E_NOT_FOUND: c_int = -2;
