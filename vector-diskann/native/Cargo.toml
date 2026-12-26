@@ -25,4 +25,5 @@ parking_lot = "0.12"
 rand = { version = "0.9", default-features = false, features = ["std", "std_rng"] }
 
 [profile.release]
-debug = "line-tables-only"
+codegen-units = 1
+lto = "fat"
