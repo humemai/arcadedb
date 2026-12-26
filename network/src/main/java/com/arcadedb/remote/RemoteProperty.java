@@ -110,6 +110,16 @@ public class RemoteProperty extends AbstractProperty {
   }
 
   @Override
+  public Property setEncoding(String encoding) {
+    throw new UnsupportedOperationException("setEncoding() is not supported in remote database. Use SQL ALTER PROPERTY <type>.<property> ENCODING instead.");
+  }
+
+  @Override
+  public String getEncoding() {
+    return encoding;
+  }
+
+  @Override
   public Property setMax(String max) {
     throw new UnsupportedOperationException("setMax() is not supported in remote database. Use SQL ALTER PROPERTY <type>.<property> MAX instead.");
   }
@@ -153,6 +163,7 @@ public class RemoteProperty extends AbstractProperty {
     hidden = Boolean.TRUE.equals(entry.get("hidden"));
     external = Boolean.TRUE.equals(entry.get("external"));
     compression = (String) entry.get("compression");
+    encoding = (String) entry.get("encoding");
     if (entry.containsKey("default"))
       // No compiled expression: the server sends the definition and the remote side only reports it back, having no
       // embedded database to evaluate an SQL expression against.

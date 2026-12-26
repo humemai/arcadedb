@@ -33,7 +33,8 @@ import java.util.Locale;
  * that text - where ALTER read it as "no pattern". One reading, in one place, is what keeps the two from disagreeing again.
  * <ul>
  *   <li>a value that is a bare word is refused: with no record to read a field from it could only evaluate to {@code null}, which
- *   would then silently clear the attribute ({@code ALTER PROPERTY T.a MAX nine} dropped the bound). Quote it to use it as a text;</li>
+ *   would then silently clear the attribute ({@code ALTER PROPERTY T.a MAX nine} dropped the bound). Quote it to use it as a text.
+ *   ENCODING is the exception: its values are names ({@code FLOAT16}), and an unknown one is refused by the setter;</li>
  *   <li>{@code null} is "no value": the attribute is cleared, not set to the text {@code null}. A quoted {@code 'null'} is the text;</li>
  *   <li>a flag takes {@code true} or {@code false} and nothing else, and says so.</li>
  * </ul>
@@ -50,11 +51,14 @@ final class PropertyAttributeValues {
    * @throws InvalidArgumentException when the value is a bare word, a field reference that could only evaluate to {@code null}
    */
   static Object evaluate(final String attribute, final Expression value, final CommandContext context) {
-    if (value.isBaseIdentifier())
+    if (value.isBaseIdentifier()) {
+      if ("encoding".equalsIgnoreCase(attribute))
+        return value.toString();
       throw new InvalidArgumentException(
           "The value `" + value + "` of " + attribute.toUpperCase(Locale.ENGLISH) + " is a field reference, not a value: there is"
               + " no record to read it from, so it would be read as null. Quote it as '" + value
               + "' to use it as a text, or write null to remove the attribute");
+    }
     return evaluateConstant(value, context);
   }
 

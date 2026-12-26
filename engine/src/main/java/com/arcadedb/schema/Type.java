@@ -617,8 +617,8 @@ public enum Type {
       case BinaryTypes.TYPE_DURATION -> value instanceof CypherDuration || value instanceof Duration || value instanceof Period
           || value instanceof String text && isDurationText(text);
       case BinaryTypes.TYPE_ARRAY_OF_SHORTS, BinaryTypes.TYPE_ARRAY_OF_INTEGERS, BinaryTypes.TYPE_ARRAY_OF_LONGS -> canBeNumberArrayKey(value, true);
-      case BinaryTypes.TYPE_ARRAY_OF_FLOATS, BinaryTypes.TYPE_ARRAY_OF_FLOATS_FIXED, BinaryTypes.TYPE_ARRAY_OF_DOUBLES,
-           BinaryTypes.TYPE_ARRAY_OF_DOUBLES_FIXED -> canBeNumberArrayKey(value, false);
+      case BinaryTypes.TYPE_ARRAY_OF_FLOATS, BinaryTypes.TYPE_ARRAY_OF_FLOATS_FIXED, BinaryTypes.TYPE_ARRAY_OF_FLOATS_HALF,
+           BinaryTypes.TYPE_ARRAY_OF_DOUBLES, BinaryTypes.TYPE_ARRAY_OF_DOUBLES_FIXED -> canBeNumberArrayKey(value, false);
       default -> true;
     };
   }
@@ -1837,6 +1837,20 @@ public enum Type {
     if (property != null && Float.isInfinite(result) && !Double.isInfinite(value))
       throw new ValueOutOfRangeException("Value '" + value + "' is out of range for type FLOAT" + forProperty(property));
     return result;
+  }
+
+  /**
+   * The values a {@code FLOAT16} property holds for {@code values}: each rounded to the nearest half, in a new array. A finite value
+   * that would round to an infinity is refused; NaN and the infinities pass.
+   */
+  public static float[] roundToFloat16(final float[] values, final Property property) {
+    final float[] rounded = new float[values.length];
+    for (int i = 0; i < values.length; i++) {
+      rounded[i] = Float.float16ToFloat(Float.floatToFloat16(values[i]));
+      if (Float.isInfinite(rounded[i]) && !Float.isInfinite(values[i]))
+        throw new ValueOutOfRangeException("Value '" + values[i] + "' is out of range for the FLOAT16 encoding" + forProperty(property));
+    }
+    return rounded;
   }
 
   private static double narrowToDouble(final Number value, final Property property) {

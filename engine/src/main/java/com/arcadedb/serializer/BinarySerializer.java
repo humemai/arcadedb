@@ -1182,6 +1182,12 @@ public class BinarySerializer {
       content.putFloatArray(floats);
       break;
     }
+    case BinaryTypes.TYPE_ARRAY_OF_FLOATS_HALF: {
+      final float[] floats = (float[]) value;
+      content.putUnsignedNumber(floats.length);
+      content.putHalfFloatArray(floats);
+      break;
+    }
     case BinaryTypes.TYPE_ARRAY_OF_DOUBLES_FIXED: {
       final double[] doubles = value instanceof double[] array ? array : unbox((Double[]) value);
       content.putUnsignedNumber(doubles.length);
@@ -1446,6 +1452,9 @@ public class BinarySerializer {
     case BinaryTypes.TYPE_ARRAY_OF_FLOATS_FIXED:
       value = content.getFloatArray(checkDeserializedCount(content.getUnsignedNumber(), content));
       break;
+    case BinaryTypes.TYPE_ARRAY_OF_FLOATS_HALF:
+      value = content.getHalfFloatArray(checkDeserializedCount(content.getUnsignedNumber(), content));
+      break;
     case BinaryTypes.TYPE_ARRAY_OF_DOUBLES_FIXED:
       value = content.getDoubleArray(checkDeserializedCount(content.getUnsignedNumber(), content));
       break;
@@ -1607,7 +1616,13 @@ public class BinarySerializer {
       final String propertyName = validNames[i];
       Object value = validValues[i];
       // INLINE AND EXTERNAL ALIKE: THE EXTERNAL BLOB CARRIES THE SAME TYPE BYTE (issue #10856)
-      byte type = storageTypeOf(validTypes[i]);
+      byte type = validTypes[i];
+      if (type == BinaryTypes.TYPE_ARRAY_OF_FLOATS && validDefs[i] != null && validDefs[i].getEncoding() != null) {
+        type = BinaryTypes.TYPE_ARRAY_OF_FLOATS_HALF;
+        // A VALUE SET THROUGH THE RECORD IS ROUNDED ALREADY: THIS REFUSES ONE THAT WAS NOT AND DOES NOT FIT
+        value = Type.roundToFloat16(value instanceof float[] floats ? floats : unbox((Float[]) value), validDefs[i]);
+      } else
+        type = storageTypeOf(type);
 
       // WRITE PROPERTY ID FROM THE DICTIONARY
       header.putUnsignedNumber(dictionary.getIdByName(propertyName, true));

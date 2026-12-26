@@ -22,6 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DocumentValidator;
 import com.arcadedb.database.DocumentValidator.RegexpUsability;
+import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.timeseries.ColumnDefinition;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.log.LogManager;
@@ -29,6 +30,7 @@ import com.arcadedb.query.sql.parser.Expression;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.json.JSONObject;
 
+import java.io.IOException;
 import java.util.*;
 import java.util.function.BiConsumer;
 import java.util.logging.Level;
@@ -367,6 +369,45 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
     }
     forgetUnrestoredAttribute("external");
     return this;
+  }
+
+  @Override
+  public Property setEncoding(final String encoding) {
+    checkForSchemaMutation();
+    final String normalized;
+    if (encoding == null || "none".equalsIgnoreCase(encoding) || "float32".equalsIgnoreCase(encoding))
+      normalized = null;
+    else if ("float16".equalsIgnoreCase(encoding))
+      normalized = "float16";
+    else
+      throw new SchemaException("Unsupported encoding '" + encoding + "' (supported: none, float32, float16)");
+    if (normalized != null && type != Type.ARRAY_OF_FLOATS)
+      throw new SchemaException("Cannot set the encoding of property '" + owner.getName() + "." + name
+          + "': only an ARRAY_OF_FLOATS property has one, this is " + type);
+    if (!Objects.equals(this.encoding, normalized)) {
+      if (normalized != null)
+        prepareForHalfFloats();
+      publish(() -> this.encoding = normalized);
+    }
+    forgetUnrestoredAttribute("encoding");
+    return this;
+  }
+
+  /** Before a record can hold halves: every peer must read them, and no older build may open this database. */
+  private void prepareForHalfFloats() {
+    final LocalSchema localSchema = owner.getSchema().getEmbedded();
+    final DatabaseInternal database = (DatabaseInternal) localSchema.getDatabase();
+    // a schema being loaded states what was already accepted
+    if (!localSchema.isReadingFromFile() && !database.getWrappedDatabaseInstance().canWriteHalfFloatArrays())
+      throw new SchemaException("Cannot set the FLOAT16 encoding of property '" + owner.getName() + "." + name
+          + "': a server of the cluster does not read it yet. Upgrade every server first");
+    if (database.getMode() == ComponentFile.MODE.READ_WRITE)
+      try {
+        localSchema.getDictionary().fenceHalfFloatArrays();
+      } catch (final IOException e) {
+        throw new SchemaException("Cannot set the FLOAT16 encoding of property '" + owner.getName() + "." + name
+            + "': the dictionary cannot be relabelled", e);
+      }
   }
 
   @Override
@@ -813,6 +854,7 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
     copy.hidden = hidden;
     copy.external = external;
     copy.compression = compression;
+    copy.encoding = encoding;
     copy.max = max;
     copy.min = min;
     copy.regexp = regexp;
