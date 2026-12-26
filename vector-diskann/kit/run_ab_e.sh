@@ -1,0 +1,222 @@
+#!/usr/bin/env bash
+# run_ab.sh LABEL: kit e, DiskANN3 beside JVector inside ArcadeDB. A label runs once and gives LABEL/summary.md (verdict on its last line),
+# LABEL/results.jsonl, and one log per process.
+#
+# LABEL is SIZE-GROUP[-OPTION...]-rN, for example 100k-build-r1; `smoke` alone runs every group on 2,000 rows.
+#   SIZE    smoke (2,000 rows), 100k, 1m, 10m (its groups that write load 8,000,000 rows: the file of vectors has 10,000,000)
+#   GROUP   build    CREATE INDEX to a complete and saved graph: time, CPU, memory, sizes. Keeps its databases in store/ for the other groups
+#           buildw   the same for the groups that write: without the inline arms, and with 8,000,000 rows at 10m
+#           search   the recall curve, then searches at two common recalls with 1, 2, and 4 threads, and the memory after them
+#           insert, update, delete   that kind of write with 1, 100, and 10,000 rows per commit, alone and beside a writer and a searcher;
+#                    write is all three
+#           churn    recall and lost rows after many changes
+#           open     time to the first right answer after a close and after a kill
+#           filter   searches that 1, 10, and 50 percent of the rows pass
+#           all      all of them, not at 10m
+#           clean    deletes what build and buildw of this size and repetition keep in store/
+#   OPTION  float, 8bit, 4bit, 2bit, 1bit   only the arms whose walk is scored on that (several may be given)
+#           noinline   without the arms that keep the vectors in the JVector graph file
+#           bNNN       a build beam of NNN for every arm (100 without it)
+#           native     JVector with its native library (arcadedb.vectorIndex.nativeVectorization)
+#   rN      the repetition: the order of the arms turns with it
+# A group that finds no database of its size, beam, and repetition in store/ makes its own and deletes it.
+#
+# Exit 0: the job ran to its end (an arm that failed is in the verdict), 2: usage, or a host that cannot run it.
+# May be set: JAVA (a JDK 25 bin folder), DATA (the folder of the vector files), WORK (on a disk), SCOPE_SLICE, HEAP, MEM, LIMIT (seconds per
+# process), BITS_KEY (the METADATA key that sets the bits of a DiskANN3 code).
+set -uo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"; OUT="${1:-${OUT:-}}"
+J="${JAVA:-$HOME/build-scratch/study-106-20261123/jdk25/bin}"
+DATA="${DATA:-$HOME/build-scratch/mmdb-data/vectors/wiki-cohere-768}"
+BITS_KEY="${BITS_KEY:-graphCodeBits}"
+DEGREE=32; BEAM=100; BUILD_THREADS=4; REP=1; NATIVE=false; INLINE=true; WIDTHS=""; GROUP=""
+usage() { echo "label $OUT: $1. See the head of run_ab.sh" >&2; exit 2; }
+[[ "$OUT" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]] || usage "not a label"
+IFS=- read -ra parts <<< "$OUT"
+SIZE="${parts[0]}"
+for part in "${parts[@]:1}"; do
+    case "$part" in
+        r[1-9]) REP="${part#r}" ;;
+        float) WIDTHS+=" float" ;;
+        [1248]bit) WIDTHS+=" ${part%bit}" ;;
+        noinline) INLINE=false ;;
+        native) NATIVE=true ;;
+        b[1-9]*) BEAM="${part#b}"; [[ "$BEAM" =~ ^[0-9]+$ ]] || usage "$part is no beam" ;;
+        build|buildw|search|write|insert|update|delete|churn|open|filter|all|clean) [ -z "$GROUP" ] || usage "two groups"; GROUP="$part" ;;
+        *) usage "$part is unknown" ;;
+    esac
+done
+[ "$OUT" != smoke ] || GROUP=all
+# seconds: warm-up, one search measurement, the wait for a rebuild, the same after each size of commit
+case "$SIZE" in
+    smoke) N=2000; heap=2g; mem=5G; limit=1800; Q=1000; WARM=1; SECS=1; SETTLE=120; SELF=2000; OPENS="close-0 close-500 kill-500 kill-1000 kill-2000" ;;
+    100k) N=100000; heap=4g; mem=10G; limit=21600; Q=2000; WARM=10; SECS=15; SETTLE=1800; SELF=20000 ;;
+    1m) N=1000000; heap=16g; mem=30G; limit=86400; Q=2000; WARM=30; SECS=30; SETTLE=14400; SELF=5000 ;;
+    10m) N=10000000; heap=31g; mem=56G; limit=259200; Q=1000; WARM=120; SECS=60; SETTLE=0; SELF=2000 ;;
+    *) usage "$SIZE is no size" ;;
+esac
+OPENS="${OPENS:-close-0 close-10000 kill-1000 kill-10000 kill-100000}"
+RATIO=1.0; POINTS=5
+case "$GROUP" in
+    build|search|filter|clean) ;;
+    buildw|write|insert|update|delete|churn|open) INLINE=false; [ "$SIZE" != 10m ] || { N=8000000; RATIO=0.35; } ;;
+    all) [ "$SIZE" != 10m ] || usage "no all at 10m" ;;
+    *) usage "no group" ;;
+esac
+case "$GROUP" in
+    all) GROUPS_RUN="build search insert update delete churn open filter" ;;
+    write) GROUPS_RUN="insert update delete" ;;
+    buildw) GROUPS_RUN=build ;;
+    *) GROUPS_RUN="$GROUP" ;;
+esac
+HEAP="${HEAP:-$heap}"; MEM="${MEM:-$mem}"; LIMIT="${LIMIT:-$limit}"
+BASE="$DATA/wikipedia_base_prefix10M.bin"; [ "$SIZE" != smoke ] || BASE="$DATA/wikipedia_base_prefix1M.bin"
+QUERIES="$DATA/wikipedia_query.bin"
+STORE="$HERE/store/$N-b$BEAM-r$REP"
+O="$HERE/$OUT"; [ ! -e "$O" ] || { echo "$O exists: a label runs once" >&2; exit 2; }
+if [ "$GROUP" = clean ]; then
+    mkdir -p "$O" || exit 2
+    { echo "# clean $OUT"; echo; for s in "$HERE/store/$N-b$BEAM-r$REP" $([ "$SIZE" != 10m ] || echo "$HERE/store/8000000-b$BEAM-r$REP"); do
+        if [ -d "$s" ]; then du -sh "$s" && rm -rf -- "$s" && echo "deleted"; else echo "$s is not there"; fi; done; echo; echo "VALID $OUT"; } > "$O/summary.md"
+    tail -1 "$O/summary.md"; exit 0
+fi
+for f in "$J/java" "$BASE" "$QUERIES" "$HERE/lib/libarcadedb_diskann.so"; do [ -e "$f" ] || { echo "missing $f" >&2; exit 2; }; done
+systemd-run --user --scope -q true || { echo "no systemd --user scope on this host: the memory limit per arm needs one" >&2; exit 2; }
+W="${WORK:-$HERE/work}/$OUT"; [ ! -e "$W" ] || { echo "$W exists" >&2; exit 2; }
+
+# the arms, turned by the repetition, so that no arm always runs first or on a machine an earlier one has heated
+all=(diskann-8 jvector-int8 jvector-float diskann-1 jvector-binary jvector-float-inline diskann-4 jvector-int8-inline diskann-2)
+arms=()
+for (( i = 0; i < ${#all[@]}; i++ )); do
+    a="${all[$(( (i + (REP - 1) * 3) % ${#all[@]} ))]}"
+    case "$a" in
+        *-inline) width=float; [ "$INLINE" = true ] || continue ;;
+        jvector-float) width=float ;;
+        jvector-int8) width=8 ;;
+        jvector-binary) width=1 ;;
+        *) width="${a#diskann-}" ;;
+    esac
+    [ -z "$WIDTHS" ] || [[ " $WIDTHS " == *" $width "* ]] || continue
+    arms+=("$a")
+done
+
+# 3.3 KB a row in the rows, up to 3.3 KB more in an index; the kept databases of a build, one copy at work, and the rows
+copies=3; [[ " $GROUPS_RUN " != *" build "* ]] || copies=$(( ${#arms[@]} + 2 ))
+need=$(( N / 1000 * 5 * copies / 1000 + 2 )); free=$(df -BG --output=avail "$HERE" | tail -1 | tr -dc 0-9)
+[ "$free" -gt "$need" ] || { echo "$need GB of disk needed, $free free" >&2; exit 2; }
+mkdir -p "$O" "$W/tmp" || exit 2
+trap 'rm -rf -- "$W"' EXIT
+cd "$O" || exit 2  # the engine writes its log folder into the working directory
+
+CP="$(find "$HERE/lib" -name '*.jar' | sort | tr '\n' ':')"
+R="$O/results.jsonl"; : > "$R"; ST="$O/statuses.tsv"; : > "$ST"
+throttled() { cat /sys/devices/system/cpu/cpu0/thermal_throttle/package_throttle_total_time_ms 2>/dev/null || echo 0; }
+T0=$(throttled); S0=$SECONDS
+{ echo "host: $(uname -r), $(nproc --all) threads, $(free -g | awk '/^Mem/ {print $2 " GiB, " $7 " available"}'), cores allowed $(awk '/^Cpus_allowed_list/ {print $2}' /proc/self/status)  "
+  echo "start: $(date -u +%FT%TZ), load $(cut -d' ' -f1-3 /proc/loadavg)  "
+  echo "java: $("$J/java" -version 2>&1 | head -1)  "
+  cat "$HERE/lib/BUILD"
+  [ "$NATIVE" = false ] || echo "JVector runs with its native library (arcadedb.vectorIndex.nativeVectorization)"; } > "$O/host.txt"
+options=(--add-modules jdk.incubator.vector --enable-native-access=ALL-UNNAMED -Djava.io.tmpdir="$W/tmp" -Darcadedb.diskann.library="$HERE/lib/libarcadedb_diskann.so"
+    -Darcadedb.vectorIndex.graphBuildParallelism=$BUILD_THREADS -Darcadedb.vectorIndex.nativeVectorization=$NATIVE)
+# the smoke would wait 15 s for the idle timer after each of its writes
+[ "$SIZE" != smoke ] || options+=(-Darcadedb.vectorIndex.inactivityRebuildTimeoutMs=2000)
+
+# kit NAME MODE [key=value ...]: one process, its status in statuses.tsv. 3: this build has no such arm. A planned kill is 137 and no failure
+kit() {
+    local name=$1 mode=$2 start=$SECONDS code verdict; shift 2
+    systemd-run --user --scope -q ${SCOPE_SLICE:+--slice="$SCOPE_SLICE"} -p MemoryMax="$MEM" -p MemorySwapMax=0 -- timeout -k 30 "$LIMIT" "$J/java" -Xms"$HEAP" -Xmx"$HEAP" \
+        -XX:+AlwaysPreTouch -XX:ActiveProcessorCount=4 "${options[@]}" -cp "$CP" com.arcadedb.index.vector.diskann.kit.KitE "$mode" out="$R" base="$BASE" queries="$QUERIES" \
+        threads=4 q=$Q warm=$WARM seconds=$SECS n=$N degree=$DEGREE beam=$BEAM bits_key="$BITS_KEY" selfsample=$SELF "$@" > "$O/$name.log" 2>&1
+    code=$?
+    case "$code" in
+        0) verdict=ok ;;
+        3) verdict="not in this build" ;;
+        124) verdict="FAILED (over $LIMIT s)" ;;
+        137) if [[ "$name" == prepare-*-kill-* ]] && grep -qa '"phase":"prepared"' "$O/$name.log"; then verdict="killed as planned"; code=0; else verdict="FAILED (killed, out of memory?)"; fi ;;
+        *) verdict="FAILED (exit $code)" ;;
+    esac
+    printf '%s\t%s\t%s\n' "$name" "$verdict" $((SECONDS - start)) | tee -a "$ST"
+    return $code
+}
+note() { printf '%s\t%s\t0\n' "$1" "$2" | tee -a "$ST"; }
+# the files on the disk and out of the file cache, so that every arm reads, and is charged for, its own pages
+cold() { sync -f "$1" && find "$1" -type f -exec sh -c 'for f; do dd if="$f" iflag=nocache count=0 status=none; done' sh {} +; }
+fresh() { rm -rf -- "$W/db" && cp -r "$1" "$W/db" && cold "$W/db"; }
+
+# where new databases go: a build keeps them
+KEEP="$W/own"; [[ " $GROUPS_RUN " != *" build "* ]] || KEEP="$STORE"
+mkdir -p "$KEEP" || exit 2
+ROWS=""
+get_rows() {
+    local d
+    for d in "$STORE/rows" "$KEEP/rows"; do [ ! -e "$d/done" ] || { ROWS="$d"; return 0; }; done
+    d="$KEEP/rows"; rm -rf -- "$d"; mkdir -p "$d" || return 1
+    kit rows rows db="$d/db" rids="$d/rids" && touch "$d/done" && ROWS="$d"
+}
+# the database with the index of an arm in DB, built and measured here when store/ has none
+get_arm() {
+    local a=$1 d
+    [ "$2" = measure ] || for d in "$STORE/$a" "$KEEP/$a"; do [ ! -e "$d/done" ] || { DB="$d/db"; return 0; }; done
+    d="$KEEP/$a"
+    fresh "$ROWS/db" && kit "build-$a" build arm="$a" db="$W/db" || return $?
+    rm -rf -- "$d" && mkdir -p "$d" && mv "$W/db" "$d/db" && touch "$d/done" && DB="$d/db"
+}
+drop_arm() { local a left=(); for a in "${arms[@]}"; do [ "$a" = "$1" ] || left+=("$a"); done; arms=("${left[@]}"); }
+start_arms="$(IFS=,; echo "${arms[*]}")"
+
+run() {
+    local a op batch end one settle writers=()
+    get_rows || return 1
+    # an arm without a database takes no part in what follows
+    for a in "${arms[@]}"; do
+        get_arm "$a" "$([[ " $GROUPS_RUN " != *" build "* ]] || echo measure)" || drop_arm "$a"
+    done
+    [ "${#arms[@]}" -gt 0 ] || return 1
+    [ "$GROUPS_RUN" != build ] || return 0
+
+    TRUTH="$ROWS/truth-$Q"
+    [ -e "$TRUTH.done" ] || { kit truth truth truth="$TRUTH" && touch "$TRUTH.done"; } || return 1
+    for a in "${arms[@]}"; do get_arm "$a" "" && fresh "$DB" && kit "curve-$a" curve arm="$a" db="$W/db" rids="$ROWS/rids" truth="$TRUTH"; done
+    kit match match || return 1
+    for a in "${arms[@]}"; do get_arm "$a" "" && fresh "$DB" && kit "tune-$a" tune arm="$a" db="$W/db" rids="$ROWS/rids" truth="$TRUTH"; done
+    for a in "${arms[@]}"; do [[ "$a" == *-inline ]] || writers+=("$a"); done
+
+    for group in $GROUPS_RUN; do
+        case "$group" in
+            search|filter)
+                for a in "${arms[@]}"; do get_arm "$a" "" && fresh "$DB" && kit "$group-$a" "$group" arm="$a" db="$W/db" rids="$ROWS/rids" truth="$TRUTH"; done ;;
+            insert|update|delete)
+                for batch in 1 100 10000; do
+                    # every wait is a whole rebuild of the JVector graph: one per kind of write at 1m
+                    settle=$SETTLE; [ "$SIZE" != 1m ] || [ "$batch" = 100 ] || settle=0
+                    for a in "${writers[@]}"; do
+                        get_arm "$a" "" && fresh "$DB" && kit "$group-$batch-$a" write arm="$a" db="$W/db" rids="$ROWS/rids" op="$group" batch=$batch settle=$settle
+                    done
+                done ;;
+            churn)
+                for a in "${writers[@]}"; do get_arm "$a" "" && fresh "$DB" && kit "churn-$a" churn arm="$a" db="$W/db" rids="$ROWS/rids" ratio=$RATIO points=$POINTS settle=$SETTLE; done ;;
+            open)
+                for one in $OPENS; do
+                    end="${one%-*}"
+                    settle=$SETTLE; [ "$SIZE" != 1m ] || [ "$one" = kill-100000 ] || settle=0
+                    for a in "${writers[@]}"; do
+                        get_arm "$a" "" && fresh "$DB" && kit "prepare-$a-$one" prepare arm="$a" db="$W/db" rids="$ROWS/rids" added="$W/added" end="$end" rows="${one#*-}" &&
+                            cold "$W/db" && kit "open-$a-$one" open arm="$a" db="$W/db" rids="$ROWS/rids" added="$W/added" end="$end" rows="${one#*-}" settle=$settle right=$((LIMIT / 2))
+                    done
+                done ;;
+        esac
+    done
+    return 0  # an arm that failed is in statuses.tsv
+}
+run || note run "FAILED (stopped before its groups)"
+
+T1=$(throttled); ELAPSED=$((SECONDS - S0)); [ "$ELAPSED" -gt 0 ] || ELAPSED=1
+# outside causes only: the processor slowed itself for heat during more than 5% of the run
+PCT=$(awk -v d=$((T1 - T0)) -v s=$ELAPSED 'BEGIN { printf "%.1f", d / (s * 10) }')
+cp "$ST" "$ST.final"
+HEAP_WAS=$HEAP; HEAP=1g
+kit summary summary summary="$O/summary.md" label="$OUT" groups="${GROUPS_RUN// /,}" arms="$start_arms" host="$O/host.txt" statuses="$ST.final" throttled="$PCT" elapsed="$ELAPSED" \
+    heap="$HEAP_WAS" memory="$MEM" build_threads=$BUILD_THREADS rep="$REP" opens="${OPENS// /,}" points=$POINTS ||
+    { echo "# $OUT"; echo; cat "$ST"; echo; echo "INVALID $OUT (the summary failed, see summary.log)"; } > "$O/summary.md"
+tail -1 "$O/summary.md"
