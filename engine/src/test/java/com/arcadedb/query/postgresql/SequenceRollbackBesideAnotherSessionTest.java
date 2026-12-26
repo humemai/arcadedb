@@ -124,6 +124,30 @@ class SequenceRollbackBesideAnotherSessionTest extends TestHelper {
   }
 
   @Test
+  void aRolledBackRestartLeavesTheSetvalOfAnotherSession() {
+    for (final String made : List.of("CREATE SEQUENCE s", "CREATE TABLE t (id serial)")) {
+      sql(made);
+      final String name = made.startsWith("CREATE SEQUENCE") ? "s" : "t_id_seq";
+      sql("SELECT setval('" + name + "', 100)");
+      database.begin();
+      sql("ALTER SEQUENCE " + name + " RESTART WITH 50");
+      elsewhere(() -> sql("SELECT setval('" + name + "', 5)"));
+      database.rollback();
+
+      assertThat(number("SELECT nextval('" + name + "') AS n")).as(made).isEqualTo(6);
+
+      // that of the session itself goes back with the restart, also after one of another session before it (a lower one)
+      database.begin();
+      sql("ALTER SEQUENCE " + name + " RESTART WITH 50");
+      sql("SELECT setval('" + name + "', 2)");
+      database.rollback();
+
+      assertThat(number("SELECT nextval('" + name + "') AS n")).as(made).isEqualTo(7);
+      sql(name.equals("s") ? "DROP SEQUENCE s" : "DROP TABLE t");
+    }
+  }
+
+  @Test
   void aRolledBackRestartIdentityGivesNoValueTwice() {
     sql("CREATE TABLE t (id serial, v integer)");
     sql("INSERT INTO t (v) VALUES (1)");
