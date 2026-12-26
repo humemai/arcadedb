@@ -164,6 +164,10 @@ public class PostgresCatalog {
   /** PostgreSQL's own first user OID: everything below it is a system object. */
   private static final int FIRST_USER_OID = 16384;
   private static final int OID_SPACE      = 1_000_000;
+  /** Told of each build of the array type names of a statement, for the tests. */
+  static volatile Runnable TEST_ARRAY_NAMES_BUILD;
+  /** Told of each walk of the schema by {@link #schemaArrayOids}, for the tests. */
+  static volatile Runnable TEST_SCHEMA_ARRAY_OIDS_BUILD;
   /** The OID PostgreSQL gives the {@code heap} table access method, which every table here is. */
   private static final int      HEAP_ACCESS_METHOD_OID    = 2;
   /** The {@code pg_am} row of that access method, the same on a relation's row and among the rows of pg_am (issue #10745). */
@@ -2527,6 +2531,10 @@ public class PostgresCatalog {
     private List<Sequence>            sequences;
     private Map<Integer, String>      namesByRowTypeOid;
     private Map<Integer, String>      namesByArrayTypeOid;
+    /** The element of each array type of the schema by the name of that type, see {@link #elementOfArrayName}. */
+    private Map<String, String>       elementsByArrayName;
+    private List<Views>               views;
+    private List<EnumTypes>           enums;
     private Map<String, DocumentType> typesByFoldedName;
     /** The types that hold the rows of a materialized view or a continuous aggregate, by name (issue #10691). */
     private Map<String, MaterializedRelation> materializedRelations;
@@ -3691,8 +3699,11 @@ public class PostgresCatalog {
   }
 
   /** The views of the language, none for any other (fork issue #491): what {@code pg_class} and {@code pg_attribute} add to the types. */
+  // read once for a statement: ::regtype asks for them row by row
   private static List<Views> relationalViews(final Context context) {
-    return context.relational ? Views.all(context.database()) : List.of();
+    if (context.views == null)
+      context.views = context.relational ? Views.all(context.database()) : List.of();
+    return context.views;
   }
 
   /** The type of a column of a view, from the type name its plan recorded; text for one this protocol has no name for. */
@@ -4242,7 +4253,9 @@ public class PostgresCatalog {
 
   /** The enum types of the language (fork issue #492), none for any other. */
   private static List<EnumTypes> relationalEnums(final Context context) {
-    return context.relational ? EnumTypes.all(context.database()) : List.of();
+    if (context.enums == null)
+      context.enums = context.relational ? EnumTypes.all(context.database()) : List.of();
+    return context.enums;
   }
 
   /** The OID of an enum type: stable for the same reason {@link #oidOf} is, and drawn apart from the OIDs of the relations. */
@@ -4313,14 +4326,24 @@ public class PostgresCatalog {
     return PostgresTypeCatalog.arrayTypeColumns((Integer) element.get("typarray"), element, names.get((String) element.get("typname")));
   }
 
-  /** Whether {@code oid} is that of the array type of an enum type, a table, or a view of {@code database}. */
-  static boolean isSchemaArrayOid(final Database database, final long oid) {
-    if (database == null || oid < FIRST_USER_OID || oid >= FIRST_USER_OID + OID_SPACE || PostgresType.byCode((int) oid) != null)
-      return false;
+  /** Whether {@code oid} can be that of a type of the schema, which spares the walk of the schema for any other. */
+  static boolean mayBeSchemaTypeOid(final long oid) {
+    return oid >= FIRST_USER_OID && oid < FIRST_USER_OID + OID_SPACE && PostgresType.byCode((int) oid) == null;
+  }
+
+  /**
+   * The OIDs of the array types of the enum types, tables, and views of {@code database}. It walks the whole schema, so a statement
+   * asks once (fork issue #993).
+   */
+  static Set<Long> schemaArrayOids(final Database database) {
+    final Runnable hook = TEST_SCHEMA_ARRAY_OIDS_BUILD;
+    if (hook != null)
+      hook.run();
+    final Set<Long> oids = new HashSet<>();
     for (final Map<String, Object> type : rowTypes(database))
-      if ((Integer) type.get("oid") == oid)
-        return (Integer) type.get("typelem") != 0;
-    return false;
+      if ((Integer) type.get("typelem") != 0)
+        oids.add(((Integer) type.get("oid")).longValue());
+    return oids;
   }
 
   /**
@@ -5944,17 +5967,28 @@ public class PostgresCatalog {
      * {@code pg_type} lists, or for one in another case the name with one underscore ahead of that of the type.
      */
     private static Integer elementOfArrayName(final String name, final boolean quoted, final Context context) {
-      final Set<String> elements = new HashSet<>();
-      for (final DocumentType type : sortedTypes(context))
-        elements.add(type.getName());
-      for (final Views view : relationalViews(context))
-        elements.add(view.name());
-      for (final EnumTypes type : relationalEnums(context))
-        elements.add(type.name());
-      for (final Map.Entry<String, String> array : ArrayTypeNames.of(elements).entrySet())
-        if (array.getValue().equals(name))
-          return ownTypeOid(array.getKey(), true, context);
-      return ownTypeOid(name.substring(1), quoted, context);
+      final String element = elementsByArrayName(context).get(name);
+      return element != null ? ownTypeOid(element, true, context) : ownTypeOid(name.substring(1), quoted, context);
+    }
+
+    // built once for a statement (fork issue #993): a cast asks for each row, and to build it reads every type of the schema
+    private static Map<String, String> elementsByArrayName(final Context context) {
+      if (context.elementsByArrayName == null) {
+        final Runnable hook = TEST_ARRAY_NAMES_BUILD;
+        if (hook != null)
+          hook.run();
+        final Set<String> elements = new HashSet<>();
+        for (final DocumentType type : sortedTypes(context))
+          elements.add(type.getName());
+        for (final Views view : relationalViews(context))
+          elements.add(view.name());
+        for (final EnumTypes type : relationalEnums(context))
+          elements.add(type.name());
+        final Map<String, String> byArrayName = new HashMap<>();
+        ArrayTypeNames.of(elements).forEach((element, arrayName) -> byArrayName.put(arrayName, element));
+        context.elementsByArrayName = byArrayName;
+      }
+      return context.elementsByArrayName;
     }
 
     /**

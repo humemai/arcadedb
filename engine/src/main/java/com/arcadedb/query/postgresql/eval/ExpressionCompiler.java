@@ -41,10 +41,8 @@ import com.arcadedb.query.postgresql.ast.TableReference;
 import com.arcadedb.query.postgresql.ast.WithStatement;
 import com.arcadedb.query.postgresql.ast.TypeName;
 import com.arcadedb.query.postgresql.catalog.Identifiers;
-import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.query.postgresql.catalog.Table;
 import com.arcadedb.query.postgresql.catalog.Identifier;
-import com.arcadedb.query.postgresql.catalog.ArrayTypeNames;
 import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.postgresql.catalog.RelationSizes;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
@@ -59,7 +57,6 @@ import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
-import java.util.HashMap;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -3593,21 +3590,15 @@ public final class ExpressionCompiler {
     final boolean skipped = RegClass.searchPathSkips(catalog);
     final boolean found = !skipped || parts.size() == 2;
     final String schema = skipped ? RelationalCatalog.SCHEMA + "." : "";
-    final Map<String, String> relations = new HashMap<>();
-    catalog.tables().forEach(table -> relations.put(table.name(), table.name()));
-    Views.all(catalog.database()).forEach(view -> relations.put(view.name(), view.name()));
-    final String relation = found ? Identifiers.resolve(identifier, relations, PostgreSQLAmbiguousIdentifierException::table) : null;
+    final RelationalCatalog.TypeNames names = catalog.typeNames();
+    final String relation = found ? Identifiers.resolve(identifier, names.relations(), PostgreSQLAmbiguousIdentifierException::table) :
+        null;
     if (relation != null)
       return schema + Format.quoteIdent(relation) + (array ? "[]" : "");
     if (array || !identifier.folded().startsWith("_"))
       return null;
-    final List<String> elements = new ArrayList<>(relations.keySet());
-    final Set<String> enums = new HashSet<>();
-    EnumTypes.all(catalog.database()).forEach(type -> enums.add(type.name()));
-    elements.addAll(enums);
-    final Map<String, String> byArrayName = new HashMap<>();
-    ArrayTypeNames.of(elements).forEach((element, arrayName) -> byArrayName.put(arrayName, element));
-    final String element = Identifiers.resolve(identifier, byArrayName, PostgreSQLAmbiguousIdentifierException::table);
+    final Set<String> enums = names.enums();
+    final String element = Identifiers.resolve(identifier, names.byArrayName(), PostgreSQLAmbiguousIdentifierException::table);
     if (element == null || !enums.contains(element) && !found)
       return null;
     return (enums.contains(element) ? "" : schema) + Format.quoteIdent(element) + "[]";

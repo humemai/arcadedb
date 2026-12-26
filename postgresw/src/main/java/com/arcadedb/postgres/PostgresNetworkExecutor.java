@@ -5398,13 +5398,8 @@ public class PostgresNetworkExecutor extends Thread {
         return;
       }
       final long[] declaredTypes = new long[paramCount];
-      for (int i = 0; i < paramCount; i++) {
+      for (int i = 0; i < paramCount; i++)
         declaredTypes[i] = channel.readUnsignedInt();
-        // a parameter declared as the array of an enum type or a row type (fork issue #952) is one of no type: the language has no
-        // such value, and reads the array literal that a client sends by the context of the parameter
-        if (PostgresCatalog.isSchemaArrayOid(database, declaredTypes[i]))
-          declaredTypes[i] = 0L;
-      }
       final String statementText = normalizeStatementText(statementTextAsSent);
 
       try {
@@ -5421,6 +5416,10 @@ public class PostgresNetworkExecutor extends Thread {
         }
         throw refusal;
       }
+
+      // a parameter declared as the array of an enum type or a row type (fork issue #952) is one of no type: the language has no
+      // such value, and reads the array literal that a client sends by the context of the parameter
+      forgetSchemaArrayTypes(declaredTypes);
 
       final PostgresPortal portal = new PostgresPortal(query.query, query.language);
       portal.queryOffset = errorQueryOffset;
@@ -7235,6 +7234,22 @@ public class PostgresNetworkExecutor extends Thread {
     try (final ResultSet read = database.query(PostgresQueryLanguages.POSTGRESQL, "SELECT $1::" + type.typeName + " AS printed",
         new UnknownText(sent))) {
       return new ObjectText(read.next().getProperty("printed").toString(), type.typeName);
+    }
+  }
+
+  /**
+   * Makes each declared type that is the array of a type of the schema no type (0). The schema is walked at most once, however many
+   * parameters there are (fork issue #993).
+   */
+  private void forgetSchemaArrayTypes(final long[] declaredTypes) {
+    Set<Long> arrays = null;
+    for (int i = 0; i < declaredTypes.length && database != null; i++) {
+      if (!PostgresCatalog.mayBeSchemaTypeOid(declaredTypes[i]))
+        continue;
+      if (arrays == null)
+        arrays = PostgresCatalog.schemaArrayOids(database);
+      if (arrays.contains(declaredTypes[i]))
+        declaredTypes[i] = 0L;
     }
   }
 
