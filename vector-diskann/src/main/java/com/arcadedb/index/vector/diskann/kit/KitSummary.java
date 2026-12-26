@@ -350,7 +350,7 @@ final class KitSummary {
 
   private void writes(final String op) {
     say("\n## 5. Writes: " + op + "\n");
-    say("Each line is its own copy of the database. *After catching up* adds what JVector does later: it waits until no row is outside the graph and no rebuild runs (its idle timer of 15 s included); DiskANN3 has nothing to wait for; \"-\" where the wait was left out. *Rebuilds, s*: those that ended, and the seconds one was running. With fewer than 100 commits p99 is the slowest.\n");
+    say("Each line is its own copy of the database. *After catching up* adds what JVector does later: it waits until no row is outside the graph and no rebuild runs (its idle timer of 15 s included); for DiskANN3, until its background thread has taken the deleted rows out of the graph; \"-\" where the wait was left out. *Rebuilds, s*: those that ended, and the seconds one was running. With fewer than 100 commits p99 is the slowest.\n");
     table("rows per commit", "walk scored on", "arm", "commits", "commit p50 ms", "p99 ms", "rows/s", "CPU us/row", "written bytes/row", "rebuilds, s", "after catching up: s", "CPU us/row", "written bytes/row", "rebuilds, s");
     final List<Object[]> beside = new ArrayList<>();
     for (final int batch : new int[] { 1, 100, 10_000 })

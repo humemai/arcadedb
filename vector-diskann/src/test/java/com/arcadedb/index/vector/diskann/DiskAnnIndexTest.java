@@ -176,6 +176,7 @@ class DiskAnnIndexTest {
   @AfterEach
   void restoreLogger() {
     LogManager.instance().setLogger(new DefaultLogger());
+    FaultyProvider.slowDelete = 0;
   }
 
   @Test
@@ -643,6 +644,8 @@ class DiskAnnIndexTest {
         assertThat(stat(db, "nativeGraphReaderThreads")).isEqualTo(1);
         expected = expected(rids, data);
         change(db, rids, expected, touched);
+        // takes the deleted rows out first: none is left for the file
+        reader(db).nativeWalk();
       }
       snapshot();
       try (final Database db = factory.open()) {
@@ -810,6 +813,74 @@ class DiskAnnIndexTest {
       rebuild.join();
       assertThat(failure.get()).isNull();
       assertHolds(db, expected, touched.subList(0, Math.min(50, touched.size())));
+    }
+  }
+
+  @Test
+  void deletedRowsLeaveTheGraphAfterTheCommitAndNoSearchReturnsThemMeanwhile() throws Exception {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    final List<RID> gone = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString())) {
+      final Map<RID, float[]> expected;
+      try (final Database db = create(factory, data, rids, NATIVE)) {
+        expected = expected(rids, data);
+        // 300 deletes would take a commit 6 seconds
+        FaultyProvider.slowDelete = 20;
+        db.transaction(() -> {
+          for (int i = 0; i < 300; i++)
+            delete(db, rids.get(i));
+        });
+        for (int i = 0; i < 300; i++) {
+          expected.remove(rids.get(i));
+          gone.add(rids.get(i));
+        }
+        // it may take the place of a deleted one
+        final float[] fresh = one(77);
+        final RID added = add(db, fresh);
+        expected.put(added, fresh);
+        gone.remove(added);
+        assertThat(stat(db, "nativeGraphDeadRows")).isGreaterThan(100);
+        for (int i = 0; i < 30; i++)
+          assertThat(search(db, data[i])).hasSize(10).doesNotContainAnyElementsOf(gone);
+        assertThat(search(db, fresh)).first().isEqualTo(added);
+        // closed with deleted rows still in the graph, and so in its file
+        assertThat(stat(db, "nativeGraphDeadRows")).isGreaterThan(0);
+      }
+      FaultyProvider.slowDelete = 0;
+      try (final Database db = factory.open()) {
+        assertHolds(db, expected, List.copyOf(expected.keySet()));
+        assertThat(stat(db, "nativeGraphLoads")).isEqualTo(1);
+        assertThat(stat(db, "nativeGraphBuilds")).isZero();
+        assertThat(stat(db, "nativeGraphLoadDeleted")).isGreaterThan(0);
+        assertThat(stat(db, "nativeGraphLoadInserted")).isZero();
+        assertThat(reader(db).nativeWalk().live()).isEqualTo(expected.size());
+        assertThat(stat(db, "nativeGraphDeadRows")).isZero();
+      }
+    }
+  }
+
+  @Test
+  void aCompactionRightAfterManyDeletesRenamesNoRowToADeletedOne() throws Exception {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
+        final Database db = create(factory, data, rids, NATIVE)) {
+      final Map<RID, float[]> expected = expected(rids, data);
+      FaultyProvider.slowDelete = 2;
+      db.transaction(() -> {
+        for (int i = 0; i < 500; i++)
+          delete(db, rids.get(i));
+      });
+      for (int i = 0; i < 500; i++)
+        expected.remove(rids.get(i));
+      assertThat(stat(db, "nativeGraphDeadRows")).isGreaterThan(0);
+      final IndexInternal index = index(db);
+      assertThat(index.scheduleCompaction()).isTrue();
+      assertThat(index.compact()).isTrue();
+      FaultyProvider.slowDelete = 0;
+      assertThat(reader(db).nativeWalk().live()).isEqualTo(ROWS - 500);
+      assertHolds(db, expected, List.copyOf(expected.keySet()));
     }
   }
 

@@ -6,6 +6,7 @@ import java.nio.file.Path;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.LockSupport;
 
 /**
  * What the engine sees in this test run: {@link DiskAnnProvider}, with two faults the tests can switch on. It answers to the same name and
@@ -20,6 +21,8 @@ public final class FaultyProvider implements NativeVectorGraph.Provider {
   static volatile int     panicAbove;
   /** While set, an insert waits until it is down to 0: with a count of 2, until a second insert is there beside the first. */
   static volatile CountDownLatch together;
+  /** While not 0, how long a delete takes, in milliseconds. */
+  static volatile int     slowDelete;
   /** The widest beam a search had. */
   static volatile int     widest;
   /** The times the engine asked for links to the rows that no search reaches. */
@@ -80,6 +83,8 @@ public final class FaultyProvider implements NativeVectorGraph.Provider {
 
       @Override
       public void delete(final long id) {
+        if (slowDelete > 0)
+          LockSupport.parkNanos(slowDelete * 1_000_000L);
         graph.delete(id);
       }
 

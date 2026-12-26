@@ -629,12 +629,18 @@ public final class KitE {
     }
   }
 
-  /** Waits until every row is in the graph and nothing is rebuilt. DiskANN3 has nothing to wait for. False when the limit came first. */
+  /**
+   * Waits until every row is in the graph and nothing is rebuilt, for DiskANN3 until the deleted rows are out of it. False when the limit came
+   * first.
+   */
   private boolean settle(final LSMVectorIndex index) {
-    if (diskann())
-      return true;
     final VectorIndexSizes sizes = new VectorIndexSizes(index);
-    final long until = System.nanoTime() + (long) (real("settle") * 1e9);
+    final long until = System.nanoTime() + (long) ((diskann() ? Math.max(600, real("settle")) : real("settle")) * 1e9);
+    if (diskann()) {
+      while (stat(index, "nativeGraphDeadRows") > 0 && System.nanoTime() < until)
+        LockSupport.parkNanos(1_000_000);
+      return stat(index, "nativeGraphDeadRows") == 0;
+    }
     int quiet = 0;
     while (System.nanoTime() < until) {
       quiet = sizes.complete() ? quiet + 1 : 0;

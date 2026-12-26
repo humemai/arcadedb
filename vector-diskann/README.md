@@ -12,6 +12,7 @@ An index whose metadata says `graphImplementation: diskann` keeps its live write
 
 - A committed put is in the graph when put returns; the rows of one commit go in side by side, on the query workers and the committing thread. A delete leaves the graph once the commit can no longer be undone. A failed commit takes its inserts back.
 - There is no delta buffer and no rebuild. A search walks the graph, drops ids that are no longer live, and ranks on the stored vectors.
+- A commit only notes the rows it deletes. One background thread per index takes them out of the graph, a row at a time, so other writers get in between; a search drops them until then (`nativeGraphDeadRows` counts them). With more than 10,000 of them, and more than a tenth of the live rows, a commit takes its own share out itself. A saved graph lists them, and a load hands them to the same thread.
 - A search with a filter that lets at most 40,000 rows pass compares the codes of all of them, without the graph, so it misses none before the ranking. Above that it walks the graph with a beam that is wider the fewer rows pass, and compares codes after all when that finds too few. A `where` without an index for it is walked too, and tests only the rows the walk meets.
 - A walk that ends with fewer than k live rows is followed by a scan.
 - After a build, a rebuild, and a load, rows that no walk from the start point reaches get a link from a reached row near them (`nativeGraphRelinked` counts the links). With none lost it costs one walk over the graph. Single writes do not check.
