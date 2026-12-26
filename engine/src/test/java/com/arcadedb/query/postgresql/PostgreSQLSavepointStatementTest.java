@@ -173,6 +173,48 @@ class PostgreSQLSavepointStatementTest extends TestHelper {
     assertThat(ids()).containsExactly(7);
   }
 
+  /** What a deferred foreign key checks at the COMMIT are the writes that are left (fork issue #958). */
+  @Test
+  void aDeferredForeignKeyChecksWhatIsLeftAfterRollbackTo() {
+    run("CREATE TABLE child (id int PRIMARY KEY, t_id int REFERENCES t DEFERRABLE INITIALLY DEFERRED)");
+    run("INSERT INTO t VALUES (1)");
+
+    // the row without a parent is taken back
+    run("BEGIN");
+    run("SAVEPOINT a");
+    run("INSERT INTO child VALUES (1, 9)");
+    run("ROLLBACK TO a");
+    run("COMMIT");
+
+    // the parent that made the row right is taken back
+    run("BEGIN");
+    run("INSERT INTO child VALUES (2, 9)");
+    run("SAVEPOINT a");
+    run("INSERT INTO t VALUES (9)");
+    run("ROLLBACK TO a");
+    assertState("23503", "COMMIT");
+
+    // so is the delete of a parent, and a second savepoint that was released into the first
+    run("INSERT INTO child VALUES (3, 1)");
+    run("BEGIN");
+    run("SAVEPOINT a");
+    run("SAVEPOINT b");
+    run("DELETE FROM t WHERE id = 1");
+    run("RELEASE b");
+    run("ROLLBACK TO a");
+    run("COMMIT");
+    assertThat(ids()).containsExactly(1);
+
+    // and what was written before the savepoint is still checked
+    run("BEGIN");
+    run("DELETE FROM t WHERE id = 1");
+    run("SAVEPOINT a");
+    run("INSERT INTO t VALUES (5)");
+    run("ROLLBACK TO a");
+    assertState("23503", "COMMIT");
+    assertThat(ids()).containsExactly(1);
+  }
+
   private void assertState(final String sqlState, final String statement) {
     assertThatThrownBy(() -> run(statement)).as(statement).satisfies(
         e -> assertThat(PostgreSQLErrors.sqlState(e)).isEqualTo(sqlState));
