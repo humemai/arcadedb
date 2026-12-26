@@ -87,6 +87,8 @@ public final class Column {
   /** the length of a {@code varchar(n)} or a {@code char(n)}, or the precision and scale of a {@code numeric(p,s)}, {@code null} for none */
   private final TypeModifier modifier;
   private final EnumTypes   enumType;
+  /** the expression of a stored generated column (fork issue #972), {@code null} for every other column */
+  private final String      generation;
 
   /** The generation of an identity column that takes no value of a statement. */
   public static final String ALWAYS     = "ALWAYS";
@@ -95,12 +97,13 @@ public final class Column {
 
   Column(final String name, final ColumnType type, final boolean nullable, final Kind kind, final String property,
       final boolean link) {
-    this(name, type, nullable, kind, property, link, false, true, null, null, null, null, null);
+    this(name, type, nullable, kind, property, link, false, true, null, null, null, null, null, null);
   }
 
   private Column(final String name, final ColumnType type, final boolean nullable, final Kind kind, final String property,
       final boolean link, final boolean hidden, final boolean listed, final String defaultText, final String identity,
-      final EndKey endKey, final TypeModifier modifier, final EnumTypes enumType) {
+      final EndKey endKey, final TypeModifier modifier, final EnumTypes enumType, final String generation) {
+    this.generation = generation;
     this.enumType = enumType;
     this.endKey = endKey;
     this.modifier = modifier;
@@ -126,27 +129,27 @@ public final class Column {
 
   /** The same column, not nullable: a property that is the primary key of its table. */
   Column notNull() {
-    return new Column(name, type, false, kind, property, link, hidden, listed, defaultText, identity, endKey, modifier, enumType);
+    return new Column(name, type, false, kind, property, link, hidden, listed, defaultText, identity, endKey, modifier, enumType, generation);
   }
 
   /** The same column, hidden: see {@link #isHidden()} and, for {@code listInCatalog}, {@link #isListed()}. */
   Column hide(final boolean listInCatalog) {
-    return new Column(name, type, nullable, kind, property, link, true, listInCatalog, defaultText, identity, endKey, modifier, enumType);
+    return new Column(name, type, nullable, kind, property, link, true, listInCatalog, defaultText, identity, endKey, modifier, enumType, generation);
   }
 
   /** The same column with the text that {@code column_default} shows for it. */
   Column withDefaultText(final String text) {
-    return new Column(name, type, nullable, kind, property, link, hidden, listed, text, identity, endKey, modifier, enumType);
+    return new Column(name, type, nullable, kind, property, link, hidden, listed, text, identity, endKey, modifier, enumType, generation);
   }
 
   /** The same column as an identity column, {@value #ALWAYS} or {@value #BY_DEFAULT} (fork issue #221). */
   Column withIdentity(final String generation) {
-    return new Column(name, type, nullable, kind, property, link, hidden, listed, defaultText, generation, endKey, modifier, enumType);
+    return new Column(name, type, nullable, kind, property, link, hidden, listed, defaultText, generation, endKey, modifier, enumType, this.generation);
   }
 
   /** The same column with a length, or a precision and a scale (fork issue #226). */
   public Column withModifier(final TypeModifier declared) {
-    return new Column(name, type, nullable, kind, property, link, hidden, listed, defaultText, identity, endKey, declared, enumType);
+    return new Column(name, type, nullable, kind, property, link, hidden, listed, defaultText, identity, endKey, declared, enumType, generation);
   }
 
   /**
@@ -156,7 +159,23 @@ public final class Column {
   /** The same column, of an enum type (fork issue #492). */
   public Column withEnum(final EnumTypes declared) {
     return new Column(name, ColumnType.ENUM, nullable, kind, property, link, hidden, listed, defaultText, identity, endKey, modifier,
-        declared);
+        declared, generation);
+  }
+
+  /** The same column, computed by the engine from {@code expression} (fork issue #972). */
+  Column withGeneration(final String expression) {
+    return new Column(name, type, nullable, kind, property, link, hidden, listed, defaultText, identity, endKey, modifier, enumType,
+        expression);
+  }
+
+  /** The expression of a generated column, {@code null} for every other column. */
+  public String generation() {
+    return generation;
+  }
+
+  /** Whether the column is a generated one, which no statement writes. */
+  public boolean isGenerated() {
+    return generation != null;
   }
 
   /** The enum type of the column, {@code null} for a column of any other type. */
@@ -188,7 +207,7 @@ public final class Column {
 
   /** The same end of a link table, which refers to a key and has its type. */
   Column referringTo(final EndKey key, final ColumnType keyType) {
-    return new Column(name, keyType, nullable, kind, property, link, hidden, listed, defaultText, identity, key, modifier, enumType);
+    return new Column(name, keyType, nullable, kind, property, link, hidden, listed, defaultText, identity, key, modifier, enumType, generation);
   }
 
   /**

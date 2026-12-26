@@ -82,6 +82,8 @@ import com.arcadedb.query.postgresql.grammar.PostgreSQLParser.CollateColumnConst
 import com.arcadedb.query.postgresql.grammar.PostgreSQLParser.CollateExprContext;
 import com.arcadedb.query.postgresql.grammar.PostgreSQLParser;
 import com.arcadedb.query.postgresql.grammar.PostgreSQLParser.*;
+import com.arcadedb.query.postgresql.grammar.PostgreSQLParser.DropExpressionActionContext;
+import com.arcadedb.query.postgresql.grammar.PostgreSQLParser.GeneratedColumnConstraintContext;
 import org.antlr.v4.runtime.ParserRuleContext;
 import org.antlr.v4.runtime.Token;
 import org.antlr.v4.runtime.misc.Interval;
@@ -525,6 +527,8 @@ final class AstBuilder {
         actions.add(new AlterTableStatement.AddConstraint(tableConstraint(add.tableConstraint()), add.tableConstraint().notValid != null));
       else if (action instanceof SetColumnDefaultActionContext set)
         actions.add(new AlterTableStatement.SetDefault(name(set.column), bExpression(set.bExpr())));
+      else if (action instanceof DropExpressionActionContext drop)
+        actions.add(new AlterTableStatement.DropExpression(name(drop.column), drop.EXISTS() != null));
       else if (action instanceof DropColumnDefaultActionContext drop)
         actions.add(new AlterTableStatement.SetDefault(name(drop.column), null));
       else if (action instanceof SetColumnNotNullActionContext set)
@@ -849,6 +853,18 @@ final class AstBuilder {
     if (element instanceof DefaultConstraintContext value)
       return new CreateTableStatement.Constraint(position, CreateTableStatement.Kind.DEFAULT, name, List.of(),
           bExpression(value.bExpr()), null);
+    if (element instanceof GeneratedColumnConstraintContext generated) {
+      if (!"ALWAYS".equalsIgnoreCase(generated.generatedWhen().getChild(0).getText()))
+        throw new PostgreSQLSyntaxException("for a generated column, GENERATED ALWAYS must be specified ("
+            + position(generated.generatedWhen().getStart()) + ")");
+      if (generated.generatedKind == null || generated.generatedKind.getType() != PostgreSQLParser.STORED)
+        throw new PostgreSQLFeatureNotSupportedException("A virtual generated column is not supported by the postgresql language ("
+            + position + ")", "Write STORED after the expression: the value is then kept in the row");
+      final AExprContext expression = generated.aExpr();
+      return new CreateTableStatement.Constraint(position, CreateTableStatement.Kind.GENERATED, name, List.of(),
+          expression(expression), null, expression.getStart().getInputStream()
+          .getText(Interval.of(expression.getStart().getStartIndex(), expression.getStop().getStopIndex())));
+    }
     if (element instanceof IdentityColumnConstraintContext identity) {
       for (final IdentityOptionContext written : identity.identityOptions)
         if (written instanceof IdentitySequenceNameContext)

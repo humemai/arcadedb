@@ -31,6 +31,7 @@ import com.arcadedb.query.postgresql.catalog.ColumnType;
 import com.arcadedb.query.postgresql.catalog.EmbeddedValues;
 import com.arcadedb.query.postgresql.catalog.Table;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
@@ -73,7 +74,11 @@ final class StoredValues {
   }
 
   static Object of(final Database database, final Table table, final Column column, final Object value) {
-    final Property property = table.documentType().getPolymorphicPropertyIfExists(column.property());
+    return of(database, table.documentType(), column, value);
+  }
+
+  static Object of(final Database database, final DocumentType type, final Column column, final Object value) {
+    final Property property = type.getPolymorphicPropertyIfExists(column.property());
     if (property == null)
       return value;
     final String embedded = EmbeddedValues.documentType(property);
@@ -143,7 +148,7 @@ final class StoredValues {
     }
     case ARRAY_OF_FLOATS: {
       final float[] vector = (float[]) value;
-      checkDimensions(table, column, vector);
+      checkDimensions(type, column, vector);
       // the record gets its own copy: the caller may change the array it passed as a parameter
       return vector.clone();
     }
@@ -264,14 +269,14 @@ final class StoredValues {
     return number;
   }
 
-  private static void checkDimensions(final Table table, final Column column, final float[] vector) {
+  private static void checkDimensions(final DocumentType type, final Column column, final float[] vector) {
     // the property of a column declared vector(n) has n as its least and its most number of values
-    final Property property = table.documentType().getPolymorphicPropertyIfExists(column.property());
+    final Property property = type.getPolymorphicPropertyIfExists(column.property());
     if (property != null && property.getMin() != null && property.getMin().equals(property.getMax())
         && !property.getMin().equals(Integer.toString(vector.length)))
       throw new PostgreSQLEvaluationException("22000",
           "expected " + property.getMin() + " dimensions, not " + vector.length);
-    final TypeIndex index = table.documentType().getPolymorphicIndexByProperties(column.property());
+    final TypeIndex index = type.getPolymorphicIndexByProperties(column.property());
     if (index == null || index.getType() != Schema.INDEX_TYPE.LSM_VECTOR)
       return;
     for (final IndexInternal bucket : index.getIndexesOnBuckets())

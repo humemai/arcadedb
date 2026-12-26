@@ -189,14 +189,14 @@ public class PostgresCatalog {
    * declared property of a table, or what the query of a materialized view projects (issue #10799).
    */
   private record Column(String name, PostgresType type, boolean notNull, Object defaultValue, Identity identity,
-      TypeModifier modifier, String enumName) {
+      TypeModifier modifier, String enumName, String generation) {
     Column(final String name, final PostgresType type, final boolean notNull, final Object defaultValue) {
-      this(name, type, notNull, defaultValue, Identity.NONE, null, null);
+      this(name, type, notNull, defaultValue, Identity.NONE, null, null, null);
     }
 
     Column(final String name, final PostgresType type, final boolean notNull, final Object defaultValue, final Identity identity,
         final TypeModifier modifier) {
-      this(name, type, notNull, defaultValue, identity, modifier, null);
+      this(name, type, notNull, defaultValue, identity, modifier, null, null);
     }
   }
 
@@ -3385,7 +3385,9 @@ public class PostgresCatalog {
         final Object defaultValue = column.defaultValue();
         // what atthasdef and pg_attrdef say: the declared default, or the one of the record id, which information_schema lacks
         final Identity identity = column.identity();
-        final Object attributeDefault = identity == Identity.RECORD_ID ? RECORD_ID_DEFAULT : defaultValue;
+        // a generated column keeps its expression in pg_attrdef, and has no column_default (fork issue #972)
+        final Object attributeDefault = identity == Identity.RECORD_ID ? RECORD_ID_DEFAULT
+            : column.generation() != null ? column.generation() : defaultValue;
         final boolean notNull = column.notNull();
 
         // a column no parent has is the relation's own: a property it declares, or a column the query of a view projects
@@ -3395,6 +3397,8 @@ public class PostgresCatalog {
         final Row row = relationRow(context, type)//
             .with("pg_attribute", attributeValues(oidOf(type.getName()), column.name(), ordinal, pgType, notNull,
                 attributeDefault != null, local, inheritedCount, identity, typeModifierOf(column.modifier())));
+        if (column.generation() != null)
+          row.with("pg_attribute", "attgenerated", "s");
         if (column.enumName() != null)
           // a column of an enum type is of that type: its OID, its size of four bytes (fork issue #492)
           row.with("pg_attribute", "atttypid", enumTypeOidOf(column.enumName()), "attlen", 4, "attbyval", Boolean.TRUE);
@@ -3410,7 +3414,8 @@ public class PostgresCatalog {
                 column.enumName() != null ? column.enumName() : pgType.typeName,
                 // the record id of the language is GENERATED ALWAYS AS IDENTITY: the engine gives it and a statement cannot
                 "is_identity", identity == Identity.NONE ? "NO" : "YES", "identity_generation",
-                identity.generation(), "is_generated", "NEVER", "is_updatable", "YES",//
+                identity.generation(), "is_generated", column.generation() == null ? "NEVER" : "ALWAYS", "generation_expression",
+                column.generation(), "is_updatable", "YES",//
                 // a column without a length, a precision or a scale has PostgreSQL's typmod -1, and the figures below are the
                 // ones it answers for a built-in type declared bare; a varchar(n) and a numeric(p,s) have their own (fork issue #226)
                 "character_maximum_length", maximumLength(column.modifier()), "character_octet_length",
@@ -3963,7 +3968,7 @@ public class PostgresCatalog {
       // #221 and #378): a client that reads none concludes that the column has none
       columns.add(new Column(column.name(), PostgresLanguageAnswer.wireType(column.type().typeName()), !column.nullable(),
           column.defaultText(), Identity.of(column), column.modifier(),
-          column.type() == com.arcadedb.query.postgresql.catalog.ColumnType.ENUM ? column.typeName() : null));
+          column.type() == com.arcadedb.query.postgresql.catalog.ColumnType.ENUM ? column.typeName() : null, column.generation()));
     return columns;
   }
 

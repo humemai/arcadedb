@@ -305,15 +305,16 @@ columnConstraintElem
   | CHECK LPAREN aExpr RPAREN               # checkColumnConstraint
   // an identity column, fork issue #221
   | GENERATED generatedWhen AS IDENTITY (LPAREN identityOptions+=identityOption+ RPAREN)?   # identityColumnConstraint
+  // a generated column, fork issue #972; VIRTUAL, the default of PostgreSQL 18, is refused
+  | GENERATED generatedWhen AS LPAREN aExpr RPAREN generatedKind=(STORED | VIRTUAL)?  # generatedColumnConstraint
   // a collation that orders as this language does (fork issue 924)
   | COLLATE qualifiedName                   # collateColumnConstraint
   | constraintAttribute                     # attributeColumnConstraint
   | unsupportedColumnConstraint skipRest    # otherColumnConstraint
   ;
 
-// GENERATED ALWAYS AS (expression) is a generated column, which the language does not run
 unsupportedColumnConstraint
-  : GENERATED ALWAYS AS LPAREN | STORAGE | COMPRESSION | OPTIONS | ENFORCED | NO | NULLS | WITH | USING | NOT ENFORCED
+  : STORAGE | COMPRESSION | OPTIONS | ENFORCED | NO | NULLS | WITH | USING | NOT ENFORCED
   ;
 
 // ConstraintAttr of gram.y, of a column or a table constraint (fork issue #958)
@@ -430,6 +431,7 @@ alterTableAction
   // as pg_dump writes an identity column (fork issue #848)
   | ALTER COLUMN? column=colId ADD GENERATED generatedWhen AS IDENTITY (LPAREN identityOptions+=identityOption+ RPAREN)?  # addIdentityAction
   | VALIDATE CONSTRAINT constraint=colId                                            # validateConstraintAction
+  | ALTER COLUMN? column=colId DROP EXPRESSION (IF EXISTS)?                         # dropExpressionAction
   // what changes no answer in PostgreSQL, and nothing here (fork issue #966)
   | SET reloptions                                                                  # setStorageAction
   | RESET reloptions                                                                # resetStorageAction

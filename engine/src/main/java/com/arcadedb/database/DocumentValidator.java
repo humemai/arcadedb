@@ -341,6 +341,10 @@ public class DocumentValidator {
     long regexDeadline = 0;
     boolean regexDeadlineComputed = false;
     boolean deferred = false;
+    // fork issue #972: the generated columns get their values first, so that every rule below holds for them
+    final CheckConstraints checks = document.getDatabase().getSchema().getEmbedded().getCheckConstraints();
+    if (!checks.hasNoGeneratedColumn())
+      checks.generate(document);
     for (Property entry : document.getType().getPolymorphicProperties()) {
       if (!regexDeadlineComputed && entry.getRegexp() != null) {
         regexDeadline = TimeBoundRegex.newDeadline(GlobalConfiguration.COMMAND_REGEX_TIMEOUT.getValueAsLong(document.getDatabase()));
@@ -354,7 +358,6 @@ public class DocumentValidator {
     }
 
     // fork issue #227: the check constraints of the type and of its super types, for every language that writes
-    final CheckConstraints checks = document.getDatabase().getSchema().getEmbedded().getCheckConstraints();
     if (!checks.isEmpty())
       checks.check(document);
 

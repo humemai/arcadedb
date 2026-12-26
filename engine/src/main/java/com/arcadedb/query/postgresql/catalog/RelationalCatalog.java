@@ -24,6 +24,8 @@ import com.arcadedb.query.postgresql.PostgreSQLAmbiguousIdentifierException;
 import com.arcadedb.query.postgresql.PostgreSQLError;
 import com.arcadedb.query.postgresql.PostgreSQLUndefinedSchemaException;
 import com.arcadedb.query.postgresql.PostgreSQLUndefinedTableException;
+import com.arcadedb.query.postgresql.plan.CheckClause;
+import com.arcadedb.schema.GeneratedColumn;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Property;
@@ -491,6 +493,7 @@ public final class RelationalCatalog {
     final Table.EdgeStorage storage = edgeType == null ? null : storageOf(edgeType);
 
     final Map<String, Property> properties = declaredProperties(type);
+    final List<GeneratedColumn> generatedColumns = GeneratedColumn.of(type);
     final TableDefinition definition = TableDefinition.of(type);
     // the record id is rid, see the class comment; a declared property wins the name it has
     final String identity = properties.containsKey(Column.RID) || type instanceof TimeSeriesType ? null : Column.RID;
@@ -570,6 +573,9 @@ public final class RelationalCatalog {
         if (generation != null && counted)
           column = column.withIdentity(generation);
       }
+      for (final GeneratedColumn generated : generatedColumns)
+        if (generated.property().equals(property.getName()))
+          column = column.withGeneration(CheckClause.generation(type, generated.expression()));
       columns.add(column);
       if (link && property.getOfType() != null && !property.getOfType().isBlank())
         linkTargets.put(shown, property.getOfType());

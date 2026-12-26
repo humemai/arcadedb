@@ -39,7 +39,7 @@ public record AlterTableStatement(SourcePosition position, List<Name> table, boo
   /** One change of a table. */
   public sealed interface Action
       permits AddColumn, AddConstraint, AlterConstraint, DropColumn, DropConstraint, RenameColumn, RenameConstraint, RenameTable, SetDefault, SetNotNull,
-      SetType, AddIdentity, NoEffect, ValidateConstraint {
+      SetType, AddIdentity, NoEffect, ValidateConstraint, DropExpression {
   }
 
   /**
@@ -80,6 +80,10 @@ public record AlterTableStatement(SourcePosition position, List<Name> table, boo
   }
 
   /** {@code ALTER CONSTRAINT name} with when a foreign key is checked (fork issue #958). */
+  /** {@code ALTER [COLUMN] c DROP EXPRESSION [IF EXISTS]} (fork issue #972): the column keeps its values and takes writes. */
+  public record DropExpression(Name column, boolean ifExists) implements Action {
+  }
+
   public record AlterConstraint(Name name, ForeignKey.Deferral deferral) implements Action {
   }
 

@@ -32,6 +32,7 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -48,20 +49,78 @@ public final class CheckConstraints {
   /** The record that this thread is writing again for a change of its table. */
   private static final ThreadLocal<Record> REWRITTEN = new ThreadLocal<>();
 
+  /** A generated column of a type, compiled, or the reason why it cannot be. */
+  private record Generated(String property, CheckExpression expression, String broken) {
+  }
+
+  private final Map<String, List<Generated>> generatedByType = new ConcurrentHashMap<>();
+  private final boolean                     nothingGenerated;
   private final long                        serial;
   private final Schema                      schema;
   private final boolean                     empty;
   private final Map<String, List<Compiled>> byType = new ConcurrentHashMap<>();
 
-  private CheckConstraints(final long serial, final Schema schema, final boolean empty) {
+  private CheckConstraints(final long serial, final Schema schema, final boolean empty, final boolean nothingGenerated) {
     this.serial = serial;
     this.schema = schema;
     this.empty = empty;
+    this.nothingGenerated = nothingGenerated;
   }
 
   static CheckConstraints of(final long serial, final Schema schema, final Collection<? extends DocumentType> types) {
     return new CheckConstraints(serial, schema,
-        types.stream().noneMatch(type -> type.getCustomValue(CheckConstraint.CUSTOM_KEY) != null));
+        types.stream().noneMatch(type -> type.getCustomValue(CheckConstraint.CUSTOM_KEY) != null),
+        types.stream().noneMatch(type -> type.getCustomValue(GeneratedColumn.CUSTOM_KEY) != null));
+  }
+
+  /** Whether the schema declares no generated column. */
+  public boolean hasNoGeneratedColumn() {
+    return nothingGenerated;
+  }
+
+  /**
+   * Gives each generated column of the record its value (fork issue #972), after the modifiers of the columns it may read. A
+   * value that another language wrote there is replaced.
+   *
+   * @throws CheckConstraintException when an expression fails for the record, or cannot be computed
+   */
+  public void generate(final MutableDocument record) {
+    final String typeName = record.getTypeName();
+    if (nothingGenerated || typeName == null || !schema.existsType(typeName))
+      return;
+    final List<Generated> columns = generatedByType.computeIfAbsent(typeName, name -> compileGenerated(schema.getType(name)));
+    if (columns.isEmpty())
+      return;
+    for (final Property property : record.getType().getPolymorphicProperties())
+      if (property.getCustomValue(TypeModifier.CUSTOM_KEY) != null)
+        TypeModifier.apply(record, property);
+    for (final Generated each : columns) {
+      if (each.broken() != null)
+        throw new CheckConstraintException("55000", each.broken());
+      final Object value;
+      try {
+        value = each.expression().valueFor(record);
+      } catch (final PostgreSQLEvaluationException e) {
+        throw new CheckConstraintException(e.getSqlState(), e.getMessage());
+      }
+      if (value == null)
+        record.remove(each.property());
+      else if (!Objects.deepEquals(value, record.get(each.property())))
+        record.set(each.property(), value);
+    }
+  }
+
+  private static List<Generated> compileGenerated(final DocumentType type) {
+    final List<Generated> compiled = new ArrayList<>();
+    for (final GeneratedColumn column : GeneratedColumn.of(type))
+      try {
+        compiled.add(new Generated(column.property(), CheckExpression.ofColumn(type, column), null));
+      } catch (final RuntimeException e) {
+        compiled.add(new Generated(column.property(), null, "The generated column '" + column.property() + "' of type '"
+            + type.getName() + "' cannot be computed: " + e.getMessage() + ". Restore what it reads, or remove the generated"
+            + " columns with ALTER TYPE `" + type.getName() + "` CUSTOM " + GeneratedColumn.CUSTOM_KEY + " = null"));
+      }
+    return List.copyOf(compiled);
   }
 
   /**
