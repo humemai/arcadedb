@@ -227,7 +227,8 @@ final class StoredVectorReader {
     final byte type = page.readByte(value);
     if (type == BinaryTypes.TYPE_NULL)
       return null;
-    if (type != BinaryTypes.TYPE_ARRAY_OF_FLOATS_FIXED && type != BinaryTypes.TYPE_ARRAY_OF_FLOATS)
+    if (type != BinaryTypes.TYPE_ARRAY_OF_FLOATS_FIXED && type != BinaryTypes.TYPE_ARRAY_OF_FLOATS_HALF
+        && type != BinaryTypes.TYPE_ARRAY_OF_FLOATS)
       // A LIST, A DOUBLE ARRAY, AN EXTERNAL VALUE...: THE CONVERSION OF THE RECORD LAYER ANSWERS
       return FALLBACK;
 
@@ -245,6 +246,14 @@ final class StoredVectorReader {
         return FALLBACK;
       final float[] vector = scratch != null ? scratch : new float[dimensions];
       page.readFloatArray(cursor, vector, dimensions);
+      return vector;
+    }
+
+    if (type == BinaryTypes.TYPE_ARRAY_OF_FLOATS_HALF) {
+      if ((long) cursor + (long) dimensions * Binary.SHORT_SERIALIZED_SIZE > end)
+        return FALLBACK;
+      final float[] vector = scratch != null ? scratch : new float[dimensions];
+      page.readHalfFloatArray(cursor, vector, dimensions);
       return vector;
     }
 

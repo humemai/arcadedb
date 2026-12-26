@@ -30,6 +30,7 @@ import java.io.InputStream;
 import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.ShortBuffer;
 import java.nio.charset.Charset;
 import java.util.Arrays;
 import java.util.logging.Level;
@@ -324,6 +325,39 @@ public class Binary implements BinaryStructure, Comparable<Binary> {
     if (index < 0 || count > values.length || (long) index + bytes > Math.min(size, buffer.limit()))
       throw new BufferUnderflowException();
     buffer.slice(index, bytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(values, 0, count);
+  }
+
+  /** Writes {@code values} at the current position as little-endian IEEE-754 halves, 2 bytes each, rounding to the nearest. */
+  public void putHalfFloatArray(final float[] values) {
+    final int bytes = arrayBytes(values.length, SHORT_SERIALIZED_SIZE);
+    final int position = buffer.position();
+    checkForAllocation(position, bytes);
+    final ShortBuffer halves = buffer.duplicate().order(ByteOrder.LITTLE_ENDIAN).asShortBuffer();
+    for (final float value : values)
+      halves.put(Float.floatToFloat16(value));
+    buffer.position(position + bytes);
+  }
+
+  /** Reads {@code count} floats written by {@link #putHalfFloatArray(float[])}. */
+  public float[] getHalfFloatArray(final int count) {
+    final int bytes = arrayBytes(count, SHORT_SERIALIZED_SIZE);
+    checkForFetching(bytes);
+    if (readableBytes() < bytes)
+      throw new BufferUnderflowException();
+    final float[] values = new float[count];
+    getHalfFloatArrayAt(buffer.position(), values, count);
+    buffer.position(buffer.position() + bytes);
+    return values;
+  }
+
+  /** The {@link #getFloatArrayAt(int, float[], int)} of the halves. */
+  public void getHalfFloatArrayAt(final int index, final float[] values, final int count) {
+    final int bytes = arrayBytes(count, SHORT_SERIALIZED_SIZE);
+    if (index < 0 || count > values.length || (long) index + bytes > Math.min(size, buffer.limit()))
+      throw new BufferUnderflowException();
+    final ShortBuffer halves = buffer.slice(index, bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer();
+    for (int i = 0; i < count; i++)
+      values[i] = Float.float16ToFloat(halves.get(i));
   }
 
   /** The double twin of {@link #putFloatArray(float[])}: raw little-endian IEEE-754 doubles, 8 bytes each. */

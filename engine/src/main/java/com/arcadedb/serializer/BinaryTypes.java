@@ -102,6 +102,9 @@ public class BinaryTypes {
   // other undeclared LocalDateTime keeps the TYPE_DATETIME* of its precision, so an older build only meets this byte for a value
   // it could not store at all.
   public final static byte TYPE_LOCAL_DATETIME           = 38;
+  // @SINCE 26.12.1 - float[] of a property with the FLOAT16 encoding: the element count (unsigned varint) then each element as a
+  // little-endian IEEE-754 half, 2 bytes. A record form only: an index key is written under its declared type.
+  public final static byte TYPE_ARRAY_OF_FLOATS_HALF     = 39;
   public final static byte TYPE_EXTERNAL_COMPRESSED_MAX  = 31; // @SINCE 26.5.1 - Same as TYPE_EXTERNAL_COMPRESSED_FAST but compressed with LZ4 HC (high compression, ~10pp smaller output, 8-20x slower compress; decompression is identical to FAST since LZ4 HC uses the same format).
 
   // Geometry subtypes for TYPE_COMPRESSED_GEOMETRY
@@ -482,7 +485,8 @@ public class BinaryTypes {
       case BinaryTypes.TYPE_ARRAY_OF_SHORTS -> short[].class;
       case BinaryTypes.TYPE_ARRAY_OF_INTEGERS -> int[].class;
       case BinaryTypes.TYPE_ARRAY_OF_LONGS -> long[].class;
-      case BinaryTypes.TYPE_ARRAY_OF_FLOATS, BinaryTypes.TYPE_ARRAY_OF_FLOATS_FIXED -> float[].class;
+      case BinaryTypes.TYPE_ARRAY_OF_FLOATS, BinaryTypes.TYPE_ARRAY_OF_FLOATS_FIXED,
+          BinaryTypes.TYPE_ARRAY_OF_FLOATS_HALF -> float[].class;
       case BinaryTypes.TYPE_ARRAY_OF_DOUBLES, BinaryTypes.TYPE_ARRAY_OF_DOUBLES_FIXED -> double[].class;
       case BinaryTypes.TYPE_COMPRESSED_GEOMETRY -> Shape.class;
       case BinaryTypes.TYPE_BINARY -> byte[].class;
