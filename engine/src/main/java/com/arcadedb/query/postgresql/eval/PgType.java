@@ -150,6 +150,11 @@ public enum PgType {
     return this == DATE || this == TIMESTAMP || this == TIMESTAMPTZ;
   }
 
+  /** Whether the values of this type have one form in an index, so that they are equal when their keys are (fork issue #965). */
+  public boolean hasOwnKeys() {
+    return isDateTime() || this == UUID;
+  }
+
   /** The type that two different date and time types are compared and combined in, as PostgreSQL resolves them. */
   public static PgType commonDateTime(final PgType left, final PgType right) {
     return left == TIMESTAMPTZ || right == TIMESTAMPTZ ? TIMESTAMPTZ : TIMESTAMP;

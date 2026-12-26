@@ -96,6 +96,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -2999,7 +3000,8 @@ public class SelectPlanner {
   private static boolean holds(final Evaluable array, final PgType values) {
     final PgType element = ValueInput.elementType(array.typeName());
     // a cast to character varying(n) cuts a text
-    return element != null && (element.isInteger() && values.isInteger() ? values.compareTo(element) <= 0 : element == PgType.TEXT && values == PgType.TEXT);
+    return element != null && (element.isInteger() && values.isInteger() ? values.compareTo(element) <= 0
+        : element == values && (element == PgType.TEXT || element.hasOwnKeys()));
   }
 
   /**
@@ -3066,7 +3068,7 @@ public class SelectPlanner {
 
   /** Whether the values of a subquery of this type can be looked up in an index on a column of the other one, see {@link #fitsKey}. */
   private static boolean hasKeysOf(final PgType column, final PgType subquery) {
-    return (subquery.isInteger() || subquery.isText()) && fitsKey(column, new Evaluable.Constant(subquery, null));
+    return (subquery.isInteger() || subquery.isText() || subquery.hasOwnKeys()) && fitsKey(column, new Evaluable.Constant(subquery, null));
   }
 
   /** Whether a read is large enough that it may cost more than a subquery that no row would have asked for (fork issue #856). */
@@ -3123,7 +3125,7 @@ public class SelectPlanner {
     return values.stream().map(value -> {
       final Object key = asKey(column, new Evaluable.Constant(type, value)).eval(new Object[0]);
       // there is no array of character(n), and as text it equals the same values of the column
-      return key instanceof PaddedText padded ? padded.text() : key;
+      return key instanceof PaddedText padded ? padded.text() : column == PgType.UUID ? UUID.fromString((String) key) : key;
     }).toList();
   }
 
@@ -3476,7 +3478,8 @@ public class SelectPlanner {
       return;
     final Evaluable value = compiler.compile(valueSide);
     if (value.isConstant())
-      rangeOf.put(column.name(), before.narrow(operator, ExpressionCompiler.untypedAs(value, slot.type())));
+      rangeOf.put(column.name(), before.narrow(operator, fitsKey(slot.type(), value) ? asKey(slot.type(), value)
+          : ExpressionCompiler.untypedAs(value, slot.type())));
   }
 
   /**
@@ -3622,7 +3625,13 @@ public class SelectPlanner {
     final boolean unknownText = keyType == PgType.UNKNOWN && keySide.eval(new Object[0]) instanceof String;
     return (columnType.isInteger() && keyType.isInteger()) || (columnType.isString() && (keyType.isString() || unknownText))
         || columnType == PgType.ENUM && (keyType == PgType.ENUM || unknownText)
+        || columnType.hasOwnKeys() && (keyType == columnType || unknownText || isWidened(keyType, columnType))
         || columnType == PgType.BPCHAR && (keyType.isText() || unknownText) || keyType == PgType.BPCHAR && PgType.sameTextKeys(columnType, keyType);
+  }
+
+  /** Whether a comparison of the two takes a value of the first type as one of the second: midnight of a day, a time of the session. */
+  private static boolean isWidened(final PgType type, final PgType column) {
+    return type == PgType.DATE && column.isDateTime() || type == PgType.TIMESTAMP && column == PgType.TIMESTAMPTZ;
   }
 
   /**
@@ -3630,8 +3639,8 @@ public class SelectPlanner {
    * spaces at its end, unless it is a {@code text}, which is compared as it is (fork issue #872).
    */
   private static Evaluable asKey(final PgType columnType, final Evaluable constant) {
-    return columnType == PgType.BPCHAR && constant.type() != PgType.TEXT
-        ? ExpressionCompiler.constantAs(constant, PgType.BPCHAR) : constant;
+    return columnType == PgType.BPCHAR && constant.type() != PgType.TEXT || columnType.hasOwnKeys()
+        ? ExpressionCompiler.constantAs(constant, columnType) : constant;
   }
 
   // ---- grouping ----

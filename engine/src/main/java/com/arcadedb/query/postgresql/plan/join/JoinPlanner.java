@@ -1716,7 +1716,8 @@ public final class JoinPlanner {
       final PgType columnType = slot.type();
       final PgType keyType = candidate.rawLeft().type();
       final boolean fits = (columnType.isInteger() && keyType.isInteger())
-          || (columnType.isText() && keyType.isText() && PgType.sameTextKeys(columnType, keyType));
+          || (columnType.isText() && keyType.isText() && PgType.sameTextKeys(columnType, keyType))
+          || columnType == keyType && columnType.hasOwnKeys();
       if (!fits)
         continue;
       if (column.kind() == Column.Kind.IDENTITY && columnType.isString() && fixed == null)

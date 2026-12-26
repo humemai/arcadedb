@@ -182,11 +182,10 @@ class InListByIndexTest extends TestHelper {
     reads(8, "code IN ('c5', 'c6')");
     reads(8, "code = ANY (ARRAY['c5', 'c6'])");
     reads(8, "code = ANY ('{c5,c6}')");
-    // an equality of these types is no lookup either
-    readsAll("d = '2020-01-06'");
-    readsAll("d IN ('2020-01-06', DATE '2020-01-07')");
-    readsAll("u = '00000000-0000-0000-0000-000000000005'");
-    readsAll("u IN ('00000000-0000-0000-0000-000000000005', '00000000-0000-0000-0000-000000000006')");
+    reads(1, "d = '2020-01-06'");
+    reads(2, "d IN ('2020-01-06', DATE '2020-01-07')");
+    reads(1, "u = '00000000-0000-0000-0000-000000000005'");
+    reads(2, "u IN ('00000000-0000-0000-0000-000000000005', '00000000-0000-0000-0000-000000000006')");
   }
 
   /** The spaces at the end of a {@code char(n)} mean nothing, but beside a {@code text}. */

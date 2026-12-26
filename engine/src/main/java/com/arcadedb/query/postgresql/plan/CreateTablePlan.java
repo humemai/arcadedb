@@ -118,7 +118,7 @@ public final class CreateTablePlan {
   private static final long MS_IN_A_DAY = 86_400_000L;
 
   /** What a {@code STRING} property of a {@code uuid} column holds, which the engine checks for every language. */
-  private static final String UUID_PATTERN = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+  static final String UUID_PATTERN = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 
   /** What a {@code STRING} property of a {@code time} column holds: {@code HH:MM:SS}, and up to six digits of a second without a last 0. */
   private static final String TIME_PATTERN = "([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{0,5}[1-9])?";
