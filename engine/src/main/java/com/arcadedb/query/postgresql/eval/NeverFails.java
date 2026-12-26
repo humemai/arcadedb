@@ -25,6 +25,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static com.arcadedb.query.postgresql.eval.PgType.*;
@@ -42,6 +43,8 @@ public final class NeverFails {
   private static final Set<PgType> TEXTS     = Set.of(TEXT, VARCHAR, BPCHAR);
   private static final Set<PgType> TIMESTAMPS = Set.of(TIMESTAMP, TIMESTAMPTZ);
   private static final Set<PgType> DATES     = Set.of(DATE, TIMESTAMP, TIMESTAMPTZ);
+  /** The types for which {@link #canFailBeside} has another one. */
+  private static final Set<PgType> MAY_NOT_CONVERT = Set.of(DATE, TIMESTAMP);
 
   /**
    * A function, or the operator {@code ||}.
@@ -135,7 +138,7 @@ public final class NeverFails {
       case Expression.Between between -> partsOf(between, compiled) && areComparable(List.of(between.operand(), between.low(), between.high()), compiled);
       case Expression.Quantified any -> partsOf(any, compiled) && isComparable(any, compiled);
       // the type of the column of the subquery is not looked at
-      case Expression.InSubquery in -> partsOf(in, compiled) && compiled.apply(in.operand()).type() != NUMERIC;
+      case Expression.InSubquery in -> partsOf(in, compiled) && !MAY_NOT_CONVERT.contains(compiled.apply(in.operand()).type());
       // a pattern that ends in its escape character is an error
       case Expression.Like like -> test(like.operand(), compiled) && !readsColumn(like.pattern()) && (like.escape() == null || !readsColumn(like.escape()));
       case Expression.Cast cast -> partsOf(cast, compiled) && isListed(cast, compiled);
@@ -166,17 +169,27 @@ public final class NeverFails {
         && CASTS.getOrDefault(compiled.apply(cast.operand()).type(), Set.of()).contains(to.type());
   }
 
-  /** Not a {@code numeric} of a column with a {@code real} or a {@code double precision}: it becomes one too, and can be too large for it. */
+  /** Whether each value can take the type that they are compared in. One that reads no column is not looked at. */
   private static boolean areComparable(final List<Expression> values, final Function<Expression, Evaluable> compiled) {
-    return values.stream().noneMatch(value -> readsColumn(value) && compiled.apply(value).type() == NUMERIC)
-        || values.stream().noneMatch(value -> compiled.apply(value).type().isFloat());
+    final Set<PgType> read = values.stream().filter(NeverFails::readsColumn).map(value -> compiled.apply(value).type()).collect(Collectors.toSet());
+    return read.stream().noneMatch(MAY_NOT_CONVERT::contains)
+        || values.stream().map(value -> compiled.apply(value).type()).noneMatch(other -> read.stream().anyMatch(type -> canFailBeside(type, other)));
   }
 
   /** {@link #areComparable} for a value and the elements of an array. */
   private static boolean isComparable(final Expression.Quantified any, final Function<Expression, Evaluable> compiled) {
-    final PgType type = compiled.apply(any.operand()).type();
-    if (type == NUMERIC && readsColumn(any.operand()))
-      return !Set.of("_float4", "_float8").contains(compiled.apply(any.array()).typeName());
-    return !type.isFloat() || !readsColumn(any.array()) || !compiled.apply(any.array()).typeName().equals("_numeric");
+    final PgType operand = compiled.apply(any.operand()).type();
+    final String array = compiled.apply(any.array()).typeName();
+    final PgType element = array.startsWith("_") ? PgType.byName(List.of(array.substring(1))) : null;
+    return !(readsColumn(any.operand()) && canFailBeside(operand, element)) && !(readsColumn(any.array()) && canFailBeside(element, operand));
+  }
+
+  /**
+   * Whether a value of this type can be an error where it is compared with one of the other type: it becomes one of that type, and the
+   * first or the last day can be outside the years 1 to 9999 in the time zone of the session. A {@code numeric} that is too large for a
+   * {@code double precision} is infinite there, and an error only in PostgreSQL.
+   */
+  public static boolean canFailBeside(final PgType type, final PgType other) {
+    return MAY_NOT_CONVERT.contains(type) && other == TIMESTAMPTZ;
   }
 }

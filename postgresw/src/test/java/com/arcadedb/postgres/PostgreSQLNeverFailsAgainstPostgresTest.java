@@ -35,7 +35,7 @@ class PostgreSQLNeverFailsAgainstPostgresTest extends PostgreSQLSessionAgainstPo
         for (final Connection connection : List.of(one, two)) {
           for (final String sql : NeverFailsTest.tables())
             assertThat(answer(connection, sql)).as(sql).startsWith("count");
-          for (final String zone : List.of("UTC", "Pacific/Kiritimati", "Etc/GMT+12")) {
+          for (final String zone : NeverFailsTest.ZONES) {
             answer(connection, "SET TIME ZONE '" + zone + "'");
             assertThat(NeverFailsTest.statements().stream().map(sql -> sql + " -> " + answer(connection, sql)).filter(answer -> answer.contains("-> error")))
                 .as("%s, %s", connection == one ? "PostgreSQL" : "here", zone).isEmpty();
