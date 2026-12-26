@@ -198,6 +198,7 @@ class LookupByUuidAndTimeTest extends TestHelper {
     reads(isUuid ? 2_000 : 2, "SELECT x FROM %s WHERE v >= " + a + " AND v < " + b);
     reads(isUuid ? 2_000 : 5, "SELECT x FROM %s WHERE v < " + a);
     reads(1, "SELECT x FROM %s WHERE g = 1 ORDER BY v LIMIT 1");
+    reads(1, "SELECT x FROM %s WHERE g = 1 ORDER BY v DESC LIMIT 1");
     reads(5, "SELECT x FROM few JOIN %s ON v = r ORDER BY x");
     reads(5, "SELECT few.id, x FROM few LEFT JOIN %s ON v = r ORDER BY 1");
     reads(5, "SELECT few.id, x FROM few LEFT JOIN %s ON v = r AND g = 1 ORDER BY 1");
@@ -378,6 +379,8 @@ class LookupByUuidAndTimeTest extends TestHelper {
       // rows with the same value have no order
       same("SELECT w FROM %s WHERE g = " + i % 5 + " ORDER BY w LIMIT " + (1 + i * 3));
       same("SELECT w FROM %s WHERE g = " + i % 5 + " AND w > " + a + " ORDER BY w LIMIT 7");
+      same("SELECT w FROM %s WHERE g = " + i % 5 + " ORDER BY w DESC LIMIT " + (1 + i * 3));
+      same("SELECT w FROM %s WHERE g = " + i % 5 + " AND w < " + a + " ORDER BY w DESC LIMIT 7");
     }
     SessionTimeZone.clear();
   }
