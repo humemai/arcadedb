@@ -18,6 +18,7 @@
  */
 package com.arcadedb.index;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -75,6 +76,8 @@ class UniqueNullsDistinctTest extends TestHelper {
   /** More rows with one such key than a page of the index holds, compacted: every one of them is found and can be removed. */
   @Test
   void manyRowsOfOneKeyWithNullAreAllRead() throws Exception {
+    // the test compacts by itself: one that a commit schedules would take its turn
+    database.getConfiguration().setValue(GlobalConfiguration.INDEX_COMPACTION_MIN_PAGES_SCHEDULE, 0);
     database.command("sql", "CREATE DOCUMENT TYPE m BUCKETS 1");
     database.command("sql", "CREATE PROPERTY m.a INTEGER");
     database.command("sql", "CREATE PROPERTY m.b INTEGER");
@@ -100,6 +103,37 @@ class UniqueNullsDistinctTest extends TestHelper {
     database.transaction(() -> database.command("sql", "DELETE FROM m WHERE a = 1"));
     assertThat(entries(index, new Object[] { 1, null })).isZero();
     assertThat(count("m")).isEqualTo(rows / 200);
+  }
+
+  /**
+   * Many keys with a NULL between keys that are held once: the first records of such a key can be on the leaf of the key before it,
+   * which a lookup has to read too.
+   */
+  @Test
+  void aKeyWithNullThatStartsOnTheLeafOfAnotherKeyIsReadWhole() throws Exception {
+    // the test compacts by itself: one that a commit schedules would take its turn
+    database.getConfiguration().setValue(GlobalConfiguration.INDEX_COMPACTION_MIN_PAGES_SCHEDULE, 0);
+    database.command("sql", "CREATE DOCUMENT TYPE n BUCKETS 1");
+    database.command("sql", "CREATE PROPERTY n.a INTEGER");
+    database.command("sql", "CREATE PROPERTY n.b INTEGER");
+    database.getSchema().buildTypeIndex("n", new String[] { "a", "b" }).withNullsDistinct(true)
+        .withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(true).withPageSize(1024).create();
+    final int groups = 40;
+    final int repeated = 300;
+    database.transaction(() -> {
+      for (int a = 0; a < groups; a++) {
+        // as many keys held once as move the start of the next one over a page
+        for (int b = 0; b <= a; b++)
+          database.newDocument("n").set("a", a).set("b", b).save();
+        for (int i = 0; i < repeated; i++)
+          database.newDocument("n").set("a", a).save();
+      }
+    });
+    final TypeIndex index = database.getSchema().getType("n").getAllIndexes(false).iterator().next();
+    assertThat(index.scheduleCompaction()).isTrue();
+    assertThat(index.compact()).isTrue();
+    for (int a = 0; a < groups; a++)
+      assertThat(entries(index, new Object[] { a, null })).as("key " + a).isEqualTo(repeated);
   }
 
   private static int entries(final TypeIndex index, final Object[] keys) {
