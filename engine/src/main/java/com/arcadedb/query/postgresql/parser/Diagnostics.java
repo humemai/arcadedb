@@ -97,9 +97,7 @@ final class Diagnostics {
       Map.entry("unsupportedIndexExpression", "An index on an expression"),
       Map.entry("unsupportedIndexElementOption",
           "This option of an index column (NULLS FIRST or LAST, a qualified operator class or its parameters)"),
-      Map.entry("unsupportedIndexParameter", "An index parameter that is not a whole number"),
-      Map.entry("unsupportedParameterNamespace", "An index parameter name with a namespace"),
-      Map.entry("unsupportedIndexOption", "This clause of CREATE INDEX (INCLUDE, NULLS NOT DISTINCT or TABLESPACE)"),
+      Map.entry("unsupportedIndexOption", "This clause of CREATE INDEX (NULLS NOT DISTINCT or TABLESPACE)"),
       Map.entry("unsupportedSequenceKind", "A temporary or unlogged sequence"),
       Map.entry("unsupportedSequenceOption", "This option of a sequence (SET, LOGGED, UNLOGGED, or OWNED BY beside another option or in CREATE SEQUENCE)"),
       Map.entry("unsupportedViewKind", "A temporary view"),
@@ -192,7 +190,7 @@ final class Diagnostics {
           "Leave " + first + " and what belongs to it out, and check in your program what it would have checked";
       case "unsupportedTableConstraint", "unsupportedConstraintOption" ->
           "Leave " + first + " and what belongs to it out; UNIQUE (columns) and PRIMARY KEY (columns) keep values unique";
-      case "unsupportedExplainOption" -> "Write EXPLAIN SELECT ... with no option: it plans the statement and runs nothing";
+      case "unsupportedExplainOption" -> "Leave ANALYZE out: EXPLAIN plans the statement and runs nothing";
       case "unsupportedIntoKind" -> "Create an ordinary table, or name the query in a WITH clause";
       case "unsupportedLockingClause" -> "Leave FOR READ ONLY out: it does nothing";
       case "unsupportedGroupByQuantifier" -> "List the columns after GROUP BY";
@@ -227,7 +225,7 @@ final class Diagnostics {
       case "unsupportedTableForm" -> "Write CREATE TABLE name (column type, ...), or CREATE TABLE name AS SELECT ... to take the columns from"
           + " a query";
       case "unsupportedTableOption", "unsupportedIndexOption", "unsupportedDropConcurrently",
-          "unsupportedReferenceOption", "unsupportedParameterNamespace" -> "Leave the clause out";
+          "unsupportedReferenceOption" -> "Leave the clause out";
       case "unsupportedSequenceKind" -> "Create an ordinary sequence: CREATE SEQUENCE name, and drop it when you are done";
       case "unsupportedSequenceOption" -> "Leave the option out: a sequence has no schema or logging to set, and ALTER SEQUENCE name OWNED BY table.column is a"
           + " statement of its own; RENAME TO and the value options (INCREMENT, MINVALUE, MAXVALUE, START, RESTART, CACHE, CYCLE) run";
@@ -239,7 +237,6 @@ final class Diagnostics {
           + " index out: a query over the expression then reads every row";
       case "unsupportedIndexElementOption" -> "Name the column with ASC or DESC only, and its operator class for a vector index;"
           + " ORDER BY in the query still sorts as it says";
-      case "unsupportedIndexParameter" -> "Give a whole number";
       default -> hintOfWords(what);
     };
   }

@@ -169,8 +169,8 @@ class TakeBackBesideAnotherSessionTest extends TestHelper {
     sql("COMMENT ON VIEW v IS 'mine'");
     sql("COMMENT ON VIEW v IS 'mine again'");
     sql("CREATE OR REPLACE VIEW v AS SELECT id, 1 AS n FROM t");
-    sql("ALTER TABLE t RENAME TO u");
     sql("DROP VIEW v");
+    sql("ALTER TABLE t RENAME TO u");
     sql("ALTER TYPE mood ADD VALUE 'ok'");
     sql("ALTER SEQUENCE s MAXVALUE 100");
     sql("ALTER SEQUENCE s MAXVALUE 200");

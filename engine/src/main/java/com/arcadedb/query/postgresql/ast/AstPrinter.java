@@ -83,6 +83,8 @@ public final class AstPrinter {
       case AlterSequenceStatement alter -> "ALTER SEQUENCE " + (alter.ifExists() ? "IF EXISTS " : "") + dotted(alter.name())
           + (alter.rename() != null ? " RENAME TO " + print(alter.rename())
           : alter.ownedBy() != null ? " OWNED BY " + dotted(alter.ownedBy()) : options(alter.options()));
+      case AlterRenameStatement rename -> "ALTER " + (rename.index() ? "INDEX " : "VIEW ") + (rename.ifExists() ? "IF EXISTS " : "")
+          + dotted(rename.name()) + " RENAME TO " + print(rename.to());
       case AlterOwnerStatement alter -> "ALTER " + alter.kind().name() + (alter.ifExists() ? " IF EXISTS " : " ") + dotted(alter.name())
           + " OWNER TO " + print(alter.owner());
       case AlterTypeStatement alter -> "ALTER TYPE " + dotted(alter.name()) + (alter.kind() == AlterTypeStatement.Kind.ADD_VALUE
@@ -132,6 +134,9 @@ public final class AstPrinter {
       case AlterTableStatement.AddConstraint add -> "ADD " + print(add.constraint());
       case AlterTableStatement.DropColumn drop -> "DROP COLUMN " + (drop.ifExists() ? "IF EXISTS " : "") + print(drop.column())
           + (drop.cascade() ? " CASCADE" : "");
+      // the tree keeps no option and no target, so the print names one of each
+      case AlterTableStatement.NoEffect none -> none.column() == null ? "RESET (fillfactor)"
+          : "ALTER COLUMN " + print(none.column()) + " SET STATISTICS DEFAULT";
       case AlterTableStatement.RenameColumn rename -> "RENAME COLUMN " + print(rename.from()) + " TO " + print(rename.to());
       case AlterTableStatement.RenameConstraint rename -> "RENAME CONSTRAINT " + print(rename.from()) + " TO " + print(rename.to());
       case AlterTableStatement.RenameTable rename -> "RENAME TO " + print(rename.to());
@@ -162,6 +167,8 @@ public final class AstPrinter {
             + (element.operatorClass() == null ? "" : " " + print(element.operatorClass()))
             + (element.order() == CreateIndexStatement.Order.DEFAULT ? "" : " " + element.order().name()))
         .collect(Collectors.joining(", ", " (", ")")));
+    if (!create.included().isEmpty())
+      text.append(create.included().stream().map(AstPrinter::print).collect(Collectors.joining(", ", " INCLUDE (", ")")));
     if (!create.parameters().isEmpty())
       text.append(create.parameters().stream().map(parameter -> print(parameter.name()) + " = " + parameter.value())
           .collect(Collectors.joining(", ", " WITH (", ")")));

@@ -151,12 +151,11 @@ class CreateIndexTest extends TestHelper {
       "CREATE UNIQUE INDEX ON memory USING hnsw (embedding vector_l2_ops)",
       "CREATE INDEX ON memory USING hnsw (embedding vector_l2_ops, id vector_l2_ops)",
       "CREATE INDEX ON memory USING hnsw (embedding vector_l2_ops) WITH (ef_search = 10)",
-      "CREATE INDEX ON memory USING hnsw (embedding vector_l2_ops) WITH (m = 'x')",
-      "CREATE INDEX ON person (id) WITH (fillfactor = 70)", "CREATE INDEX ON person (name text_ops)",
+      "CREATE INDEX ON person (name text_ops)",
       "CREATE INDEX ON person (tags)", "CREATE INDEX ON person (id, id)", "CREATE INDEX ON person ((id + 1))",
       "CREATE INDEX ON person (lower(name))", "CREATE INDEX ON person (name COLLATE \"en_US\")",
       "CREATE INDEX ON person (id NULLS FIRST)", "CREATE INDEX ON person (id DESC NULLS LAST)",
-      "CREATE UNIQUE INDEX ON person (id) WHERE id > 1", "CREATE INDEX ON person (id) INCLUDE (name)",
+      "CREATE UNIQUE INDEX ON person (id) WHERE id > 1",
       "CREATE UNIQUE INDEX ON person (id) NULLS NOT DISTINCT", "CREATE INDEX ON information_schema.tables (table_name)",
       "CREATE INDEX ON person (id) TABLESPACE pg_default", "DROP INDEX CONCURRENTLY memory_pkey" })
   void whatTheEngineCannotDoIsNotSupportedWithItsPosition(final String statement) {

@@ -35,6 +35,7 @@ import com.arcadedb.query.postgresql.ast.AlterTypeStatement;
 import com.arcadedb.query.postgresql.ast.CreateTypeStatement;
 import com.arcadedb.query.postgresql.ast.CreateSequenceStatement;
 import com.arcadedb.query.postgresql.ast.AlterOwnerStatement;
+import com.arcadedb.query.postgresql.ast.AlterRenameStatement;
 import com.arcadedb.query.postgresql.ast.AlterSequenceStatement;
 import com.arcadedb.query.postgresql.ast.SequenceOptions;
 import com.arcadedb.query.postgresql.ast.CreateViewStatement;
@@ -149,6 +150,8 @@ final class AstBuilder {
       return transaction(command.transactionStmt());
     if (stmt instanceof ExplainCommandContext command) {
       final ExplainStmtContext explain = command.explainStmt();
+      if (explain.explainOptions() != null)
+        checkExplainOptions(explain.explainOptions());
       if (explain.writeStmt() != null)
         return new ExplainWriteStatement(position(command.getStart()), write(explain.writeStmt()));
       if (explain.mergeStmt() != null)
@@ -170,6 +173,8 @@ final class AstBuilder {
       return createSequence(command.createSequenceStmt());
     if (stmt instanceof AlterOwnerCommandContext command)
       return alterOwner(command.alterOwnerStmt());
+    if (stmt instanceof AlterRenameCommandContext command)
+      return alterRename(command.alterRenameStmt());
     if (stmt instanceof AlterSequenceCommandContext command)
       return alterSequence(command.alterSequenceStmt());
     if (stmt instanceof AlterTypeCommandContext command)
@@ -278,7 +283,7 @@ final class AstBuilder {
   }
 
   private static long signedCount(final SignedCountContext context) {
-    final long value = longValue(context.ICONST().getSymbol());
+    final long value = longValue(context.ICONST().getSymbol().getText());
     return context.MINUS() != null ? -value : value;
   }
 
@@ -288,6 +293,9 @@ final class AstBuilder {
         has(relation, PostgreSQLParser.ONLY), null);
   }
 
+  /** The options of {@code EXPLAIN} in PostgreSQL 18. */
+  private static final Set<String> EXPLAIN_OPTIONS = Set.of("analyze", "verbose", "costs", "settings", "generic_plan", "buffers",
+      "serialize", "wal", "timing", "summary", "memory", "format");
   /** The options of {@code VACUUM} in PostgreSQL 18 ({@code ExecVacuum} of {@code vacuum.c}); {@code ANALYZE} has three of them. */
   private static final Set<String> VACUUM_OPTIONS = Set.of("verbose", "skip_locked", "analyze", "freeze", "full",
       "disable_page_skipping", "index_cleanup", "process_main", "process_toast", "truncate", "parallel", "skip_database_stats",
@@ -341,6 +349,52 @@ final class AstBuilder {
         checkBufferUsageLimit(option);
     return new MaintenanceStatement(position(context.getStart()), MaintenanceStatement.Kind.ANALYZE,
         maintenanceTargets(context.targets));
+  }
+
+  /**
+   * The options of {@code EXPLAIN} (fork issue #964). The plan of this language has no costs, no times and no counts, and it is the
+   * same text whatever is asked, so an option is taken when PostgreSQL's answer would differ only by what it adds to a plan, and
+   * {@code 0A000} when it asks for what only running or measuring gives, or for another format.
+   */
+  private void checkExplainOptions(final ExplainOptionsContext context) {
+    for (final UtilityOptionContext option : context.options) {
+      final String name = utilityOption(option, EXPLAIN_OPTIONS, "EXPLAIN");
+      if ("format".equals(name) || "serialize".equals(name)) {
+        final String value = optionValue(option) == null ? null : optionValue(option).toLowerCase(Locale.ROOT);
+        if ("serialize".equals(name)) {
+          if (!"none".equals(value) && !"off".equals(value))
+            throw explainRefused(option, name);
+        } else if (value == null)
+          throw new PostgreSQLSyntaxException("format requires a parameter (" + position(option.getStart()) + ")");
+        else if (!"text".equals(value)) {
+          if (!Set.of("json", "xml", "yaml").contains(value))
+            throw new PostgreSQLEvaluationException("22023", "unrecognized value for EXPLAIN option \"format\": \"" + value + "\"");
+          throw explainRefused(option, "FORMAT " + value.toUpperCase(Locale.ROOT));
+        }
+        continue;
+      }
+      final boolean on = isOn(option, name);
+      // what these add is a line or two of a plan that has its own shape here
+      if (on && !"costs".equals(name) && !"verbose".equals(name) && !"settings".equals(name))
+        throw explainRefused(option, name.toUpperCase(Locale.ROOT));
+    }
+  }
+
+  private PostgreSQLFeatureNotSupportedException explainRefused(final UtilityOptionContext option, final String what) {
+    return new PostgreSQLFeatureNotSupportedException("EXPLAIN with " + what + " is not supported by the postgresql language ("
+        + position(option.getStart()) + ")", "Leave the option out: EXPLAIN plans the statement, as text, and runs nothing");
+  }
+
+  /** A boolean option, as {@code defGetBoolean} reads it: on when no value is written. */
+  private boolean isOn(final UtilityOptionContext option, final String name) {
+    final String value = optionValue(option);
+    if (value == null)
+      return true;
+    return switch (value.toLowerCase(Locale.ROOT)) {
+      case "true", "on", "1" -> true;
+      case "false", "off", "0" -> false;
+      default -> throw new PostgreSQLSyntaxException(name + " requires a Boolean value (" + position(option.getStart()) + ")");
+    };
   }
 
   /** The value written after the name of the option, without quotes, or {@code null} when there is none. */
@@ -470,11 +524,33 @@ final class AstBuilder {
         actions.add(new AlterTableStatement.SetNotNull(name(set.column), true));
       else if (action instanceof AddIdentityActionContext add)
         actions.add(addIdentity(add));
+      else if (action instanceof SetStorageActionContext set)
+        actions.add(storage(set.reloptions(), false));
+      else if (action instanceof ResetStorageActionContext reset)
+        actions.add(storage(reset.reloptions(), true));
+      else if (action instanceof SetStatisticsActionContext set)
+        actions.add(statistics(set));
       else
         actions.add(new AlterTableStatement.SetNotNull(name(((DropColumnNotNullActionContext) action).column), false));
     }
     return new AlterTableStatement(position(context.getStart()), qualifiedName(context.table, context.table.getStart()),
         context.EXISTS() != null, actions);
+  }
+
+  /** {@code SET} and {@code RESET} of storage options, which have no effect (fork issue #966). */
+  private AlterTableStatement.NoEffect storage(final ReloptionsContext context, final boolean reset) {
+    check(StorageOptions.ofTable(), context, reset);
+    return new AlterTableStatement.NoEffect(null);
+  }
+
+  /** {@code SET STATISTICS}, which has no effect; a target above PostgreSQL's maximum is lowered there, with a warning. */
+  private AlterTableStatement.NoEffect statistics(final SetStatisticsActionContext context) {
+    if (context.MINUS() != null) {
+      final long target = -longValue(context.ICONST().getSymbol().getText());
+      if (target < -1)
+        throw new PostgreSQLEvaluationException("22023", "statistics target " + target + " is too low");
+    }
+    return new AlterTableStatement.NoEffect(name(context.column));
   }
 
   private AlterTableStatement.AddIdentity addIdentity(final AddIdentityActionContext context) {
@@ -528,6 +604,11 @@ final class AstBuilder {
   private CreateSequenceStatement createSequence(final CreateSequenceStmtContext context) {
     return new CreateSequenceStatement(position(context.getStart()), context.NOT() != null,
         qualifiedName(context.name, context.name.getStart()), sequenceOptions(context.options));
+  }
+
+  private AlterRenameStatement alterRename(final AlterRenameStmtContext context) {
+    return new AlterRenameStatement(position(context.getStart()), context.kind.getType() == PostgreSQLParser.INDEX,
+        qualifiedName(context.name, context.name.getStart()), has(context, PostgreSQLParser.IF), name(context.newName), false);
   }
 
   private AlterSequenceStatement alterSequence(final AlterSequenceStmtContext context) {
@@ -655,6 +736,8 @@ final class AstBuilder {
           context.EXISTS() != null, columns, query(as.body), !noData);
     }
     final CreateTableElementsContext body = (CreateTableElementsContext) context.createTableBody();
+    if (body.reloptions() != null)
+      checkTableOptions(body.reloptions());
     final List<CreateTableStatement.Column> columns = new ArrayList<>();
     final List<CreateTableStatement.Constraint> constraints = new ArrayList<>();
     for (final TableElementContext element : body.items) {
@@ -677,6 +760,20 @@ final class AstBuilder {
     }
     return new CreateTableStatement(position(context.getStart()), qualifiedName(context.table, context.table.getStart()),
         context.EXISTS() != null, columns, constraints);
+  }
+
+  /** {@code WITH} of {@code CREATE TABLE}, which has no effect (fork issue #966). {@code oids} is no option any more. */
+  private void checkTableOptions(final ReloptionsContext context) {
+    final StorageOptions options = StorageOptions.ofTable();
+    for (final ReloptionContext option : context.options) {
+      final String value = reloptionValue(option);
+      if (option.option == null && "oids".equals(name(option.name).value())) {
+        if (value == null || !(value.equalsIgnoreCase("false") || value.equalsIgnoreCase("off") || "0".equals(value)))
+          throw new PostgreSQLFeatureNotSupportedException("tables declared WITH OIDS are not supported");
+      } else
+        options.check(option.option == null ? null : name(option.name).value(),
+            name(option.option == null ? option.name : option.option).value(), value, false);
+    }
   }
 
   /**
@@ -863,12 +960,10 @@ final class AstBuilder {
       elements.add(new CreateIndexStatement.Element(position(element.getStart()), name(element.column),
           element.collation == null ? null : collation(element.collation), element.operatorClass == null ? null : name(element.operatorClass), order));
     }
-    final List<CreateIndexStatement.Parameter> parameters = new ArrayList<>();
-    for (final IndexParameterContext parameter : context.parameters) {
-      final IntegerValueContext value = (IntegerValueContext) parameter.indexParameterValue();
-      parameters.add(new CreateIndexStatement.Parameter(position(parameter.getStart()), name(parameter.name),
-          longValue(value.ICONST().getSymbol())));
-    }
+    final List<CreateIndexStatement.Parameter> parameters = indexParameters(context);
+    final List<Name> included = new ArrayList<>();
+    for (final ColIdContext column : context.included)
+      included.add(name(column));
     final AExprContext predicate = context.predicate;
     // the condition as it was written, which the catalog shows when it cannot write it as PostgreSQL does (fork issue #380)
     final String predicateText = predicate == null ? null : predicate.getStart().getInputStream()
@@ -876,15 +971,61 @@ final class AstBuilder {
     return new CreateIndexStatement(position(context.getStart()), context.UNIQUE() != null, context.CONCURRENTLY() != null,
         context.EXISTS() != null, context.name == null ? null : name(context.name),
         qualifiedName(relation.qualifiedName(), relation.getStart()), context.method == null ? null : name(context.method),
-        elements, parameters, predicate == null ? null : expression(predicate), predicateText);
+        elements, included, parameters, predicate == null ? null : expression(predicate), predicateText);
+  }
+
+  /**
+   * {@code WITH} of {@code CREATE INDEX}: the options of an {@code hnsw} index, which mean something to the engine. Those of a
+   * {@code btree} and a {@code gin} index are checked and dropped (fork issue #966).
+   */
+  private List<CreateIndexStatement.Parameter> indexParameters(final CreateIndexStmtContext context) {
+    final List<CreateIndexStatement.Parameter> parameters = new ArrayList<>();
+    if (context.reloptions() == null)
+      return parameters;
+    final String method = context.method == null ? "btree" : name(context.method).value();
+    if (!"hnsw".equals(method)) {
+      final StorageOptions options = StorageOptions.ofIndex(method);
+      // another method is refused by the plan, whatever its options are
+      if (options != null)
+        check(options, context.reloptions(), false);
+      return parameters;
+    }
+    for (final ReloptionContext option : context.reloptions().options) {
+      if (option.option != null)
+        throw new PostgreSQLEvaluationException("22023",
+            "unrecognized parameter namespace \"" + name(option.name).value() + "\"");
+      final Name name = name(option.name);
+      final String value = reloptionValue(option);
+      if (value == null || !value.matches("-?[0-9_]+"))
+        throw new PostgreSQLEvaluationException("22023",
+            "invalid value for integer option \"" + name.value() + "\": " + (value == null ? "true" : value));
+      parameters.add(new CreateIndexStatement.Parameter(position(option.getStart()), name, longValue(value)));
+    }
+    return parameters;
+  }
+
+  private void check(final StorageOptions options, final ReloptionsContext context, final boolean reset) {
+    for (final ReloptionContext option : context.options)
+      options.check(option.option == null ? null : name(option.name).value(),
+          name(option.option == null ? option.name : option.option).value(), reloptionValue(option), reset);
+  }
+
+  /** The value written after the name of the option, without quotes, or {@code null} when there is none. */
+  private String reloptionValue(final ReloptionContext option) {
+    final ReloptionValueContext value = option.reloptionValue();
+    if (value == null)
+      return null;
+    if (value instanceof StringOptionContext string)
+      return string(string.sconst());
+    return value instanceof WordOptionContext word ? name(word.colLabel()).value() : value.getText();
   }
 
   /** The value of an integer parameter; one that no long holds is out of every range, and reads as the largest long. */
-  private static long longValue(final Token token) {
+  private static long longValue(final String text) {
     try {
-      return Long.parseLong(token.getText().replace("_", ""));
+      return Long.parseLong(text.replace("_", ""));
     } catch (final NumberFormatException e) {
-      return Long.MAX_VALUE;
+      return text.startsWith("-") ? Long.MIN_VALUE : Long.MAX_VALUE;
     }
   }
 

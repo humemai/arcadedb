@@ -169,8 +169,6 @@ class RefusalStatementsTest extends TestHelper {
             "SELECT localtime"), //
         Arguments.of("CREATE INDEX ON ar USING gin (tags)", "A gin index over a column of type", "Index a jsonb column",
             "CREATE INDEX ON js USING gin (j)"), //
-        Arguments.of("CREATE INDEX ON js USING gin (j) WITH (fastupdate = 0)", "A parameter of a gin index",
-            "Leave the WITH clause out", "CREATE INDEX ON js USING gin (j)"), //
         Arguments.of(
             "CREATE TABLE l (source_id bigint NOT NULL REFERENCES person (id), target_id bigint NOT NULL REFERENCES person (id), CHECK (source_id > 0))",
             "A CHECK that reads an end of a link table", "Check a column of the table",

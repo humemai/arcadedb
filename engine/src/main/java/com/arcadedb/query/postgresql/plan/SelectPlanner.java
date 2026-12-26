@@ -711,7 +711,7 @@ public class SelectPlanner {
    */
   private record PlanSteps(Supplier<List<String>> source, String exactReason, boolean gated, Evaluable where,
       int groupKeys, int aggregates, Evaluable having, int windows,
-      int outputs, boolean distinct, int sortKeys, int distinctOnKeys, boolean offset, boolean limit,
+      int outputs, boolean distinct, int sortKeys, boolean inIndexOrder, int distinctOnKeys, boolean offset, boolean limit,
       List<String> warnings) implements Supplier<List<String>> {
     @Override
     public List<String> get() {
@@ -734,7 +734,7 @@ public class SelectPlanner {
       if (distinct)
         steps.add("DISTINCT");
       if (sortKeys > 0)
-        steps.add("SORT " + sortKeys + " key(s)");
+        steps.add("SORT " + sortKeys + " key(s)" + (inIndexOrder ? ", OF THE FIRST ROWS IN THE ORDER OF AN INDEX" : ""));
       if (distinctOnKeys > 0)
         steps.add("DISTINCT ON " + distinctOnKeys + " key(s)");
       if (offset)
@@ -967,10 +967,13 @@ public class SelectPlanner {
     final List<String> warnings = JoinWarnings.of(source);
     final WindowStage windows = windowScope.isEmpty() ? null : windowScope.stage(group == null ? -1 : group.rowWidth(),
         groupBy == null ? List.of() : groupBy.keys());
+    // a volatile call or a subquery in WHERE must not run again when the rows have to be sorted after all
+    final List<Column> indexOrder = limit == null || grouping || select.distinct() || distinctOn || windows != null || gate != null
+        || where != null && !where.isPure() || !(source instanceof TableSource ordered) ? null : indexOrder(select.orderBy(), sortKeys, targets, ordered);
     // the plan lines are built when they are read (EXPLAIN, the plan of a result set): a statement is planned on every call
     final PlanSteps steps = new PlanSteps(source.planLines(), exactReason, gate != null, where, group == null ? -1 : group.keyCount(),
         group == null ? 0 : group.aggregateCount(), having, windows == null ? 0 : windows.count(), outputs.size(),
-        select.distinct(), sortKeys.size(), distinctKeys.length, offset != null, limit != null, warnings);
+        select.distinct(), sortKeys.size(), indexOrder != null, distinctKeys.length, offset != null, limit != null, warnings);
 
     // A scan of one table reads only the columns that the compiled expressions read, and applies the WHERE clause to a row that holds
     // only its own columns, reading the rest for the records that pass (fork issue #85). The plan lines above are those of the
@@ -999,11 +1002,31 @@ public class SelectPlanner {
 
     return new SelectPlan(source, gate, filter, group, having, outputs.toArray(new Evaluable[0]), extras.toArray(new Evaluable[0]),
         columns,
-        select.distinct(), sortKeys, distinctKeys, limit, offset, steps, warnings, windows, recordIds, parameters.temporaryFiles(),
+        select.distinct(), sortKeys, distinctKeys, indexOrder, limit, offset, steps, warnings, windows, recordIds, parameters.temporaryFiles(),
         scans, joinMemoryCap);
   }
 
   // ---- the keys of ORDER BY and DISTINCT ON ----
+
+  /**
+   * The columns of {@code ORDER BY} without those that the lookup of the table gives one value, when an index has its rows in their order
+   * (fork issue #957), {@code null} otherwise.
+   */
+  private static List<Column> indexOrder(final List<SortItem> items, final List<SelectPlan.SortKey> keys, final KeyTargets targets,
+      final TableSource table) {
+    if (table.access() != TableSource.Access.INDEX)
+      return null;
+    final List<Column> order = new ArrayList<>();
+    for (int i = 0; i < keys.size(); i++) {
+      if (items.get(i).direction() == SortItem.Direction.DESC || !(targets.value(keys.get(i).position()) instanceof Evaluable.Slot slot)
+          || slot.index() >= table.table().columns().size())
+        return null;
+      final Column column = table.table().columns().get(slot.index());
+      if (!table.keyColumns().contains(column) && !order.contains(column))
+        order.add(column);
+    }
+    return !order.isEmpty() && table.holdsInOrder(order) ? order : null;
+  }
 
   /**
    * The values that the keys of {@code ORDER BY} and {@code DISTINCT ON} read in a row: the output values, then the extra keys.

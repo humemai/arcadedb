@@ -235,6 +235,7 @@ public final class AlterTablePlan {
       case AlterTableStatement.SetNotNull ignored -> false;
       // its name is checked last, and a refusal then takes back the rows that another action of the statement wrote
       case AlterTableStatement.AddIdentity ignored -> true;
+      case AlterTableStatement.NoEffect ignored -> false;
     };
   }
 
@@ -288,6 +289,10 @@ public final class AlterTablePlan {
       switch (action) {
       case AlterTableStatement.SetType ignored -> {
         // done above
+      }
+      case AlterTableStatement.NoEffect none -> {
+        if (none.column() != null)
+          column(table, none.column(), added, changed);
       }
       case AlterTableStatement.RenameTable ignored -> {
         // done above
@@ -482,6 +487,12 @@ public final class AlterTablePlan {
       setCustomValue(from, NOT_NULL_NAMES_KEY, new JSONArray(notNull).toString());
       setCustomValue(from, NOT_NULL_COLUMNS_KEY, named.toString());
     }
+
+    // a view holds its query as text, which would name a table that is not there (fork issue #961)
+    for (final Views view : Views.all(database))
+      if (view.depends().contains(from))
+        throw refused("A rename of the table " + table.name() + ", which the view " + view.name() + " reads,", statement.position(),
+            "Drop the view, rename the table, and create the view again");
 
     // the engine renames no type that a foreign key refers to: the keys are taken off, and put back with the new name
     final Map<String, List<ForeignKey>> keys = new LinkedHashMap<>();
@@ -856,6 +867,8 @@ public final class AlterTablePlan {
         spec.notNull = true;
         spec.counted = constraint.kind() == CreateTableStatement.Kind.IDENTITY_ALWAYS ? CreateTablePlan.Counted.ALWAYS
             : CreateTablePlan.Counted.BY_DEFAULT;
+        if (constraint.value() instanceof Expression.IntegerLiteral start)
+          spec.start = CreateTablePlan.startValue(start.value().longValueExact(), CreateTablePlan.COUNTED_TYPES.get(spec.mapped.type()));
       }
       }
     if (spec.literal != null)

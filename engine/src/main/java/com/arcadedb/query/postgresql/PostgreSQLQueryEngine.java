@@ -48,6 +48,7 @@ import com.arcadedb.query.postgresql.ast.AlterTypeStatement;
 import com.arcadedb.query.postgresql.ast.CreateTypeStatement;
 import com.arcadedb.query.postgresql.ast.CreateTableAsStatement;
 import com.arcadedb.query.postgresql.ast.AlterOwnerStatement;
+import com.arcadedb.query.postgresql.ast.AlterRenameStatement;
 import com.arcadedb.query.postgresql.ast.AlterSequenceStatement;
 import com.arcadedb.query.postgresql.ast.CreateSequenceStatement;
 import com.arcadedb.query.postgresql.ast.CreateViewStatement;
@@ -104,6 +105,7 @@ import com.arcadedb.query.postgresql.plan.CreateViewPlan;
 import com.arcadedb.query.postgresql.plan.SequencePlan;
 import com.arcadedb.query.postgresql.plan.EnumTypePlan;
 import com.arcadedb.query.postgresql.plan.AlterOwnerPlan;
+import com.arcadedb.query.postgresql.plan.AlterRenamePlan;
 import com.arcadedb.query.postgresql.plan.AlterTablePlan;
 import com.arcadedb.query.postgresql.plan.CreateTableAsPlan;
 import com.arcadedb.query.postgresql.plan.CreateTablePlan;
@@ -317,6 +319,14 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     return locksRows(parse(query));
   }
 
+  /** {@code ALTER INDEX} of a table, or of the index of a constraint, is run as the {@code ALTER TABLE} that does the same. */
+  private Statement renamedAsAlterTable(final Statement statement) {
+    if (!(statement instanceof AlterRenameStatement rename))
+      return statement;
+    final AlterTableStatement table = new AlterRenamePlan(database, catalog(), rename).asAlterTable();
+    return table == null ? statement : table;
+  }
+
   private static boolean locksRows(final Statement statement) {
     // an EXPLAIN only plans its statement
     return !(statement instanceof ExplainStatement || statement instanceof ExplainWriteStatement)
@@ -409,6 +419,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       case CreateSequenceStatement ignored -> SCHEMA_CHANGE;
       case AlterSequenceStatement ignored -> SCHEMA_CHANGE;
       case AlterOwnerStatement ignored -> SCHEMA_CHANGE;
+      case AlterRenameStatement ignored -> SCHEMA_CHANGE;
       case CreateTypeStatement ignored -> SCHEMA_CHANGE;
       case AlterTypeStatement ignored -> SCHEMA_CHANGE;
       case AlterTableStatement ignored -> SCHEMA_CHANGE;
@@ -1054,22 +1065,24 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     // that holds the rows of the answer and is its own from then on (fork issue #698), nor a parallel scan of it: what it stopped reading
     // early, by a LIMIT or an error, has its workers ended here (fork issue #695)
     try (final TemporaryFiles files = new TemporaryFiles(database); final TableScans scans = new TableScans(parallelScans, groupedScans)) {
-      final Statement statement = parse(query);
-      if (changesSchema(statement))
+      final Statement parsed = parse(query);
+      if (changesSchema(parsed))
         // what is still owed goes first, paused or not: later it would put an older definition over the one made here
         settle(true);
       if (state.failed) {
-        if (statement instanceof TransactionStatement transaction && transaction.kind() != TransactionStatement.Kind.BEGIN)
+        if (parsed instanceof TransactionStatement transaction && transaction.kind() != TransactionStatement.Kind.BEGIN)
           return transaction(TransactionStatement.Kind.ROLLBACK, state);
         throw new PostgreSQLEvaluationException("25P02",
             "current transaction is aborted, commands ignored until end of transaction block");
       }
+      // reads the catalog, so only once the block takes statements
+      final Statement statement = renamedAsAlterTable(parsed);
       if (readOnly && (statement instanceof TransactionStatement || writes(statement)))
-        throw new PostgreSQLEvaluationException("25006", "cannot execute " + statementName(statement)
+        throw new PostgreSQLEvaluationException("25006", "cannot execute " + statementName(parsed)
             + " in a read-only query: run it with command (" + statement.position() + ")");
       if ((writes(statement) || statement instanceof LockingSelectStatement) && database.isTransactionActive()
           && Boolean.TRUE.equals(outermostTransaction().getAttachment(READ_ONLY)))
-        throw new PostgreSQLEvaluationException("25006", "cannot execute " + statementName(statement)
+        throw new PostgreSQLEvaluationException("25006", "cannot execute " + statementName(parsed)
             + " in a read-only transaction (" + statement.position() + ")");
       if (statement instanceof TransactionStatement transaction)
         return transaction.kind() == TransactionStatement.Kind.BEGIN ? begin(transaction, state) : transaction(transaction.kind(), state);
@@ -1120,6 +1133,13 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       }
       if (statement instanceof AlterOwnerStatement alter)
         return new AlterOwnerPlan(database, catalog(), alter).execute();
+      if (statement instanceof AlterRenameStatement rename) {
+        final AlterRenamePlan plan = new AlterRenamePlan(database, catalog(), rename);
+        final PostgreSQLResultSet renamed = plan.execute();
+        if (database.isTransactionActive() && plan.takeBack() != null)
+          takenBackBy(plan.takeBack());
+        return renamed;
+      }
       if (statement instanceof CreateTypeStatement || statement instanceof AlterTypeStatement) {
         // a definition of the schema, which a rollback takes back (fork issue #492)
         final EnumTypePlan plan = new EnumTypePlan(database, catalog());
@@ -1624,6 +1644,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         || statement instanceof AlterSequenceStatement || statement instanceof CreateTypeStatement
         || statement instanceof AlterTypeStatement || statement instanceof CreateIndexStatement
         || statement instanceof AlterTableStatement || statement instanceof AlterOwnerStatement
+        || statement instanceof AlterRenameStatement
         || statement instanceof DropStatement || statement instanceof TruncateStatement || statement instanceof CommentStatement;
   }
 
@@ -1699,6 +1720,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         || statement instanceof AlterTypeStatement || statement instanceof CreateTableAsStatement
         || statement instanceof CreateSequenceStatement || statement instanceof AlterSequenceStatement
         || statement instanceof AlterOwnerStatement || statement instanceof AlterTableStatement || statement instanceof DropStatement
+        || statement instanceof AlterRenameStatement
         || statement instanceof TruncateStatement || statement instanceof CommentStatement;
   }
 
@@ -1923,6 +1945,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       case CreateSequenceStatement ignored -> "CREATE SEQUENCE";
       case AlterSequenceStatement ignored -> "ALTER SEQUENCE";
       case AlterOwnerStatement alter -> "ALTER " + alter.kind();
+      case AlterRenameStatement rename -> rename.index() ? "ALTER INDEX" : "ALTER VIEW";
       case CreateTypeStatement ignored -> "CREATE TYPE";
       case AlterTypeStatement ignored -> "ALTER TYPE";
       case AlterTableStatement ignored -> "ALTER TABLE";
@@ -2084,7 +2107,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         || statement instanceof CreateViewStatement || statement instanceof CreateTypeStatement
         || statement instanceof AlterTypeStatement || statement instanceof AlterTableStatement || statement instanceof DropStatement
         || statement instanceof CreateSequenceStatement || statement instanceof AlterSequenceStatement
-        || statement instanceof AlterOwnerStatement || statement instanceof TruncateStatement || statement instanceof CommentStatement
+        || statement instanceof AlterOwnerStatement || statement instanceof AlterRenameStatement || statement instanceof TruncateStatement || statement instanceof CommentStatement
         || statement instanceof MaintenanceStatement
         || statement instanceof DeclareStatement || statement instanceof CloseStatement
         || statement instanceof DiscardSequencesStatement;

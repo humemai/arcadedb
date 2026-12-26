@@ -23,7 +23,7 @@ import java.util.Objects;
 
 /**
  * {@code CREATE [UNIQUE] INDEX [CONCURRENTLY] [[IF NOT EXISTS] name] ON [ONLY] table [USING method]
- * (column [operator_class] [ASC | DESC], ...) [WITH (parameter = number, ...)] [WHERE condition]}: {@code IndexStmt} of
+ * (column [operator_class] [ASC | DESC], ...) [INCLUDE (column, ...)] [WITH (parameter = number, ...)] [WHERE condition]}: {@code IndexStmt} of
  * {@code gram.y} over plain columns (fork issues #125 and #380). Everything else a {@code CREATE INDEX} can say is refused with
  * SQLSTATE 0A000 before a tree exists.
  *
@@ -35,17 +35,19 @@ import java.util.Objects;
  * @param table         the name of the table: one part, or schema and name
  * @param method        the name after {@code USING}, {@code null} when there is none
  * @param elements      the columns of the index in order
- * @param parameters    the parameters after {@code WITH}, in order
+ * @param included      the columns of {@code INCLUDE}, which have no effect (fork issue #966)
+ * @param parameters    the parameters after {@code WITH} of an {@code hnsw} index, in order
  * @param predicate     the condition after {@code WHERE}, {@code null} when there is none
  * @param predicateText the text of that condition as it was written, {@code null} when there is none
  */
 public record CreateIndexStatement(SourcePosition position, boolean unique, boolean concurrently, boolean ifNotExists, Name name,
-    List<Name> table, Name method, List<Element> elements, List<Parameter> parameters, Expression predicate,
+    List<Name> table, Name method, List<Element> elements, List<Name> included, List<Parameter> parameters, Expression predicate,
     String predicateText) implements Statement {
   public CreateIndexStatement {
     Objects.requireNonNull(position, "position");
     table = List.copyOf(table);
     elements = List.copyOf(elements);
+    included = List.copyOf(included);
     parameters = List.copyOf(parameters);
   }
 
