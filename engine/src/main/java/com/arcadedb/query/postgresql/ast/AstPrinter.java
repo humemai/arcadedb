@@ -97,7 +97,9 @@ public final class AstPrinter {
       case AlterTableStatement alter -> print(alter);
       case DropStatement drop -> "DROP " + drop.kind().name() + (drop.ifExists() ? " IF EXISTS " : " ")
           + drop.names().stream().map(AstPrinter::dotted).collect(Collectors.joining(", ")) + (drop.cascade() ? " CASCADE" : "");
-      case CommentStatement comment -> "COMMENT ON " + comment.kind() + " " + dotted(comment.name()) + " IS "
+      case CommentStatement comment -> "COMMENT ON " + comment.kind() + " " + (comment.kind() == CommentStatement.Kind.CONSTRAINT
+          ? print(comment.name().getLast()) + " ON " + dotted(comment.name().subList(0, comment.name().size() - 1))
+          : dotted(comment.name())) + " IS "
           + (comment.comment() == null ? "NULL" : "'" + comment.comment().replace("'", "''") + "'");
       case TruncateStatement truncate -> "TRUNCATE " + truncate.tables().stream()
           .map(table -> (table.only() ? "ONLY " : "") + dotted(table.name())).collect(Collectors.joining(", "))

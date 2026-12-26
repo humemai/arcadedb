@@ -22,17 +22,18 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * {@code COMMENT ON} a table, a column, a view, or an index ({@code CommentStmt} of {@code gram.y}), fork issue #852.
+ * {@code COMMENT ON} a table, a column, a view, an index, a constraint, or a sequence ({@code CommentStmt} of {@code gram.y}), fork issue #852.
  *
  * @param position where the statement starts
  * @param kind     what the comment is on
- * @param name     the name as written; for a column the last part is the column
+ * @param name     the name as written; for a column the last part is the column, and for a constraint the last part is the
+ *                 constraint and the parts before it are its table
  * @param comment  the text, {@code null} for {@code IS NULL}, which removes the comment
  */
 public record CommentStatement(SourcePosition position, Kind kind, List<Name> name, String comment) implements Statement {
   /** What a comment can be on. */
   public enum Kind {
-    TABLE, COLUMN, VIEW, INDEX
+    TABLE, COLUMN, VIEW, INDEX, CONSTRAINT, SEQUENCE
   }
 
   public CommentStatement {

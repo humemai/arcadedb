@@ -219,6 +219,9 @@ final class AstBuilder {
     names.add(name(context.object.first));
     for (final AttrNameContext part : context.object.rest)
       names.add(name(part));
+    // the name of a constraint comes last, as that of a column does
+    if (context.constraint != null)
+      names.add(name(context.constraint));
     return new CommentStatement(position(context.getStart()), CommentStatement.Kind.valueOf(context.kind.getText().toUpperCase(Locale.ROOT)),
         names, context.sconst() == null ? null : string(context.sconst()));
   }

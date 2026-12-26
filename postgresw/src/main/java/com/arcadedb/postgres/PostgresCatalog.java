@@ -40,6 +40,7 @@ import com.arcadedb.query.postgresql.catalog.RelationSizes;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.catalog.Table;
+import com.arcadedb.query.postgresql.eval.RegClass;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.parser.FromItem;
@@ -2506,6 +2507,8 @@ public class PostgresCatalog {
     /** The types the session's principal may read, in name order: every relation of this catalog is built off it, once per statement. */
     private List<DocumentType>        readableTypes;
     private Map<Integer, String>      namesByOid;
+    private Map<Integer, String>      constraintComments;
+    private Map<String, String>       sequenceComments;
     private List<Sequence>            sequences;
     private Map<Integer, String>      namesByRowTypeOid;
     private Map<Integer, String>      namesByArrayTypeOid;
@@ -2719,6 +2722,8 @@ public class PostgresCatalog {
         return PostgresCatalogExpression.UNKNOWN;
       if (!(arguments.get(0) instanceof Number oid) || arguments.size() == 2 && arguments.get(1) == null)
         return null;
+      if ("obj_description".equals(function) && arguments.size() == 2 && "pg_constraint".equals(arguments.get(1)))
+        return constraintComments().get(oid.intValue());
       final PostgresCatalogIndexes.Info index = indexWithOid(oid.intValue());
       final String name = index == null ? relationNamed(oid.intValue()) : null;
       final Table table = name == null ? null : tableOf(name);
@@ -2737,7 +2742,42 @@ public class PostgresCatalog {
       for (final Views view : Views.all(database))
         if (oidOf(view.name()) == oid.intValue())
           return Comments.ofView(database, view.name());
-      return null;
+      for (final Sequence sequence : sequences())
+        if (sequence.oid() == oid.intValue())
+          return sequenceComment(sequence.name());
+      // without a catalog, the one argument finds an object of any
+      return arguments.size() == 1 ? constraintComments().get(oid.intValue()) : null;
+    }
+
+    String sequenceComment(final String name) {
+      if (sequenceComments == null)
+        sequenceComments = relational && Comments.hasSequenceComments(database)
+            ? RegClass.sequenceComments(RelationalCatalog.of(database).readableBy(database)) : Map.of();
+      return sequenceComments.get(name);
+    }
+
+    /** The comments on constraints, by the OID of the constraint. */
+    Map<Integer, String> constraintComments() {
+      if (constraintComments == null) {
+        final Map<Integer, String> found = new LinkedHashMap<>();
+        for (final PostgresCatalogIndexes.Info index : indexes())
+          if (index.hasConstraint())
+            comment(found, index.constraintOid(), index.type(), index.name());
+        for (final PostgresCatalogIndexes.Reference key : references())
+          comment(found, key.oid(), key.type(), key.name());
+        for (final PostgresCatalogIndexes.Check check : checks())
+          comment(found, check.oid(), check.type(), check.constraint().name());
+        for (final PostgresCatalogIndexes.NotNull notNull : notNulls())
+          comment(found, notNull.oid(), notNull.type(), notNull.constraint().name());
+        constraintComments = found;
+      }
+      return constraintComments;
+    }
+
+    private static void comment(final Map<Integer, String> found, final int oid, final DocumentType type, final String name) {
+      final String comment = Comments.ofConstraint(type, name);
+      if (comment != null)
+        found.put(oid, comment);
     }
 
     PostgresCatalogIndexes.Info indexWithOid(final int oid) {
@@ -3554,7 +3594,10 @@ public class PostgresCatalog {
     return row;
   }
 
-  /** {@code pg_description}: the comments on the tables, their columns and indexes, and the views (fork issue #852). */
+  /**
+   * {@code pg_description}: the comments on the tables, their columns, indexes, and constraints, on the views, and on the
+   * sequences (fork issue #852).
+   */
   private static List<Map<String, Object>> descriptionRows(final Context context) {
     final List<Map<String, Object>> rows = new ArrayList<>();
     for (final Table table : context.tables().values()) {
@@ -3570,6 +3613,10 @@ public class PostgresCatalog {
           describe(rows, index.oid(), 0, Comments.ofIndex(index.type(), index.name()));
     for (final Views view : relationalViews(context))
       describe(rows, oidOf(view.name()), 0, Comments.ofView(context.database(), view.name()));
+    context.constraintComments().forEach((oid, comment) -> rows.add(completeMap("pg_description", "objoid", oid, "classoid",
+        PG_CONSTRAINT_RELATION_OID, "objsubid", 0, "description", comment)));
+    for (final Sequence sequence : context.sequences())
+      describe(rows, sequence.oid(), 0, context.sequenceComment(sequence.name()));
     return rows;
   }
 

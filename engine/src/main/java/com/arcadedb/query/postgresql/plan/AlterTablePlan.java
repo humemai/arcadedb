@@ -277,6 +277,7 @@ public final class AlterTablePlan {
         renameTable(found, rename);
         return;
       }
+    forgetConstraintComments(typeName);
     // then the types change, all at once, so that every USING reads the rows as they were
     final List<AlterTableStatement.SetType> types = statement.actions().stream()
         .filter(AlterTableStatement.SetType.class::isInstance).map(AlterTableStatement.SetType.class::cast).toList();
@@ -421,8 +422,12 @@ public final class AlterTablePlan {
                     + " NOT NULL on the table that declares the column");
           break;
         }
-        if (!set.notNull())
+        if (!set.notNull()) {
+          // its comment goes now: a NOT NULL that the statement makes again has the name, and no comment
+          if (column.notNull)
+            setCustomValue(typeName, Comments.constraintKey(notNullName(type, table.name(), column.property)), null);
           forgetNotNullNames(typeName, column.property);
+        }
         column.notNull = set.notNull();
         final CreateTablePlan.Spec own = added.get(column.property);
         if (own == null)
@@ -1644,7 +1649,20 @@ public final class AlterTablePlan {
     return CheckExpression.of(type, type, check.expression()).columnNames().contains(property);
   }
 
+  /** Takes away the comments on constraints that the table no longer has, so that a later one of the name starts without one. */
+  private void forgetConstraintComments(final String typeName) {
+    final DocumentType type = database.getSchema().getType(typeName);
+    final List<String> commented = Comments.commentedConstraints(type);
+    if (commented.isEmpty())
+      return;
+    final Set<String> there = constraintNames(current(typeName));
+    for (final String name : commented)
+      if (!there.contains(name))
+        setCustomValue(typeName, Comments.constraintKey(name), null);
+  }
+
   private void removeKey(final String declaring, final String name) {
+    setCustomValue(declaring, Comments.constraintKey(name), null);
     final List<ForeignKey> left = foreignKeys(database.getSchema().getType(declaring)).stream()
         .filter(key -> !key.name().equals(name)).toList();
     setCustomValue(declaring, ForeignKey.CUSTOM_KEY, left.isEmpty() ? null : ForeignKey.toJson(left));
@@ -1913,6 +1931,9 @@ public final class AlterTablePlan {
     final boolean notValid = NotValidConstraints.names(type).contains(from);
     markValidity(typeName, to, notValid);
     markValidity(typeName, from, false);
+    final String comment = Comments.ofConstraint(type, from);
+    setCustomValue(typeName, Comments.constraintKey(from), null);
+    setCustomValue(typeName, Comments.constraintKey(to), comment);
 
     if (primary != null || unique || link) {
       final Table.Key renamedPrimary = primary != null ? new Table.Key(to, primary.columns()) : definition.primaryKey();
@@ -2353,6 +2374,19 @@ public final class AlterTablePlan {
 
   static Set<String> constraintNames(final DocumentType type) {
     return constraintNames(type, Set.of());
+  }
+
+  /**
+   * The names of {@link #constraintNames(DocumentType)} with those of the keys that the catalog gives the table without a stored
+   * definition, as on a type that {@code sql} made or for the record id that a foreign key refers to.
+   */
+  static Set<String> constraintNames(final Table table) {
+    final Set<String> names = constraintNames(table.documentType());
+    if (table.primaryKey() != null)
+      names.add(table.primaryKey().name());
+    table.uniqueKeys().forEach(key -> names.add(key.name()));
+    table.foreignKeys().forEach(key -> names.add(key.name()));
+    return names;
   }
 
   /** The names of the constraints of the table, its own and the inherited ones, which are in one namespace. */

@@ -61,6 +61,37 @@ class PostgreSQLCommentAndSizeTest extends PostgreSQLSideBySideTestBase {
       "SELECT pg_size_pretty(pg_database_size(datname)) IS NOT NULL AS p FROM pg_database WHERE datname = current_database()",
       "SELECT pg_total_relation_size('public.notes') > pg_relation_size('notes') AS t");
 
+  private static final List<String> CONSTRAINTS_AND_SEQUENCES = List.of("CREATE TABLE owners (id int PRIMARY KEY)",
+      "CREATE TABLE things (a int CONSTRAINT uq UNIQUE, b int CONSTRAINT positive CHECK (b > 0), c int REFERENCES owners,"
+          + " d int NOT NULL)", "CREATE SEQUENCE counter", "CREATE TABLE numbered (id serial)",
+      "COMMENT ON CONSTRAINT uq ON things IS 'unique'", "COMMENT ON CONSTRAINT positive ON things IS 'check'",
+      "COMMENT ON CONSTRAINT things_c_fkey ON things IS 'key'", "COMMENT ON CONSTRAINT things_d_not_null ON things IS 'not null'",
+      "COMMENT ON CONSTRAINT owners_pkey ON owners IS 'primary'", "COMMENT ON SEQUENCE counter IS 'own'",
+      "COMMENT ON SEQUENCE numbered_id_seq IS 'serial'");
+
+  private static final List<String> CONSTRAINT_AND_SEQUENCE_QUERIES = List.of(
+      "SELECT conname, obj_description(oid, 'pg_constraint') AS a, obj_description(oid) AS b,"
+          + " obj_description(oid, 'pg_class') AS c FROM pg_constraint WHERE conname IN ('uq', 'positive', 'things_c_fkey',"
+          + " 'things_d_not_null', 'owners_pkey') ORDER BY 1",
+      "SELECT c.conname, d.objsubid, d.description FROM pg_constraint c JOIN pg_description d ON d.objoid = c.oid"
+          + " AND d.classoid = 'pg_constraint'::regclass ORDER BY 1",
+      "SELECT c.relname, obj_description(c.oid, 'pg_class') AS a, d.description FROM pg_class c LEFT JOIN pg_description d"
+          + " ON d.objoid = c.oid AND d.classoid = 'pg_class'::regclass WHERE c.relkind = 'S' ORDER BY 1",
+      "SELECT obj_description('counter'::regclass) AS a, obj_description('numbered_id_seq'::regclass) AS b");
+
+  @Test
+  void aClientReadsTheCommentsOfConstraintsAndSequences() throws Exception {
+    try (final GenericContainer<?> container = startPostgres()) {
+      try (final Connection postgres = postgres(container, ""); final Connection arcade = arcade("")) {
+        for (final String statement : CONSTRAINTS_AND_SEQUENCES)
+          both(postgres, arcade, statement);
+        for (final String query : CONSTRAINT_AND_SEQUENCE_QUERIES)
+          sameValues(postgres, arcade, query);
+      }
+    }
+    assertThat(failures).as(String.join("\n", failures)).isEmpty();
+  }
+
   @Test
   void aClientReadsTheCommentsAndTheSizes() throws Exception {
     try (final GenericContainer<?> container = startPostgres()) {

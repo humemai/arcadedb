@@ -19,6 +19,9 @@
 package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.query.postgresql.catalog.Comments;
+import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
+import com.arcadedb.query.postgresql.catalog.Table;
 import com.arcadedb.query.postgresql.Answers;
 import org.junit.jupiter.api.Test;
 
@@ -144,6 +147,106 @@ class CommentTest extends TestHelper {
     assertRefused("COMMENT ON EXTENSION vector IS 'a'", "0A000", "COMMENT");
     assertRefused("COMMENT ON COLUMN short.id IS 'a'", "0A000", "a column of a view");
     assertRefused("COMMENT ON INDEX notes_pkey IS 'a'", "0A000", "the index of a constraint");
+  }
+
+  @Test
+  void aCommentOnASequence() {
+    run("CREATE SEQUENCE s");
+    run("CREATE TABLE things (id serial)");
+    run("COMMENT ON SEQUENCE s IS 'own'");
+    run("COMMENT ON SEQUENCE public.things_id_seq IS 'serial'");
+    assertThat(value("obj_description('s'::regclass)")).isEqualTo("own");
+    assertThat(value("obj_description('s'::regclass, 'pg_class')")).isEqualTo("own");
+    assertThat(value("obj_description('things_id_seq'::regclass)")).isEqualTo("serial");
+    reopenDatabase();
+    run("ALTER SEQUENCE s RENAME TO t");
+    assertThat(value("obj_description('t'::regclass)")).isEqualTo("own");
+    run("BEGIN");
+    run("COMMENT ON SEQUENCE t IS 'gone'");
+    run("ROLLBACK");
+    assertThat(value("obj_description('t'::regclass)")).isEqualTo("own");
+    run("DROP SEQUENCE t");
+    run("CREATE SEQUENCE t");
+    assertThat(value("obj_description('t'::regclass)")).isEqualTo("null");
+    assertRefused("COMMENT ON SEQUENCE nope IS 'a'", "42P01", "relation \"nope\" does not exist");
+    for (final String name : new String[] { "notes", "short", "notes_body_idx", "notes_pkey" })
+      assertRefused("COMMENT ON SEQUENCE " + name + " IS 'a'", "42809", "\"" + name + "\" is not a sequence");
+  }
+
+  @Test
+  void theErrorsOfACommentOnAConstraint() {
+    run("CREATE SEQUENCE s");
+    run("CREATE TABLE things (a int CONSTRAINT uq UNIQUE, b int CONSTRAINT positive CHECK (b > 0), c int NOT NULL)");
+    for (final String name : new String[] { "uq", "positive", "things_c_not_null", "UQ" })
+      run("COMMENT ON CONSTRAINT " + name + " ON public.things IS 'a'");
+    assertRefused("COMMENT ON CONSTRAINT \"UQ\" ON things IS 'a'", "42704", "constraint \"UQ\" for table \"things\" does not exist");
+    assertRefused("COMMENT ON CONSTRAINT nope ON things IS 'a'", "42704", "constraint \"nope\" for table \"things\" does not exist");
+    assertRefused("COMMENT ON CONSTRAINT uq ON nope IS 'a'", "42P01", "relation \"nope\" does not exist");
+    assertRefused("COMMENT ON CONSTRAINT uq ON nosuch.things IS 'a'", "3F000", "schema \"nosuch\" does not exist");
+    assertRefused("COMMENT ON CONSTRAINT uq ON short IS 'a'", "42704", "for table \"short\" does not exist");
+    assertRefused("COMMENT ON CONSTRAINT uq ON s IS 'a'", "42704", "for table \"s\" does not exist");
+    assertRefused("COMMENT ON CONSTRAINT uq ON notes_body_idx IS 'a'", "42809", "cannot open relation \"notes_body_idx\"");
+  }
+
+  /** A type that {@code sql} made has keys in the catalog that no definition of this language stores. */
+  @Test
+  void aCommentOnAKeyOfATypeOfSql() {
+    database.command("sql", "CREATE DOCUMENT TYPE person").close();
+    database.command("sql", "CREATE PROPERTY person.id INTEGER (mandatory true, notnull true)").close();
+    database.command("sql", "CREATE INDEX ON person (id) UNIQUE").close();
+    final Table table = RelationalCatalog.of(database).table("person");
+    final String key = table.primaryKey() != null ? table.primaryKey().name() : table.uniqueKeys().getFirst().name();
+    run("COMMENT ON CONSTRAINT \"" + key + "\" ON person IS 'key'");
+    assertThat(comment("person", key)).isEqualTo("key");
+  }
+
+  /** The comment goes with the constraint: with its new name, and away with it, so that a later one of the name has none. */
+  @Test
+  void theCommentOfAConstraintFollowsIt() {
+    run("CREATE TABLE p (id int PRIMARY KEY)");
+    run("CREATE TABLE things (a int CONSTRAINT uq UNIQUE, b int CONSTRAINT positive CHECK (b > 0), c int REFERENCES p, d int NOT NULL,"
+        + " e int REFERENCES p)");
+    for (final String name : new String[] { "uq", "positive", "things_c_fkey", "things_d_not_null", "things_e_fkey" })
+      run("COMMENT ON CONSTRAINT " + name + " ON things IS '" + name + "'");
+
+    run("ALTER TABLE things RENAME CONSTRAINT uq TO uq2");
+    assertThat(comment("things", "uq2")).isEqualTo("uq");
+    assertThat(comment("things", "uq")).isNull();
+    run("ALTER TABLE things RENAME COLUMN d TO f");
+    assertThat(comment("things", "things_d_not_null")).isEqualTo("things_d_not_null");
+
+    run("BEGIN");
+    run("ALTER TABLE things DROP CONSTRAINT positive");
+    assertThat(comment("things", "positive")).isNull();
+    run("ROLLBACK");
+    assertThat(comment("things", "positive")).isEqualTo("positive");
+
+    run("ALTER TABLE things DROP CONSTRAINT positive, ADD CONSTRAINT positive CHECK (b > 1)");
+    assertThat(comment("things", "positive")).isNull();
+    run("ALTER TABLE things DROP CONSTRAINT things_c_fkey");
+    run("ALTER TABLE things ADD FOREIGN KEY (c) REFERENCES p");
+    assertThat(comment("things", "things_c_fkey")).isNull();
+    run("ALTER TABLE things DROP CONSTRAINT uq2");
+    run("ALTER TABLE things ADD CONSTRAINT uq2 UNIQUE (a)");
+    assertThat(comment("things", "uq2")).isNull();
+    run("ALTER TABLE things ALTER COLUMN f DROP NOT NULL");
+    run("ALTER TABLE things ALTER COLUMN f SET NOT NULL");
+    assertThat(comment("things", "things_d_not_null")).isNull();
+    run("COMMENT ON CONSTRAINT things_f_not_null ON things IS 'a'");
+    run("ALTER TABLE things ALTER COLUMN f DROP NOT NULL, ALTER COLUMN f SET NOT NULL");
+    assertThat(comment("things", "things_f_not_null")).isNull();
+    run("COMMENT ON CONSTRAINT uq2 ON things IS 'a'");
+    run("CREATE INDEX \"constraint:uq2\" ON things (b)");
+    run("COMMENT ON INDEX \"constraint:uq2\" IS 'index'");
+    assertThat(comment("things", "uq2")).isEqualTo("a");
+    // the key of another table that goes with the table that it refers to
+    run("DROP TABLE p CASCADE");
+    assertThat(comment("things", "things_e_fkey")).isNull();
+  }
+
+  /** The text that the schema keeps: no catalog of this language lists the constraints. */
+  private String comment(final String table, final String constraint) {
+    return Comments.ofConstraint(database.getSchema().getType(table), constraint);
   }
 
   private String value(final String expression) {

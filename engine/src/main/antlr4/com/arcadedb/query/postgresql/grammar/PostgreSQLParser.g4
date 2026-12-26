@@ -120,7 +120,7 @@ unsupportedExplainOption
 // the first words of every other statement of PostgreSQL (WITH, VALUES, TABLE and a parenthesised query start a selectStmt)
 unsupportedStatement
   // ALTER of anything but a table, which alterTableStmt reads
-  : ALTER ~TABLE | CALL | CHECKPOINT | CLUSTER | COMMENT ON ~(TABLE | COLUMN | VIEW | INDEX) | COPY
+  : ALTER ~TABLE | CALL | CHECKPOINT | CLUSTER | COMMENT ON ~(TABLE | COLUMN | VIEW | INDEX | SEQUENCE | CONSTRAINT) | COPY
   // CREATE of anything but a table, an index or an extension, which createTableStmt, createIndexStmt and createExtensionStmt
   // read
   | CREATE ~(TABLE | TEMP | TEMPORARY | UNLOGGED | LOCAL | GLOBAL | INDEX | UNIQUE | EXTENSION | VIEW | OR | TYPE | SEQUENCE)
@@ -197,7 +197,8 @@ closeStmt
 
 // CommentStmt of gram.y for what the language keeps a comment of (fork issue #852)
 commentStmt
-  : COMMENT ON kind=(TABLE | COLUMN | VIEW | INDEX) object=qualifiedName IS (sconst | NULL)
+  : COMMENT ON (kind=(TABLE | COLUMN | VIEW | INDEX | SEQUENCE) object=qualifiedName
+      | kind=CONSTRAINT constraint=colId ON object=qualifiedName) IS (sconst | NULL)
   ;
 
 truncateStmt

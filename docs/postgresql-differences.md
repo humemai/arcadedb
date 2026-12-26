@@ -717,7 +717,7 @@ The tables of a run of inner joins (a comma list, `INNER JOIN`, `CROSS JOIN`) ar
 | `pg_indexes_size`, `pg_relation_size('an_index')` | the pages of the indexes | the files of the indexes |
 | `pg_database_size(name)` | any database | the files of the database of the session; any other name is `3D000` |
 | `pg_size_pretty(5)` | `42725`, not unique | the same; cast it: `5::bigint` |
-| `COMMENT ON` | every kind of object | a table, a column, a view, and an index that `CREATE INDEX` named; `0A000` for any other |
+| `COMMENT ON` | every kind of object | a table, a column, a view, an index that `CREATE INDEX` named, a constraint of a table, and a sequence; `0A000` for any other |
 
 Tests: `RelationSizeTest` and `PostgreSQLCommentAndSizeTest` (fork issue [#852](https://github.com/humemai/arcadedb/issues/852)).
 

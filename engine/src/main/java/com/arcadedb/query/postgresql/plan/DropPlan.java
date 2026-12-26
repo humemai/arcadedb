@@ -29,6 +29,7 @@ import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.StatementGuard;
 import com.arcadedb.query.postgresql.ast.DropStatement;
 import com.arcadedb.query.postgresql.ast.Name;
+import com.arcadedb.query.postgresql.catalog.Comments;
 import com.arcadedb.query.postgresql.catalog.DeclaredIndexes;
 import com.arcadedb.query.postgresql.catalog.EdgeEndpoints;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
@@ -605,6 +606,7 @@ public final class DropPlan {
     byType.forEach((type, names) -> {
       final List<ForeignKey> left = declaredKeys(type).stream().filter(key -> !names.contains(key.name())).toList();
       setCustomValue(type, ForeignKey.CUSTOM_KEY, left.isEmpty() ? null : ForeignKey.toJson(left), undo);
+      names.forEach(name -> setCustomValue(type, Comments.constraintKey(name), null, undo));
     });
   }
 
