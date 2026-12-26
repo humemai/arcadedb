@@ -96,7 +96,17 @@ class GrowingRecordsStressTest extends TestHelper {
 
   @BeforeEach
   void watchTheRecordsThatFoundNoRoom() {
-    TransactionContext.SPILL_TEST_HOOK = this::spilled;
+    TransactionContext.SPILL_TEST_HOOK = new TransactionContext.SpillTestHook() {
+      @Override
+      public void spilled(final TransactionContext tx, final List<RID> records, final Map<PageId, String> pagesBefore) {
+        GrowingRecordsStressTest.this.spilled(tx, records, pagesBefore);
+      }
+
+      @Override
+      public void chunkReplayed() {
+        count("rest written again on a newer page");
+      }
+    };
   }
 
   @AfterEach
@@ -111,7 +121,8 @@ class GrowingRecordsStressTest extends TestHelper {
       verifyNowAndAfterReopen();
     });
     assertThat(seen.keySet()).as("cases that the runs met: " + new TreeMap<>(seen))
-        .contains("rest on a rebased page", "rest on a created page", "rest on a page not touched", "two of one page", "beside an insert");
+        .contains("rest on a rebased page", "rest on a created page", "rest on a page not touched", "two of one page", "beside an insert",
+            "rest written again on a newer page");
   }
 
   @Test

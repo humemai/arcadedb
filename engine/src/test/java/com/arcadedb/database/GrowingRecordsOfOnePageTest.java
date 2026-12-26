@@ -132,6 +132,59 @@ class GrowingRecordsOfOnePageTest extends TestHelper {
     assertSound();
   }
 
+  /** Fork issue #956: the rest of a row lands on a page where the transaction changed one row and another transaction changes another. */
+  @Test
+  void theRestStaysOnAPageThatAnotherTransactionChanged() {
+    final List<RID> second = rowsUntilTheSecondPageIsHalfFull();
+    for (final int length : new int[] { 10_000, 90_000 }) {
+      final int row = length / 10_000;
+      database.begin(Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
+      writeTo(second.get(row), "w");
+      write(row, 'a', length);
+      inAnotherTransaction(() -> writeTo(second.get(row + 20), "z"));
+      database.commit();
+      assertThat(value(row)).isEqualTo("a" + length);
+      assertThat(database.lookupByRID(second.get(row), true).asDocument().getString("d")).isEqualTo("w");
+      assertThat(database.lookupByRID(second.get(row + 20), true).asDocument().getString("d")).isEqualTo("z");
+      assertSound();
+      // the parts are found again by a later change
+      database.transaction(() -> write(row, 'c', length + 5_000));
+      assertThat(value(row)).isEqualTo("c" + (length + 5_000));
+      database.transaction(() -> write(row, 'e', 10));
+      assertSound();
+    }
+  }
+
+  @Test
+  void aRestThatFindsItsPlaceTakenIsAConflictThatSaysSo() {
+    final List<RID> second = rowsUntilTheSecondPageIsHalfFull();
+    database.begin(Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
+    writeTo(second.get(0), "w");
+    write(0, 'a', 20_000);
+    inAnotherTransaction(() -> writeTo(second.get(1), "z".repeat(25_000)));
+    assertThatThrownBy(database::commit).isInstanceOf(ConcurrentModificationException.class).hasMessageContaining("took the place of a new record");
+    assertThat(value(0)).isEqualTo("x300");
+    assertThat(database.lookupByRID(second.get(1), true).asDocument().getString("d")).hasSize(25_000);
+    assertSound();
+  }
+
+  /** Fills the first page and puts rows on the second one, which are returned. */
+  private List<RID> rowsUntilTheSecondPageIsHalfFull() {
+    final List<RID> second = new ArrayList<>();
+    database.transaction(() -> {
+      while (second.size() < 90) {
+        final RID rid = database.newDocument("t").set("d", "x".repeat(300)).save().getIdentity();
+        if (rid.getPosition() >= 2048)
+          second.add(rid);
+      }
+    });
+    return second;
+  }
+
+  private void writeTo(final RID rid, final String value) {
+    database.lookupByRID(rid, true).asDocument().modify().set("d", value).save();
+  }
+
   @Test
   void verticesKeepTheirEdges() {
     database.getSchema().buildVertexType().withName("v").withTotalBuckets(1).create();

@@ -159,6 +159,8 @@ public class TransactionContext implements Transaction {
    * are a different record, handed out by a scan as a document rather than skipped as somebody's content.
    */
   public static final byte SLOT_KIND_CHUNK_COLLAPSED_TO_PLACEHOLDER_CONTENT = 6;
+  /** A further chunk of a multi-page record, written into a free slot of an existing page: only ever an insert (fork issue #956). */
+  public static final byte SLOT_KIND_NEXT_CHUNK              = 7;
 
   private final DatabaseInternal                     database;
   private final Map<Integer, Integer>                newPageCounters       = new ConcurrentHashMap<>();
@@ -4058,6 +4060,20 @@ public class TransactionContext implements Transaction {
   }
 
   /**
+   * Records that a free slot of an existing page receives a further chunk of a multi-page record (fork issue #956). It is replayed as the
+   * insert of that slot, from the page this transaction wrote. A later change of the chunk poisons the page, as every write to a chain does.
+   *
+   * @return false when the page is not merged at the commit
+   */
+  public boolean trackRebasableInsertedChunk(final int fileId, final int pageNumber, final int slot) {
+    trackRebasableInsert(fileId, pageNumber, slot);
+    if (!slotMerge || isSlotRebasePagePoisoned(fileId, pageNumber))
+      return false;
+    slotRebaseByPage.get(packPageKey(fileId, pageNumber)).trackKind(slot, SLOT_KIND_NEXT_CHUNK);
+    return true;
+  }
+
+  /**
    * Records a record update that stayed INSIDE its page - an overwrite of the same size or smaller, or a growth the
    * page could host by shifting the records that follow (#5279) - as rebasable, keeping {@code baseBody} (the
    * pre-image) so the rebase can distinguish a false page conflict (a concurrent write to another slot) from a
@@ -4858,9 +4874,11 @@ public class TransactionContext implements Transaction {
       if (!buffer.isTracked(slot) || !buffer.isFinalImageOnPage(slot))
         continue;
       // #11788: an insert that outgrew the page left a chunk head in its slot
-      ownImages[slot] = buffer.kindOf(slot) == SLOT_KIND_FIRST_CHUNK ?
-          bucket.readHeadChunkImage(ownPage, slot) :
-          bucket.readPlainRecordBody(ownPage, slot);
+      ownImages[slot] = switch (buffer.kindOf(slot)) {
+        case SLOT_KIND_FIRST_CHUNK -> bucket.readInsertedChunkImage(ownPage, slot, LocalBucket.FIRST_CHUNK);
+        case SLOT_KIND_NEXT_CHUNK -> bucket.readInsertedChunkImage(ownPage, slot, LocalBucket.NEXT_CHUNK);
+        default -> bucket.readPlainRecordBody(ownPage, slot);
+      };
       if (ownImages[slot] == null)
         // Cannot happen while every later write to the slot either tracks an image of its own or poisons the page.
         // Refusing the merge is the safe answer if it ever does: the retry re-runs the whole transaction.
@@ -4917,10 +4935,12 @@ public class TransactionContext implements Transaction {
         final boolean noRoom = !insertedHere && (kind == SLOT_KIND_RECORD && finalBody.length > baseBody.length
             || kind == SLOT_KIND_RECORD_SPILLED_TO_CHUNK) && Arrays.equals(bucket.readPlainRecordBody(committed, slot), baseBody);
         if (!noRoom || withoutRoom == null)
-          throw new ConcurrentModificationException("Slot rebase not possible on page " + pageId + " slot " + slot + (noRoom ? NO_ROOM_TO_GROW :
+          throw new ConcurrentModificationException("Slot rebase not possible on page " + pageId + " slot " + slot + (noRoom ? NO_ROOM_TO_GROW : insertedHere ?
+              " (concurrent changes to the page took the place of a new record). Please retry the operation" :
               " (concurrent change to the same record). Please retry the operation"));
         withoutRoom.add(new RebasedGrowth(bucket, committed, slot, finalBody, baseBody, kind));
-      }
+      } else if (SPILL_TEST_HOOK != null && buffer.kindOf(slot) == SLOT_KIND_NEXT_CHUNK)
+        SPILL_TEST_HOOK.chunkReplayed();
     }
 
     // #5608: MUST stay here, in the method that produces the rebased page. A shrinking update or a delete replayed
@@ -4949,6 +4969,10 @@ public class TransactionContext implements Transaction {
    */
   interface SpillTestHook {
     void spilled(TransactionContext tx, List<RID> records, Map<PageId, String> pagesBefore);
+
+    /** A further chunk of a record was written again on a newer page (#956). */
+    default void chunkReplayed() {
+    }
   }
 
   static volatile SpillTestHook SPILL_TEST_HOOK;

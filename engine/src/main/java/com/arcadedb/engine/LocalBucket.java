@@ -4873,9 +4873,12 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
           return false;
         // #11788: an insert this transaction then grew past its page is the insert of a chunk HEAD, whose chain it
         // wrote on other pages. No other shape is ever inserted through the merge.
-        if (kind != TransactionContext.SLOT_KIND_RECORD && kind != TransactionContext.SLOT_KIND_FIRST_CHUNK)
-          return false;
-        return writeRecordAtSlot(page, positionInPage, recordCountInPage, body, kind == TransactionContext.SLOT_KIND_FIRST_CHUNK);
+        // #956: a continuation chunk is the insert of a slot too, which the chunk before it points to by its number.
+        if (kind == TransactionContext.SLOT_KIND_RECORD)
+          return writeRecordAtSlot(page, positionInPage, recordCountInPage, body, body.length);
+        if (kind == TransactionContext.SLOT_KIND_FIRST_CHUNK)
+          return writeRecordAtSlot(page, positionInPage, recordCountInPage, body, FIRST_CHUNK);
+        return kind == TransactionContext.SLOT_KIND_NEXT_CHUNK && writeRecordAtSlot(page, positionInPage, recordCountInPage, body, NEXT_CHUNK);
       }
 
       // UPDATE: the slot must still hold the record this transaction started from, byte-for-byte, so we never
@@ -5225,12 +5228,11 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
   }
 
   /**
-   * @param chunkHead whether {@code body} is the image of a chunk head (chunk size, next-chunk pointer, content), written
-   *                  behind the {@link #FIRST_CHUNK} marker, rather than the body of a plain record, written behind its size
+   * @param marker what is written before {@code body}: the size of a plain record, or {@link #FIRST_CHUNK} or {@link #NEXT_CHUNK} when it
+   *               is the image of a chunk (chunk size, next-chunk pointer, content)
    */
   private boolean writeRecordAtSlot(final MutablePage page, final int positionInPage, final short recordCountInPage,
-                                    final byte[] body, final boolean chunkHead) throws IOException {
-    final long marker = chunkHead ? FIRST_CHUNK : body.length;
+                                    final byte[] body, final long marker) throws IOException {
     final int spaceNeeded = Binary.getNumberSpace(marker) + body.length;
 
     // Measured on the committed page itself. #9694: NOT with the allocator's getAvailableSpaceInPage, which gives up
@@ -5254,26 +5256,26 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
   }
 
   /**
-   * Reads the image (chunk size, next-chunk pointer, content: what follows the marker) of the chunk HEAD held by
-   * {@code positionInPage}. The disjoint-slot merge uses it to take the final image of a slot this transaction inserted and
+   * Reads the image (chunk size, next-chunk pointer, content: what follows the marker) of the chunk held by {@code positionInPage}, the
+   * HEAD chunk of a record ({@link #FIRST_CHUNK}) or a further one ({@link #NEXT_CHUNK}), as {@code marker} says. The disjoint-slot merge uses it to take the final image of a slot this transaction inserted and
    * then grew past its page from the page the transaction wrote, as {@link #readPlainRecordBody} does for a plain record
    * (issue #11788).
    *
-   * @return the image, or {@code null} when the slot is free or does not hold the head chunk of a record of its own, which
+   * @return the image, or {@code null} when the slot is free or does not hold such a chunk, which
    * the caller turns into a refusal to merge.
    */
-  public byte[] readHeadChunkImage(final BasePage page, final int positionInPage) {
+  public byte[] readInsertedChunkImage(final BasePage page, final int positionInPage, final long marker) {
     try {
       if (positionInPage >= page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET))
         return null;
       final int recordPositionInPage = getRecordPositionInPage(page, positionInPage);
-      if (recordPositionInPage == 0 || page.readNumber(recordPositionInPage) != FIRST_CHUNK)
+      if (recordPositionInPage == 0 || page.readNumber(recordPositionInPage) != marker)
         return null;
       return readChunkImage(page, recordPositionInPage + page.readNumberSize(recordPositionInPage));
     } catch (final IOException e) {
       // a page that cannot be read back cannot be replayed: the caller refuses the merge and the transaction retries
       LogManager.instance()
-          .log(this, Level.FINE, "Cannot read back the head chunk in slot %d of page %s for the slot merge", e, positionInPage,
+          .log(this, Level.FINE, "Cannot read back the chunk in slot %d of page %s for the slot merge", e, positionInPage,
               page.getPageId());
       return null;
     }
@@ -8285,7 +8287,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
                                     final int availableSpaceForFirstChunk, final int firstChunkCoverage,
                                     final int slotBytesAlreadyOwned, final boolean isPlaceHolderContent, final long chainTail) throws IOException {
     // The page hosting the HEAD chunk is the caller's business (#6129): it either tracked the slot or poisoned the
-    // page. The pages the continuation chunks land on are poisoned by writeContinuationChunks.
+    // page. The pages the continuation chunks land on are tracked or poisoned by writeContinuationChunks.
     final MutablePage firstPage = currentPage;
     final int headChunkPageToAvoid = headChunkPageToAvoid(firstPage, firstChunkCoverage);
 
@@ -8340,8 +8342,8 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    * DISJOINT-SLOT MERGE (#5381): a multi-page write places chunk records onto pages via inline record-table writes that
    * bypass create/update/deleteRecordInternal, so it is NOT tracked. A chunk landing on a REUSED page that also holds a
    * tracked single-slot write would let the rebase re-derive that page from the tracked slot alone and silently drop
-   * the chunk (corrupting the record). Every page a chunk lands on is poisoned so none of them can be rebased. Poisoning
-   * a brand-new page is harmless (new pages are never rebase-tracked).
+   * the chunk (corrupting the record). So a chunk on a reused page is tracked as the insert of its slot (#956), or its page is
+   * poisoned: see {@link #trackNewChunk}. Poisoning a brand-new page is harmless (new pages are never rebase-tracked).
    *
    * @param originalRID          the record the chain belongs to, named by the refusal of a link to position 0 (#10701).
    * @param firstPointerCoverage coverage the pointer written into {@code currentPage} is declared under: the head
@@ -8352,9 +8354,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
                                        final int firstPointerCoverage,
                                        final byte[] content, int contentOffset, int bufferSize, final int pageToAvoid,
                                        final long chainTail) throws IOException {
-    final TransactionContext slotTx = database.getTransactionIfExists();
-    final boolean poisonSlots = slotTx != null && slotTx.isSlotMergeEnabled();
-    final MutablePage firstPage = currentPage;
+    int pointerCoverage = firstPointerCoverage;
     int newPosition = 0;
     int chunkSize;
 
@@ -8363,6 +8363,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     while (bufferSize > 0) {
       MutablePage nextPage = null;
       int recordIdInPage = 0;
+      int chunkCoverage = 0;
 
       final int spaceNeededForChunk = chunkFootprint(CHUNK_MARKER_BUDGET, bufferSize);
 
@@ -8388,10 +8389,8 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
             // Slot was consumed by another operation — fall through to create a new page
             nextPage = null;
           } else {
-            nextPage.writeUnsignedInt(PAGE_RECORD_TABLE_OFFSET + recordIdInPage * INT_SERIALIZED_SIZE, newPosition);
-
-            if (recordIdInPage >= pageAnalysis.totalRecordsInPage)
-              nextPage.writeShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET, (short) (recordIdInPage + 1));
+            chunkCoverage = trackNewChunk(nextPage, recordIdInPage);
+            writeSlotOfNewChunk(nextPage, recordIdInPage, newPosition, pageAnalysis.totalRecordsInPage, chunkCoverage);
           }
         }
       }
@@ -8403,19 +8402,17 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
         newPosition = contentHeaderSize;
         nextPage.writeUnsignedInt(PAGE_RECORD_TABLE_OFFSET, newPosition);
         nextPage.writeShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET, (short) 1);
+        poisonPageOfChunk(nextPage);
       }
 
-      if (poisonSlots)
-        slotTx.poisonSlotRebasePage(fileId, nextPage.pageId.getPageNumber());
-
       // WRITE IN THE PREVIOUS PAGE POINTER THE CURRENT POSITION OF THE NEXT CHUNK
-      linkNextChunk(originalRID, currentPage, nextChunkPointerOffset, nextPage, recordIdInPage,
-              currentPage == firstPage ? firstPointerCoverage : 0);
+      linkNextChunk(originalRID, currentPage, nextChunkPointerOffset, nextPage, recordIdInPage, pointerCoverage);
 
       // The free tail this chunk is about to bite into, measured against the page's maximum content size - the same
       // base every other accounting in this class uses (#6358).
       final int freeSpaceBeforeChunk = nextPage.getMaxContentSize() - newPosition;
 
+      final int previousCoverage = nextPage.beginCoveredWrite(chunkCoverage);
       final int chunkMarkerSize = nextPage.writeNumber(newPosition, NEXT_CHUNK);
       final int spaceAvailableInCurrentPage = freeSpaceBeforeChunk - chunkMarkerSize;
 
@@ -8440,13 +8437,45 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       newPosition += INT_SERIALIZED_SIZE + LONG_SERIALIZED_SIZE;
 
       nextPage.writeByteArray(newPosition, content, contentOffset, chunkSize);
+      nextPage.endCoveredWrite(previousCoverage);
 
       updatePageStatistics(nextPage, freeSpaceBeforeChunk, -chunkFootprint(chunkMarkerSize, chunkSize));
 
       bufferSize -= chunkSize;
       contentOffset += chunkSize;
       currentPage = nextPage;
+      pointerCoverage = chunkCoverage;
     }
+  }
+
+  /**
+   * Tracks the chunk about to be written into the free slot {@code slot} of an existing page as the insert of that slot, for the
+   * disjoint-slot merge to write it again on a newer page (fork issue #956). The chunk before it points to the slot, which the replay
+   * keeps, and not to a place in the page. The page is this transaction's alone for new records until it ends ({@link #claimPageForChunks}),
+   * so what a concurrent commit can take is only its room, by a record that grows, and then the replay is refused.
+   *
+   * @return the coverage the bytes of the chunk are declared under: 0 when the page is not merged, and then it is poisoned
+   */
+  private int trackNewChunk(final MutablePage page, final int slot) {
+    final TransactionContext tx = database.getTransactionIfExists();
+    if (tx != null && tx.trackRebasableInsertedChunk(fileId, page.getPageId().getPageNumber(), slot))
+      return MutablePage.COVERAGE_SLOT_MERGE;
+    poisonPageOfChunk(page);
+    return 0;
+  }
+
+  private void poisonPageOfChunk(final MutablePage page) {
+    final TransactionContext tx = database.getTransactionIfExists();
+    if (tx != null && tx.isSlotMergeEnabled())
+      tx.poisonSlotRebasePage(fileId, page.getPageId().getPageNumber());
+  }
+
+  private static void writeSlotOfNewChunk(final MutablePage page, final int slot, final int position, final int recordsInPage, final int coverage) {
+    final int previousCoverage = page.beginCoveredWrite(coverage);
+    page.writeUnsignedInt(PAGE_RECORD_TABLE_OFFSET + slot * INT_SERIALIZED_SIZE, position);
+    if (slot >= recordsInPage)
+      page.writeShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET, (short) (slot + 1));
+    page.endCoveredWrite(previousCoverage);
   }
 
   /**
