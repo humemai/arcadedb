@@ -95,6 +95,42 @@ public final class StatementParser {
     }
   }
 
+  /** The first words of a statement as the lexer reads them, upper case and one space apart: no comment is among them. */
+  public static String leadingKeywords(final String text, final int most) {
+    final PostgreSQLLexer lexer = new PostgreSQLLexer(CharStreams.fromString(text));
+    lexer.removeErrorListeners();
+    final StringBuilder words = new StringBuilder();
+    int count = 0;
+    for (Token token = lexer.nextToken(); token.getType() != Token.EOF && count < most; token = lexer.nextToken())
+      if (token.getChannel() == Token.DEFAULT_CHANNEL) {
+        if (count++ > 0)
+          words.append(' ');
+        words.append(token.getText().toUpperCase(Locale.ROOT));
+      }
+    return words.toString();
+  }
+
+  /** Whether the statement ends with {@code WITH NO DATA}. */
+  public static boolean endsWithNoData(final String text) {
+    final String words = leadingKeywords(text, Integer.MAX_VALUE);
+    return words.endsWith(" WITH NO DATA") || words.endsWith(" WITH NO DATA ;");
+  }
+
+  /** Whether {@code AS} stands outside every parenthesis, as it does in {@code CREATE TABLE ... AS query}. */
+  public static boolean hasTopLevelAs(final String text) {
+    final PostgreSQLLexer lexer = new PostgreSQLLexer(CharStreams.fromString(text));
+    lexer.removeErrorListeners();
+    int depth = 0;
+    for (Token token = lexer.nextToken(); token.getType() != Token.EOF; token = lexer.nextToken())
+      if (token.getType() == PostgreSQLLexer.LPAREN)
+        ++depth;
+      else if (token.getType() == PostgreSQLLexer.RPAREN)
+        --depth;
+      else if (depth == 0 && token.getType() == PostgreSQLLexer.AS)
+        return true;
+    return false;
+  }
+
   /**
    * What the statement behind the {@code WITH} of a text starts with, in upper case: {@code INSERT}, {@code SELECT}, {@code (}, so
    * a server that has only the text can tell a write behind a {@code WITH} from a query (fork issue #719). It is the first token

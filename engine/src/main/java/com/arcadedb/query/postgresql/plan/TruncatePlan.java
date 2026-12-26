@@ -127,7 +127,7 @@ public final class TruncatePlan {
               database.deleteRecord(document);
           }
         }
-      ((DatabaseInternal) database).getTransaction().checkForeignKeys();
+      ((DatabaseInternal) database).getTransaction().checkForeignKeys(tables.keySet());
       // the last moment to stop it: a short write may not have been asked before
       StatementGuard.current().check();
       if (own)

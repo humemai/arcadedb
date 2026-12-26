@@ -77,6 +77,10 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
   // #10955: set when the properties were loaded from stored content that did not fully decode, so the map lacks what could not be
   // read. Saving such a record would rewrite it without that data: the update is refused instead. Null when nothing was lost
   private   String              undecodableContent;
+  // queued for the commit when a savepoint was set: the next access shows it to the journal before the caller can change it
+  private   boolean             watchedBySavepoint;
+  // queued for the commit by a call made outside any statement: the caller has the object, and may have things taken from it
+  private   boolean             heldByCaller;
 
   protected MutableDocument(final Database database, final DocumentType type, final RID rid) {
     super(database, type, rid, null);
@@ -195,6 +199,8 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
   }
 
   public MutableDocument fromMap(final Map<String, Object> map) {
+    if (watchedBySavepoint)
+      showToSavepoint();
     this.map = new LinkedHashMap<>(map.size());
     // AN EXPLICIT OVERWRITE OF THE WHOLE CONTENT: WHAT COULD NOT BE READ IS REPLACED ON PURPOSE
     this.undecodableContent = null;
@@ -726,6 +732,8 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
 
   @Override
   public void reload() {
+    if (watchedBySavepoint)
+      showToSavepoint();
     dirty = false;
     // #11751: the content is replaced by what the page holds, which is not what the last save() brought the indexes to when this record
     // is queued for the commit: the commit compares the two
@@ -798,7 +806,36 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
       buffer = readBuffer;
   }
 
+  void watchForSavepoint() {
+    watchedBySavepoint = true;
+  }
+
+  void markHeldByCaller() {
+    heldByCaller = true;
+  }
+
+  /**
+   * Whether the caller may change the record without touching it again: it has the object, and the content has something that can
+   * be taken out of it and changed in place.
+   */
+  boolean canChangeUnseen() {
+    if (heldByCaller && map != null)
+      for (final Object value : map.values())
+        if (value instanceof Collection<?> || value instanceof Map<?, ?> || value instanceof EmbeddedDocument || (value != null
+            && value.getClass().isArray()))
+          return true;
+    return false;
+  }
+
+  private void showToSavepoint() {
+    final TransactionContext tx = ((DatabaseInternal) database).getTransactionIfExists();
+    if (tx != null)
+      tx.keepForSavepoint(this);
+  }
+
   protected void checkForLazyLoadingProperties() {
+    if (watchedBySavepoint)
+      showToSavepoint();
     if (this.map == null) {
       if (buffer == null) {
         if (this instanceof EmbeddedDocument)

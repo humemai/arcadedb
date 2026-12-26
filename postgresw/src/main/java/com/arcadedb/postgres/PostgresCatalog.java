@@ -5401,7 +5401,8 @@ public class PostgresCatalog {
           return PostgresCatalogIndexes.referenceDefinition(key);
       for (final PostgresCatalogIndexes.Check check : context.checks())
         if (check.oid() == oid.intValue())
-          return "CHECK (" + check.written(arguments.size() == 2 && Boolean.TRUE.equals(arguments.get(1))) + ")";
+          return "CHECK (" + check.written(arguments.size() == 2 && Boolean.TRUE.equals(arguments.get(1))) + ")"
+              + (PostgresCatalogIndexes.validated(check.type(), check.constraint().name()) ? "" : " NOT VALID");
       for (final PostgresCatalogIndexes.NotNull notNull : context.notNulls())
         if (notNull.oid() == oid.intValue())
           return "NOT NULL " + CheckClause.written(notNull.constraint().column());

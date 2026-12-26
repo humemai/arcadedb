@@ -62,6 +62,7 @@ import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.sql.executor.QueryAdmissionGate;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
+import com.arcadedb.schema.ForeignKey;
 import com.arcadedb.schema.FullTextIndexMetadata;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.LocalSchema;
@@ -569,6 +570,12 @@ public class TransactionContext implements Transaction {
   /** The page whose copy takes {@link #spareBuffer}, set and cleared with it. */
   private       PageId                               spareBufferPageId;
   private       StatementSavepoint                   pooledStatement;
+  // The journal of the running statement. `statement` is the journal that records now: this one, else the newest savepoint's
+  private       StatementSavepoint                   running;
+  // The savepoints of the caller, oldest first, and journal objects to use again: null until the context has had one
+  private       ArrayList<Savepoint>                 savepoints;
+  private       ArrayList<StatementSavepoint>        spareJournals;
+  private       long                                 undoEpoch;
   private       int                                  statementJournalLimit;
   /**
    * The write refusal ({@link LocalDatabase#refuseWrites}) in force when this transaction began, or {@code null}
@@ -620,6 +627,9 @@ public class TransactionContext implements Transaction {
   private       Map<String, Runnable>                beforeCommitCallbacks       = null;
   // Fork issue #292: the checks a query language runs inside the commit, under its file locks, see commitCheck()
   private       Map<String, CommitCheck>             commitChecks                = null;
+  // Fork issue #958: what SET CONSTRAINTS said of all constraints, and after that of those it named
+  private       Boolean                              allConstraintsDeferred      = null;
+  private       Map<String, Boolean>                 constraintModes             = null;
   // Read by begin() on the thread that runs the callbacks, which is the one that sets it
   private       boolean                              runningAfterCompletion      = false;
   // Issue #12251: a commit that runs the callbacks its transaction owes somewhere else than where the transaction concludes, see
@@ -1199,6 +1209,18 @@ public class TransactionContext implements Transaction {
       rollbackOnlyReason = reason;
   }
 
+  /**
+   * Call it when an operation of several writes fails after the first one. What it wrote is in the transaction, so a caller that handles
+   * the failure and commits would store half of the operation, such as an edge record that no vertex lists. The commit is refused instead,
+   * as after a delete that was refused halfway. A statement is taken back to its savepoint by the layer that runs it.
+   */
+  public void failedHalfway(final String operation, final Throwable cause) {
+    if (statement == null)
+      setRollbackOnly(operation + " failed after a part of it was written (" + cause.getClass().getSimpleName() + ")");
+    else
+      statement.nestedStatementFailed(cause);
+  }
+
   /** Why {@link #commit1stPhase(boolean)} will refuse this transaction, or {@code null} when it will not. */
   public String getRollbackOnlyReason() {
     return rollbackOnlyReason;
@@ -1280,14 +1302,181 @@ public class TransactionContext implements Transaction {
   public StatementSavepoint beginStatement() {
     if (statementDepth++ == 0 && status == STATUS.BEGUN)
       ++statementsBegun;
-    if (statement != null || status != STATUS.BEGUN || statementJournalLimit <= 0)
+    if (running != null || status != STATUS.BEGUN || statementJournalLimit <= 0)
       return null;
     StatementSavepoint savepoint = pooledStatement;
     if (savepoint == null)
       pooledStatement = savepoint = new StatementSavepoint(this);
-    savepoint.begin(statementJournalLimit);
-    statement = savepoint;
+    // under a savepoint the journal below takes this one over, so it must not stop short
+    savepoint.begin(topSavepointJournal() != null ? Integer.MAX_VALUE : statementJournalLimit);
+    running = statement = savepoint;
     return savepoint;
+  }
+
+  // ------------------------------------------------------------------------------------------------------------------------------
+  // SAVEPOINTS OF THE CALLER
+  // ------------------------------------------------------------------------------------------------------------------------------
+
+  private static final int MAX_SPARE_JOURNALS = 8;
+
+  private record Savepoint(String name, StatementSavepoint journal, long schemaChanges, String rollbackOnlyReason) {
+  }
+
+  /**
+   * Sets a savepoint: {@link #rollbackToSavepoint} takes the records and the index entries of the transaction back to this moment.
+   * Schema changes are not taken back: after a schema statement the rollback is refused, and one made through the Java schema API
+   * is not noticed.
+   * Savepoints stack and a name may repeat, the newest one being meant. There is no limit on their number or on what is changed
+   * under them: what it takes to undo the changes is memory of the transaction, like the pages it writes, held until the savepoint
+   * is released or the transaction ends.
+   * <p>
+   * A record whose type has EXTERNAL properties and was already updated by the transaction cannot be kept: once it is read or
+   * changed again under a savepoint, that savepoint and the older ones cannot be rolled back to (a failed statement has the same limit).
+   *
+   * @throws TransactionException when the transaction is not begun, or a statement is running in it
+   */
+  public void setSavepoint(final String name) {
+    checkSavepointCall();
+    if (savepoints == null) {
+      savepoints = new ArrayList<>(4);
+      spareJournals = new ArrayList<>(4);
+    }
+    final StatementSavepoint journal = spareJournals.isEmpty() ?
+        new StatementSavepoint(this) :
+        spareJournals.removeLast();
+    journal.begin(Integer.MAX_VALUE);
+    savepoints.add(new Savepoint(name, journal, schemaChanges, rollbackOnlyReason));
+    statement = journal;
+    // the object queued for the commit is the only copy of its update, and the caller may hold it and change it
+    if (updatedRecords != null)
+      for (final Record queued : updatedRecords.values())
+        if (queued instanceof MutableDocument document) {
+          document.watchForSavepoint();
+          if (document.canChangeUnseen())
+            journal.recordObtained(document.getIdentity(), document, true);
+        }
+  }
+
+  /**
+   * Takes back what the transaction changed in records and index entries since the savepoint, which stays; the ones set after it are
+   * gone. A refusal to commit that arose since the savepoint goes too, one set by {@link #setRollbackOnly} included. A record object
+   * the caller still holds is not promised to hold the old values: read the record again. Work registered
+   * to run when the commit starts stays registered (see {@link #addBeforeCommitCallbackIfAbsent}), and events already fired are not taken back.
+   *
+   * @throws TransactionException when there is no such savepoint, or it cannot be rolled back to exactly (the schema changed after
+   *                              it, for one): nothing is changed then. Also when the undo failed halfway: the transaction is then
+   *                              rollback-only
+   */
+  public void rollbackToSavepoint(final String name) {
+    checkSavepointCall();
+    final int found = findSavepoint(name);
+    final Savepoint target = savepoints.get(found);
+    final String refusal = "Cannot roll back to savepoint '" + name + "': ";
+    if (schemaChanges != target.schemaChanges)
+      throw new TransactionException(refusal + "the schema changed after it");
+    for (int i = savepoints.size() - 1; i >= found; i--) {
+      final StatementSavepoint journal = savepoints.get(i).journal;
+      if (!journal.isRestorable())
+        throw new TransactionException(refusal + (journal.getUnrestorableReason() != null ?
+            journal.getUnrestorableReason() :
+            "what it journaled is not complete"));
+    }
+
+    // the undo goes through the methods that journal, and must not journal itself
+    statement = null;
+    edgeListHeadMergeRefused = true;
+    // first, so that an undo that fails halfway can still set its own
+    rollbackOnlyReason = target.rollbackOnlyReason;
+    boolean undoFailed = false;
+    // the newest first: a page logged twice ends with its older bytes
+    for (int i = savepoints.size() - 1; i >= found; i--) {
+      final StatementSavepoint journal = savepoints.get(i).journal;
+      journal.rollback();
+      undoFailed |= journal.hasUndoFailed();
+      journal.end(false);
+      if (i > found) {
+        savepoints.remove(i);
+        spare(journal);
+      }
+    }
+    target.journal.begin(Integer.MAX_VALUE);
+    statement = target.journal;
+    if (undoFailed) {
+      for (final Savepoint savepoint : savepoints)
+        savepoint.journal.markUnrestorable("an earlier rollback to a savepoint failed halfway");
+      throw new TransactionException(refusal + "the undo failed halfway, and the transaction can only be rolled back");
+    }
+  }
+
+  /**
+   * Forgets the savepoint and the ones set after it, keeping what was changed.
+   *
+   * @throws TransactionException when there is no such savepoint
+   */
+  public void releaseSavepoint(final String name) {
+    checkSavepointCall();
+    final int found = findSavepoint(name);
+    if (found == 0) {
+      endJournals();
+      return;
+    }
+    for (int i = savepoints.size() - 1; i >= found; i--) {
+      final StatementSavepoint journal = savepoints.remove(i).journal;
+      savepoints.get(i - 1).journal.absorb(journal);
+      journal.end(false);
+      spare(journal);
+    }
+    statement = savepoints.getLast().journal;
+  }
+
+  /** A record that was queued for the commit when a savepoint was set is about to be read or changed through its object. */
+  void keepForSavepoint(final Record record) {
+    if (statement != null && topSavepointJournal() != null && updatedRecords != null) {
+      final RID rid = record.getIdentity();
+      if (updatedRecords.get(rid) == record)
+        statement.recordObtained(rid, record, true);
+    }
+  }
+
+  private void checkSavepointCall() {
+    if (status != STATUS.BEGUN)
+      throw new TransactionException("Transaction not begun");
+    if (running != null || statementDepth > 0)
+      throw new TransactionException("A savepoint cannot be set, released or rolled back to while a statement is running");
+  }
+
+  private int findSavepoint(final String name) {
+    if (savepoints != null)
+      for (int i = savepoints.size() - 1; i >= 0; i--)
+        if (savepoints.get(i).name.equals(name))
+          return i;
+    throw new TransactionException("There is no savepoint named '" + name + "' in this transaction");
+  }
+
+  private StatementSavepoint topSavepointJournal() {
+    return savepoints == null || savepoints.isEmpty() ? null : savepoints.getLast().journal;
+  }
+
+  private void spare(final StatementSavepoint journal) {
+    if (spareJournals.size() < MAX_SPARE_JOURNALS)
+      spareJournals.add(journal);
+  }
+
+  /** Ends the running statement's journal and every savepoint, newest first, keeping what was changed. */
+  private void endJournals() {
+    statement = null;
+    final boolean underSavepoint = topSavepointJournal() != null;
+    if (running != null) {
+      final StatementSavepoint ended = running;
+      running = null;
+      ended.end(!underSavepoint);
+    }
+    if (underSavepoint)
+      for (int i = savepoints.size() - 1; i >= 0; i--) {
+        final StatementSavepoint journal = savepoints.remove(i).journal;
+        journal.end(i == 0);
+        spare(journal);
+      }
   }
 
   /**
@@ -1320,7 +1509,7 @@ public class TransactionContext implements Transaction {
 
   /** The savepoint of the statement running in this transaction, or null. */
   public StatementSavepoint getActiveStatement() {
-    return statement;
+    return running;
   }
 
   /**
@@ -1331,10 +1520,10 @@ public class TransactionContext implements Transaction {
    * which case nothing was changed and the transaction has to be refused its commit, as it was before statement savepoints existed
    */
   public boolean rollbackStatement(final StatementSavepoint savepoint) {
-    if (savepoint == null || statement != savepoint)
+    if (savepoint == null || running != savepoint)
       return false;
     // Detached first: the undo goes through the methods that journal, and must not journal itself
-    statement = null;
+    running = statement = null;
     // #11498: the segments the statement created are taken back with it and their RIDs can be handed out again
     edgeListHeadMergeRefused = true;
     return savepoint.rollback();
@@ -1354,9 +1543,20 @@ public class TransactionContext implements Transaction {
     final boolean ofThisTransaction = savepoint.isActive();
     final Throwable nestedFailure = savepoint.getNestedFailure();
     final boolean takenBack = savepoint.isRolledBack();
-    if (statement == savepoint)
-      statement = null;
-    savepoint.end();
+    if (running == savepoint)
+      running = null;
+    if (ofThisTransaction) {
+      // a savepoint below takes over what the statement changed, unless the statement was taken back
+      final StatementSavepoint below = topSavepointJournal();
+      if (below != null) {
+        if (savepoint.hasUndoFailed())
+          below.markUnrestorable("a failed statement could not be taken back");
+        else if (!takenBack)
+          below.absorb(savepoint);
+      }
+      savepoint.end(below == null);
+      statement = below;
+    }
     if (ofThisTransaction && nestedFailure != null && !takenBack && status == STATUS.BEGUN)
       setRollbackOnly("a statement run by another failed after part of its records were written ("
           + nestedFailure.getClass().getSimpleName() + "), and the transaction has no savepoint to take it back to");
@@ -1376,9 +1576,9 @@ public class TransactionContext implements Transaction {
   public void statementFailed(final StatementSavepoint savepoint, final long writesBefore, final Throwable cause) {
     if (!isActive())
       return;
-    if (savepoint == null && statement != null) {
+    if (savepoint == null && running != null) {
       if (completedRecordWrites != writesBefore)
-        statement.nestedStatementFailed(cause);
+        running.nestedStatementFailed(cause);
       return;
     }
     // Taken back even when it wrote no record: it may have changed the object the transaction queued for an earlier update
@@ -1408,6 +1608,10 @@ public class TransactionContext implements Transaction {
 
   // PACKAGE-PRIVATE SUPPORT OF StatementSavepoint: the marks it takes when a statement begins, and the primitives that put the
   // transaction back
+
+  long nextUndoEpoch() {
+    return ++undoEpoch;
+  }
 
   int getNewRecordsCount() {
     return newRecords.size();
@@ -2576,6 +2780,17 @@ public class TransactionContext implements Transaction {
   }
 
   /**
+   * {@link #checkRecordIsStillTheOneRead} for an update that waits for the commit. A record that is gone from the page is refused here
+   * and not at the commit: a record this transaction inserts can take its slot in between, and the commit would write the update of the
+   * deleted record over it.
+   */
+  private static void checkQueuedUpdate(final LocalBucket bucket, final RID rid, final BasePage recordPage, final Record record) {
+    if (recordPage != null && !bucket.holdsRecordAt(rid, recordPage))
+      throw new ConcurrentModificationException("Record " + rid + " updated in transaction was deleted by a concurrent transaction");
+    checkRecordIsStillTheOneRead(bucket, rid, recordPage, record);
+  }
+
+  /**
    * Queues a record for the deferred write performed by {@link #commit1stPhase()}.
    * <p>
    * A dropped write (see {@code false} below) leaves two traces, both deliberate. {@code onBeforeUpdate} has already
@@ -2623,6 +2838,9 @@ public class TransactionContext implements Transaction {
       vertex.adoptEdgeListHeadsOf(held != null ? held : modifiedRecordsCache.get(rid));
     }
 
+    if (statementDepth == 0 && record instanceof MutableDocument document)
+      document.markHeldByCaller();
+
     final Record previousQueued = updatedRecords.put(rid, record);
     if (statement != null)
       statement.updatedPut(rid, previousQueued, record);
@@ -2634,9 +2852,9 @@ public class TransactionContext implements Transaction {
       // by neither.
       final long fingerprint = bucket.offPageContentFingerprint(rid, recordPage, slotMerge);
       try {
-        checkRecordIsStillTheOneRead(bucket, rid, recordPage, record);
+        checkQueuedUpdate(bucket, rid, recordPage, record);
       } catch (final ConcurrentModificationException e) {
-        if (isEdgeListOnlyWrite(record)) {
+        if (isEdgeListOnlyWrite(record) && bucket.holdsRecordAt(rid, recordPage)) {
           // #11498: a vertex whose edge-list head this transaction moved, and nothing else: the commit merges the move onto
           // whatever the concurrent transaction committed (mergeEdgeListHeads), and refuses it there if that is not possible
           if (staleEdgeListWrites == null)
@@ -4268,6 +4486,9 @@ public class TransactionContext implements Transaction {
     if (own == null || isolationLevel == Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ
         || written && !(hasReplayableSlotWrites(pageId) && own.isFullyCoveredBy(MutablePage.COVERAGE_SLOT_MERGE)))
       throw new ConcurrentModificationException("Record " + rid + " was changed by a concurrent transaction. Please retry the operation");
+    // before the attempt: one that fails has already dropped the page
+    if (statement != null)
+      statement.markUnrestorable("a page of the transaction was read again");
     try {
       final MutablePage current;
       if (written)
@@ -4281,7 +4502,7 @@ public class TransactionContext implements Transaction {
         for (final Record queued : updatedRecords.values())
           if (queued.getIdentity().getBucketId() == rid.getBucketId()
               && queued.getIdentity().getPosition() / bucket.getMaxRecordsInPage() == pageId.getPageNumber())
-            checkRecordIsStillTheOneRead(bucket, queued.getIdentity(), current, queued);
+            checkQueuedUpdate(bucket, queued.getIdentity(), current, queued);
     } catch (final IOException e) {
       setRollbackOnly("a page could not be read again");
       throw new TransactionException("Error on reading page " + pageId + " again", e);
@@ -4289,8 +4510,6 @@ public class TransactionContext implements Transaction {
       setRollbackOnly("a page of the transaction could not be brought up to date");
       throw e;
     }
-    if (statement != null)
-      statement.markUnrestorable("a page of the transaction was read again");
   }
 
   private boolean isRebasableSlotPage(final MutablePage page) {
@@ -5449,6 +5668,9 @@ public class TransactionContext implements Transaction {
    *                 conflict-rebase, which stays leader-only.
    */
   public TransactionPhase1 commit1stPhase(final boolean isLeader) {
+    // nothing is taken back past this point, and the commit writes pages of its own
+    if (topSavepointJournal() != null)
+      endJournals();
     if (status == STATUS.INACTIVE)
       throw new TransactionException("Transaction not started");
 
@@ -5505,7 +5727,8 @@ public class TransactionContext implements Transaction {
           // the second check is only safe where the commits are ordered
           throw new TransactionException("A commit that starts on a replica cannot write what a foreign key has to check:"
               + " run the transaction on the leader");
-        foreignKeys.checkStatement();
+        // what SET CONSTRAINTS and the declarations put off is due now
+        foreignKeys.checkPostponed(key -> false);
         referencedFiles = foreignKeys.referencedFiles();
       } catch (final RuntimeException e) {
         rollback();
@@ -6591,12 +6814,8 @@ public class TransactionContext implements Transaction {
   }
 
   public void reset() {
-    // The statement ends with the transaction it runs in (a script's own COMMIT, a batch boundary): nothing is left to take back
-    if (statement != null) {
-      final StatementSavepoint ended = statement;
-      statement = null;
-      ended.end();
-    }
+    // The statement and the savepoints end with the transaction (a script's own COMMIT, a batch boundary): nothing is left to take back
+    endJournals();
     unidirectionalEdgeTargets = null;
     unidirectionalScanEpoch = -1L;
     scannedBuckets = null;
@@ -6685,6 +6904,8 @@ public class TransactionContext implements Transaction {
     afterCompletionOwner = null;
     beforeCommitCallbacks = null;
     commitChecks = null;
+    allConstraintsDeferred = null;
+    constraintModes = null;
     attachments = null;
     clientManaged = false;
     implicit = false;
@@ -6814,9 +7035,88 @@ public class TransactionContext implements Transaction {
    * @throws com.arcadedb.exception.ForeignKeyException when a key does not hold
    */
   public void checkForeignKeys() {
+    checkForeignKeys(Set.of());
+  }
+
+  /**
+   * As {@link #checkForeignKeys()}, for a statement that emptied tables, their referring tables with them: the keys that refer to
+   * one of them are checked at once, which leaves no check of theirs waiting, as PostgreSQL's {@code TRUNCATE} leaves none.
+   */
+  public void checkForeignKeys(final Set<String> emptied) {
     final ForeignKeyChecks checks = indexChanges.getForeignKeyChecks();
     if (checks != null && status == STATUS.BEGUN)
-      checks.checkStatement();
+      checks.checkStatement(key -> !emptied.contains(key.referencedType()) && isDeferred(key));
+  }
+
+  /** A constraint that is renamed keeps the mode {@code SET CONSTRAINTS} gave it. */
+  public void renameConstraintMode(final String from, final String to) {
+    final Boolean mode = constraintModes == null ? null : constraintModes.remove(from);
+    if (mode != null)
+      constraintModes.put(to, mode);
+  }
+
+  /**
+   * {@code SET CONSTRAINTS} (fork issue #958): the deferrable foreign keys of these names, all of them for {@code null}, are checked
+   * at the commit or at the end of each statement from now on. A key made immediate is checked at once.
+   *
+   * @throws com.arcadedb.exception.ForeignKeyException when a key that is immediate now does not hold
+   */
+  public void setConstraintMode(final Collection<String> names, final boolean deferred) {
+    final ConstraintMark mark = markConstraints();
+    if (names == null) {
+      allConstraintsDeferred = deferred;
+      constraintModes = null;
+    } else {
+      if (constraintModes == null)
+        constraintModes = new HashMap<>(names.size());
+      for (final String name : names)
+        constraintModes.put(name, deferred);
+    }
+    final ForeignKeyChecks checks = indexChanges.getForeignKeyChecks();
+    if (checks != null && !deferred && status == STATUS.BEGUN)
+      try {
+        checks.checkPostponed(this::isDeferred);
+      } catch (final RuntimeException e) {
+        // a SET CONSTRAINTS that is refused changes nothing
+        restoreConstraints(mark);
+        throw e;
+      }
+  }
+
+  /** The state of the deferrable constraints: the modes {@code SET CONSTRAINTS} set, and the checks that wait. */
+  record ConstraintMark(Boolean all, Map<String, Boolean> modes, ForeignKeyChecks.Mark checks) {
+  }
+
+  /** What a statement that is taken back restores, see {@link StatementSavepoint}: null for a transaction with none of it. */
+  ConstraintMark markConstraints() {
+    final ForeignKeyChecks checks = indexChanges.getForeignKeyChecks();
+    final ForeignKeyChecks.Mark waiting = checks == null ? null : checks.mark();
+    if (allConstraintsDeferred == null && constraintModes == null && waiting == null)
+      return null;
+    return new ConstraintMark(allConstraintsDeferred, constraintModes == null ? null : new HashMap<>(constraintModes), waiting);
+  }
+
+  void restoreConstraints(final ConstraintMark mark) {
+    allConstraintsDeferred = mark == null ? null : mark.all();
+    constraintModes = mark == null || mark.modes() == null ? null : new HashMap<>(mark.modes());
+    final ForeignKeyChecks checks = indexChanges.getForeignKeyChecks();
+    if (checks != null)
+      checks.restore(mark == null ? null : mark.checks());
+  }
+
+  /** Whether a deferred check of a foreign key still waits for a record of the type. */
+  public boolean hasDeferredChecks(final String typeName) {
+    final ForeignKeyChecks checks = indexChanges.getForeignKeyChecks();
+    return checks != null && checks.isPostponed(typeName);
+  }
+
+  private boolean isDeferred(final ForeignKey key) {
+    if (key.deferral() == ForeignKey.Deferral.NOT_DEFERRABLE)
+      return false;
+    Boolean mode = constraintModes == null ? null : constraintModes.get(key.name());
+    if (mode == null)
+      mode = allConstraintsDeferred;
+    return mode != null ? mode : key.deferral() == ForeignKey.Deferral.INITIALLY_DEFERRED;
   }
 
   public TransactionIndexContext getIndexChanges() {

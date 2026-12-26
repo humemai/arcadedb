@@ -38,13 +38,14 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 
 /**
  * What the foreign keys of a transaction still have to check (fork issue #228). Every change of an index that holds a key leaves a
  * note: a referring record took a key, or a referenced record lost one. A note names a key value, and the check reads the state of
  * that value, so a write that was taken back leaves a note that finds nothing to refuse.
  * <ol>
- * <li>{@link #checkStatement()}, at the end of a statement of the {@code postgresql} language and at the start of every commit,
+ * <li>{@link #checkStatement}, at the end of a statement of the {@code postgresql} language and at the start of every commit,
  * runs the referential actions and checks the view of the transaction: {@link ForeignKeyException}.</li>
  * <li>{@link #checkCommitted()}, inside the commit and under its file locks, reads the committed state again, because the page
  * versions do not see that one transaction removed a key while another added a record that refers to it. The commit of a
@@ -62,9 +63,9 @@ final class ForeignKeyChecks {
 
   /**
    * @param value   the key, in the types of the index that changed
-   * @param removed for the referenced side, the records that lost the key
+   * @param records for the referenced side, the records that lost the key, else the last record that took it
    */
-  private record Note(ForeignKeys.Resolved key, boolean referencedSide, Object[] value, Set<RID> removed) {
+  private record Note(ForeignKeys.Resolved key, boolean referencedSide, Object[] value, Set<RID> records) {
   }
 
   /** The records that the changes of this transaction add to a key of an index, and take from it. */
@@ -74,8 +75,14 @@ final class ForeignKeyChecks {
   private final DatabaseInternal        database;
   private final TransactionIndexContext changes;
   private final Map<Id, Note>           all     = new LinkedHashMap<>();
-  private final Map<Id, Note>           pending = new LinkedHashMap<>();
+  // In this map and the next, entries are only added: what takes some out makes a new map, which leaves the one a mark holds as
+  // it was (fork issue #958)
+  private       Map<Id, Note>           pending = new LinkedHashMap<>();
+  // what is checked later than the statement that wrote it, its actions run
+  private       Map<Id, Note>           postponed = new LinkedHashMap<>();
   private final IntHashSet              files   = new IntHashSet();
+  // the losses of a key that were acted on, to give back to their notes when the actions are taken back
+  private final List<Map.Entry<Note, List<RID>>> acted = new ArrayList<>();
 
   ForeignKeyChecks(final DatabaseInternal database, final TransactionIndexContext changes) {
     this.database = database;
@@ -88,26 +95,99 @@ final class ForeignKeyChecks {
         // MATCH SIMPLE: a key with a null is not checked
         return;
     final Id id = new Id(key.type(), key.key().name(), referencedSide, new TransactionIndexContext.ComparableKey(value));
-    final Note note = all.computeIfAbsent(id, k -> new Note(key, referencedSide, value.clone(), new LinkedHashSet<>(1)));
-    if (referencedSide && rid != null)
-      note.removed().add(rid);
+    Note note = all.get(id);
+    if (note == null || !note.key().equals(key)) {
+      // ALTER CONSTRAINT changed the key since the note was made
+      note = new Note(key, referencedSide, value.clone(), note == null ? new LinkedHashSet<>(1) : note.records());
+      all.put(id, note);
+    }
+    if (!referencedSide)
+      note.records().clear();
+    if (rid != null)
+      note.records().add(rid);
     pending.put(id, note);
   }
 
-  /** Runs the referential actions of what changed since the last call, then checks it, in the view of the transaction. */
-  void checkStatement() {
+  /** How much waited to be checked, and how much was acted on, when {@link #mark()} was called. */
+  record Mark(Map<Id, Note> postponed, int postponedSize, Map<Id, Note> pending, int pendingSize, int acted) {
+  }
+
+  /** The checks that wait now, or null for none: a statement that is taken back leaves no other (fork issue #958). */
+  Mark mark() {
+    return postponed.isEmpty() && pending.isEmpty() && acted.isEmpty() ? null
+        : new Mark(postponed, postponed.size(), pending, pending.size(), acted.size());
+  }
+
+  void restore(final Mark mark) {
+    while (acted.size() > (mark == null ? 0 : mark.acted())) {
+      final Map.Entry<Note, List<RID>> last = acted.removeLast();
+      last.getKey().records().addAll(last.getValue());
+    }
+    postponed = mark == null ? new LinkedHashMap<>() : truncate(mark.postponed(), mark.postponedSize());
+    pending = mark == null ? new LinkedHashMap<>() : truncate(mark.pending(), mark.pendingSize());
+  }
+
+  private static Map<Id, Note> truncate(final Map<Id, Note> notes, final int size) {
+    int position = 0;
+    for (final var entries = notes.keySet().iterator(); entries.hasNext(); position++) {
+      entries.next();
+      if (position >= size)
+        entries.remove();
+    }
+    return notes;
+  }
+
+  /** Whether a check of the key, or of the table of the name, is still to come. */
+  boolean isPostponed(final String typeName) {
+    for (final Note note : postponed.values())
+      // either table of the key: a change of the schema of the other one would leave the check nothing to read
+      if (typeName.equals(note.key().key().referencedType()) || typeName.equals(note.key().type()))
+        return true;
+    return false;
+  }
+
+  /**
+   * Checks what {@code later} no longer puts off, with what changed since the last call: at the commit, and when
+   * {@code SET CONSTRAINTS} makes a key immediate.
+   */
+  void checkPostponed(final Predicate<ForeignKey> later) {
+    final Map<Id, Note> due = new LinkedHashMap<>();
+    final Map<Id, Note> waiting = new LinkedHashMap<>();
+    postponed.forEach((id, note) -> (later.test(note.key().key()) ? waiting : due).put(id, note));
+    postponed = waiting;
+    // in the order in which it was written, which says whose violation is told
+    final boolean putOff = !due.isEmpty();
+    due.putAll(pending);
+    pending = due;
+    try {
+      checkStatement(later);
+    } catch (final ForeignKeyException e) {
+      if (putOff)
+        e.markPutOff();
+      throw e;
+    }
+  }
+
+  /**
+   * Runs the referential actions of what changed since the last call, then checks it, in the view of the transaction, but for the
+   * keys that {@code later} puts off: their actions run all the same, and {@code RESTRICT} is never put off.
+   */
+  void checkStatement(final Predicate<ForeignKey> later) {
     final Map<Id, Note> checking = new LinkedHashMap<>();
     try {
       for (int round = 0; !pending.isEmpty(); round++) {
         if (round == MAX_ROUNDS)
           throw new ForeignKeyException("54001", "The referential actions of the foreign keys do not come to an end");
-        final Map<Id, Note> batch = new LinkedHashMap<>(pending);
-        pending.clear();
+        final Map<Id, Note> batch = pending;
+        pending = new LinkedHashMap<>();
         checking.putAll(batch);
         act(batch.values());
       }
-      for (final Note note : checking.values())
-        verify(note);
+      for (final Map.Entry<Id, Note> entry : checking.entrySet())
+        if (later.test(entry.getValue().key().key()))
+          postponed.put(entry.getKey(), entry.getValue());
+        else
+          verify(entry.getValue());
     } catch (final RuntimeException e) {
       // a caller that goes on is refused again at its commit, unless what it wrote was taken back
       pending.putAll(checking);
@@ -124,8 +204,10 @@ final class ForeignKeyChecks {
       final ForeignKey key = note.key().key();
       final TypeIndex referenced = note.key().referencedIndex();
       // each loss of a key is acted on once: a later one finds other records under the key
-      final List<RID> removed = List.copyOf(note.removed());
-      note.removed().clear();
+      final List<RID> removed = List.copyOf(note.records());
+      if (!removed.isEmpty())
+        acted.add(Map.entry(note, removed));
+      note.records().clear();
       for (final RID rid : removed) {
         final Document row = load(rid);
         final Object[] now = row == null ? null : valueOf(row, referenced.getPropertyNames());
@@ -175,7 +257,7 @@ final class ForeignKeyChecks {
 
   private void verify(final Note note) {
     final ForeignKey key = note.key().key();
-    if (find(note.key().referringIndex(), note.value(), 1).isEmpty())
+    if (!isTaken(note) && find(note.key().referringIndex(), note.value(), 1).isEmpty())
       return;
     if (!note.referencedSide())
       // asked before the lookup, whose answer says whether the referenced table holds the value (fork issue #359)
@@ -190,6 +272,22 @@ final class ForeignKeyChecks {
     throw new ForeignKeyException("23503", "insert or update on table \"" + note.key().type()
         + "\" violates foreign key constraint \"" + key.name() + "\": Key " + text(note.key().referringIndex().getPropertyNames(),
         note.value()) + " is not present in table \"" + key.referencedType() + "\".");
+  }
+
+  /**
+   * Whether the record that took the key last still has it. Asked before the index of the referring columns, which reads all entries of
+   * the key to answer, one for each row that refers to the same record (fork issue #975).
+   */
+  private boolean isTaken(final Note note) {
+    if (note.referencedSide())
+      return false;
+    final TypeIndex referring = note.key().referringIndex();
+    for (final RID rid : note.records()) {
+      final Document row = load(rid);
+      if (row != null && holds(referring, valueOf(row, referring.getPropertyNames()), note.value()))
+        return true;
+    }
+    return false;
   }
 
   /**

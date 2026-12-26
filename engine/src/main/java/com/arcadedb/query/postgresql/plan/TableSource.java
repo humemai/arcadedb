@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.plan;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Binary;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
@@ -45,6 +46,7 @@ import com.arcadedb.index.IndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.postgresql.StatementGuard;
 import com.arcadedb.query.postgresql.catalog.Column;
+import com.arcadedb.query.postgresql.catalog.ColumnType;
 import com.arcadedb.query.postgresql.catalog.EndKey;
 import com.arcadedb.query.postgresql.catalog.Table;
 import com.arcadedb.query.postgresql.eval.Casts;
@@ -74,10 +76,15 @@ import com.arcadedb.engine.PageManager;
 import com.arcadedb.engine.timeseries.TimeSeriesEngine;
 import com.arcadedb.engine.timeseries.TimeSeriesGateway;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.utility.DateUtils;
 import com.arcadedb.utility.IntHashSet;
 import com.arcadedb.utility.MultiIterator;
 import com.arcadedb.utility.ScanPressureReporter;
 import java.io.IOException;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -504,7 +511,7 @@ public final class TableSource implements RelationSource {
     if (column.kind() != Column.Kind.PROPERTY || column.property() == null)
       return null;
     final Property property = table.documentType().getPropertyIfExists(column.property());
-    return property != null && IndexRange.has(property.getType()) ? IndexRange.all(column, property.getType()) : null;
+    return property != null && IndexRange.has(property.getType()) && hasKeys(property) ? IndexRange.all(column, property.getType()) : null;
   }
 
   private TypeIndex rangeIndex(final Column column) {
@@ -738,8 +745,7 @@ public final class TableSource implements RelationSource {
       boolean known = !names.isEmpty();
       for (final String name : names) {
         final Property property = type.getPropertyIfExists(name);
-        known &= property != null && (property.getType() == Type.INTEGER || property.getType() == Type.LONG
-            || property.getType() == Type.SHORT || property.getType() == Type.STRING);
+        known &= property != null && hasKeys(property);
       }
       if (known)
         out.add(new IndexedProperties(List.copyOf(names), index.isUnique()));
@@ -847,17 +853,21 @@ public final class TableSource implements RelationSource {
     return List.<Object[]>of(indexKeys);
   }
 
+  /** The order of columns that an index has, read from its start or, for {@code DESC} on all of them, from its end (fork issue #977). */
+  record IndexOrder(List<Column> columns, boolean descending) {
+  }
+
   /**
-   * Whether an index holds the rows of this lookup of one key in the ascending order of these columns (fork issue #957): {@code state =
-   * 'new' ORDER BY id} with an index on {@code (state, id)}. Only for integers, whose order is the same in the index and in SQL, and not
-   * for a column that can be {@code NULL}, which the index has first.
+   * Whether an index holds the rows of this lookup of one key in the order of these columns (fork issue #957): {@code state = 'new' ORDER
+   * BY id} with an index on {@code (state, id)}. Only for the types whose order is the same in the index and in SQL, integers, dates,
+   * times, and {@code uuid}, and not for a column that can be {@code NULL}, which the index has first.
    */
-  boolean holdsInOrder(final List<Column> order) {
+  boolean holdsInOrder(final IndexOrder order) {
     final DocumentType type = table.documentType();
-    return order.stream().allMatch(column -> !column.nullable() && column.kind() == Column.Kind.PROPERTY && column.property() != null
-        && type.getPropertyIfExists(column.property()) instanceof Property property && (property.getType() == Type.INTEGER
-        || property.getType() == Type.LONG || property.getType() == Type.SHORT))
-        && !(key instanceof Evaluable.Constant constant && constant.value() instanceof List) && indexInOrder(order) != null;
+    return order.columns().stream().allMatch(column -> !column.nullable() && column.kind() == Column.Kind.PROPERTY && column.property() != null
+        && type.getPropertyIfExists(column.property()) instanceof Property property && hasKeys(property)
+        && (property.getType() != Type.STRING || column.type() == ColumnType.UUID))
+        && !(key instanceof Evaluable.Constant constant && constant.value() instanceof List) && indexInOrder(order.columns()) != null;
   }
 
   private TypeIndex indexInOrder(final List<Column> order) {
@@ -880,9 +890,9 @@ public final class TableSource implements RelationSource {
    * all rows: commits overlap the read, a record does not have the key of its entry any more, the rows are over the memory, or the
    * transaction is {@code REPEATABLE READ} and can hold pages of an earlier state.
    */
-  List<Object[]> firstInOrder(final List<Column> order, final Evaluable where, final long wanted, final BuildMemory memory) {
+  List<Object[]> firstInOrder(final IndexOrder order, final Evaluable where, final long wanted, final BuildMemory memory) {
     final DocumentType type = table.documentType();
-    final TypeIndex index = indexInOrder(order);
+    final TypeIndex index = indexInOrder(order.columns());
     final Object[] single = prefix == null ? singleKey(type) : null;
     final List<Object[]> keys = prefix != null ? prefixKeys(type) : single == null ? List.of() : List.<Object[]>of(single);
     final TransactionContext tx = ((DatabaseInternal) database).getTransactionIfExists();
@@ -908,11 +918,13 @@ public final class TableSource implements RelationSource {
     return null;
   }
 
-  private List<Object[]> firstEntries(final TypeIndex index, final Object[] keys, final List<Column> order, final Evaluable where,
+  private List<Object[]> firstEntries(final TypeIndex index, final Object[] keys, final IndexOrder order, final Evaluable where,
       final long wanted, final BuildMemory memory, final int[] read) {
     final List<Object[]> rows = new ArrayList<>();
     final StatementGuard guard = StatementGuard.current();
-    try (final IndexCursor cursor = index.rangeForQuery(true, bound(keys, true), true, bound(keys, false), true)) {
+    final boolean ascending = !order.descending();
+    final List<Column> columns = order.columns();
+    try (final IndexCursor cursor = index.rangeForQuery(ascending, bound(keys, ascending), true, bound(keys, !ascending), true)) {
       while (rows.size() < wanted && cursor.hasNext()) {
         guard.tick();
         final Identifiable entry = cursor.next();
@@ -926,10 +938,13 @@ public final class TableSource implements RelationSource {
           // deleted by a commit after the entry was read: no row any more
           continue;
         }
-        for (int i = 0; i < order.size(); i++)
-          if (!(record.get(order.get(i).property()) instanceof Number value && cursor.getKeys()[keys.length + i] instanceof Number held
-              && value.longValue() == held.longValue()))
+        for (int i = 0; i < columns.size(); i++) {
+          final Object value = record.get(columns.get(i).property());
+          final Object held = cursor.getKeys()[keys.length + i];
+          final PgType valueType = PgType.of(columns.get(i).type());
+          if (value == null || held == null || !Casts.fromEngine(value, valueType).equals(Casts.fromEngine(held, valueType)))
             return null;
+        }
         final Object[] row = belongs(record) ? rowOf(record) : null;
         if (row == null || where != null && !Boolean.TRUE.equals(where.eval(row)))
           continue;
@@ -1099,8 +1114,24 @@ public final class TableSource implements RelationSource {
     final Property property = type.getPropertyIfExists(column.property());
     if (property == null || keyIndex(type, column.property()) == null)
       return false;
-    final Type propertyType = property.getType();
-    return propertyType == Type.INTEGER || propertyType == Type.LONG || propertyType == Type.SHORT || propertyType == Type.STRING;
+    return hasKeys(property);
+  }
+
+  /**
+   * Whether a lookup knows how an index holds the values of a property. Not those of a {@code uuid} whose pattern another language took
+   * away: the letters can be in upper case then. Not nanoseconds either, whose range has no infinity, and not times when {@code
+   * arcadedb.dateTimeImplementation} is not the default: a {@code Date} drops the microseconds of a key, and a {@code ZonedDateTime} of
+   * another zone is not found again when the same transaction updates its row. The class of a key is that of the global setting, whatever
+   * the database has for its records ({@code BinaryTypes.getClassFromType}).
+   */
+  private boolean hasKeys(final Property property) {
+    return switch (property.getType()) {
+      case INTEGER, LONG, SHORT, DATE -> true;
+      case DATETIME, DATETIME_SECOND, DATETIME_MICROS -> GlobalConfiguration.DATE_TIME_IMPLEMENTATION.getValue() == LocalDateTime.class;
+      case STRING -> CreateTablePlan.UUID_PATTERN.equals(property.getRegexp()) || table.columns().stream()
+          .noneMatch(column -> column.type() == ColumnType.UUID && property.getName().equals(column.property()));
+      default -> false;
+    };
   }
 
   @Override
@@ -2313,6 +2344,15 @@ public final class TableSource implements RelationSource {
     if (propertyType == Type.STRING)
       return value instanceof String ? value : value instanceof EnumValue label ? label.label()
           : value instanceof PaddedText padded ? padded.text() : NO_MATCH;
+    if (propertyType == Type.DATE)
+      return value instanceof LocalDate ? value : NO_MATCH;
+    if (IndexRange.isTime(propertyType)) {
+      // an instant is stored as its time in UTC
+      final LocalDateTime time = value instanceof LocalDateTime local ? local : value instanceof OffsetDateTime instant
+          ? instant.withOffsetSameInstant(ZoneOffset.UTC).toLocalDateTime() : null;
+      // the index has the precision of the property, a record from before the property had it can have more: the caller compares the record
+      return time == null ? NO_MATCH : time.truncatedTo(DateUtils.getPrecisionFromType(propertyType));
+    }
     final long number;
     if (value instanceof Number integral && !(value instanceof BigDecimal) && !(value instanceof Float)
         && !(value instanceof Double))

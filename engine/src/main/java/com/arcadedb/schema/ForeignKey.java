@@ -38,7 +38,7 @@ import java.util.Objects;
  * @param referencedColumns the referenced properties, one for each referring one, in the same order
  */
 public record ForeignKey(String name, List<String> columns, String referencedType, List<String> referencedColumns, Action onDelete,
-    Action onUpdate) {
+    Action onUpdate, Deferral deferral) {
 
   /**
    * The custom value of a type that holds its foreign keys. Custom values are open to users, so the ones the engine acts on have
@@ -52,7 +52,13 @@ public record ForeignKey(String name, List<String> columns, String referencedTyp
     NO_ACTION, RESTRICT, CASCADE, SET_NULL
   }
 
+  /** When the key is checked: at the end of each statement, or for a deferrable one at the commit (fork issue #958). */
+  public enum Deferral {
+    NOT_DEFERRABLE, INITIALLY_IMMEDIATE, INITIALLY_DEFERRED
+  }
+
   public ForeignKey {
+    Objects.requireNonNull(deferral, "deferral");
     Objects.requireNonNull(name, "name");
     Objects.requireNonNull(referencedType, "referencedType");
     Objects.requireNonNull(onDelete, "onDelete");
@@ -82,6 +88,8 @@ public record ForeignKey(String name, List<String> columns, String referencedTyp
       json.put("references", new JSONArray(key.referencedColumns));
       json.put("onDelete", key.onDelete.name());
       json.put("onUpdate", key.onUpdate.name());
+      if (key.deferral != Deferral.NOT_DEFERRABLE)
+        json.put("deferral", key.deferral.name());
       array.put(json);
     }
     return array.toString();
@@ -95,7 +103,8 @@ public record ForeignKey(String name, List<String> columns, String referencedTyp
       final JSONObject json = array.getJSONObject(i);
       keys.add(new ForeignKey(json.getString("name"), strings(json.getJSONArray("columns")), json.getString("table"),
           strings(json.getJSONArray("references")), Action.valueOf(json.getString("onDelete", Action.NO_ACTION.name())),
-          Action.valueOf(json.getString("onUpdate", Action.NO_ACTION.name()))));
+          Action.valueOf(json.getString("onUpdate", Action.NO_ACTION.name())),
+          Deferral.valueOf(json.getString("deferral", Deferral.NOT_DEFERRABLE.name()))));
     }
     return keys;
   }

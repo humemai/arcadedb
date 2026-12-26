@@ -185,6 +185,7 @@ class AstTest {
       case CloseStatement s -> "close";
       case DiscardSequencesStatement s -> "discard sequences";
       case AlterRenameStatement s -> "alter rename";
+      case SetConstraintsStatement s -> "set constraints";
     };
     assertThat(statementKind).isEqualTo("empty");
 

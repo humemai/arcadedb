@@ -48,7 +48,7 @@ class PostgreSQLSqlBranchCensusTest {
   /** Every line of the executor that names "sql" in code, and what is decided for the postgresql language. */
   private static final Map<String, String> DECISIONS = new TreeMap<>(Map.ofEntries(
       Map.entry("final Statement inner = \"sql\".equalsIgnoreCase(query.language) ? parseStatement(copy.getQuery()) : null;",
-          "COPY: refused for the postgresql language before this line (refuseCopyInLanguage, 0A000), out of the first step"),
+          "COPY: the postgresql language runs the query of a COPY itself, so nothing is parsed here for it (fork issue #959)"),
       Map.entry("parsedStatement = \"sql\".equalsIgnoreCase(query.language) ? parseStatement(query.query) : null;", SQL_ONLY_PARSE),
       Map.entry("recordPostgresProfile(profile, \"sql\", queryText);",
           "the metrics label of a statement that failed before its language was known"),
@@ -61,7 +61,7 @@ class PostgreSQLSqlBranchCensusTest {
       Map.entry("final PostgresPortal portal = preparedStatement != null ? PostgresPortal.bindFrom(preparedStatement) : new PostgresPortal(\"\", \"sql\");",
           "the portal of a Bind that names no statement is empty and SQL: it runs nothing"),
       Map.entry("if (\"sql\".equalsIgnoreCase(portal.language)) {",
-          "COPY at Parse: refused for the postgresql language before this line (refuseCopyInLanguage, 0A000)"),
+          "COPY at Parse: only SQL parses the query here; the postgresql language runs it at Execute (fork issue #959)"),
       Map.entry("portal.sqlStatement = sqlEngine.parse(toEngineText(\"sql\", portal.copyStatement.getQuery()), (DatabaseInternal) database);",
           "COPY at Parse, SQL only: see the line before"),
       Map.entry("case \"sql\":", "the Parse of a SQL statement; the postgresql language has the case after it: transaction control is the wire's, "

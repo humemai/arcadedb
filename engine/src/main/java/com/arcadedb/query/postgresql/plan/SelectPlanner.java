@@ -96,6 +96,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -968,7 +969,7 @@ public class SelectPlanner {
     final WindowStage windows = windowScope.isEmpty() ? null : windowScope.stage(group == null ? -1 : group.rowWidth(),
         groupBy == null ? List.of() : groupBy.keys());
     // a volatile call or a subquery in WHERE must not run again when the rows have to be sorted after all
-    final List<Column> indexOrder = limit == null || grouping || select.distinct() || distinctOn || windows != null || gate != null
+    final TableSource.IndexOrder indexOrder = limit == null || grouping || select.distinct() || distinctOn || windows != null || gate != null
         || where != null && !where.isPure() || !(source instanceof TableSource ordered) ? null : indexOrder(select.orderBy(), sortKeys, targets, ordered);
     // the plan lines are built when they are read (EXPLAIN, the plan of a result set): a statement is planned on every call
     final PlanSteps steps = new PlanSteps(source.planLines(), exactReason, gate != null, where, group == null ? -1 : group.keyCount(),
@@ -1010,22 +1011,29 @@ public class SelectPlanner {
 
   /**
    * The columns of {@code ORDER BY} without those that the lookup of the table gives one value, when an index has its rows in their order
-   * (fork issue #957), {@code null} otherwise.
+   * (fork issue #957), {@code null} otherwise. All of them have the same direction then.
    */
-  private static List<Column> indexOrder(final List<SortItem> items, final List<SelectPlan.SortKey> keys, final KeyTargets targets,
+  private static TableSource.IndexOrder indexOrder(final List<SortItem> items, final List<SelectPlan.SortKey> keys, final KeyTargets targets,
       final TableSource table) {
     if (table.access() != TableSource.Access.INDEX)
       return null;
-    final List<Column> order = new ArrayList<>();
+    final List<Column> columns = new ArrayList<>();
+    boolean descending = false;
     for (int i = 0; i < keys.size(); i++) {
-      if (items.get(i).direction() == SortItem.Direction.DESC || !(targets.value(keys.get(i).position()) instanceof Evaluable.Slot slot)
+      if (!(targets.value(keys.get(i).position()) instanceof Evaluable.Slot slot)
           || slot.index() >= table.table().columns().size())
         return null;
       final Column column = table.table().columns().get(slot.index());
-      if (!table.keyColumns().contains(column) && !order.contains(column))
-        order.add(column);
+      if (table.keyColumns().contains(column) || columns.contains(column))
+        continue;
+      final boolean down = items.get(i).direction() == SortItem.Direction.DESC;
+      if (!columns.isEmpty() && down != descending)
+        return null;
+      descending = down;
+      columns.add(column);
     }
-    return !order.isEmpty() && table.holdsInOrder(order) ? order : null;
+    final TableSource.IndexOrder order = new TableSource.IndexOrder(columns, descending);
+    return !columns.isEmpty() && table.holdsInOrder(order) ? order : null;
   }
 
   /**
@@ -2992,7 +3000,8 @@ public class SelectPlanner {
   private static boolean holds(final Evaluable array, final PgType values) {
     final PgType element = ValueInput.elementType(array.typeName());
     // a cast to character varying(n) cuts a text
-    return element != null && (element.isInteger() && values.isInteger() ? values.compareTo(element) <= 0 : element == PgType.TEXT && values == PgType.TEXT);
+    return element != null && (element.isInteger() && values.isInteger() ? values.compareTo(element) <= 0
+        : element == values && (element == PgType.TEXT || element.hasOwnKeys()));
   }
 
   /**
@@ -3059,7 +3068,7 @@ public class SelectPlanner {
 
   /** Whether the values of a subquery of this type can be looked up in an index on a column of the other one, see {@link #fitsKey}. */
   private static boolean hasKeysOf(final PgType column, final PgType subquery) {
-    return (subquery.isInteger() || subquery.isText()) && fitsKey(column, new Evaluable.Constant(subquery, null));
+    return (subquery.isInteger() || subquery.isText() || subquery.hasOwnKeys()) && fitsKey(column, new Evaluable.Constant(subquery, null));
   }
 
   /** Whether a read is large enough that it may cost more than a subquery that no row would have asked for (fork issue #856). */
@@ -3116,7 +3125,7 @@ public class SelectPlanner {
     return values.stream().map(value -> {
       final Object key = asKey(column, new Evaluable.Constant(type, value)).eval(new Object[0]);
       // there is no array of character(n), and as text it equals the same values of the column
-      return key instanceof PaddedText padded ? padded.text() : key;
+      return key instanceof PaddedText padded ? padded.text() : column == PgType.UUID ? UUID.fromString((String) key) : key;
     }).toList();
   }
 
@@ -3151,7 +3160,7 @@ public class SelectPlanner {
    */
   private TableSource pathOfConstants(final TableSource table, final List<Expression> terms, final ExpressionCompiler compiler,
       final boolean joined, final boolean oneIsEqual) {
-    TableSource best = table;
+    final List<TableSource> byOneColumn = new ArrayList<>();
     final Map<String, Column> columnOf = new HashMap<>();
     final Map<String, Evaluable> valueOf = new HashMap<>();
     // the equality on each property, for a sample
@@ -3186,16 +3195,22 @@ public class SelectPlanner {
         return candidate;
       if (candidate != null) {
         termOf.putIfAbsent(candidate.keyColumns().get(0).property(), conjunct);
-        if (best.access() == TableSource.Access.SCAN || findsFewer(candidate, best, termOf, compiler))
-          best = candidate;
+        byOneColumn.add(candidate);
       }
       final Column kept = keepKey(table, left, right, columnOf, valueOf);
       final Column keyed = kept != null ? kept : keepKey(table, right, left, columnOf, valueOf);
       if (keyed != null)
         termOf.putIfAbsent(keyed.property(), conjunct);
     }
-    final TableSource lookup = ranged(table, bestLookup(table, best, columnOf, valueOf, termOf, compiler), terms, columnOf, valueOf,
-        termOf, compiler);
+    TableSource best = uniqueLookup(table, byOneColumn, columnOf, valueOf);
+    if (best == null) {
+      best = table;
+      for (final TableSource candidate : byOneColumn)
+        if (best.access() == TableSource.Access.SCAN || findsFewer(candidate, best, termOf, compiler))
+          best = candidate;
+      best = bestLookup(table, best, columnOf, valueOf, termOf, compiler);
+    }
+    final TableSource lookup = ranged(table, best, terms, columnOf, valueOf, termOf, compiler);
     final TableSource chosen = lookup.access() == TableSource.Access.SCAN ? narrowed(table, terms, compiler) : lookup;
     if (listOf.isEmpty())
       return chosen;
@@ -3402,6 +3417,8 @@ public class SelectPlanner {
       return chosen;
     final Set<String> keyed = chosen.keyColumns().stream().map(Column::property).collect(Collectors.toSet());
     TableSource best = chosen;
+    // of two indexes that start with the same columns only one lookup is counted
+    final Set<List<String>> starts = new HashSet<>();
     for (final TableSource.IndexedProperties index : table.indexedProperties()) {
       final List<String> properties = index.properties();
       int leading = 0;
@@ -3411,7 +3428,7 @@ public class SelectPlanner {
         continue;
       final String next = properties.get(leading);
       final IndexRange range = rangeOf.values().stream().filter(of -> of.column().property().equals(next)).findFirst().orElse(null);
-      if (range == null)
+      if (range == null || !starts.add(properties.subList(0, leading + 1)))
         continue;
       final TableSource candidate = lookupBy(table, properties.subList(0, leading), columnOf, valueOf).withKeyRange(range);
       if (best == chosen || findsFewer(candidate, best, termOf, compiler))
@@ -3461,7 +3478,8 @@ public class SelectPlanner {
       return;
     final Evaluable value = compiler.compile(valueSide);
     if (value.isConstant())
-      rangeOf.put(column.name(), before.narrow(operator, ExpressionCompiler.untypedAs(value, slot.type())));
+      rangeOf.put(column.name(), before.narrow(operator, fitsKey(slot.type(), value) ? asKey(slot.type(), value)
+          : ExpressionCompiler.untypedAs(value, slot.type())));
   }
 
   /**
@@ -3482,14 +3500,30 @@ public class SelectPlanner {
   }
 
   /**
+   * The lookup by all columns of a unique index, {@code null} when the equalities give none. It finds one row at most, so it is taken
+   * before the entries of any other index are counted (fork issue #976).
+   */
+  private static TableSource uniqueLookup(final TableSource table, final List<TableSource> byOneColumn, final Map<String, Column> columnOf,
+      final Map<String, Evaluable> valueOf) {
+    for (final TableSource candidate : byOneColumn)
+      if (candidate.isUniqueLookup())
+        return candidate;
+    if (!columnOf.isEmpty())
+      for (final TableSource.IndexedProperties index : table.indexedProperties())
+        if (index.unique() && columnOf.keySet().containsAll(index.properties()))
+          return lookupBy(table, index.properties(), columnOf, valueOf);
+    return null;
+  }
+
+  /**
    * The best lookup by an index that starts with columns of the equalities (fork issue #683): {@code a = 1 AND b = 2} reads an index on
    * {@code (a, b)} by both, and {@code a = 1} reads it by the first when no index on {@code a} alone is there. {@code best} is the
    * lookup by one column, or the scan. A lookup by more columns is taken unless the other one finds fewer rows, and a lookup by as many
-   * or less when it finds fewer (fork issue #782). A lookup of all columns of a unique index is taken at once.
+   * or less when it finds fewer (fork issue #782). Of a unique index some columns are missing here, see {@link #uniqueLookup}.
    */
   private TableSource bestLookup(final TableSource table, final TableSource best, final Map<String, Column> columnOf,
       final Map<String, Evaluable> valueOf, final Map<String, Expression> termOf, final ExpressionCompiler compiler) {
-    if (columnOf.isEmpty() || best.isUniqueLookup())
+    if (columnOf.isEmpty())
       return best;
     // the lists of columns that a lookup can use, each one the start of an index
     final Set<List<String>> starts = new HashSet<>();
@@ -3497,9 +3531,6 @@ public class SelectPlanner {
       int leading = 0;
       while (leading < index.properties().size() && columnOf.containsKey(index.properties().get(leading)))
         leading++;
-      if (index.unique() && leading == index.properties().size())
-        // one row at most
-        return lookupBy(table, index.properties(), columnOf, valueOf);
       if (leading > 0)
         starts.add(index.properties().subList(0, leading));
     }
@@ -3594,7 +3625,13 @@ public class SelectPlanner {
     final boolean unknownText = keyType == PgType.UNKNOWN && keySide.eval(new Object[0]) instanceof String;
     return (columnType.isInteger() && keyType.isInteger()) || (columnType.isString() && (keyType.isString() || unknownText))
         || columnType == PgType.ENUM && (keyType == PgType.ENUM || unknownText)
+        || columnType.hasOwnKeys() && (keyType == columnType || unknownText || isWidened(keyType, columnType))
         || columnType == PgType.BPCHAR && (keyType.isText() || unknownText) || keyType == PgType.BPCHAR && PgType.sameTextKeys(columnType, keyType);
+  }
+
+  /** Whether a comparison of the two takes a value of the first type as one of the second: midnight of a day, a time of the session. */
+  private static boolean isWidened(final PgType type, final PgType column) {
+    return type == PgType.DATE && column.isDateTime() || type == PgType.TIMESTAMP && column == PgType.TIMESTAMPTZ;
   }
 
   /**
@@ -3602,8 +3639,8 @@ public class SelectPlanner {
    * spaces at its end, unless it is a {@code text}, which is compared as it is (fork issue #872).
    */
   private static Evaluable asKey(final PgType columnType, final Evaluable constant) {
-    return columnType == PgType.BPCHAR && constant.type() != PgType.TEXT
-        ? ExpressionCompiler.constantAs(constant, PgType.BPCHAR) : constant;
+    return columnType == PgType.BPCHAR && constant.type() != PgType.TEXT || columnType.hasOwnKeys()
+        ? ExpressionCompiler.constantAs(constant, columnType) : constant;
   }
 
   // ---- grouping ----

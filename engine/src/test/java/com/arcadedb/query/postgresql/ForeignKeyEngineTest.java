@@ -24,8 +24,10 @@ import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.ForeignKeyException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.ForeignKey;
+import com.sun.management.ThreadMXBean;
 import org.junit.jupiter.api.Test;
 
+import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CyclicBarrier;
@@ -36,6 +38,7 @@ import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * The foreign keys the engine holds for every language (fork issue #228), declared on types that {@code sql} made: the checks at
@@ -52,7 +55,8 @@ class ForeignKeyEngineTest extends TestHelper {
     database.command("sql", "CREATE PROPERTY child.pid INTEGER");
     database.command("sql", "CREATE INDEX ON child (pid) NOTUNIQUE");
     database.getSchema().getType("child").setCustomValue(ForeignKey.CUSTOM_KEY, ForeignKey.toJson(
-        List.of(new ForeignKey("child_pid_fkey", List.of("pid"), "parent", List.of("id"), onDelete, onUpdate))));
+        List.of(new ForeignKey("child_pid_fkey", List.of("pid"), "parent", List.of("id"), onDelete, onUpdate,
+            ForeignKey.Deferral.NOT_DEFERRABLE))));
     write("sql", "INSERT INTO parent SET id = 1");
     write("sql", "INSERT INTO parent SET id = 2");
     write("sql", "INSERT INTO child SET id = 10, pid = 1");
@@ -108,6 +112,47 @@ class ForeignKeyEngineTest extends TestHelper {
       database.command("sql", "DELETE FROM child WHERE id = 14").close();
     });
     assertThat(count("child")).isEqualTo(2);
+  }
+
+  /** The check of a new row does not read the entries of all rows that refer to the same record (fork issue #975). */
+  @Test
+  void theOtherRowsOfAKeyAreNotReadForANewOne() {
+    schema(ForeignKey.Action.NO_ACTION, ForeignKey.Action.NO_ACTION);
+    final ThreadMXBean threads = (ThreadMXBean) ManagementFactory.getThreadMXBean();
+    assumeTrue(threads.isThreadAllocatedMemorySupported() && threads.isThreadAllocatedMemoryEnabled());
+    final int rows = 5_000;
+    database.transaction(() -> {
+      for (int i = 0; i < rows; i++)
+        database.newVertex("child").set("id", (long) i, "pid", 2).save();
+    });
+    // what one check takes, the fewest of some runs. The one row of parent 1 was made by schema()
+    final long[] fewest = { Long.MAX_VALUE, Long.MAX_VALUE };
+    for (int run = 0; run < 20; run++)
+      for (int parent = 1; parent <= 2; parent++) {
+        final int pid = parent;
+        database.begin();
+        database.newVertex("child").set("id", -1L, "pid", pid).save();
+        final long before = threads.getCurrentThreadAllocatedBytes();
+        checkNow();
+        fewest[parent - 1] = Math.min(fewest[parent - 1], threads.getCurrentThreadAllocatedBytes() - before);
+        database.rollback();
+      }
+    // an entry that is read takes more than its record id
+    assertThat(fewest[1] - fewest[0]).as("bytes of the check: %d beside one row, %d beside %d rows", fewest[0], fewest[1], rows)
+        .isLessThan(rows * 8L);
+  }
+
+  /** The row that took a key last can lose it again, and another row of the transaction still has it. */
+  @Test
+  void anEarlierRowOfTheTransactionStillRefersToNothing() {
+    schema(ForeignKey.Action.NO_ACTION, ForeignKey.Action.NO_ACTION);
+    for (final String last : List.of("DELETE FROM child WHERE id = 12", "UPDATE child SET pid = 1 WHERE id = 12"))
+      assertThatThrownBy(() -> database.transaction(() -> {
+        database.command("sql", "INSERT INTO child SET id = 11, pid = 99").close();
+        database.command("sql", "INSERT INTO child SET id = 12, pid = 99").close();
+        database.command("sql", last).close();
+      })).hasStackTraceContaining("violates foreign key constraint");
+    assertThat(count("child")).isEqualTo(1);
   }
 
   @Test

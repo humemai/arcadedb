@@ -118,7 +118,7 @@ public final class CreateTablePlan {
   private static final long MS_IN_A_DAY = 86_400_000L;
 
   /** What a {@code STRING} property of a {@code uuid} column holds, which the engine checks for every language. */
-  private static final String UUID_PATTERN = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+  static final String UUID_PATTERN = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 
   /** What a {@code STRING} property of a {@code time} column holds: {@code HH:MM:SS}, and up to six digits of a second without a last 0. */
   private static final String TIME_PATTERN = "([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{0,5}[1-9])?";
@@ -429,7 +429,7 @@ public final class CreateTablePlan {
       if (!KEY_TYPES.contains(referring) || referring == ColumnType.ENUM)
         throw unsupported("A key over a column of type " + referring, reference.position());
     }
-    return new com.arcadedb.schema.ForeignKey(name, key.columns(), target, properties, onDelete, onUpdate);
+    return new com.arcadedb.schema.ForeignKey(name, key.columns(), target, properties, onDelete, onUpdate, reference.deferral());
   }
 
   /**
@@ -574,7 +574,7 @@ public final class CreateTablePlan {
 
   // ------------------------------------------------------------------------------------------------ names
 
-  static Identifier identifier(final Name name) {
+  public static Identifier identifier(final Name name) {
     return new Identifier(name.value(), name.quoted());
   }
 
@@ -730,6 +730,10 @@ public final class CreateTablePlan {
    */
   private End referencedEnd(final String table, final Spec spec, final ForeignKey key) {
     final CreateTableStatement.Reference reference = key.reference();
+    // an edge never stays without its ends, so there is nothing to check later
+    if (reference.deferral() != com.arcadedb.schema.ForeignKey.Deferral.NOT_DEFERRABLE)
+      throw new PostgreSQLFeatureNotSupportedException("A deferrable foreign key of an end of a link table is not supported by the"
+          + " postgresql language (" + reference.position() + ")", "Leave DEFERRABLE out: an edge never stays without its ends");
     final String name = tableName(reference.table(), reference.position());
     if (name.equals(table))
       throw refusedReference(reference.position());

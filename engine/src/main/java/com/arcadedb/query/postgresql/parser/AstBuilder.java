@@ -57,6 +57,8 @@ import com.arcadedb.query.postgresql.ast.DiscardSequencesStatement;
 import com.arcadedb.query.postgresql.ast.DeclareStatement;
 import com.arcadedb.query.postgresql.ast.FetchStatement;
 import com.arcadedb.query.postgresql.ast.Name;
+import com.arcadedb.query.postgresql.ast.SetConstraintsStatement;
+import com.arcadedb.schema.ForeignKey;
 import com.arcadedb.query.postgresql.ast.SelectItem;
 import com.arcadedb.query.postgresql.ast.SelectStatement;
 import com.arcadedb.query.postgresql.ast.SetOperationStatement;
@@ -199,6 +201,9 @@ final class AstBuilder {
       return new CloseStatement(position(command.getStart()), command.closeStmt().name == null ? null : name(command.closeStmt().name));
     if (stmt instanceof DiscardSequencesCommandContext)
       return new DiscardSequencesStatement(position(stmt.getStart()));
+    if (stmt instanceof SetConstraintsCommandContext set)
+      return new SetConstraintsStatement(position(stmt.getStart()),
+          set.names.stream().map(name -> qualifiedName(name, name.getStart())).toList(), set.timing.getType() == PostgreSQLParser.DEFERRED);
     if (stmt instanceof EmptyCommandContext)
       return new EmptyStatement(position(stmt.getStart()));
     throw new IllegalStateException("A statement the parser did not refuse has no tree: " + stmt.getText());
@@ -498,7 +503,9 @@ final class AstBuilder {
     else if (context.RENAME() != null)
       actions.add(new AlterTableStatement.RenameColumn(name(context.from), name(context.to)));
     for (final AlterTableActionContext action : context.actions) {
-      if (action instanceof PostgreSQLParser.SetColumnTypeActionContext set) {
+      if (action instanceof AlterConstraintActionContext alter)
+        actions.add(new AlterTableStatement.AlterConstraint(name(alter.constraint), deferral(alter.constraintAttribute())));
+      else if (action instanceof PostgreSQLParser.SetColumnTypeActionContext set) {
         if (set.collation != null)
           throw new PostgreSQLFeatureNotSupportedException("COLLATE in ALTER COLUMN TYPE is not supported by the postgresql"
               + " language (" + position(set.getStart()) + ")", "Leave COLLATE out");
@@ -515,7 +522,7 @@ final class AstBuilder {
         actions.add(new AlterTableStatement.AddColumn(add.EXISTS() != null, new CreateTableStatement.Column(position(add.column.getStart()),
             name(add.column), type, columnConstraints(add.constraints, type))));
       } else if (action instanceof AddConstraintActionContext add)
-        actions.add(new AlterTableStatement.AddConstraint(tableConstraint(add.tableConstraint())));
+        actions.add(new AlterTableStatement.AddConstraint(tableConstraint(add.tableConstraint()), add.tableConstraint().notValid != null));
       else if (action instanceof SetColumnDefaultActionContext set)
         actions.add(new AlterTableStatement.SetDefault(name(set.column), bExpression(set.bExpr())));
       else if (action instanceof DropColumnDefaultActionContext drop)
@@ -528,6 +535,8 @@ final class AstBuilder {
         actions.add(storage(set.reloptions(), false));
       else if (action instanceof ResetStorageActionContext reset)
         actions.add(storage(reset.reloptions(), true));
+      else if (action instanceof ValidateConstraintActionContext validate)
+        actions.add(new AlterTableStatement.ValidateConstraint(name(validate.constraint)));
       else if (action instanceof SetStatisticsActionContext set)
         actions.add(statistics(set));
       else
@@ -783,7 +792,21 @@ final class AstBuilder {
   private List<CreateTableStatement.Constraint> columnConstraints(final List<ColumnOptionContext> options, final TypeName type) {
     final List<CreateTableStatement.Constraint> constraints = new ArrayList<>();
     boolean collated = false;
+    // the attributes written after a constraint are its own
+    final List<ConstraintAttributeContext> attributes = new ArrayList<>();
     for (final ColumnOptionContext option : options) {
+      if (option.columnConstraintElem() instanceof AttributeColumnConstraintContext attribute) {
+        final ConstraintAttributeContext written = attribute.constraintAttribute();
+        if (option.constraintName != null)
+          throw Diagnostics.syntaxError(written.getStart());
+        final CreateTableStatement.Kind last = constraints.isEmpty() ? null : constraints.getLast().kind();
+        if (last != CreateTableStatement.Kind.FOREIGN_KEY && last != CreateTableStatement.Kind.UNIQUE
+            && last != CreateTableStatement.Kind.PRIMARY_KEY)
+          throw Diagnostics.syntaxError("misplaced " + words(written) + " clause", written.getStart());
+        attributes.add(written);
+        continue;
+      }
+      applyAttributes(constraints, attributes);
       if (!(option.columnConstraintElem() instanceof CollateColumnConstraintContext collate)) {
         constraints.add(columnConstraint(option));
         continue;
@@ -799,6 +822,7 @@ final class AstBuilder {
       if (!COLLATABLE_TYPES.contains(name))
         throw new PostgreSQLEvaluationException("42804", "collations are not supported by type " + name);
     }
+    applyAttributes(constraints, attributes);
     return constraints;
   }
 
@@ -883,20 +907,85 @@ final class AstBuilder {
   }
 
   private CreateTableStatement.Constraint tableConstraint(final TableConstraintContext context) {
+    // as PostgreSQL: CREATE TABLE takes NOT VALID of a CHECK and a foreign key and ignores it, and no key takes it
+    if (context.notValid != null && (context.tableConstraintElem() instanceof UniqueTableConstraintContext
+        || context.tableConstraintElem() instanceof PrimaryKeyTableConstraintContext))
+      throw new PostgreSQLFeatureNotSupportedException((context.tableConstraintElem() instanceof PrimaryKeyTableConstraintContext
+          ? "PRIMARY KEY" : "UNIQUE") + " constraints cannot be marked NOT VALID");
     final Name name = context.constraintName == null ? null : name(context.constraintName);
     final TableConstraintElemContext element = context.tableConstraintElem();
     final SourcePosition position = position(context.getStart());
     if (element instanceof UniqueTableConstraintContext unique)
-      return new CreateTableStatement.Constraint(position, CreateTableStatement.Kind.UNIQUE, name, names(unique.columns), null,
-          null);
+      return attributed(new CreateTableStatement.Constraint(position, CreateTableStatement.Kind.UNIQUE, name, names(unique.columns),
+          null, null), context.constraintAttribute());
     if (element instanceof PrimaryKeyTableConstraintContext primary)
-      return new CreateTableStatement.Constraint(position, CreateTableStatement.Kind.PRIMARY_KEY, name, names(primary.columns),
-          null, null);
+      return attributed(new CreateTableStatement.Constraint(position, CreateTableStatement.Kind.PRIMARY_KEY, name,
+          names(primary.columns), null, null), context.constraintAttribute());
     if (element instanceof CheckTableConstraintContext check)
-      return check(position, name, check.aExpr());
+      return attributed(check(position, name, check.aExpr()), context.constraintAttribute());
     final ForeignKeyTableConstraintContext foreign = (ForeignKeyTableConstraintContext) element;
-    return new CreateTableStatement.Constraint(position, CreateTableStatement.Kind.FOREIGN_KEY, name, names(foreign.columns),
-        null, reference(foreign.references()));
+    return attributed(new CreateTableStatement.Constraint(position, CreateTableStatement.Kind.FOREIGN_KEY, name,
+        names(foreign.columns), null, reference(foreign.references())), context.constraintAttribute());
+  }
+
+  private void applyAttributes(final List<CreateTableStatement.Constraint> constraints,
+      final List<ConstraintAttributeContext> attributes) {
+    if (attributes.isEmpty())
+      return;
+    constraints.set(constraints.size() - 1, attributed(constraints.getLast(), attributes));
+    attributes.clear();
+  }
+
+  /**
+   * The constraint as its attributes make it (fork issue #958). Only a foreign key can be deferrable here: PostgreSQL takes it of a
+   * unique key and a primary key too, and of no check.
+   */
+  private CreateTableStatement.Constraint attributed(final CreateTableStatement.Constraint constraint,
+      final List<ConstraintAttributeContext> attributes) {
+    if (attributes.isEmpty())
+      return constraint;
+    final ForeignKey.Deferral deferral = deferral(attributes);
+    if (deferral == ForeignKey.Deferral.NOT_DEFERRABLE)
+      return constraint;
+    if (constraint.kind() == CreateTableStatement.Kind.CHECK)
+      throw new PostgreSQLEvaluationException("0A000", "CHECK constraints cannot be marked DEFERRABLE");
+    if (constraint.kind() != CreateTableStatement.Kind.FOREIGN_KEY)
+      throw new PostgreSQLFeatureNotSupportedException("A deferrable unique constraint or primary key is not supported by the"
+          + " postgresql language (" + position(attributes.getFirst().getStart()) + ")",
+          "Leave DEFERRABLE out: a unique key is checked when each row is written. A foreign key can be deferrable");
+    final CreateTableStatement.Reference reference = constraint.reference();
+    return new CreateTableStatement.Constraint(constraint.position(), constraint.kind(), constraint.name(), constraint.columns(),
+        null, new CreateTableStatement.Reference(reference.position(), reference.table(), reference.columns(), reference.onDelete(),
+        reference.onUpdate(), deferral));
+  }
+
+  /** ConstraintAttributeSpec of gram.y, with the errors of PostgreSQL for clauses that contradict each other. */
+  private ForeignKey.Deferral deferral(final List<ConstraintAttributeContext> attributes) {
+    Boolean deferrable = null;
+    Boolean deferred = null;
+    for (final ConstraintAttributeContext attribute : attributes) {
+      if (attribute.INITIALLY() != null) {
+        if (deferred != null)
+          throw Diagnostics.syntaxError("multiple INITIALLY IMMEDIATE/DEFERRED clauses not allowed", attribute.getStart());
+        deferred = attribute.DEFERRED() != null;
+      } else {
+        if (deferrable != null)
+          throw Diagnostics.syntaxError("multiple DEFERRABLE/NOT DEFERRABLE clauses not allowed", attribute.getStart());
+        deferrable = attribute.NOT() == null;
+      }
+      if (Boolean.TRUE.equals(deferred) && Boolean.FALSE.equals(deferrable))
+        throw Diagnostics.syntaxError("constraint declared INITIALLY DEFERRED must be DEFERRABLE", attribute.getStart());
+    }
+    if (Boolean.TRUE.equals(deferred))
+      return ForeignKey.Deferral.INITIALLY_DEFERRED;
+    return Boolean.TRUE.equals(deferrable) ? ForeignKey.Deferral.INITIALLY_IMMEDIATE : ForeignKey.Deferral.NOT_DEFERRABLE;
+  }
+
+  private static String words(final ConstraintAttributeContext attribute) {
+    final StringBuilder words = new StringBuilder();
+    for (int i = 0; i < attribute.getChildCount(); i++)
+      words.append(i == 0 ? "" : " ").append(attribute.getChild(i).getText().toUpperCase(Locale.ROOT));
+    return words.toString();
   }
 
   /** A {@code CHECK}, with the text of its expression, which the schema keeps. */
@@ -931,7 +1020,8 @@ final class AstBuilder {
     return new CreateTableStatement.Reference(position(context.getStart()),
         qualifiedName(context.table, context.table.getStart()), names(context.columns),
         onDelete == null ? CreateTableStatement.Action.NO_ACTION : onDelete,
-        onUpdate == null ? CreateTableStatement.Action.NO_ACTION : onUpdate);
+        onUpdate == null ? CreateTableStatement.Action.NO_ACTION : onUpdate,
+        ForeignKey.Deferral.NOT_DEFERRABLE);
   }
 
   private static CreateTableStatement.Action action(final ReferenceActionContext context) {

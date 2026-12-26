@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.ast;
 
+import com.arcadedb.schema.ForeignKey;
 import java.util.List;
 import java.util.Objects;
 
@@ -37,8 +38,8 @@ public record AlterTableStatement(SourcePosition position, List<Name> table, boo
 
   /** One change of a table. */
   public sealed interface Action
-      permits AddColumn, AddConstraint, DropColumn, DropConstraint, RenameColumn, RenameConstraint, RenameTable, SetDefault, SetNotNull, SetType,
-      AddIdentity, NoEffect {
+      permits AddColumn, AddConstraint, AlterConstraint, DropColumn, DropConstraint, RenameColumn, RenameConstraint, RenameTable, SetDefault, SetNotNull,
+      SetType, AddIdentity, NoEffect, ValidateConstraint {
   }
 
   /**
@@ -48,6 +49,10 @@ public record AlterTableStatement(SourcePosition position, List<Name> table, boo
    * @param column the column of {@code SET STATISTICS}, which has to be there; {@code null} for storage options
    */
   public record NoEffect(Name column) implements Action {
+  }
+
+  /** {@code VALIDATE CONSTRAINT name}: reads the rows that a constraint added {@code NOT VALID} left unread. */
+  public record ValidateConstraint(Name name) implements Action {
   }
 
   /** {@code RENAME TO name}, which is a statement of its own: the only action of one. */
@@ -74,8 +79,12 @@ public record AlterTableStatement(SourcePosition position, List<Name> table, boo
   public record RenameConstraint(Name from, Name to) implements Action {
   }
 
+  /** {@code ALTER CONSTRAINT name} with when a foreign key is checked (fork issue #958). */
+  public record AlterConstraint(Name name, ForeignKey.Deferral deferral) implements Action {
+  }
+
   /** {@code ADD [CONSTRAINT name]} a table constraint: {@code UNIQUE}, {@code PRIMARY KEY}, {@code FOREIGN KEY} or {@code CHECK}. */
-  public record AddConstraint(CreateTableStatement.Constraint constraint) implements Action {
+  public record AddConstraint(CreateTableStatement.Constraint constraint, boolean notValid) implements Action {
   }
 
   /** {@code ADD [COLUMN] [IF NOT EXISTS]} a column definition. */

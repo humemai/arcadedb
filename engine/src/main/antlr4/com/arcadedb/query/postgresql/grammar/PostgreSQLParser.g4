@@ -84,6 +84,8 @@ stmt
   | fetchStmt SEMI?        # fetchCommand
   | closeStmt SEMI?        # closeCommand
   | DISCARD SEQUENCES SEMI?   # discardSequencesCommand
+  // fork issue #958
+  | SET CONSTRAINTS (ALL | names+=qualifiedName (COMMA names+=qualifiedName)*) timing=(DEFERRED | IMMEDIATE) SEMI?   # setConstraintsCommand
   | unsupportedTransactionStmt skipRest SEMI?   # unsupportedTransactionCommand
   | unsupportedStatement skipRest SEMI?   # unsupportedCommand
   | SEMI?                  # emptyCommand
@@ -305,13 +307,19 @@ columnConstraintElem
   | GENERATED generatedWhen AS IDENTITY (LPAREN identityOptions+=identityOption+ RPAREN)?   # identityColumnConstraint
   // a collation that orders as this language does (fork issue 924)
   | COLLATE qualifiedName                   # collateColumnConstraint
+  | constraintAttribute                     # attributeColumnConstraint
   | unsupportedColumnConstraint skipRest    # otherColumnConstraint
   ;
 
 // GENERATED ALWAYS AS (expression) is a generated column, which the language does not run
 unsupportedColumnConstraint
-  : GENERATED ALWAYS AS LPAREN | STORAGE | COMPRESSION | OPTIONS | DEFERRABLE | INITIALLY | ENFORCED | NO
-  | NULLS | WITH | USING | NOT DEFERRABLE | NOT ENFORCED
+  : GENERATED ALWAYS AS LPAREN | STORAGE | COMPRESSION | OPTIONS | ENFORCED | NO | NULLS | WITH | USING | NOT ENFORCED
+  ;
+
+// ConstraintAttr of gram.y, of a column or a table constraint (fork issue #958)
+constraintAttribute
+  : NOT? DEFERRABLE
+  | INITIALLY (DEFERRED | IMMEDIATE)
   ;
 
 generatedWhen
@@ -353,7 +361,7 @@ referenceAction
   ;
 
 tableConstraint
-  : (CONSTRAINT constraintName=colId)? tableConstraintElem (unsupportedConstraintOption skipRest)?
+  : (CONSTRAINT constraintName=colId)? tableConstraintElem (constraintAttribute | NOT notValid=VALID)* (unsupportedConstraintOption skipRest)?
   ;
 
 tableConstraintElem
@@ -373,7 +381,7 @@ unsupportedWithoutOverlaps
   ;
 
 unsupportedConstraintOption
-  : INCLUDE | WITH | USING | DEFERRABLE | NOT | INITIALLY | NO | ENFORCED
+  : INCLUDE | WITH | USING | NOT ~(DEFERRABLE | VALID) | NO | ENFORCED
   ;
 
 // ============================================================================
@@ -409,7 +417,8 @@ unsupportedAlterTarget
   ;
 
 alterTableAction
-  : ADD COLUMN? (IF NOT EXISTS)? column=colId typename constraints+=columnOption*   # addColumnAction
+  : ALTER CONSTRAINT constraint=colId constraintAttribute+   # alterConstraintAction
+  | ADD COLUMN? (IF NOT EXISTS)? column=colId typename constraints+=columnOption*   # addColumnAction
   | ALTER COLUMN? column=colId (SET DATA)? TYPE typename (COLLATE collation=qualifiedName)? (USING using=aExpr)?  # setColumnTypeAction
   | ADD tableConstraint                                                             # addConstraintAction
   | DROP COLUMN? (IF EXISTS)? column=colId behavior=(CASCADE | RESTRICT)?           # dropColumnAction
@@ -420,6 +429,7 @@ alterTableAction
   | ALTER COLUMN? column=colId DROP NOT NULL                                        # dropColumnNotNullAction
   // as pg_dump writes an identity column (fork issue #848)
   | ALTER COLUMN? column=colId ADD GENERATED generatedWhen AS IDENTITY (LPAREN identityOptions+=identityOption+ RPAREN)?  # addIdentityAction
+  | VALIDATE CONSTRAINT constraint=colId                                            # validateConstraintAction
   // what changes no answer in PostgreSQL, and nothing here (fork issue #966)
   | SET reloptions                                                                  # setStorageAction
   | RESET reloptions                                                                # resetStorageAction

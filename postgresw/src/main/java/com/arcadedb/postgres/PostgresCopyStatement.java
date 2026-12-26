@@ -21,6 +21,7 @@ package com.arcadedb.postgres;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.query.sql.parser.Identifier;
 
+import java.util.LinkedHashSet;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -91,6 +92,17 @@ public final class PostgresCopyStatement {
   private final char        escape;
   private final boolean     forceQuoteAll;
   private final Set<String> forceQuoteColumns;
+  // COPY ... FROM STDIN, which the postgresql language alone runs (fork issue #959)
+  private boolean           from;
+  private String            table;
+  private String            tableName;
+  private List<String>      columns     = Collections.emptyList();
+  private List<String>      columnNames = Collections.emptyList();
+  private boolean           headerMatch;
+  private boolean           forceNotNullAll;
+  private boolean           forceNullAll;
+  private Set<String>       forceNotNull = Collections.emptySet();
+  private Set<String>       forceNull    = Collections.emptySet();
 
   private PostgresCopyStatement(final String query, final Format format, final char delimiter, final String nullString,
       final boolean header, final char quote, final char escape, final boolean forceQuoteAll,
@@ -112,6 +124,50 @@ public final class PostgresCopyStatement {
    */
   public String getQuery() {
     return query;
+  }
+
+  /** True for {@code COPY ... FROM STDIN}. */
+  boolean isFrom() {
+    return from;
+  }
+
+  /** The table of a COPY of the {@code postgresql} language, as SQL writes it, or {@code null} for the query form. */
+  String getTable() {
+    return table;
+  }
+
+  /** The name of {@link #getTable} without its schema, as the schema has it: an unquoted one folded to lower case. */
+  String getTableName() {
+    return tableName;
+  }
+
+  /** The columns the statement lists, as SQL writes them; empty for all of them. */
+  List<String> getColumns() {
+    return columns;
+  }
+
+  /** The names of {@link #getColumns} as the table has them: an unquoted one folded to lower case. */
+  List<String> getColumnNames() {
+    return columnNames;
+  }
+
+  boolean isHeaderMatch() {
+    return headerMatch;
+  }
+
+  boolean isForceNotNull(final String column) {
+    return forceNotNullAll || forceNotNull.contains(column);
+  }
+
+  /** The columns that FORCE_NOT_NULL and FORCE_NULL name. */
+  Set<String> getForcedColumns() {
+    final Set<String> forced = new LinkedHashSet<>(forceNotNull);
+    forced.addAll(forceNull);
+    return forced;
+  }
+
+  boolean isForceNull(final String column) {
+    return forceNullAll || forceNull.contains(column);
   }
 
   public Format getFormat() {
@@ -157,6 +213,22 @@ public final class PostgresCopyStatement {
    *                       way PostgreSQL itself refuses
    */
   public static PostgresCopyStatement parse(final String text) {
+    return parse(text, false);
+  }
+
+  /**
+   * As {@link #parse}, for a COPY of the {@code postgresql} language: the query of a table form is in PostgreSQL's syntax, the
+   * names as the client wrote them, and {@code FROM STDIN} is read instead of refused.
+   */
+  static PostgresCopyStatement parseForLanguage(final String text) {
+    final PostgresCopyStatement copy = parse(text, true);
+    // as PostgreSQL: such a character is written behind a backslash, where it means something else to the reader
+    if (copy != null && copy.format == Format.TEXT && "\\.abcdefghijklmnopqrstuvwxyz0123456789".indexOf(copy.delimiter) >= 0)
+      throw new CopyException("COPY delimiter cannot be \"" + copy.delimiter + '"', "22023");
+    return copy;
+  }
+
+  private static PostgresCopyStatement parse(final String text, final boolean language) {
     if (!isCopy(text))
       return null;
 
@@ -178,7 +250,7 @@ public final class PostgresCopyStatement {
       if (query.isEmpty())
         throw new CopyException("COPY query must not be empty", SQLSTATE_SYNTAX_ERROR);
       tail = statement.substring(close + 1);
-      return parseTail(query, tokenize(tail), 0, true);
+      return parseTail(query, tokenize(tail), 0, true, language);
     }
 
     tail = statement.substring(pos);
@@ -189,17 +261,26 @@ public final class PostgresCopyStatement {
     // COPY <table> [ ( column [, ...] ) ] - the name may arrive schema-qualified ("public"."t"): ArcadeDB has no
     // schemas, so the last segment is the type.
     int i = 0;
+    final StringBuilder qualified = new StringBuilder();
     String table = identifier(tokens, i++);
+    qualified.append(asWritten(tokens.get(i - 1)));
+    String folded = foldedName(tokens.get(i - 1));
     while (i + 1 < tokens.size() && tokens.get(i).isSymbol(".")) {
       table = identifier(tokens, i + 1);
+      qualified.append('.').append(asWritten(tokens.get(i + 1)));
+      folded = foldedName(tokens.get(i + 1));
       i += 2;
     }
 
     final List<String> columns = new ArrayList<>();
+    final List<String> written = new ArrayList<>();
+    final List<String> names = new ArrayList<>();
     if (i < tokens.size() && tokens.get(i).isSymbol("(")) {
       i++;
       while (true) {
         columns.add(identifier(tokens, i++));
+        written.add(asWritten(tokens.get(i - 1)));
+        names.add(foldedName(tokens.get(i - 1)));
         if (i >= tokens.size())
           throw new CopyException("syntax error in COPY column list: missing ')'", SQLSTATE_SYNTAX_ERROR);
         if (tokens.get(i).isSymbol(","))
@@ -225,22 +306,43 @@ public final class PostgresCopyStatement {
       select.append(Identifier.quote(columns.get(c)));
     }
     select.append(columns.isEmpty() ? "FROM " : " FROM ").append(Identifier.quote(table));
-    return parseTail(select.toString(), tokens, i, false);
+    // ONLY: a COPY of a table reads that table, not the ones that inherit it
+    final String source = !language ? select.toString()
+        : "SELECT " + (written.isEmpty() ? "*" : String.join(", ", written)) + " FROM ONLY " + qualified;
+    final PostgresCopyStatement copy = parseTail(source, tokens, i, false, language);
+    if (language) {
+      copy.table = qualified.toString();
+      copy.tableName = folded;
+      copy.columns = written;
+      copy.columnNames = names;
+    }
+    return copy;
+  }
+
+  private static String asWritten(final PostgresCatalogToken token) {
+    return token.type == PostgresCatalogToken.Type.QUOTED_IDENTIFIER ? '"' + token.text.replace("\"", "\"\"") + '"' : token.text;
+  }
+
+  private static String foldedName(final PostgresCatalogToken token) {
+    return token.type == PostgresCatalogToken.Type.QUOTED_IDENTIFIER ? token.text : token.text.toLowerCase(Locale.ENGLISH);
   }
 
   /**
    * Parses what follows the source: the direction and target, then the options in either spelling.
    */
   private static PostgresCopyStatement parseTail(final String query, final List<PostgresCatalogToken> tokens, int i,
-      final boolean queryForm) {
+      final boolean queryForm, final boolean language) {
     if (i >= tokens.size())
       throw new CopyException("syntax error in COPY: expected TO or FROM after the source", SQLSTATE_SYNTAX_ERROR);
 
-    if (tokens.get(i).isKeyword("FROM")) {
+    final boolean from = tokens.get(i).isKeyword("FROM");
+    if (from) {
       if (queryForm)
         throw new CopyException("COPY FROM cannot read into a query", SQLSTATE_SYNTAX_ERROR);
-      throw new CopyException("COPY ... FROM STDIN is not supported by this server: use INSERT, or the HTTP import API",
-          SQLSTATE_FEATURE_NOT_SUPPORTED);
+      if (!language)
+        throw new CopyException("COPY ... FROM STDIN is not supported by this server: use INSERT, or the HTTP import API",
+            SQLSTATE_FEATURE_NOT_SUPPORTED);
+      return parseFrom(query, tokens, i + 1);
     }
     if (!tokens.get(i).isKeyword("TO"))
       throw new CopyException("syntax error in COPY at '" + tokens.get(i).text + "': expected TO", SQLSTATE_SYNTAX_ERROR);
@@ -258,19 +360,47 @@ public final class PostgresCopyStatement {
     if (!target.isKeyword("STDOUT"))
       throw new CopyException("syntax error in COPY at '" + target.text + "': expected STDOUT", SQLSTATE_SYNTAX_ERROR);
 
-    final Options options = new Options();
-    if (i < tokens.size() && tokens.get(i).isKeyword("WITH"))
-      i++;
-
-    if (i < tokens.size() && tokens.get(i).isSymbol("("))
-      i = parseOptionList(tokens, i + 1, options);
-    else
-      i = parseLegacyOptions(tokens, i, options);
+    final Options options = new Options(false);
+    i = parseOptions(tokens, i, options);
 
     if (i < tokens.size())
       throw new CopyException("syntax error in COPY at '" + tokens.get(i).text + "'", SQLSTATE_SYNTAX_ERROR);
 
     return options.build(query);
+  }
+
+  private static PostgresCopyStatement parseFrom(final String query, final List<PostgresCatalogToken> tokens, int i) {
+    if (i >= tokens.size())
+      throw new CopyException("syntax error in COPY: expected STDIN after FROM", SQLSTATE_SYNTAX_ERROR);
+    final PostgresCatalogToken source = tokens.get(i++);
+    if (source.type == PostgresCatalogToken.Type.STRING)
+      throw new CopyException("COPY FROM a server-side file is not supported by this server: use COPY ... FROM STDIN",
+          SQLSTATE_FEATURE_NOT_SUPPORTED);
+    if (source.isKeyword("PROGRAM"))
+      throw new CopyException("COPY FROM PROGRAM is not supported by this server: use COPY ... FROM STDIN",
+          SQLSTATE_FEATURE_NOT_SUPPORTED);
+    if (!source.isKeyword("STDIN"))
+      throw new CopyException("syntax error in COPY at '" + source.text + "': expected STDIN", SQLSTATE_SYNTAX_ERROR);
+
+    final Options options = new Options(true);
+    i = parseOptions(tokens, i, options);
+    if (i < tokens.size() && tokens.get(i).isKeyword("WHERE"))
+      throw new CopyException("COPY FROM ... WHERE is not supported by this server", SQLSTATE_FEATURE_NOT_SUPPORTED);
+    if (i < tokens.size())
+      throw new CopyException("syntax error in COPY at '" + tokens.get(i).text + "'", SQLSTATE_SYNTAX_ERROR);
+
+    final PostgresCopyStatement copy = options.build(query);
+    if (copy.format == Format.BINARY)
+      throw new CopyException("COPY FROM STDIN in the binary format is not supported by this server: use FORMAT text or csv",
+          SQLSTATE_FEATURE_NOT_SUPPORTED);
+    return copy;
+  }
+
+  private static int parseOptions(final List<PostgresCatalogToken> tokens, int i, final Options options) {
+    if (i < tokens.size() && tokens.get(i).isKeyword("WITH"))
+      i++;
+    return i < tokens.size() && tokens.get(i).isSymbol("(") ? parseOptionList(tokens, i + 1, options)
+        : parseLegacyOptions(tokens, i, options);
   }
 
   /**
@@ -290,7 +420,7 @@ public final class PostgresCopyStatement {
         list = new ArrayList<>();
         i++;
         while (true) {
-          list.add(identifier(tokens, i++));
+          list.add(foldedOption(tokens, i++));
           if (i >= tokens.size())
             throw new CopyException("syntax error in COPY option " + name + ": missing ')'", SQLSTATE_SYNTAX_ERROR);
           if (tokens.get(i).isSymbol(","))
@@ -354,21 +484,29 @@ public final class PostgresCopyStatement {
       }
       case "force" -> {
         i++;
+        final String option;
         if (i < tokens.size() && tokens.get(i).isKeyword("QUOTE")) {
+          option = "force_quote";
           i++;
-          if (i < tokens.size() && tokens.get(i).isSymbol("*")) {
-            options.set("force_quote", tokens.get(i++), null);
-          } else {
-            final List<String> list = new ArrayList<>();
-            list.add(identifier(tokens, i++));
-            while (i + 1 < tokens.size() && tokens.get(i).isSymbol(",")) {
-              list.add(identifier(tokens, i + 1));
-              i += 2;
-            }
-            options.set("force_quote", null, list);
-          }
+        } else if (i + 1 < tokens.size() && tokens.get(i).isKeyword("NOT") && tokens.get(i + 1).isKeyword("NULL")) {
+          option = "force_not_null";
+          i += 2;
+        } else if (i < tokens.size() && tokens.get(i).isKeyword("NULL")) {
+          option = "force_null";
+          i++;
         } else
-          throw new CopyException("syntax error in COPY at 'FORCE': only FORCE QUOTE applies to COPY TO", SQLSTATE_SYNTAX_ERROR);
+          throw new CopyException("syntax error in COPY at 'FORCE': expected QUOTE, NOT NULL, or NULL", SQLSTATE_SYNTAX_ERROR);
+        if (i < tokens.size() && tokens.get(i).isSymbol("*"))
+          options.set(option, tokens.get(i++), null);
+        else {
+          final List<String> list = new ArrayList<>();
+          list.add(foldedOption(tokens, i++));
+          while (i + 1 < tokens.size() && tokens.get(i).isSymbol(",")) {
+            list.add(foldedOption(tokens, i + 1));
+            i += 2;
+          }
+          options.set(option, null, list);
+        }
       }
       case "oids" -> throw new CopyException("COPY OIDS is not supported", SQLSTATE_FEATURE_NOT_SUPPORTED);
       default -> {
@@ -377,6 +515,11 @@ public final class PostgresCopyStatement {
       }
     }
     return i;
+  }
+
+  private static String foldedOption(final List<PostgresCatalogToken> tokens, final int i) {
+    identifier(tokens, i);
+    return foldedName(tokens.get(i));
   }
 
   private static String identifier(final List<PostgresCatalogToken> tokens, final int i) {
@@ -428,6 +571,15 @@ public final class PostgresCopyStatement {
           }
           i++;
         }
+      } else if (c == '$') {
+        // a dollar quoted string holds quotes and parentheses as they are
+        final int tagEnd = text.indexOf('$', i + 1);
+        if (tagEnd > 0 && (i == 0 || !Character.isLetterOrDigit(text.charAt(i - 1)) && text.charAt(i - 1) != '_')
+            && text.substring(i + 1, tagEnd).matches("([\\p{L}_][\\p{L}\\p{N}_]*)?")) {
+          final String tag = text.substring(i, tagEnd + 1);
+          final int end = text.indexOf(tag, tagEnd + 1);
+          i = end < 0 ? length : end + tag.length() - 1;
+        }
       } else if (c == '`') {
         // A back-tick identifier escapes with a backslash, which indexOf() cannot see: `a\`b)` used to end at the
         // ESCAPED back-tick, leaving the ')' inside the identifier to close the query (found in review). One scan,
@@ -464,6 +616,16 @@ public final class PostgresCopyStatement {
     private Character    escape;
     private boolean      forceQuoteAll;
     private List<String> forceQuoteColumns;
+    private boolean      headerMatch;
+    private boolean      forceNotNullAll;
+    private boolean      forceNullAll;
+    private List<String> forceNotNullColumns;
+    private List<String> forceNullColumns;
+    private final boolean from;
+
+    private Options(final boolean from) {
+      this.from = from;
+    }
 
     void set(final String name, final PostgresCatalogToken value, final List<String> list) {
       switch (name) {
@@ -483,12 +645,17 @@ public final class PostgresCopyStatement {
       case "header" -> {
         if (value == null)
           header = true;
-        else if (value.text.equalsIgnoreCase("match"))
-          throw new CopyException("cannot use \"match\" with HEADER in COPY TO", SQLSTATE_SYNTAX_ERROR);
-        else
+        else if (value.text.equalsIgnoreCase("match")) {
+          if (!from)
+            throw new CopyException("cannot use \"match\" with HEADER in COPY TO", SQLSTATE_SYNTAX_ERROR);
+          header = true;
+          headerMatch = true;
+        } else
           header = bool(name, value.text);
       }
       case "force_quote" -> {
+        if (from)
+          throw new CopyException("COPY FORCE_QUOTE cannot be used with COPY FROM", SQLSTATE_FEATURE_NOT_SUPPORTED);
         if (list != null)
           forceQuoteColumns = list;
         else if (value != null && value.isSymbol("*"))
@@ -510,8 +677,22 @@ public final class PostgresCopyStatement {
               SQLSTATE_FEATURE_NOT_SUPPORTED);
       }
       case "log_verbosity" -> requireValue(name, value);
-      case "default", "force_not_null", "force_null", "on_error", "reject_limit" ->
+      case "default", "force_not_null", "force_null", "on_error", "reject_limit" -> {
+        if (!from)
           throw new CopyException("COPY " + name.toUpperCase(Locale.ENGLISH) + " only applies to COPY FROM", SQLSTATE_SYNTAX_ERROR);
+        final boolean all = value != null && value.isSymbol("*");
+        if (name.equals("force_not_null") && (all || list != null)) {
+          forceNotNullAll = all;
+          forceNotNullColumns = list;
+        } else if (name.equals("force_null") && (all || list != null)) {
+          forceNullAll = all;
+          forceNullColumns = list;
+        } else if (name.equals("force_not_null") || name.equals("force_null")) {
+          throw new CopyException("argument to option \"" + name + "\" must be a list of column names", "22023");
+        } else if (!name.equals("on_error") || !requireValue(name, value).equalsIgnoreCase("stop"))
+          throw new CopyException("COPY " + name.toUpperCase(Locale.ENGLISH) + " is not supported by this server",
+              SQLSTATE_FEATURE_NOT_SUPPORTED);
+      }
       case "oids" -> throw new CopyException("COPY OIDS is not supported", SQLSTATE_FEATURE_NOT_SUPPORTED);
       default -> throw new CopyException("option \"" + name + "\" not recognized", SQLSTATE_SYNTAX_ERROR);
       }
@@ -597,7 +778,20 @@ public final class PostgresCopyStatement {
       } else
         forced = Collections.emptySet();
 
-      return new PostgresCopyStatement(query, fmt, delim, nul, header != null && header, q, e, forceQuoteAll, forced);
+      if (fmt != Format.CSV && (forceNotNullAll || forceNullAll || forceNotNullColumns != null || forceNullColumns != null))
+        throw new CopyException("COPY FORCE_NOT_NULL and FORCE_NULL require CSV mode", SQLSTATE_FEATURE_NOT_SUPPORTED);
+
+      final PostgresCopyStatement copy =
+          new PostgresCopyStatement(query, fmt, delim, nul, header != null && header, q, e, forceQuoteAll, forced);
+      copy.from = from;
+      copy.headerMatch = headerMatch;
+      copy.forceNotNullAll = forceNotNullAll;
+      copy.forceNullAll = forceNullAll;
+      if (forceNotNullColumns != null)
+        copy.forceNotNull = Set.copyOf(forceNotNullColumns);
+      if (forceNullColumns != null)
+        copy.forceNull = Set.copyOf(forceNullColumns);
+      return copy;
     }
   }
 

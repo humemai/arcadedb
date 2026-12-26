@@ -24,6 +24,17 @@ package com.arcadedb.exception;
  * {@code 2BP01} for a schema change that a key depends on.
  */
 public class ForeignKeyException extends SqlStateValidationException {
+  private boolean putOff;
+
+  /** Whether the check was put off by a deferrable key and refused later, by a commit or by {@code SET CONSTRAINTS}. */
+  public boolean isPutOff() {
+    return putOff;
+  }
+
+  public void markPutOff() {
+    putOff = true;
+  }
+
   public ForeignKeyException(final String sqlState, final String message) {
     super(Kind.FOREIGN_KEY, sqlState, message);
   }

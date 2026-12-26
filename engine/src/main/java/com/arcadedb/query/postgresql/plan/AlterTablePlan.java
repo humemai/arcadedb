@@ -39,6 +39,7 @@ import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.ast.SelectItem;
 import com.arcadedb.query.postgresql.ast.SelectStatement;
 import com.arcadedb.query.postgresql.ast.SourcePosition;
+import com.arcadedb.query.postgresql.catalog.NotValidConstraints;
 import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.ColumnType;
 import com.arcadedb.query.postgresql.catalog.Comments;
@@ -62,6 +63,7 @@ import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.eval.RegClass;
 import com.arcadedb.query.postgresql.parser.StatementParser;
 import com.arcadedb.schema.CheckConstraint;
+import com.arcadedb.schema.CheckConstraints;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.ForeignKey;
@@ -77,6 +79,8 @@ import com.arcadedb.serializer.json.JSONObject;
 import java.math.BigDecimal;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.IdentityHashMap;
+import java.util.Collections;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -145,6 +149,8 @@ public final class AlterTablePlan {
   private boolean                   rowsWritten;
   private boolean                   indexDropped;
   private DocumentType              table;
+  /** the constraints of the statement that are added NOT VALID, told apart by identity */
+  private final Set<CreateTableStatement.Constraint> unchecked = Collections.newSetFromMap(new IdentityHashMap<>());
 
   /** @param parameters the parameters at the time of the statement, which a default of the clock reads */
   public AlterTablePlan(final Database database, final RelationalCatalog catalog, final AlterTableStatement statement,
@@ -225,6 +231,8 @@ public final class AlterTablePlan {
       case AlterTableStatement.SetType ignored -> true;
       // only the names change
       case AlterTableStatement.RenameConstraint ignored -> false;
+      // only the declaration changes
+      case AlterTableStatement.AlterConstraint ignored -> false;
       // the engine moves the files of the type, and no row changes
       case AlterTableStatement.RenameTable ignored -> false;
       case AlterTableStatement.AddConstraint ignored -> true;
@@ -236,6 +244,8 @@ public final class AlterTablePlan {
       // its name is checked last, and a refusal then takes back the rows that another action of the statement wrote
       case AlterTableStatement.AddIdentity ignored -> true;
       case AlterTableStatement.NoEffect ignored -> false;
+      // the rows are read before the constraint is marked as validated
+      case AlterTableStatement.ValidateConstraint ignored -> true;
     };
   }
 
@@ -253,6 +263,9 @@ public final class AlterTablePlan {
       } else if (action instanceof AlterTableStatement.RenameColumn rename) {
         renameColumn(typeName, rename);
         reshaped = true;
+      } else if (action instanceof AlterTableStatement.AlterConstraint alter) {
+        alterConstraint(typeName, alter);
+        reshaped = true;
       } else if (action instanceof AlterTableStatement.RenameConstraint rename) {
         renameConstraint(typeName, rename);
         return;
@@ -269,7 +282,7 @@ public final class AlterTablePlan {
     }
     if (reshaped && statement.actions().stream().allMatch(action -> action instanceof AlterTableStatement.DropColumn
         || action instanceof AlterTableStatement.DropConstraint || action instanceof AlterTableStatement.RenameColumn
-        || action instanceof AlterTableStatement.SetType))
+        || action instanceof AlterTableStatement.SetType || action instanceof AlterTableStatement.AlterConstraint))
       return;
     final Table table = reshaped ? current(typeName) : found;
     final DocumentType type = table.documentType();
@@ -281,6 +294,7 @@ public final class AlterTablePlan {
     final Map<String, CreateTablePlan.Spec> defaults = new LinkedHashMap<>();
     final Map<String, Boolean> notNull = new LinkedHashMap<>();
     final List<CreateTableStatement.Constraint> constraints = new ArrayList<>();
+    final List<Name> validations = new ArrayList<>();
     // the defaults that SET DEFAULT gives to a column of this statement, once its rows have the one of the definition
     final Map<String, CreateTablePlan.Spec> later = new LinkedHashMap<>();
     // the columns that become identity columns, once the rest of the statement has made them what they are
@@ -309,6 +323,9 @@ public final class AlterTablePlan {
       case AlterTableStatement.RenameConstraint ignored -> {
         // done above
       }
+      case AlterTableStatement.AlterConstraint ignored -> {
+        // done above
+      }
       case AlterTableStatement.AddColumn add -> {
         final int before = added.size();
         readColumn(table, add, added, constraints);
@@ -316,7 +333,13 @@ public final class AlterTablePlan {
         if (added.size() > before)
           keepNotNullNames(table, add.column());
       }
-      case AlterTableStatement.AddConstraint add -> constraints.add(add.constraint());
+      case AlterTableStatement.AddConstraint add -> {
+        constraints.add(add.constraint());
+        if (add.notValid())
+          unchecked.add(add.constraint());
+      }
+      // once the constraints of this statement are there
+      case AlterTableStatement.ValidateConstraint validate -> validations.add(validate.name());
       case AlterTableStatement.AddIdentity add -> {
         final State column = column(table, add.column(), added, changed);
         if (!CreateTablePlan.COUNTED_TYPES.containsKey(column.mapped.type()))
@@ -415,6 +438,7 @@ public final class AlterTablePlan {
     }));
     change(table, type, definition, added, defaults, notNull, required, constraints, later);
     identities.forEach((property, add) -> addIdentity(table.name(), type.getName(), column(table, add.column(), added, changed), add));
+    validations.forEach(name -> validate(type.getName(), name));
   }
 
   /**
@@ -520,7 +544,8 @@ public final class AlterTablePlan {
       setCustomValue(to, CheckConstraint.CUSTOM_KEY, CheckConstraint.toJson(renamedChecks));
     keys.forEach((declaring, before) -> setCustomValue(declaring.equals(from) ? to : declaring, ForeignKey.CUSTOM_KEY,
         ForeignKey.toJson(before.stream().map(key -> key.referencedType().equals(from) ?
-            new ForeignKey(key.name(), key.columns(), to, key.referencedColumns(), key.onDelete(), key.onUpdate()) :
+            new ForeignKey(key.name(), key.columns(), to, key.referencedColumns(), key.onDelete(), key.onUpdate(),
+                key.deferral()) :
             key).toList())));
     for (final DocumentType link : database.getSchema().getTypes()) {
       if (from.equals(link.getCustomValue(EdgeEndpoints.SOURCE_KEY)))
@@ -690,7 +715,7 @@ public final class AlterTablePlan {
           changed.remove(retyped.get(i).property());
         else
           changed.set(retyped.get(i).property(), each.getValue()[i]);
-      changed.save();
+      CheckConstraints.saveRewritten(changed);
       rowsWritten = true;
     }
     for (int i = 0; i < retyped.size(); i++) {
@@ -750,6 +775,10 @@ public final class AlterTablePlan {
     if (!reading.isEmpty()) {
       final DocumentType then = database.getSchema().getType(typeName);
       for (final CheckConstraint check : reading) {
+        // one that was added NOT VALID stays so, and its rows unread, as in PostgreSQL. It is off the type here, so its name is
+        // asked for directly
+        if (NotValidConstraints.names(then).contains(check.name()))
+          continue;
         final CheckExpression compiled = CheckExpression.of(then, then, check.expression());
         for (final Iterator<Record> records = StatementGuard.over(database.iterateType(typeName, true)); records.hasNext(); )
           if (compiled.isViolatedBy(records.next().asDocument(true)))
@@ -760,7 +789,8 @@ public final class AlterTablePlan {
     }
     keys.forEach((declaring, before) -> {
       setCustomValue(declaring, ForeignKey.CUSTOM_KEY, ForeignKey.toJson(before));
-      before.forEach(key -> checkReferences(declaring, declaring, key));
+      before.stream().filter(key -> NotValidConstraints.holder(database.getSchema().getType(declaring), key.name()) == null)
+          .forEach(key -> checkReferences(declaring, declaring, key));
     });
   }
 
@@ -1335,7 +1365,7 @@ public final class AlterTablePlan {
       if (record.has(property)) {
         final MutableDocument changed = record.modify();
         changed.remove(property);
-        changed.save();
+        CheckConstraints.saveRewritten(changed);
         rowsWritten = true;
       }
     }
@@ -1396,7 +1426,7 @@ public final class AlterTablePlan {
         final MutableDocument changed = record.modify();
         changed.set(to, record.get(from));
         changed.remove(from);
-        changed.save();
+        CheckConstraints.saveRewritten(changed);
         rowsWritten = true;
       }
     }
@@ -1435,7 +1465,7 @@ public final class AlterTablePlan {
         .map(key -> new ForeignKey(key.name(),
             declaring.equals(typeName) ? renamed(key.columns(), from, to) : key.columns(), key.referencedType(),
             key.referencedType().equals(typeName) ? renamed(key.referencedColumns(), from, to) : key.referencedColumns(),
-            key.onDelete(), key.onUpdate()))
+            key.onDelete(), key.onUpdate(), key.deferral()))
         .toList())));
     if (!checks.isEmpty())
       setCustomValue(typeName, CheckConstraint.CUSTOM_KEY, CheckConstraint.toJson(renamedChecks));
@@ -1472,7 +1502,7 @@ public final class AlterTablePlan {
     return found;
   }
 
-  private static List<ForeignKey> foreignKeys(final DocumentType type) {
+  static List<ForeignKey> foreignKeys(final DocumentType type) {
     final Object value = type.getCustomValue(ForeignKey.CUSTOM_KEY);
     return value == null ? List.of() : ForeignKey.fromJson(value.toString());
   }
@@ -1682,6 +1712,30 @@ public final class AlterTablePlan {
           "constraint \"" + name + "\" of relation \"" + table.name() + "\" does not exist");
   }
 
+  /** {@code ALTER CONSTRAINT} of when a foreign key is checked (fork issue #958). */
+  private void alterConstraint(final String typeName, final AlterTableStatement.AlterConstraint alter) {
+    final Table table = current(typeName);
+    final DocumentType type = table.documentType();
+    final String name = alter.name().value();
+    final List<ForeignKey> keys = foreignKeys(type);
+    if (keys.stream().noneMatch(key -> key.name().equals(name))) {
+      if (TableDefinition.of(type).foreignKeys().containsValue(name)) {
+        // the end of a link table is never deferrable
+        if (alter.deferral() == ForeignKey.Deferral.NOT_DEFERRABLE)
+          return;
+        throw refused("A deferrable foreign key of an end of a link table", statement.position(), "Leave the constraint as it is");
+      }
+      if (constraintNames(type).contains(name))
+        throw new PostgreSQLEvaluationException("42809",
+            "constraint \"" + name + "\" of relation \"" + table.name() + "\" is not a foreign key constraint");
+      throw new PostgreSQLEvaluationException("42704",
+          "constraint \"" + name + "\" of relation \"" + table.name() + "\" does not exist");
+    }
+    setCustomValue(typeName, ForeignKey.CUSTOM_KEY, ForeignKey.toJson(keys.stream()
+        .map(key -> key.name().equals(name) ? new ForeignKey(name, key.columns(), key.referencedType(), key.referencedColumns(),
+            key.onDelete(), key.onUpdate(), alter.deferral()) : key).toList()));
+  }
+
   /**
    * {@code RENAME CONSTRAINT}: a primary key, a unique constraint, a foreign key, a check, or the name of a {@code NOT NULL}. As in
    * PostgreSQL, the name of a key is the one of its index too, so that no relation may have it; any other name has to be free among
@@ -1716,6 +1770,11 @@ public final class AlterTablePlan {
     if (constraintNames(type).contains(to))
       throw PostgreSQLEvaluationException.duplicateConstraint(to, table.name());
 
+    // whether it is validated goes with the name
+    final boolean notValid = NotValidConstraints.names(type).contains(from);
+    markValidity(typeName, to, notValid);
+    markValidity(typeName, from, false);
+
     if (primary != null || unique || link) {
       final Table.Key renamedPrimary = primary != null ? new Table.Key(to, primary.columns()) : definition.primaryKey();
       final List<Table.Key> uniqueKeys = definition.uniqueKeys().stream()
@@ -1729,7 +1788,8 @@ public final class AlterTablePlan {
     } else if (foreign) {
       setCustomValue(typeName, ForeignKey.CUSTOM_KEY, ForeignKey.toJson(foreignKeys(type).stream()
           .map(key -> key.name().equals(from) ? new ForeignKey(to, key.columns(), key.referencedType(), key.referencedColumns(),
-              key.onDelete(), key.onUpdate()) : key).toList()));
+              key.onDelete(), key.onUpdate(), key.deferral()) : key).toList()));
+      ((DatabaseInternal) database).getTransaction().renameConstraintMode(from, to);
     } else if (check) {
       setCustomValue(typeName, CheckConstraint.CUSTOM_KEY, CheckConstraint.toJson(checks(type).stream()
           .map(each -> each.name().equals(from) ? new CheckConstraint(to, each.expression()) : each).toList()));
@@ -1865,6 +1925,52 @@ public final class AlterTablePlan {
     case FOREIGN_KEY -> addForeignKey(current, table, constraint);
     default -> throw new IllegalStateException("Not a constraint of a table: " + constraint.kind());
     }
+  }
+
+  /**
+   * {@code VALIDATE CONSTRAINT} (fork issue #971): the rows are read against a constraint that was added {@code NOT VALID}; one that
+   * is validated already is left as it is.
+   */
+  private void validate(final String typeName, final Name written) {
+    final Table table = current(typeName);
+    final DocumentType type = table.documentType();
+    final String name = written.value();
+    final DocumentType holder = NotValidConstraints.holder(type, name);
+    if (holder == null) {
+      final TableDefinition definition = TableDefinition.of(type);
+      if (definition.primaryKey() != null && definition.primaryKey().name().equals(name)
+          || definition.uniqueKeys().stream().anyMatch(key -> key.name().equals(name)))
+        throw new PostgreSQLEvaluationException("42809",
+            "cannot validate constraint \"" + name + "\" of relation \"" + table.name() + "\"");
+      if (!constraintNames(type).contains(name))
+        throw new PostgreSQLEvaluationException("42704",
+            "constraint \"" + name + "\" of relation \"" + table.name() + "\" does not exist");
+      return;
+    }
+    for (final ForeignKey key : foreignKeys(holder))
+      if (key.name().equals(name))
+        checkReferences(table.name(), holder.getName(), key);
+    for (final CheckConstraint check : checks(holder))
+      if (check.name().equals(name))
+        checkRows(table.name(), holder.getName(), name, CheckExpression.of(holder, holder, check.expression()));
+    markValidity(holder.getName(), name, false);
+  }
+
+  private void markValidity(final String typeName, final String name, final boolean notValid) {
+    final DocumentType type = database.getSchema().getType(typeName);
+    final boolean before = NotValidConstraints.names(type).contains(name);
+    if (before == notValid)
+      return;
+    undo.push(() -> setCustomValue(typeName, NotValidConstraints.CUSTOM_KEY,
+        NotValidConstraints.with(database.getSchema().getType(typeName), name, before)));
+    setCustomValue(typeName, NotValidConstraints.CUSTOM_KEY, NotValidConstraints.with(type, name, notValid));
+  }
+
+  private void checkRows(final String tableName, final String typeName, final String name, final CheckExpression check) {
+    for (final Iterator<Record> records = StatementGuard.over(database.iterateType(typeName, true)); records.hasNext(); )
+      if (check.isViolatedBy(records.next().asDocument(true)))
+        throw new PostgreSQLEvaluationException("23514",
+            "check constraint \"" + name + "\" of relation \"" + tableName + "\" is violated by some row");
   }
 
   /** The columns of a key, as the properties of the type: each a column of the table, written once. */
@@ -2010,10 +2116,9 @@ public final class AlterTablePlan {
         + (compiled.columnNames().size() == 1 ? "_" + compiled.columnNames().get(0) : "") + "_check");
     checks.add(new CheckConstraint(name, constraint.text()));
     setCustomValue(typeName, CheckConstraint.CUSTOM_KEY, CheckConstraint.toJson(checks));
-    for (final Iterator<Record> records = StatementGuard.over(database.iterateType(typeName, true)); records.hasNext(); )
-      if (compiled.isViolatedBy(records.next().asDocument(true)))
-        throw new PostgreSQLEvaluationException("23514",
-            "check constraint \"" + name + "\" of relation \"" + table.name() + "\" is violated by some row");
+    markValidity(typeName, name, unchecked.contains(constraint));
+    if (!unchecked.contains(constraint))
+      checkRows(table.name(), typeName, name, compiled);
   }
 
   private void addForeignKey(final RelationalCatalog current, final Table table,
@@ -2044,7 +2149,9 @@ public final class AlterTablePlan {
           database.getSchema().dropIndex(index.getName());
     });
     keys.createForeignKeys(type, List.of(key));
-    checkReferences(table.name(), typeName, key);
+    markValidity(typeName, key.name(), unchecked.contains(constraint));
+    if (!unchecked.contains(constraint))
+      checkReferences(table.name(), typeName, key);
   }
 
   /** The rows that are there: one with a value in every referring column of the key has to refer to a row. */
@@ -2102,7 +2209,7 @@ public final class AlterTablePlan {
     return name;
   }
 
-  private static Set<String> constraintNames(final DocumentType type) {
+  static Set<String> constraintNames(final DocumentType type) {
     return constraintNames(type, Set.of());
   }
 
@@ -2313,7 +2420,7 @@ public final class AlterTablePlan {
             else
               changed.set(spec.name, stored(table, spec, values.get(i).eval(new Object[0]), values.get(i).type()));
           }
-          changed.save();
+          CheckConstraints.saveRewritten(changed);
           rowsWritten = true;
         }
       });

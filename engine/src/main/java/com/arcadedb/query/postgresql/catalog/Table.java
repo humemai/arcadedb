@@ -143,6 +143,11 @@ public final class Table {
       return (origin == Origin.EDGE_SOURCE || origin == Origin.EDGE_TARGET) && (end == null || end.onDelete() == Action.CASCADE);
     }
 
+    /** When the key is checked (fork issue #958): only a key that the type declares can be deferrable. */
+    public com.arcadedb.schema.ForeignKey.Deferral deferral() {
+      return declared == null ? com.arcadedb.schema.ForeignKey.Deferral.NOT_DEFERRABLE : declared.deferral();
+    }
+
     /** The {@code delete_rule} of {@code information_schema.referential_constraints}. */
     public String deleteRule() {
       return declared != null ? rule(declared.onDelete()) : end != null ? end.onDelete().sql()

@@ -29,6 +29,7 @@ import com.arcadedb.query.sql.parser.TraverseStatement;
 import com.arcadedb.query.sql.parser.UpdateStatement;
 
 import java.util.Locale;
+import java.util.regex.Pattern;
 
 /**
  * The tag of the CommandComplete message that ends a statement (issues #11312, #11313).
@@ -90,6 +91,16 @@ final class PostgresCommandTag {
     };
   }
 
+  // blanks and comments, any number of them: possessive, so a long text costs no stack
+  private static final String  BLANKS          = "(?:\\s|/\\*(?:[^*]|\\*(?!/))*+\\*/|--[^\\n]*+\\n)";
+  private static final Pattern SET_CONSTRAINTS = Pattern.compile(
+      "^" + BLANKS + "*+SET" + BLANKS + "++CONSTRAINTS\\b", Pattern.CASE_INSENSITIVE);
+
+  /** {@code SET CONSTRAINTS}, a statement of the postgresql language about its transaction and no setting (fork issue #958). */
+  static boolean isSetConstraints(final String text) {
+    return SET_CONSTRAINTS.matcher(text).find();
+  }
+
   static String ofText(final String text, final long count) {
     final String upperCaseText = leadingWords(text);
     if (upperCaseText.startsWith("CREATE VERTEX ") && !upperCaseText.startsWith("CREATE VERTEX TYPE") || upperCaseText.startsWith(
@@ -115,6 +126,8 @@ final class PostgresCommandTag {
       return "SAVEPOINT";
     } else if (upperCaseText.startsWith("RELEASE ")) {
       return "RELEASE";
+    } else if (isSetConstraints(text)) {
+      return "SET CONSTRAINTS";
     } else if (upperCaseText.startsWith("SET ")) {
       return "SET";
     } else if (upperCaseText.startsWith("RESET ")) {

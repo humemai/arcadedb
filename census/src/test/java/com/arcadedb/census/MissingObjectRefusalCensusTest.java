@@ -176,6 +176,7 @@ class MissingObjectRefusalCensusTest {
       Map.entry("server/http/ws/insert/WebSocketInsertSessionManager#resolve", SESSION),
       Map.entry("server/http/ws/insert/WebSocketInsertSessionManager#resolveExternalTransaction", SESSION),
       Map.entry("postgres/PostgresCatalog$RowResolver#regType", SQLSTATE),
+      Map.entry("postgres/PostgresNetworkExecutor#copyIn", SQLSTATE),
       Map.entry("postgres/PostgresNetworkExecutor#applySessionCommand", SESSION),
       Map.entry("postgres/PostgresNetworkExecutor#parseKeywordSetCommand", SESSION),
       Map.entry("server/ServerControlPlane#dropUser", SERVER),
@@ -242,10 +243,12 @@ class MissingObjectRefusalCensusTest {
       Map.entry("query/postgresql/eval/PostgreSQLEvaluationException#noNamedParameter", SQLSTATE),
       Map.entry("query/postgresql/eval/PostgreSQLEvaluationException#noOperator", SQLSTATE),
       Map.entry("query/postgresql/plan/AlterOwnerPlan#execute", SQLSTATE),
+      Map.entry("query/postgresql/plan/AlterTablePlan#alterConstraint", SQLSTATE),
       Map.entry("query/postgresql/plan/AlterTablePlan#changeTypes", SQLSTATE),
       Map.entry("query/postgresql/plan/AlterTablePlan#column", SQLSTATE),
       Map.entry("query/postgresql/plan/AlterTablePlan#dropConstraint", SQLSTATE),
       Map.entry("query/postgresql/plan/AlterTablePlan#renameConstraint", SQLSTATE),
+      Map.entry("query/postgresql/plan/AlterTablePlan#validate", SQLSTATE),
       Map.entry("query/postgresql/plan/CreateIndexPlan#create", SQLSTATE),
       Map.entry("query/postgresql/plan/CreateIndexPlan#ginIndex", SQLSTATE),
       Map.entry("query/postgresql/plan/CreateTablePlan#readTableConstraint", SQLSTATE),
@@ -254,6 +257,7 @@ class MissingObjectRefusalCensusTest {
       Map.entry("query/postgresql/plan/EnumTypePlan#alter", SQLSTATE),
       Map.entry("query/postgresql/plan/SelectPlanner#lockedBy", SQLSTATE),
       Map.entry("query/postgresql/plan/SequencePlan#own", SQLSTATE),
+      Map.entry("query/postgresql/plan/SetConstraintsPlan#deferrable", SQLSTATE),
       Map.entry("query/postgresql/plan/join/JoinPlanner#usingOutput", SQLSTATE)));
 
   @Test

@@ -130,7 +130,7 @@ public final class SelectPlan implements QueryPlan {
   /** The sort keys that are keys of {@code DISTINCT ON}. */
   private final List<SortKey>  distinctOnOrder;
   /** The columns of the sort keys when an index has the rows in their order, {@code null} otherwise. */
-  private final List<Column>   indexOrder;
+  private final TableSource.IndexOrder indexOrder;
   private final Evaluable      limit;
   private final Evaluable      offset;
   /** The {@code LIMIT} as the last run evaluated it, -1 for none. */
@@ -149,7 +149,7 @@ public final class SelectPlan implements QueryPlan {
 
   SelectPlan(final RelationSource source, final OneTimeFilter once, final Evaluable where, final GroupStage group, final Evaluable having,
       final Evaluable[] outputs, final Evaluable[] extras, final List<PostgreSQLResultSet.Column> columns, final boolean distinct,
-      final List<SortKey> sortKeys, final int[] distinctOn, final List<Column> indexOrder, final Evaluable limit, final Evaluable offset,
+      final List<SortKey> sortKeys, final int[] distinctOn, final TableSource.IndexOrder indexOrder, final Evaluable limit, final Evaluable offset,
       final Supplier<List<String>> steps, final List<String> warnings, final WindowStage windows, final BitSet recordIds,
       final TemporaryFiles temporaryFiles, final TableScans scans, final long capBytes) {
     this.temporaryFiles = temporaryFiles;

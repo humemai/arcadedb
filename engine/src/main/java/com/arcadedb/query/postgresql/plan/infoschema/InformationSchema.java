@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.plan.infoschema;
 
+import com.arcadedb.schema.ForeignKey;
 import com.arcadedb.schema.Property;
 import com.arcadedb.database.Database;
 import com.arcadedb.query.postgresql.PostgreSQLUndefinedTableException;
@@ -67,8 +68,8 @@ import static com.arcadedb.query.postgresql.plan.infoschema.InfoType.YES_OR_NO;
  * id (a column that {@code CREATE TABLE} declared {@code GENERATED ... AS IDENTITY} has them), {@code columns.maximum_cardinality},
  * and
  * {@code tables.self_referencing_column_name}, {@code reference_generation}, the user-defined type columns and
- * {@code commit_action}. What is a constant: {@code is_deferrable} and {@code initially_deferred} are {@code NO} (the keys are
- * declared, nothing checks them and nothing defers them), {@code match_option} is {@code NONE} and the update rule is
+ * {@code commit_action}. {@code is_deferrable} and {@code initially_deferred} say what a foreign key declares and are
+ * {@code NO} for every other constraint. What is a constant: {@code match_option} is {@code NONE} and the update rule is
  * {@code NO ACTION}, as a {@code CREATE TABLE} without these clauses gives. {@code delete_rule} and {@code enforced} say what the
  * engine does: the foreign keys of the ends of an edge are {@code CASCADE}, because deleting a vertex deletes its edges, and the
  * foreign key of a {@code LINK} property has {@code enforced = 'NO'} (delete rule {@code NO ACTION}), because the record a link
@@ -339,7 +340,9 @@ public final class InformationSchema {
     final List<Object[]> rows = new ArrayList<>();
     for (final Constraint constraint : Constraint.of(catalog))
       rows.add(row(view, db, RelationalCatalog.SCHEMA, constraint.name(), db, RelationalCatalog.SCHEMA, constraint.table(),
-          constraint.type(), "NO", "NO", yesNo(constraint.enforced()), Constraint.UNIQUE.equals(constraint.type()) ? "YES" : null));
+          constraint.type(), yesNo(constraint.deferral() != ForeignKey.Deferral.NOT_DEFERRABLE),
+          yesNo(constraint.deferral() == ForeignKey.Deferral.INITIALLY_DEFERRED), yesNo(constraint.enforced()),
+              Constraint.UNIQUE.equals(constraint.type()) ? "YES" : null));
     return rows;
   }
 

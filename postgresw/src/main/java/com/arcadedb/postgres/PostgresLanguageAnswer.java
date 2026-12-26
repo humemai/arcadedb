@@ -399,12 +399,24 @@ final class PostgresLanguageAnswer {
     };
   }
 
+  /** The tags of the statements that change or drop a thing of the schema, which are their first two words, as in PostgreSQL. */
+  private static final String[] ALTER_AND_DROP_TAGS = { "ALTER TABLE", "ALTER INDEX", "ALTER VIEW", "ALTER SEQUENCE", "ALTER TYPE",
+      "DROP TABLE", "DROP INDEX", "DROP VIEW", "DROP SEQUENCE", "DROP TYPE" };
+
   /**
    * The tag of the CommandComplete of a statement of the language, read off its first word as PostgreSQL's tag is: the language
    * has no statement class the wire could be asked. {@code count} is the number of rows a {@code SELECT} returned or a write changed.
    */
   static String commandTag(final String text, final long count) {
+    if (PostgresCommandTag.isSetConstraints(text))
+      return "SET CONSTRAINTS";
     String words = PostgresCommandTag.leadingWords(text);
+    // a comment between the first words (fork issue #969): the lexer leaves it out
+    // up to the first literal: a marker inside one is no comment
+    final int quote = words.indexOf('\'');
+    final String unquoted = quote < 0 ? words : words.substring(0, quote);
+    if (unquoted.contains("/*") || unquoted.contains("--"))
+      words = StatementParser.leadingKeywords(text, 4);
     // a write behind a WITH is tagged as the write it is (fork issue #719). A comment or a quoted name may follow WITH with no
     // space, so the lexer says whether the first token is that word
     if (words.startsWith("WITH"))
@@ -419,9 +431,11 @@ final class PostgresLanguageAnswer {
       return "MERGE " + count;
     if (words.startsWith("EXPLAIN"))
       return "EXPLAIN";
+    if (words.startsWith("CREATE TABLE") && StatementParser.endsWithNoData(text))
+      return "CREATE TABLE AS";
     if (words.startsWith("CREATE TABLE"))
       // CREATE TABLE ... AS query answers as a SELECT does, with the rows it wrote (fork issue #486); a CREATE TABLE writes none
-      return count > 0 ? "SELECT " + count : "CREATE TABLE";
+      return count > 0 || StatementParser.hasTopLevelAs(text) ? "SELECT " + count : "CREATE TABLE";
     if (words.startsWith("CREATE INDEX") || words.startsWith("CREATE UNIQUE INDEX"))
       return "CREATE INDEX";
     if (words.startsWith("CREATE EXTENSION"))
@@ -429,24 +443,14 @@ final class PostgresLanguageAnswer {
     // fork issue #491
     if (words.startsWith("CREATE VIEW") || words.startsWith("CREATE OR REPLACE VIEW"))
       return "CREATE VIEW";
-    // fork issue #960
-    if (words.startsWith("ALTER INDEX"))
-      return "ALTER INDEX";
-    // fork issue #828
-    if (words.startsWith("ALTER VIEW"))
-      return "ALTER VIEW";
-    if (words.startsWith("DROP VIEW"))
-      return "DROP VIEW";
-    // fork issue #477
-    if (words.startsWith("CREATE SEQUENCE") || words.startsWith("ALTER SEQUENCE") || words.startsWith("DROP SEQUENCE"))
-      return words.substring(0, words.indexOf("SEQUENCE") + 8);
-    // fork issue #492
+    // fork issues #477 and #492
+    if (words.startsWith("CREATE SEQUENCE"))
+      return "CREATE SEQUENCE";
     if (words.startsWith("CREATE TYPE"))
       return "CREATE TYPE";
-    if (words.startsWith("ALTER TYPE"))
-      return "ALTER TYPE";
-    if (words.startsWith("DROP TYPE"))
-      return "DROP TYPE";
+    for (final String tag : ALTER_AND_DROP_TAGS)
+      if (words.startsWith(tag))
+        return tag;
     // fork issue #386
     if (words.startsWith("TRUNCATE"))
       return "TRUNCATE TABLE";

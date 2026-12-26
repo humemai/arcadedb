@@ -18,6 +18,7 @@
  */
 package com.arcadedb.postgres;
 
+import com.arcadedb.query.postgresql.catalog.NotValidConstraints;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.postgresql.catalog.DeclaredIndexes;
@@ -264,7 +265,8 @@ final class PostgresCatalogIndexes {
    */
   record Reference(String name, DocumentType type, int tableOid, int oid, String[] columns, int[] attnums,
                    DocumentType referencedType, int referencedTableOid, String[] referencedColumns, int[] referencedAttnums,
-                   int referencedIndex, String deleteRule, String updateRule, boolean enforced) {
+                   int referencedIndex, String deleteRule, String updateRule, boolean enforced,
+                   ForeignKey.Deferral deferral) {
   }
 
   /** The letter of {@code pg_constraint.confdeltype} and {@code confupdtype} for a rule. */
@@ -338,7 +340,8 @@ final class PostgresCatalogIndexes {
   static Object[] checkValues(final Check check, final int schemaOid) {
     final boolean local = check.constraint().declaring().getName().equals(check.type().getName());
     return new Object[] { "oid", check.oid(), "conname", check.constraint().name(), "connamespace", schemaOid, "contype", "c",
-        "condeferrable", Boolean.FALSE, "condeferred", Boolean.FALSE, "conenforced", Boolean.TRUE, "conperiod", Boolean.FALSE, "convalidated", Boolean.TRUE,
+        "condeferrable", Boolean.FALSE, "condeferred", Boolean.FALSE, "conenforced", Boolean.TRUE, "conperiod", Boolean.FALSE, "convalidated",
+        validated(check.type(), check.constraint().name()),
         "conrelid", check.tableOid(), "contypid", 0, "conindid", 0, "conparentid", 0, "confrelid", 0, "confupdtype", " ",
         "confdeltype", " ", "confmatchtype", " ", "conislocal", local, "coninhcount", local ? 0 : 1, "connoinherit", Boolean.FALSE,
         "conkey", check.attnums().length == 0 ? null : numbers(check.attnums()), "conbin", new CheckBin(check) };
@@ -486,7 +489,7 @@ final class PostgresCatalogIndexes {
         references.add(new Reference(key.name(), type, tableOid.applyAsInt(type), freeOid("constraint:" + key.name(), used, firstOid,
             oidSpace), columns, attnums, referenced.documentType(), tableOid.applyAsInt(referenced.documentType()),
             referencedColumns, referencedAttnums, target == null ? 0 : target.oid(), key.deleteRule(), key.updateRule(),
-            key.enforced()));
+            key.enforced(), key.deferral()));
       }
     }
 
@@ -804,12 +807,19 @@ final class PostgresCatalogIndexes {
    */
   static Object[] referenceValues(final Reference key, final int schemaOid) {
     return new Object[] { "oid", key.oid(), "conname", key.name(), "connamespace", schemaOid, "contype", "f", "condeferrable",
-        Boolean.FALSE, "condeferred", Boolean.FALSE, "conenforced", key.enforced(), "conperiod", Boolean.FALSE, "convalidated", key.enforced(), "conrelid",
+        key.deferral() != ForeignKey.Deferral.NOT_DEFERRABLE, "condeferred",
+        key.deferral() == ForeignKey.Deferral.INITIALLY_DEFERRED, "conenforced", key.enforced(), "conperiod", Boolean.FALSE, "convalidated",
+        key.enforced() && validated(key.type(), key.name()), "conrelid",
         key.tableOid(), "contypid", 0, "conindid", key.referencedIndex(), "conparentid", 0, "confrelid", key.referencedTableOid(),
         "confupdtype", actionCode(key.updateRule()), "confdeltype", actionCode(key.deleteRule()), "confmatchtype", "s",
         "conislocal", Boolean.TRUE,
         "coninhcount", 0, "connoinherit", Boolean.TRUE, "conkey", numbers(key.attnums()), "confkey",
         numbers(key.referencedAttnums()) };
+  }
+
+  /** Whether the rows that were there when the constraint was added have been read against it (fork issue #971). */
+  static boolean validated(final DocumentType type, final String name) {
+    return NotValidConstraints.holder(type, name) == null;
   }
 
   private static List<Integer> numbers(final int[] attnums) {
@@ -821,8 +831,8 @@ final class PostgresCatalogIndexes {
 
   /**
    * {@code pg_get_constraintdef} of a foreign key, as PostgreSQL prints it: {@code FOREIGN KEY (a) REFERENCES t(id)}, followed by
-   * {@code ON UPDATE} and {@code ON DELETE} with their actions other than NO ACTION, and by {@code NOT ENFORCED} for a
-   * {@code LINK} property.
+   * {@code ON UPDATE} and {@code ON DELETE} with their actions other than NO ACTION, by {@code DEFERRABLE} and
+   * {@code INITIALLY DEFERRED} as declared, and by {@code NOT ENFORCED} for a {@code LINK} property.
    */
   static String referenceDefinition(final Reference key) {
     final StringBuilder definition = new StringBuilder("FOREIGN KEY (");
@@ -842,8 +852,14 @@ final class PostgresCatalogIndexes {
       definition.append(" ON UPDATE ").append(key.updateRule());
     if (!"NO ACTION".equals(key.deleteRule()))
       definition.append(" ON DELETE ").append(key.deleteRule());
+    if (key.deferral() != ForeignKey.Deferral.NOT_DEFERRABLE)
+      definition.append(" DEFERRABLE");
+    if (key.deferral() == ForeignKey.Deferral.INITIALLY_DEFERRED)
+      definition.append(" INITIALLY DEFERRED");
     if (!key.enforced())
       definition.append(" NOT ENFORCED");
+    else if (!validated(key.type(), key.name()))
+      definition.append(" NOT VALID");
     return definition.toString();
   }
 

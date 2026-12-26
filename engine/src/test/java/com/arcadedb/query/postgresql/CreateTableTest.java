@@ -315,7 +315,7 @@ class CreateTableTest extends TestHelper {
       "CREATE TABLE t (a int DEFAULT 1 + 1)", "CREATE TABLE t (a smallint DEFAULT 100000)", "CREATE TABLE t (a jsonb UNIQUE)",
       "CREATE TABLE t (a int REFERENCES person ON DELETE SET DEFAULT)",
       "CREATE TABLE t (a int REFERENCES person ON DELETE SET NULL (a))",
-      "CREATE TABLE t (a int REFERENCES person (id) DEFERRABLE)", "CREATE TABLE t (a numeric REFERENCES person (id) MATCH FULL)",
+      "CREATE TABLE t (a numeric REFERENCES person (id) MATCH FULL)",
       "CREATE TABLE t (a int, FOREIGN KEY (a) REFERENCES person (rid) ON DELETE CASCADE)",
       "CREATE TABLE t (source_id text NOT NULL REFERENCES person (rid) ON DELETE CASCADE)",
       "CREATE TABLE t (source_id text NOT NULL REFERENCES person (rid), target_id text NOT NULL REFERENCES person (rid))",

@@ -114,6 +114,7 @@ import com.arcadedb.query.sql.parser.SelectStatement;
 import com.arcadedb.query.sql.parser.Statement;
 import com.arcadedb.query.sql.parser.UpdateStatement;
 import com.arcadedb.query.sql.parser.WhereClause;
+import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
@@ -352,6 +353,8 @@ public class PostgresNetworkExecutor extends Thread {
   private       int                         pendingErrorPosition  = 0;
   // The hint of the next error (the H field), null for none (fork issue #241)
   private       String                      pendingErrorHint      = null;
+  // the CONTEXT of the next error: the line of a COPY ... FROM STDIN it arose in (fork issue #959)
+  private       String                      pendingErrorContext   = null;
   /** The routine of PostgreSQL that the next error names, for a driver that reads it. */
   private       String                      pendingErrorRoutine   = null;
   // What this connection's SET commands and startup packet established, and what SHOW answers (issue #8217). Per
@@ -1529,7 +1532,9 @@ public class PostgresNetworkExecutor extends Thread {
           writeError(ERROR_SEVERITY.ERROR, "portal already executed: a COPY cannot be run twice", "34000");
         else {
           portal.executed = true;
-          final int rows = copyOut(portal.copyStatement, portal.language, getParams(portal), portal.sqlStatement, profile);
+          publishStatementTimeout();
+          final int rows = portal.copyStatement.isFrom() ? copyIn(portal.copyStatement, portal.language)
+              : copyOut(portal.copyStatement, portal.language, getParams(portal), portal.sqlStatement, profile);
           writeCommandComplete("COPY", rows);
         }
       } else {
@@ -2002,11 +2007,11 @@ public class PostgresNetworkExecutor extends Thread {
       // DataRow, so it shares nothing below but the query inside it. Recognised ahead of everything else because
       // "COPY" is no SQL production of this server, exactly like SET/SHOW.
       if (PostgresCopyStatement.isCopy(query.query)) {
-        refuseCopyInLanguage(query.language);
-        final PostgresCopyStatement copy = PostgresCopyStatement.parse(query.query);
+        final PostgresCopyStatement copy = parseCopy(query.language, query.query);
         final Statement inner = "sql".equalsIgnoreCase(query.language) ? parseStatement(copy.getQuery()) : null;
-        beginSimpleQueryBlock(query, false);
-        final int rows = copyOut(copy, query.language, NO_PARAMETERS, inner, profile);
+        // what the query of a COPY TO does, not the COPY around it, says which isolation its autocommit transaction has
+        beginSimpleQueryBlock(copy.isFrom() ? query : new Query(query.language, copy.getQuery(), query.offset), false);
+        final int rows = copy.isFrom() ? copyIn(copy, query.language) : copyOut(copy, query.language, NO_PARAMETERS, inner, profile);
         // Unlike the ordinary path below, the CopyData/CopyDone are already sent when this commits, so a failed
         // commit is reported after them - the same order as PostgreSQL, whose finish_xact_command() follows DoCopy()
         commitSimpleQueryTransaction();
@@ -2049,7 +2054,7 @@ public class PostgresNetworkExecutor extends Thread {
       final String upperCaseText = query.query.toUpperCase(Locale.ENGLISH);
       final PostgresSystemQuery systemQuery = PostgresSystemQuery.parse(query.query);
       PostgresTransactionStatement transactionStatement;
-      if (isSettingCommand(upperCaseText)) {
+      if (isSettingCommand(query.language, upperCaseText)) {
         // Throws for a SET this server cannot parse or cannot honour, which the catch arms below answer with an
         // ErrorResponse: a CommandComplete SET is only ever sent for a SET that did what it asked (issue #8392)
         sessionSettings.apply(resolveSetCommand(query.language, query.query));
@@ -4311,6 +4316,181 @@ public class PostgresNetworkExecutor extends Thread {
     return list;
   }
 
+  // ---- COPY ... FROM STDIN (fork issue #959) ----
+
+  /** The data of one CopyData is read this much at a time. */
+  private static final int COPY_READ_BUFFER = 64 * 1024;
+
+  /**
+   * Runs a {@code COPY ... FROM STDIN} of the {@code postgresql} language: {@code CopyInResponse}, then the client's
+   * {@code CopyData} until its {@code CopyDone}. Each row is one {@code INSERT} of the language whose values are texts of no
+   * declared type, so it is read, checked, and permitted as that statement is. The rows are of one transaction: the block the
+   * client opened, or one that ends with the message or the Sync that ran the COPY, so a row that fails leaves none of them.
+   *
+   * @return the number of rows written
+   */
+  private int copyIn(final PostgresCopyStatement copy, final String language) throws IOException {
+    // a replica forwards each statement and the leader commits it by itself: a load that stopped halfway would stay
+    if (isHAFollower())
+      throw new PostgresCopyStatement.CopyException("COPY ... FROM STDIN is not supported on a replica: connect to the leader",
+          PostgresCopyStatement.SQLSTATE_FEATURE_NOT_SUPPORTED);
+    applySessionToLanguage(language);
+    blockRanStatement = true;
+    // a position in a statement made for the load would point nowhere in the one the client sent
+    errorQueryText = null;
+    final PostgreSQLQueryEngine engine = (PostgreSQLQueryEngine) database.getQueryEngine(language);
+
+    try (final RunningStatement statement = startStatement(language, copy.getQuery())) {
+      List<String> columns = copy.getColumns();
+      List<String> names = copy.getColumnNames();
+      final String insert;
+      try (final QueryAdmissionGate.Ticket ignored = QueryAdmissionGate.getInstance().admit()) {
+        if (columns.isEmpty()) {
+          names = copyColumnsOfTable(engine, copy);
+          columns = names.stream().map(PostgresNetworkExecutor::quoteColumn).toList();
+        }
+        // OVERRIDING SYSTEM VALUE: PostgreSQL's COPY writes what the data says into an identity column too
+        insert = "INSERT INTO " + copy.getTable() + " (" + String.join(", ", columns) + ") OVERRIDING SYSTEM VALUE VALUES ("
+            + String.join(", ", IntStream.rangeClosed(1, columns.size()).mapToObj(i -> "$" + i).toList()) + ")";
+        checkReadOnlyBlock(language, insert);
+        // an unknown table or column is refused before the client is asked for the data
+        engine.describeStatement(insert);
+        if (!database.isTransactionActive())
+          database.begin(sessionSettings.defaultIsolationLevel());
+        // the rows are written in this transaction on this node: a leader that steps down fails the commit instead of
+        // forwarding the rows that are left to the new one, to be committed one by one
+        ((DatabaseInternal) database).getTransaction().setClientManaged(true);
+      }
+
+      for (final String forced : copy.getForcedColumns())
+        if (!names.contains(forced)) {
+          if (engine.describe("SELECT * FROM ONLY " + copy.getTable()).stream().noneMatch(column -> column.name().equals(forced)))
+            throw new PostgresCopyStatement.CopyException("column \"" + forced + "\" does not exist", "42703");
+          throw new PostgresCopyStatement.CopyException("FORCE_NOT_NULL or FORCE_NULL column \"" + forced + "\" not referenced by COPY",
+              "42P10");
+        }
+
+      final int count = columns.size();
+      writeMessage("copy in response", () -> {
+        channel.writeByte((byte) 0);
+        channel.writeUnsignedShort((short) count);
+        for (int i = 0; i < count; i++)
+          channel.writeUnsignedShort((short) 0);
+      }, 'G', 4 + 1 + 2 + 2 * count);
+      flushReplies();
+
+      final List<String> targets = names;
+      final int[] written = { 0 };
+      try (final PostgresRowHeap rowHeap = new PostgresRowHeap(heap)) {
+        final PostgresCopyReader reader = new PostgresCopyReader(copy, names, rowHeap, fields -> {
+          if (fields.size() < targets.size())
+            throw new PostgresCopyStatement.CopyException("missing data for column \"" + targets.get(fields.size()) + '"', "22P04");
+          if (fields.size() > targets.size())
+            throw new PostgresCopyStatement.CopyException("extra data after last expected column", "22P04");
+          statement.entry.checkNotTerminated("COPY");
+          final Object[] values = new Object[fields.size()];
+          for (int i = 0; i < values.length; i++)
+            values[i] = fields.get(i) == null ? null : new UnknownText(fields.get(i));
+          database.command(language, insert, server.getConfiguration(), values).close();
+          written[0]++;
+        });
+        try {
+          receiveCopyData(reader);
+        } catch (final RuntimeException e) {
+          if (reader.lineNumber() > 0)
+            pendingErrorContext = "COPY " + copy.getTable() + ", line " + reader.lineNumber() + ": \"" + abbreviate(reader.lineText()) + '"';
+          throw e;
+        }
+      }
+      return written[0];
+    }
+  }
+
+  /**
+   * The columns of a COPY that lists none. {@code SELECT *} of a type made in {@code sql} has its record id, {@code rid}, too,
+   * which no {@code INSERT} can write: it is left out, unless the type declares a property of that name.
+   */
+  private List<String> copyColumnsOfTable(final PostgreSQLQueryEngine engine, final PostgresCopyStatement copy) {
+    final List<String> names = engine.describe("SELECT * FROM ONLY " + copy.getTable()).stream().map(PostgreSQLResultSet.Column::name)
+        .toList();
+    final Schema schema = database.getSchema();
+    if (names.contains("rid") && schema.existsType(copy.getTableName()) && !schema.getType(copy.getTableName())
+        .existsPolymorphicProperty("rid"))
+      return names.stream().filter(name -> !name.equals("rid")).toList();
+    return names;
+  }
+
+  private static String quoteColumn(final String name) {
+    return '"' + name.replace("\"", "\"\"") + '"';
+  }
+
+  private static String abbreviate(final String line) {
+    return line.length() <= 100 ? line : line.substring(0, 100) + "...";
+  }
+
+  /** Feeds the data of a COPY to its reader, up to the CopyDone of the client. */
+  private void receiveCopyData(final PostgresCopyReader reader) throws IOException {
+    final byte[] buffer = new byte[COPY_READ_BUFFER];
+    final boolean[] done = { false };
+    while (!done[0]) {
+      final boolean open;
+      try {
+        open = readMessage("copy data", (type, length) -> {
+        // as in ignoreCopyMessage(): nothing is sized from the declared length
+        if (length < 0 || length + 4 > (type == 'd' ? MAX_COPY_DATA_LENGTH : MAX_SMALL_MESSAGE_LENGTH)) {
+          writeError(ERROR_SEVERITY.FATAL, "invalid message length", SQLSTATE_PROTOCOL_VIOLATION);
+          fatalErrorSent = true;
+          shutdown = true;
+          throw new PostgresProtocolException("Invalid length " + length + " in the data of a COPY");
+        }
+        switch (type) {
+        case 'd' -> {
+          for (long left = length; left > 0; ) {
+            final int chunk = (int) Math.min(left, buffer.length);
+            channel.getDataInput().readFully(buffer, 0, chunk);
+            left -= chunk;
+            try (final QueryAdmissionGate.Ticket ignored = QueryAdmissionGate.getInstance().admit()) {
+              reader.feed(buffer, chunk);
+            } catch (final RuntimeException e) {
+              // the rest of the message is read, so that the next one is found where it starts
+              channel.getDataInput().skipNBytes(left);
+              throw e;
+            }
+          }
+        }
+        case 'c' -> {
+          // a CopyDone has no body; one that declares some is read past, so that the next message is found
+          channel.getDataInput().skipNBytes(length);
+          try (final QueryAdmissionGate.Ticket ignored = QueryAdmissionGate.getInstance().admit()) {
+            reader.finish();
+          }
+          done[0] = true;
+        }
+        case 'f' -> {
+          final byte[] reason = new byte[(int) length];
+          channel.getDataInput().readFully(reason);
+          throw new PostgresCopyStatement.CopyException("COPY from stdin failed: "
+              + new String(reason, 0, Math.max(0, reason.length - 1), DatabaseFactory.getDefaultCharset()), "57014");
+        }
+        // Flush and Sync: what an extended-protocol client sends behind its Execute, which PostgreSQL ignores here
+        default -> channel.getDataInput().skipNBytes(length);
+        }
+      }, NO_LENGTH_LIMIT, 'd', 'c', 'f', 'H', 'S');
+      } catch (final UnexpectedMessageTypeException e) {
+        // the client is not sending the data of this COPY: where its next message starts is not to be trusted
+        writeError(ERROR_SEVERITY.FATAL, "unexpected message type " + (int) e.type + " during COPY from stdin", SQLSTATE_PROTOCOL_VIOLATION);
+        fatalErrorSent = true;
+        shutdown = true;
+        drainRefusedMessage(e.bodyLength);
+        throw e;
+      }
+      if (!open) {
+        shutdown = true;
+        throw new PostgresProtocolException("The connection was closed during a COPY");
+      }
+    }
+  }
+
   // ---- COPY ... TO STDOUT (issue #7188) ----
 
   /**
@@ -4357,10 +4537,30 @@ public class PostgresNetworkExecutor extends Thread {
   private int copyOutAdmitted(final PostgresCopyStatement copy, final String language, final Object[] parameters,
       final Statement parsed, final QueryProfile profile) throws IOException {
     blockRanStatement = true;
-    final String queryText = copy.getQuery();
+    String queryText = copy.getQuery();
     final long engineStart = System.nanoTime();
 
     Map<String, PostgresType> columns = "sql".equalsIgnoreCase(language) ? getColumnsFromQuerySchema(queryText, parsed) : null;
+
+    if (PostgresQueryLanguages.POSTGRESQL.equals(language)) {
+      applySessionToLanguage(language);
+      errorQueryText = null;
+      final PostgreSQLQueryEngine engine = (PostgreSQLQueryEngine) database.getQueryEngine(language);
+      if (copy.getTable() != null && copy.getColumns().isEmpty())
+        queryText = "SELECT " + String.join(", ", copyColumnsOfTable(engine, copy).stream().map(PostgresNetworkExecutor::quoteColumn).toList())
+            + " FROM ONLY " + copy.getTable();
+      checkReadOnlyBlock(language, queryText);
+      // asked of the plan first: a write or a DROP without rows to copy must not run and then be refused
+      if (engine.describe(toEngineText(language, queryText)).isEmpty())
+        throw new PostgresCopyStatement.CopyException("COPY query must have a RETURNING clause", "0A000");
+      final PostgresLanguageAnswer answer = PostgresLanguageAnswer.of(
+          database.command(language, toEngineText(language, queryText), server.getConfiguration(), parameters), database);
+      // its rows are kept by the answer and read as they are sent (fork issue #698)
+      try (final ResultSet rows = answer.rows()) {
+        profile.addEngineNanos(System.nanoTime() - engineStart);
+        return copyOut(copy, answer.wireColumns(), answer.languageColumns(), rows, profile);
+      }
+    }
 
     final ResultSet resultSet;
     if (parsed != null) {
@@ -4390,7 +4590,7 @@ public class PostgresNetworkExecutor extends Thread {
         }
       }
       profile.addEngineNanos(System.nanoTime() - engineStart);
-      return copyOut(copy, columns, buffered != null ? takingRows(buffered) : resultSet, profile);
+      return copyOut(copy, columns, null, buffered != null ? takingRows(buffered) : resultSet, profile);
     } finally {
       if (resultSetOpen)
         resultSet.close();
@@ -4401,8 +4601,11 @@ public class PostgresNetworkExecutor extends Thread {
    * The wire half of {@link #copyOut(PostgresCopyStatement, String, Object[], Statement, QueryProfile)}: frames the
    * rows {@code rows} yields, under the columns already fixed for them.
    */
-  private int copyOut(final PostgresCopyStatement copy, final Map<String, PostgresType> columns, final Iterator<Result> rows,
-      final QueryProfile profile) throws IOException {
+  private int copyOut(final PostgresCopyStatement copy, final Map<String, PostgresType> columns,
+      final List<PostgreSQLResultSet.Column> languageColumns, final Iterator<Result> rows, final QueryProfile profile)
+      throws IOException {
+    // an answer of the postgresql language names its columns itself, and hands over its values as the DataRow writer takes them
+    final boolean recordValues = languageColumns == null;
 
     final long serStart = System.nanoTime();
     final String[] names = columns.keySet().toArray(new String[0]);
@@ -4437,7 +4640,8 @@ public class PostgresNetworkExecutor extends Thread {
       payload.putInt(0); // flags: no OIDs
       payload.putInt(0); // header extension length
     } else if (copy.isHeader()) {
-      copy.appendHeader(line, columns.keySet());
+      copy.appendHeader(line, recordValues ? columns.keySet()
+          : languageColumns.stream().map(PostgreSQLResultSet.Column::name).toList());
       encoded = appendCopyData(out, line, encoder, encoded);
     }
 
@@ -4448,10 +4652,11 @@ public class PostgresNetworkExecutor extends Thread {
         if (row == null)
           continue;
 
-        checkRowFitsAnnouncedColumns(row, columns);
+        if (recordValues)
+          checkRowFitsAnnouncedColumns(row, columns);
 
         final Map<String, Object> properties = ResultInternal.propertiesOf(row);
-        // COPY is refused for the postgresql language: every row here holds the values of the records
+        // the postgresql language has no binary format: every row here holds the values of the records
         if (binary) {
           payload.putShort((short) names.length);
           for (int i = 0; i < names.length; i++)
@@ -4460,7 +4665,9 @@ public class PostgresNetworkExecutor extends Thread {
         } else {
           // Each value is counted before it is appended, so a row that does not fit is refused before all of it is built
           for (int i = 0; i < names.length; i++) {
-            final String text = types[i].toText(types[i], types[i].ofRecordValue(columnValue(row, names[i], properties), rowHeap), rowHeap);
+            final Object stored = columnValue(row, names[i], properties);
+            final String text = types[i].toText(types[i], recordValues ? types[i].ofRecordValue(stored, rowHeap)
+                : PostgresLanguageAnswer.textValue(types[i], stored), rowHeap);
             final int length = text != null ? text.length() : 0;
             final int start = line.length();
             rowHeap.written(length);
@@ -5321,7 +5528,7 @@ public class PostgresNetworkExecutor extends Thread {
         pendingErrorHint = ROLLBACK_TO_HINT;
         writeError(ERROR_SEVERITY.ERROR, ROLLBACK_TO_NOT_SUPPORTED_MESSAGE, PostgresCopyStatement.SQLSTATE_FEATURE_NOT_SUPPORTED);
         return;
-      } else if (isSettingCommand(upperCaseText)) {
+      } else if (isSettingCommand(portal.language, upperCaseText)) {
         // portal.query arrives here without its trailing ';' (normalized at the top of this method, issue #8245):
         // a Parse message keeps the terminator glued onto the text, which otherwise reaches parseSetCommand()
         // attached to the value (issue #6701).
@@ -5359,8 +5566,7 @@ public class PostgresNetworkExecutor extends Thread {
         // (PQexecParams), so it is a portal like any other, except that Describe answers NoData and Execute
         // streams CopyData. The query INSIDE the COPY is what the SQL engine parses, so a syntax error in it is
         // reported here, at Parse, the way it is for a plain statement.
-        refuseCopyInLanguage(portal.language);
-        portal.copyStatement = PostgresCopyStatement.parse(portal.query);
+        portal.copyStatement = parseCopy(portal.language, portal.query);
         if ("sql".equalsIgnoreCase(portal.language)) {
           final SQLQueryEngine sqlEngine = (SQLQueryEngine) database.getQueryEngine("sql");
           portal.sqlStatement = sqlEngine.parse(toEngineText("sql", portal.copyStatement.getQuery()), (DatabaseInternal) database);
@@ -5490,8 +5696,10 @@ public class PostgresNetworkExecutor extends Thread {
   /**
    * True for the statements {@link #parseSetCommand} answers: {@code SET ...} and {@code RESET ...} (issue #8242).
    */
-  private static boolean isSettingCommand(final String upperCaseText) {
-    return upperCaseText.startsWith("SET ") || upperCaseText.startsWith("RESET ");
+  private static boolean isSettingCommand(final String language, final String upperCaseText) {
+    if (PostgresQueryLanguages.POSTGRESQL.equalsIgnoreCase(language) && PostgresCommandTag.isSetConstraints(upperCaseText))
+      return false;
+    return upperCaseText.startsWith("RESET ") || upperCaseText.startsWith("SET ");
   }
 
   /**
@@ -5621,8 +5829,9 @@ public class PostgresNetworkExecutor extends Thread {
    *   <li>{@code SET NAMES <encoding>} - {@code client_encoding}, and {@code SET SCHEMA <schema>} - {@code search_path};</li>
    *   <li>{@code SET TRANSACTION <modes>} - {@code transaction_isolation}, and
    *   {@code SET SESSION CHARACTERISTICS AS TRANSACTION <modes>} - {@code default_transaction_isolation};</li>
-   *   <li>{@code SET CONSTRAINTS ALL DEFERRED | IMMEDIATE} - nothing: no constraint of this server is deferrable, and
-   *   PostgreSQL accepts the statement without effect on non-deferrable constraints.</li>
+   *   <li>{@code SET CONSTRAINTS ALL DEFERRED | IMMEDIATE} - nothing: in the other languages no constraint can be put off, and
+   *   PostgreSQL accepts the statement without effect on non-deferrable constraints. The {@code postgresql} language runs the
+   *   statement itself and never comes here.</li>
    * </ul>
    * Returns null when the command is none of these.
    */
@@ -6447,7 +6656,8 @@ public class PostgresNetworkExecutor extends Thread {
    * {@link #withLeaderRedirect}.
    */
   private String clientMessage(final String message, final Throwable cause) {
-    if (PostgreSQLErrors.sqlState(cause) != null) {
+    // a deferred foreign key refuses in PostgreSQL's words too, at a COMMIT this server runs itself (fork issue #958)
+    if (PostgreSQLErrors.sqlState(cause) != null || cause instanceof ForeignKeyException key && key.isPutOff()) {
       // An error of the postgresql language: worded as PostgreSQL words it, with no prefix of ours and without the (line, column)
       // that the parser ends its messages with, which goes in the field PostgreSQL has for it, the position (fork issue #12), and
       // without the hint, which goes in the field of the hint (fork issue #241). The text is about the statement the client wrote,
@@ -6503,7 +6713,7 @@ public class PostgresNetworkExecutor extends Thread {
     if (language == null || statement == null)
       return null;
     try {
-      return toEngineText(language, PostgresCopyStatement.isCopy(statement) ? PostgresCopyStatement.parse(statement).getQuery() : statement);
+      return toEngineText(language, PostgresCopyStatement.isCopy(statement) ? parseCopy(language, statement).getQuery() : statement);
     } catch (final RuntimeException e) {
       // A COPY this server declines: no engine compiled anything of it
       return null;
@@ -6546,6 +6756,9 @@ public class PostgresNetworkExecutor extends Thread {
   }
 
   private void writeError(final ERROR_SEVERITY severity, final String message, final String errorCode) {
+    // a FATAL is the last the client is told: the connection ends with it
+    if (fatalErrorSent)
+      return;
     // Every field of an ErrorResponse ends at its first NUL, and a NUL where a field should start ends the response: a message
     // that echoes one the client sent (a parameter value, a statement) would cut the severity and the SQLSTATE off (issue #14424)
     final String errorMessage = message.indexOf('\0') < 0 ? message : message.replace("\0", "\\0");
@@ -6554,7 +6767,11 @@ public class PostgresNetworkExecutor extends Thread {
       final String sev = severity.toString();
       // The character position of the error in the statement the client sent, counted from 1, for an error of the postgresql
       // language that the parser or the binder could place (fork issue #12): read once, so it belongs to this error alone
-      final String position = pendingErrorPosition > 0 ? Integer.toString(pendingErrorPosition) : null;
+      final String context = pendingErrorContext;
+      final String where = context == null ? null : context.replace("\0", "\\0");
+      pendingErrorContext = null;
+      // a position in the statement a COPY builds for a row means nothing to the client
+      final String position = pendingErrorPosition > 0 && context == null ? Integer.toString(pendingErrorPosition) : null;
       pendingErrorPosition = 0;
       final String hint = pendingErrorHint;
       pendingErrorHint = null;
@@ -6568,6 +6785,7 @@ public class PostgresNetworkExecutor extends Thread {
           (position != null ? 1 + position.length() + 1 : 0) +//
           (hint != null ? 1 + hint.getBytes(StandardCharsets.UTF_8).length + 1 : 0) +//
           (routine != null ? 1 + routine.length() + 1 : 0) +//
+          (where != null ? 1 + where.getBytes(StandardCharsets.UTF_8).length + 1 : 0) +//
           1;
 
       channel.writeByte((byte) 'E');
@@ -6595,6 +6813,11 @@ public class PostgresNetworkExecutor extends Thread {
       if (routine != null) {
         channel.writeByte((byte) 'R');
         writeString(routine);
+      }
+
+      if (where != null) {
+        channel.writeByte((byte) 'W');
+        writeString(where);
       }
 
       channel.writeByte((byte) 0);
@@ -7343,15 +7566,19 @@ public class PostgresNetworkExecutor extends Thread {
   }
 
   /**
-   * {@code COPY} is the wire's own statement, which hands the query inside it to an engine and streams the rows: the postgresql language
-   * has no such query to hand over (fork issue #12, out of the first step: {@code COPY} is a later one).
+   * {@code COPY} is the wire's own statement. The {@code postgresql} language has its own reading of it (fork issue #959): the
+   * query of a table form is in its syntax, it runs {@code COPY ... FROM STDIN} too, and it has no binary format.
    *
-   * @throws PostgresCopyStatement.CopyException for a statement of that language
+   * @throws PostgresCopyStatement.CopyException for a COPY that is not run
    */
-  private static void refuseCopyInLanguage(final String language) {
-    if (PostgresQueryLanguages.POSTGRESQL.equalsIgnoreCase(language))
-      throw new PostgresCopyStatement.CopyException("COPY is not supported by the postgresql language",
+  private static PostgresCopyStatement parseCopy(final String language, final String text) {
+    if (!PostgresQueryLanguages.POSTGRESQL.equalsIgnoreCase(language))
+      return PostgresCopyStatement.parse(text);
+    final PostgresCopyStatement copy = PostgresCopyStatement.parseForLanguage(text);
+    if (copy.getFormat() == PostgresCopyStatement.Format.BINARY)
+      throw new PostgresCopyStatement.CopyException("COPY in the binary format is not supported by the postgresql language: use FORMAT text or csv",
           PostgresCopyStatement.SQLSTATE_FEATURE_NOT_SUPPORTED);
+    return copy;
   }
 
   /** A CommandComplete with this tag. */

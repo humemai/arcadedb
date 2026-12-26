@@ -117,6 +117,27 @@ class FirstRowsInIndexOrderTest extends TestHelper {
     reads(0, "state = 'new' AND id > 500 AND id < 400 ORDER BY id LIMIT 2");
   }
 
+  /** The index is read from its end (fork issue #977). */
+  @Test
+  void theLastRowsFirst() {
+    reads(1, "state = 'new' ORDER BY id DESC LIMIT 1");
+    reads(3, "state = $1 ORDER BY id DESC NULLS LAST LIMIT $2", "new", 3);
+    reads(5, "state = 'new' ORDER BY id DESC LIMIT 2 OFFSET 3");
+    reads(NEW, "state = 'new' ORDER BY id DESC LIMIT 5000");
+    reads(0, "state = 'none' ORDER BY id DESC LIMIT 1");
+    // the index has the rows of another state behind these
+    reads(2, "state = 'done' ORDER BY id DESC LIMIT 2");
+    reads(15, "state = 'new' ORDER BY seq DESC, id DESC LIMIT 15");
+    reads(2, "small = 3 ORDER BY id DESC LIMIT 2");
+    reads(2, "state = 'new' ORDER BY state, id DESC LIMIT 2");
+    reads(50, "state = 'new' AND n = 98 ORDER BY id DESC LIMIT 1");
+    reads(2, "state = 'new' AND id > 500 ORDER BY id DESC LIMIT 2");
+    reads(2, "state = 'new' AND id < 500 ORDER BY id DESC LIMIT 2");
+    reads(3, "state = 'new' AND id >= 500 AND id < 505 ORDER BY id DESC LIMIT 5");
+    reads(2, "state = 'new' AND seq > 10 AND seq <= 40 ORDER BY seq DESC, id DESC LIMIT 2");
+    assertThat(plan("SELECT id FROM job WHERE state = 'new' ORDER BY id DESC LIMIT 1")).contains("ORDER OF AN INDEX");
+  }
+
   /** Ten rows have the same {@code seq}: any of them may come first, and {@code id} makes it one order. */
   @Test
   void duplicatesOfTheKeyOfTheOrder() {
@@ -134,7 +155,8 @@ class FirstRowsInIndexOrderTest extends TestHelper {
   @Test
   void theOtherOrdersSort() {
     for (final String query : List.of("state = 'new' ORDER BY opt, id LIMIT 700", "state = 'new' ORDER BY opt NULLS FIRST, id LIMIT 3",
-        "state = 'new' ORDER BY title LIMIT 2", "state = 'new' ORDER BY id DESC LIMIT 2", "state = 'new' ORDER BY seq, id DESC LIMIT 2",
+        "state = 'new' ORDER BY title LIMIT 2", "state = 'new' ORDER BY opt DESC, id DESC LIMIT 400",
+        "state = 'new' ORDER BY seq, id DESC LIMIT 2", "state = 'new' ORDER BY seq DESC, id LIMIT 2",
         "state = 'new' ORDER BY id + 0 LIMIT 2", "state = 'new' ORDER BY id, seq LIMIT 2", "state = 'new' AND id > 500 ORDER BY seq, id LIMIT 2")) {
       final String sql = "SELECT * FROM %s WHERE " + query;
       assertThat(rows(sql.formatted("job"))).as(query).isEqualTo(rows(sql.formatted("plain")));
@@ -170,6 +192,8 @@ class FirstRowsInIndexOrderTest extends TestHelper {
     }
     reads(5, "state = 'new' ORDER BY id LIMIT 5");
     assertThat(ids(FIRST + 5)).containsExactly(-6, -5, 5, 8, 10);
+    reads(3, "state = 'new' ORDER BY id DESC LIMIT 3");
+    reads(NEW + 1, "state = 'new' ORDER BY id DESC LIMIT 5000");
     database.rollback();
     reads(3, "state = 'new' ORDER BY id LIMIT 3");
     assertThat(ids(FIRST + 3)).containsExactly(2, 4, 6);
@@ -186,6 +210,7 @@ class FirstRowsInIndexOrderTest extends TestHelper {
     final String part = sql.formatted("\"Part\"");
     assertThat(plan(part)).contains("ORDER OF AN INDEX");
     reads(part, IntStream.range(0, 20).boxed().toList(), 20);
+    reads(part.replace("ORDER BY id", "ORDER BY id DESC"), IntStream.range(0, 20).mapToObj(i -> 399 - i).toList(), 20);
     database.transaction(() -> {
       add("Part", IntStream.range(-8, 0));
       reads(part, IntStream.range(-8, 12).boxed().toList(), 20);

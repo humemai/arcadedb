@@ -35,6 +35,7 @@ import com.arcadedb.utility.DateUtils;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
@@ -48,12 +49,12 @@ import java.util.stream.IntStream;
 /**
  * The part of an indexed column that the terms of a {@code WHERE} clause leave: {@code d >= DATE '1995-09-01' AND d < DATE
  * '1995-10-01'} (fork issue #686). Both bounds are values of the column that belong to the range, as whole numbers: the days of a
- * {@code date}, the value of an integer.
+ * {@code date}, the microseconds of a {@code timestamp} or a {@code timestamptz}, the value of an integer.
  * <p>
  * The range only says which records are worth reading. The filter of the statement stays on top, so a range that keeps too much
  * costs time and not a wrong answer.
  *
- * @param column the column, a property of type {@code date} or an integer, with an index of its own
+ * @param column the column, a property of type {@code date}, {@code timestamp}, {@code timestamptz}, or an integer, with an index of its own
  * @param type   the type of the property
  * @param low    the lowest value of the range
  * @param high   the highest value of the range, lower than {@code low} when no value is in it
@@ -95,10 +96,15 @@ record IndexRange(Column column, Type type, long low, long high) {
 
   /** Whether the columns of this property type have ranges. */
   static boolean has(final Type type) {
-    return type == Type.DATE || type == Type.INTEGER || type == Type.LONG || type == Type.SHORT;
+    return isTime(type) || type == Type.DATE || type == Type.INTEGER || type == Type.LONG || type == Type.SHORT;
   }
 
-  // the infinities are the first and the last day of PostgreSQL's date
+  /** Whether a property of this type holds a {@code timestamp} or a {@code timestamptz}, whose range is in microseconds. */
+  static boolean isTime(final Type type) {
+    return type == Type.DATETIME_MICROS || type == Type.DATETIME || type == Type.DATETIME_SECOND;
+  }
+
+  // the infinities are the first and the last day of PostgreSQL's date, and the first and the last microsecond of its timestamp
   private static long lowest(final Type type) {
     return switch (type) {
       case DATE, INTEGER -> Integer.MIN_VALUE;
@@ -135,6 +141,15 @@ record IndexRange(Column column, Type type, long low, long high) {
         between = !time.toLocalTime().equals(LocalTime.MIDNIGHT);
       } else
         return this;
+    } else if (isTime(type)) {
+      // a time of the other type depends on the time zone of the session
+      final Object time = bound.type() == PgType.of(column.type()) ? bound.eval(new Object[0]) : null;
+      if (time == null || PgInfinity.isInfinite(time))
+        return this;
+      value = DateUtils.dateTimeToTimestamp(time, ChronoUnit.MICROS);
+      // the index has the precision of the property, a record from before the property had it can have more, and is after its key then
+      if (operator == Expression.BinaryOperator.GREATER || operator == Expression.BinaryOperator.GREATER_OR_EQUAL)
+        return from(value - Math.floorMod(value, DateUtils.getPrecisionFromType(type).getDuration().toNanos() / 1_000));
     } else if (bound instanceof Evaluable.Constant constant && bound.type().isInteger() && constant.value() instanceof Number number)
       value = number.longValue();
     else
@@ -184,6 +199,10 @@ record IndexRange(Column column, Type type, long low, long high) {
       case DATE -> LocalDate.ofEpochDay(value);
       case INTEGER -> (int) value;
       case SHORT -> (short) value;
+      // the ends are those of the property, which has more years than a count of microseconds
+      case DATETIME, DATETIME_SECOND, DATETIME_MICROS -> value == Long.MIN_VALUE || value == Long.MAX_VALUE
+          ? DateUtils.dateTime(null, value, ChronoUnit.MILLIS, LocalDateTime.class, ChronoUnit.MILLIS)
+          : DateUtils.dateTime(null, value, ChronoUnit.MICROS, LocalDateTime.class, ChronoUnit.MICROS);
       default -> value;
     };
   }
@@ -214,7 +233,8 @@ record IndexRange(Column column, Type type, long low, long high) {
 
   /** The first or the last value in the index that is finite, {@code null} when there is none. */
   private Long end(final TypeIndex index, final boolean first) {
-    final int finite = type == Type.DATE ? 1 : 0;
+    // an infinity is cut to the precision of the property, a second at most
+    final int finite = isTime(type) ? 1_000_000 : type == Type.DATE ? 1 : 0;
     final Object[] lowest = key(lowest(type) + finite);
     final Object[] highest = key(highest(type) - finite);
     try (final IndexCursor cursor = index.rangeForQuery(first, first ? lowest : highest, true, first ? highest : lowest, true)) {
@@ -222,6 +242,8 @@ record IndexRange(Column column, Type type, long low, long high) {
         return null;
       cursor.next();
       final Object value = cursor.getKeys()[0];
+      if (isTime(type))
+        return DateUtils.dateTimeToTimestamp(value, ChronoUnit.MICROS);
       // arcadedb.dateImplementation decides the class of a date. No chain of ?: here: it is a long, which makes a new object of UNREADABLE
       return switch (value) {
         case Number number -> number.longValue();
