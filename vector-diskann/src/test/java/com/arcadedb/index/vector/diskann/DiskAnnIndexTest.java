@@ -15,6 +15,7 @@
  */
 package com.arcadedb.index.vector.diskann;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
@@ -59,6 +60,7 @@ import java.util.function.Supplier;
 import java.util.stream.IntStream;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -1226,16 +1228,20 @@ class DiskAnnIndexTest {
     try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
         final Database db = create(factory, data, rids, NATIVE)) {
       search(db, data[0]);
-      FaultyProvider.INSERTERS.clear();
+      db.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_GRAPH_BUILD_PARALLELISM, 4);
       final float[][] more = vectors(400, 62_000);
       final List<RID> added = new ArrayList<>();
-      db.transaction(() -> {
-        for (final float[] v : more)
-          added.add(db.newDocument("Doc").set("vector", v).save().getIdentity());
-      });
-      assertThat(FaultyProvider.INSERTERS).contains(Thread.currentThread());
-      if (Runtime.getRuntime().availableProcessors() > 1)
-        assertThat(FaultyProvider.INSERTERS).hasSizeGreaterThan(1);
+      // an insert that no second one joins fails, and its graph is dropped: another build
+      FaultyProvider.together = new CountDownLatch(2);
+      try {
+        db.transaction(() -> {
+          for (final float[] v : more)
+            added.add(db.newDocument("Doc").set("vector", v).save().getIdentity());
+        });
+        assertThat(FaultyProvider.together.getCount()).isZero();
+      } finally {
+        FaultyProvider.together = null;
+      }
       int missed = 0;
       for (int i = 0; i < more.length; i++)
         if (!search(db, more[i]).contains(added.get(i)))

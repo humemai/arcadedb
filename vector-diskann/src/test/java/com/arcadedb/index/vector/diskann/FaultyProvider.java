@@ -3,8 +3,8 @@ package com.arcadedb.index.vector.diskann;
 import com.arcadedb.index.vector.NativeVectorGraph;
 
 import java.nio.file.Path;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /**
  * What the engine sees in this test run: {@link DiskAnnProvider}, with two faults the tests can switch on. It answers to the same name and
@@ -17,8 +17,8 @@ public final class FaultyProvider implements NativeVectorGraph.Provider {
   static volatile boolean noRoom;
   /** The first search with a wider beam panics; 0 for none. */
   static volatile int     panicAbove;
-  /** The threads that inserted a row. */
-  static final Set<Thread> INSERTERS = ConcurrentHashMap.newKeySet();
+  /** While set, an insert waits until it is down to 0: with a count of 2, until a second insert is there beside the first. */
+  static volatile CountDownLatch together;
   /** The widest beam a search had. */
   static volatile int     widest;
 
@@ -47,7 +47,15 @@ public final class FaultyProvider implements NativeVectorGraph.Provider {
       public void insert(final long id, final float[] vector) {
         if (noRoom)
           throw new NativeVectorGraph.NoRoomException("no memory, says the test");
-        INSERTERS.add(Thread.currentThread());
+        final CountDownLatch meeting = together;
+        if (meeting != null)
+          try {
+            meeting.countDown();
+            if (!meeting.await(30, TimeUnit.SECONDS))
+              throw new IllegalStateException("no second insert came");
+          } catch (final InterruptedException e) {
+            throw new IllegalStateException(e);
+          }
         graph.insert(id, vector);
       }
 

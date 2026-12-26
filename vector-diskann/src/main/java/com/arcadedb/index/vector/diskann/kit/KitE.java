@@ -637,7 +637,7 @@ public final class KitE {
     final long until = System.nanoTime() + (long) (real("settle") * 1e9);
     int quiet = 0;
     while (System.nanoTime() < until) {
-      quiet = !sizes.rebuilding() && stat(index, "mutationsSinceRebuild") == 0 ? quiet + 1 : 0;
+      quiet = sizes.complete() ? quiet + 1 : 0;
       if (quiet >= 3)
         return true;
       LockSupport.parkNanos(20_000_000);
@@ -999,7 +999,7 @@ public final class KitE {
         final Thread ready = new Thread(() -> {
           for (long since = 0; complete.get() == 0; LockSupport.parkNanos(5_000_000)) {
             final long now = System.nanoTime();
-            if (diskann() ? stat(index, "nativeGraphBytes") == 0 : sizes.rebuilding() || stat(index, "mutationsSinceRebuild") != 0)
+            if (!sizes.complete())
               since = 0;
             else if (since == 0)
               since = now;
@@ -1033,7 +1033,7 @@ public final class KitE {
         memory.peaks(line);
         final long pause = System.nanoTime();
         Memory.held(line);
-        final long paused = System.nanoTime() - pause;
+        final long resumed = System.nanoTime();
         if (diskann())
           line.put("graph_loaded", stat(index, "nativeGraphLoads")).put("graph_load_ms", stat(index, "nativeGraphLoadMillis")).put("graph_built", stat(index, "nativeGraphBuilds"))
               .put("rows_inserted_at_load", stat(index, "nativeGraphLoadInserted"));
@@ -1044,8 +1044,8 @@ public final class KitE {
           LockSupport.parkNanos(5_000_000);
         final long at = complete.getAndSet(-1); // -1 ends the thread
         join(ready);
-        // without the garbage collections above, where it came after them
-        line.put("caught_up", at > 0).put("caught_up_seconds", at <= 0 ? -1 : KitMeasure.seconds(at - start.nanos() - (at > pause ? paused : 0)))
+        // without the part of the garbage collections above that it waited through
+        line.put("caught_up", at > 0).put("caught_up_seconds", at <= 0 ? -1 : KitMeasure.seconds(at - start.nanos() - Math.max(0, Math.min(at, resumed) - pause)))
             .put("rebuilds", diskann() ? 0 : sizes.rebuilds());
         emit(line);
       }

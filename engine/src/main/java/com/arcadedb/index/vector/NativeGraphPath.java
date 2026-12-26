@@ -56,7 +56,9 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.Phaser;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -287,20 +289,30 @@ final class NativeGraphPath {
         failure.compareAndSet(null, e);
       }
     };
+    final QueryEngineManager pool = QueryEngineManager.getInstance();
+    final List<Future<?>> helpers = new ArrayList<>();
     final Phaser running = new Phaser(1);
-    // an insert takes far longer than handing it over, so two rows are worth a thread
-    for (int helpers = Math.min(threads(), ids.length / 2) - 1; helpers > 0; helpers--)
-      QueryEngineManager.getInstance().getExecutorService().execute(() -> {
-        // negative: the commit went on without this one
-        if (running.register() >= 0)
-          try {
-            work.run();
-          } finally {
-            running.arriveAndDeregister();
-          }
-      });
+    try {
+      // an insert takes far longer than handing it over, so two rows are worth a thread
+      for (int i = Math.min(threads(), ids.length / 2) - 1; i > 0; i--)
+        helpers.add(pool.getExecutorService().submit(() -> {
+          // negative: the commit went on without this one
+          if (running.register() >= 0)
+            try {
+              work.run();
+            } finally {
+              running.arriveAndDeregister();
+            }
+        }));
+    } catch (final RejectedExecutionException e) {
+      // the pool is closing: the calling thread does the rest
+    } catch (final Throwable e) {
+      failure.compareAndSet(null, e);
+    }
     work.run();
     running.arriveAndDeregister();
+    // a helper still in the queue would keep the vectors of this commit until a worker takes it
+    pool.dropQueuedTasks(helpers);
     running.awaitAdvance(0);
     if (failure.get() instanceof RuntimeException e)
       throw e;

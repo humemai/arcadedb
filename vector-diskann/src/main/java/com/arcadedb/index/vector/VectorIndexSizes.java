@@ -18,6 +18,7 @@ package com.arcadedb.index.vector;
 import io.github.jbellis.jvector.graph.ImmutableGraphIndex;
 
 import java.lang.reflect.Field;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * What the measuring program reads of an LSM_VECTOR index without touching its files: {@link LSMVectorIndex#getStats()} reads the graph's
@@ -29,6 +30,7 @@ public final class VectorIndexSizes {
   private final VectorRebuildScheduler scheduler;
   private final VectorSearchCaches     caches;
   private final Field                  rebuilding;
+  private final Field                  unmerged;
 
   public VectorIndexSizes(final LSMVectorIndex index) {
     this.index = index;
@@ -36,6 +38,7 @@ public final class VectorIndexSizes {
       scheduler = (VectorRebuildScheduler) field(LSMVectorIndex.class, "rebuildScheduler").get(index);
       caches = (VectorSearchCaches) field(LSMVectorIndex.class, "searchCaches").get(index);
       rebuilding = field(VectorRebuildScheduler.class, "asyncRebuildInProgress");
+      unmerged = field(LSMVectorIndex.class, "mutationsSinceSerialize");
     } catch (final ReflectiveOperationException e) {
       throw new IllegalStateException(e);
     }
@@ -55,6 +58,17 @@ public final class VectorIndexSizes {
   public boolean rebuilding() {
     try {
       return rebuilding.getBoolean(scheduler);
+    } catch (final IllegalAccessException e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
+  /** Whether the graph is there and holds every row. DiskANN3's does from the moment it is there; JVector's waits for a rebuild. */
+  public boolean complete() {
+    if (index.nativeGraph() != null)
+      return index.isWarm();
+    try {
+      return !rebuilding() && ((AtomicInteger) unmerged.get(index)).get() == 0;
     } catch (final IllegalAccessException e) {
       throw new IllegalStateException(e);
     }
