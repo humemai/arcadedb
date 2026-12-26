@@ -154,6 +154,48 @@ class PostgreSQLEnumColumnTest extends PostgreSQLSideBySideTestBase {
     }
   }
 
+  // fork issue #1015
+  @Test
+  void aValueThatAQueryGives() throws Exception {
+    try (final GenericContainer<?> container = startPostgres()) {
+      try (final Connection postgres = postgres(container, ""); final Connection arcade = arcade("")) {
+        for (final String statement : new String[] { "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')", "CREATE TYPE other AS ENUM ('sad', 'x')",
+            "CREATE TABLE e (id int PRIMARY KEY, v mood, o other, n int, t text)", "CREATE TABLE c (id int PRIMARY KEY, v mood)",
+            "INSERT INTO e VALUES (1, 'happy', 'x', 1, 'a'), (2, 'sad', 'sad', 2, 'ok'), (3, NULL, NULL, 3, NULL)",
+            "INSERT INTO c SELECT id, v FROM e", "INSERT INTO c SELECT 4, 'ok'::mood", "INSERT INTO c SELECT 5, 'ok'", "INSERT INTO c SELECT 6, NULL",
+            "INSERT INTO c SELECT 7, 'sad'::mood UNION SELECT 8, 'ok'::mood", "INSERT INTO c SELECT 9, 'sad'::mood UNION ALL SELECT 10, 'ok'",
+            "INSERT INTO c SELECT 11, v FROM e WHERE id = 1 UNION ALL SELECT 12, NULL", "INSERT INTO c SELECT 13, max(v) FROM e",
+            "INSERT INTO c SELECT 14, coalesce(v, 'ok'::mood) FROM e WHERE id = 3", "INSERT INTO c SELECT 15, t::mood FROM e WHERE id = 2",
+            "INSERT INTO c SELECT 16, (SELECT v FROM e WHERE id = 1)", "INSERT INTO c WITH w AS (SELECT v FROM e WHERE id = 2) SELECT 17, v FROM w",
+            "INSERT INTO c SELECT 18, v FROM (SELECT DISTINCT v FROM e WHERE v > 'sad') s",
+            "INSERT INTO e (id, t) SELECT 20, v FROM e WHERE id = 1",
+            "INSERT INTO c SELECT id, v FROM e WHERE id < 4 ON CONFLICT (id) DO UPDATE SET v = greatest(excluded.v, 'ok'::mood)",
+            "UPDATE c SET v = e.v FROM e WHERE e.id = c.id AND e.id = 2", "UPDATE c SET v = 'happy'::mood FROM e WHERE e.id + 3 = c.id AND e.id = 1",
+            "MERGE INTO c USING (SELECT id + 17 AS id, v FROM e WHERE id < 4) s ON c.id = s.id WHEN MATCHED THEN UPDATE SET v = 'sad'::mood"
+                + " WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v)",
+            "WITH w AS (UPDATE c SET id = id + 100 WHERE id > 15 RETURNING id, v) INSERT INTO e (id, v) SELECT id, v FROM w WHERE v > 'sad'",
+            "CREATE TABLE a AS SELECT id, v, o FROM e", "CREATE TABLE b AS SELECT v FROM e WITH NO DATA", "INSERT INTO b SELECT v FROM a" })
+          both(postgres, arcade, statement);
+        sameValues(postgres, arcade, "SELECT id, v FROM c ORDER BY id");
+        sameValues(postgres, arcade, "SELECT id, v, o, t FROM e ORDER BY id");
+        sameValues(postgres, arcade, "SELECT id, v, o FROM a ORDER BY v DESC NULLS LAST, id");
+        sameValues(postgres, arcade, "SELECT v, count(*) AS n FROM b GROUP BY v ORDER BY v");
+        sameValues(postgres, arcade, "SELECT table_name, column_name, udt_name FROM information_schema.columns WHERE table_name IN ('a', 'b')"
+            + " ORDER BY table_name, ordinal_position");
+        for (final String query : new String[] { "SELECT 30, o FROM e", "SELECT 30, t FROM e", "SELECT 30, n FROM e", "SELECT 30, true",
+            "SELECT 30, ARRAY['sad']", "SELECT 30, relname FROM pg_class", "SELECT 30, o FROM e UNION ALL SELECT 31, 'x'" })
+          sameError(postgres, arcade, "INSERT INTO c " + query, "42804");
+        sameError(postgres, arcade, "INSERT INTO c SELECT 30, 'angry'", "22P02");
+        sameError(postgres, arcade, "INSERT INTO c SELECT 30, v FROM e UNION ALL SELECT 31, o FROM e", "42804");
+        sameError(postgres, arcade, "INSERT INTO e (id, n) SELECT 30, v FROM c", "42804");
+        sameError(postgres, arcade, "UPDATE c SET v = e.o FROM e WHERE e.id = c.id", "42804");
+        sameError(postgres, arcade, "MERGE INTO c USING e ON c.id = e.id WHEN MATCHED THEN UPDATE SET v = e.o", "42804");
+        sameError(postgres, arcade, "WITH w AS (DELETE FROM e RETURNING o) INSERT INTO c SELECT 30, o FROM w", "42804");
+        assertThat(failures).as(String.join("\n", failures)).isEmpty();
+      }
+    }
+  }
+
   @Test
   void refusedWithAWayOut() throws Exception {
     try (final GenericContainer<?> container = startPostgres()) {

@@ -590,6 +590,7 @@ The record holds the label as a `STRING` property, with a regular expression of 
 | --- | --- | --- |
 | A label that the type has not, in `INSERT`, `UPDATE`, a `DEFAULT`, or a cast `'x'::mood` | `22P02` | the same |
 | A value of another type in a column of the type (an integer, `text`, another enum type) | `42804` | the same |
+| A value that a query gives: `INSERT ... SELECT`, `CREATE TABLE ... AS`, `UPDATE ... FROM`, `MERGE`, a `RETURNING` list that a `WITH` reads | keeps its enum type, so another enum type is `42804` | the same (fork issue [#1015](https://github.com/humemai/arcadedb/issues/1015)) |
 | `1::mood`, a cast from another enum type | `42846` | the same |
 | `'x'::text::mood`, a parameter | reads the label | the same |
 | `DROP TYPE` of a type that a column uses | `2BP01`, with the columns in the detail | the same |

@@ -21,6 +21,7 @@ package com.arcadedb.query.postgresql.plan;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.query.postgresql.StatementGuard;
+import com.arcadedb.query.postgresql.eval.PgType;
 
 import java.util.List;
 
@@ -42,17 +43,24 @@ public final class WritePlan {
 
   private final List<String>                       steps;
   private final List<PostgreSQLResultSet.Column> columns;
+  private final List<PgType>                       types;
   private final Body                               body;
 
-  WritePlan(final List<String> steps, final List<PostgreSQLResultSet.Column> columns, final Body body) {
+  WritePlan(final List<String> steps, final List<PostgreSQLResultSet.Column> columns, final List<PgType> types, final Body body) {
     this.steps = List.copyOf(steps);
     this.columns = List.copyOf(columns);
+    this.types = List.copyOf(types);
     this.body = body;
   }
 
   /** The columns of the rows of the {@code RETURNING} list, empty for a statement without one: it answers with a tag alone. */
   public List<PostgreSQLResultSet.Column> columns() {
     return columns;
+  }
+
+  /** The type of each of the {@link #columns()}: the name of a column alone does not tell an enum type from an array. */
+  List<PgType> outputTypes() {
+    return types;
   }
 
   /** One line per step: how the rows are found, then what is done to them. */

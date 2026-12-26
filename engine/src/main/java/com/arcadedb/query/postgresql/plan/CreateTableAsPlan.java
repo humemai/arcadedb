@@ -88,7 +88,7 @@ public final class CreateTableAsPlan {
     final List<CreateTableStatement.Column> columns = new ArrayList<>();
     for (int i = 0; i < names.size(); i++) {
       final Name name = new Name(position, names.get(i), true);
-      columns.add(new CreateTableStatement.Column(position, name, typeOf(position, types.get(i)), List.of()));
+      columns.add(new CreateTableStatement.Column(position, name, typeOf(position, types.get(i), plan.outputTypes().get(i)), List.of()));
     }
     final CreateTablePlan make = new CreateTablePlan(database, catalog, new CreateTableStatement(position, statement.table(),
         statement.ifNotExists(), columns, List.of()));
@@ -113,19 +113,18 @@ public final class CreateTableAsPlan {
       created = make.created();
       if (created == null)
         return made;
-      final PgType[] read = new PgType[types.size()];
-      for (int i = 0; i < read.length; i++) {
-        final PgType named = PgType.byName(List.of(types.get(i)));
-        read[i] = named != null ? named : PgType.ARRAY;
-      }
       // the table is there now: the catalog that planned the query does not know it
       return new WritePlanner(database, RelationalCatalog.of(database), parameters).planFill(
-          new TableReference.Table(position, statement.table(), false, null), read, rows).execute(database);
+          new TableReference.Table(position, statement.table(), false, null), plan.outputTypes().toArray(PgType[]::new), rows).execute(database);
     }
   }
 
   /** The column type that the engine writes for the type name of a column of the query. */
-  private static TypeName typeOf(final com.arcadedb.query.postgresql.ast.SourcePosition position, final String name) {
+  private static TypeName typeOf(final com.arcadedb.query.postgresql.ast.SourcePosition position, final String name,
+      final PgType kind) {
+    // the name of an enum type may be the one of a type of PostgreSQL, or begin as the one of an array
+    if (kind == PgType.ENUM)
+      return new TypeName(position, List.of("public", name), List.of(), null, 0);
     // a string literal or NULL in the select list has no type until it meets one: PostgreSQL makes it text
     final String type = "unknown".equals(name) ? "text" : name;
     return type.startsWith("_") ? new TypeName(position, List.of(type.substring(1)), List.of(), null, 1)

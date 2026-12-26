@@ -100,7 +100,8 @@ final class Assignments {
     if ((from == PgType.JSON && to == PgType.JSONB) || (from == PgType.JSONB && to == PgType.JSON))
       return;
     throw PostgreSQLEvaluationException.mismatch(
-        "column \"" + column.name() + "\" is of type " + to.displayName() + " but expression is of type " + from.displayName());
+        "column \"" + column.name() + "\" is of type " + to.displayName() + " but expression is of type "
+            + (from == PgType.ENUM ? fromTypeName : from.displayName()));
   }
 
   private static boolean assignableArray(final PgType from, final String fromTypeName, final Column column) {

@@ -147,6 +147,10 @@ public final class WritePlanner {
     boolean present() {
       return !outputs.isEmpty();
     }
+
+    List<PgType> types() {
+      return outputs.stream().map(Evaluable::type).toList();
+    }
   }
 
   /** A row of an {@code UPDATE} or a {@code DELETE} that the {@code WHERE} clause let through, with what it will be set to. */
@@ -262,7 +266,7 @@ public final class WritePlanner {
     }
     if (statement instanceof WithWriteStatement with) {
       final DataModifyingWith plan = selectPlanner.planWithWrite(with);
-      return new WritePlan(plan.steps(), plan.columns(), plan::execute);
+      return new WritePlan(plan.steps(), plan.columns(), plan.outputTypes(), plan::execute);
     }
     if (statement instanceof UpdateStatement update)
       return update(update);
@@ -318,7 +322,7 @@ public final class WritePlanner {
     final Table table = resolveTable(reference, "INSERT");
     final List<Column> targets = table.insertColumns();
     final Returning nothing = returning(List.of(), new TableSource(database, table, table.name(), false));
-    return new WritePlan(List.of("INSERT INTO " + table.name()), List.of(), db -> {
+    return new WritePlan(List.of("INSERT INTO " + table.name()), List.of(), List.of(), db -> {
       long written = 0;
       for (final Iterator<Object[]> each = StatementGuard.over(rows.read()); each.hasNext(); written++)
         newRecord(db, table, targets, converted(each.next(), types, targets, new boolean[types.length])).save();
@@ -384,12 +388,9 @@ public final class WritePlanner {
       final InsertStatement.Query query = (InsertStatement.Query) insert.source();
       selectPlan = selectPlanner.planForInsert(query.query(), query.untypedLiterals());
       width = selectPlan.columns().size();
-      selectTypes = new PgType[width];
-      for (int i = 0; i < width; i++) {
-        final PgType named = PgType.byName(List.of(selectPlan.columns().get(i).typeName()));
-        // an unknown output (a string literal or NULL) takes the type of the column it goes into
-        selectTypes[i] = selectPlan.outputTypes().get(i) == PgType.UNKNOWN ? PgType.UNKNOWN : named != null ? named : PgType.ARRAY;
-      }
+      // the types of the plan and not the names of them: the name of an enum type is no type of the language (fork issue #1015). An
+      // unknown output (a string literal or NULL) takes the type of the column it goes into
+      selectTypes = selectPlan.outputTypes().toArray(PgType[]::new);
       steps.add("INSERT INTO " + table.name() + " FROM");
       for (final String line : selectPlan.steps())
         steps.add("  " + line);
@@ -448,7 +449,7 @@ public final class WritePlanner {
     final List<Slot[]> plannedRows = valueRows;
     final QueryPlan plannedSelect = selectPlan;
     final PgType[] plannedTypes = selectTypes;
-    return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
+    return new WritePlan(steps, returning.columns(), returning.types(), db -> {
       final StatementGuard guard = StatementGuard.current();
       // the rows are all found before the first is written, so INSERT INTO t SELECT ... FROM t sees the table as it was
       final List<Object[]> rows = new ArrayList<>();
@@ -1126,13 +1127,13 @@ public final class WritePlanner {
     rejectTargetInFrom(update.from(), relation, position);
 
     final PgType[] types = new PgType[columns.size()];
+    final List<PgType> given = selectPlan.outputTypes();
     int next = 1;
     for (int i = 0; i < types.length; i++) {
       if (defaults.get(i))
         continue;
-      final String typeName = selectPlan.columns().get(next++).typeName();
-      final PgType type = PgType.byName(List.of(typeName));
-      types[i] = type != null ? type : PgType.ARRAY;
+      final String typeName = selectPlan.columns().get(next).typeName();
+      types[i] = given.get(next++);
       // a bare parameter, NULL or string literal takes the type of its column, as in the SET list of a plain UPDATE
       if (parameterColumns.contains(i) && takesColumnType(types[i]))
         types[i] = PgType.UNKNOWN;
@@ -1145,7 +1146,7 @@ public final class WritePlanner {
     if (returning.present())
       steps.add("RETURNING " + returning.columns().size() + " column(s)");
 
-    return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
+    return new WritePlan(steps, returning.columns(), returning.types(), db -> {
       final Map<RID, Object[]> chosen = new LinkedHashMap<>();
       final Map<RID, Long> contents = new HashMap<>();
       final RowMode mode = updateMode(table.documentType(), columns);
@@ -1231,7 +1232,7 @@ public final class WritePlanner {
     if (returning.present())
       steps.add("RETURNING " + returning.columns().size() + " column(s)");
 
-    return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
+    return new WritePlan(steps, returning.columns(), returning.types(), db -> {
       // find the rows first and compute what each is set to from the row as it is now, so no row sees another's change
       final List<Match> matches = new ArrayList<>();
       final RowMode mode = updateMode(table.documentType(), columns);
@@ -1450,7 +1451,7 @@ public final class WritePlanner {
     if (returning.present())
       steps.add("RETURNING " + returning.columns().size() + " column(s)");
 
-    return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
+    return new WritePlan(steps, returning.columns(), returning.types(), db -> {
       final List<Document> matched = new ArrayList<>();
       final List<Object[]> returned = new ArrayList<>();
       lockSubqueries(where);
@@ -1527,7 +1528,7 @@ public final class WritePlanner {
     if (returning.present())
       steps.add("RETURNING " + returning.columns().size() + " column(s)");
 
-    return new WritePlan(steps, returning.present() ? returning.columns() : List.of(), db -> {
+    return new WritePlan(steps, returning.columns(), returning.types(), db -> {
       final Map<RID, Long> chosen = new LinkedHashMap<>();
       final MatchedRows kept = findAndLock(rows -> {
         chosen.clear();
@@ -1834,12 +1835,12 @@ public final class WritePlanner {
     for (final Branch branch : branches) {
       final SelectPlan plan = branch.when.match() == MergeStatement.Match.NOT_MATCHED_BY_SOURCE ? orphanPlan : joinedPlan;
       branch.types = new PgType[branch.columns.size()];
+      final List<PgType> given = plan == null ? List.of() : plan.outputTypes();
       for (int i = 0; i < branch.types.length; i++) {
         if (branch.slots[i] < 0)
           continue;
         final String typeName = plan.columns().get(branch.slots[i]).typeName();
-        final PgType type = PgType.byName(List.of(typeName));
-        branch.types[i] = type != null ? type : PgType.ARRAY;
+        branch.types[i] = given.get(branch.slots[i]);
         // a bare parameter, NULL or string literal takes the type of its column, as in the SET list of a plain UPDATE
         if (branch.parameterColumns.contains(i) && takesColumnType(branch.types[i]))
           branch.types[i] = PgType.UNKNOWN;
@@ -1861,7 +1862,7 @@ public final class WritePlanner {
     final SelectPlan readJoined = joinedPlan;
     final SelectPlan readOrphans = orphanPlan;
 
-    return new WritePlan(steps, List.of(), db -> {
+    return new WritePlan(steps, List.of(), List.of(), db -> {
       // every row is read before the first change, so the clauses see the table and the source as the statement found them
       final List<Object[]> joinedRows = new ArrayList<>();
       final List<Object[]> orphanRows = new ArrayList<>();
