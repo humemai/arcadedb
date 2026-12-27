@@ -23,8 +23,11 @@ import java.util.Arrays;
 public final class PlatformSmoke {
   public static void main(final String[] args) throws Exception {
     final String platform = BundledLibrary.platform(System.getProperty("os.name"), System.getProperty("os.arch"));
-    if (!platform.equals(args[0]) && !platform.equals(args[0] + "-simd"))
+    if (!platform.equals(args[0]))
       throw new AssertionError("Expected " + args[0] + ", detected " + platform);
+    final String resource = "/META-INF/native/arcadedb-diskann/" + platform + "/" + System.mapLibraryName("arcadedb_diskann");
+    if (PlatformSmoke.class.getResource(resource) == null)
+      throw new AssertionError("Missing library " + resource);
     final DiskAnnGraph.Library library = BundledLibrary.with(DiskAnnGraph.Library::new);
     final float[][] data = new float[16][64];
     for (int i = 0; i < data.length; i++)

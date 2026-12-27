@@ -4,6 +4,7 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
+      - 'LICENSE'
       - 'vector-diskann/**'
       - '.github/workflows/diskann-platforms.yml'
 
@@ -73,10 +74,16 @@ jobs:
         with:
           distribution: corretto
           java-version: '25'
+      - name: Determine the expected ARM variant independently of the Java loader
+        if: matrix.platform == 'linux-aarch64'
+        run: |
+          if grep -qw asimddp /proc/cpuinfo && grep -qw asimdfhm /proc/cpuinfo; then
+            echo 'ARM_SUFFIX=-simd' >> "$GITHUB_ENV"
+          fi
       - name: Load, write, reopen, and search
-        run: java --enable-native-access=ALL-UNNAMED -jar smoke.jar ${{ matrix.platform }}
+        run: java --enable-native-access=ALL-UNNAMED -jar smoke.jar ${{ matrix.platform }}${{ env.ARM_SUFFIX }}
       - name: Repeat on Alpine Linux
         if: runner.os == 'Linux'
         run: |
           docker run --rm -v "$PWD/smoke.jar:/smoke.jar:ro" amazoncorretto:25-alpine-jdk \
-            java --enable-native-access=ALL-UNNAMED -jar /smoke.jar ${{ matrix.platform }}-musl
+            java --enable-native-access=ALL-UNNAMED -jar /smoke.jar ${{ matrix.platform }}-musl${{ env.ARM_SUFFIX }}
