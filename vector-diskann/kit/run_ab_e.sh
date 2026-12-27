@@ -12,7 +12,9 @@
 #           churn    recall and lost rows after many changes
 #           open     time to the first right answer after a close and after a kill, and the same database opened and never searched
 #           filter   searches that 1, 10, and 50 percent of the rows pass
-#           all      all of them, not at 10m
+#           least    the smallest Java heap with which a build, and searches, still go at 80% of their speed with the full heap, and the memory
+#                    outside the heap then: what an index needs, as the peaks of the other groups count garbage that waits for a collection
+#           all      all of them but least, not at 10m
 #           clean    deletes what build and buildw of this size and repetition keep in store/
 #   OPTION  caselaw, sift   another set of vectors than Cohere Wikipedia (768 dimensions, cosine): Caselaw (1,536, cosine; up to 1m), SIFT (128,
 #                           Euclidean; the first rows of BIGANN, so at 1m not the set called SIFT1M)
@@ -50,7 +52,7 @@ for part in "${parts[@]:1}"; do
         native) NATIVE=true ;;
         t[1248]) BUILD_THREADS="${part#t}" ;;
         b[1-9]*) BEAM="${part#b}"; [[ "$BEAM" =~ ^[0-9]+$ ]] || usage "$part is no beam" ;;
-        build|buildw|search|write|insert|update|delete|churn|open|filter|all|clean) [ -z "$GROUP" ] || usage "two groups"; GROUP="$part" ;;
+        build|buildw|search|write|insert|update|delete|churn|open|filter|least|all|clean) [ -z "$GROUP" ] || usage "two groups"; GROUP="$part" ;;
         *) usage "$part is unknown" ;;
     esac
 done
@@ -67,7 +69,7 @@ OPENS="${OPENS:-close-0 close-10000 kill-1000 kill-10000 kill-100000}"
 RATIO=1.0; POINTS=5
 case "$GROUP" in
     build|search|filter|clean) ;;
-    buildw|write|insert|update|delete|churn|open) INLINE=false; [ "$SIZE" != 10m ] || { N=8000000; RATIO=0.35; } ;;
+    buildw|write|insert|update|delete|churn|open|least) INLINE=false; [ "$SIZE" != 10m ] || { N=8000000; RATIO=0.35; } ;;
     all) [ "$SIZE" != 10m ] || usage "no all at 10m" ;;
     *) usage "no group" ;;
 esac
@@ -156,6 +158,42 @@ kit() {
     printf '%s\t%s\t%s\n' "$name" "$verdict" $((SECONDS - start)) | tee -a "$ST"
     return $code
 }
+# one number of the last process of an arm: the seconds of its build, or its searches per second with 4 threads
+speed() {
+    case "$1" in
+        build) jq -r --arg a "$2" 'select(.arm == $a and .phase == "build") | .complete_seconds' "$3" | tail -1 ;;
+        search) jq -r --arg a "$2" 'select(.arm == $a and .phase == "search" and .threads == 4) | .searches_per_second' "$3" | sort -g | tail -1 ;;
+    esac
+}
+# least TASK ARM: halves the range between a heap that is enough and one that is not, on a scale of ratios, until they are 10% apart
+least() {
+    local task=$1 a=$2 high low mid heap_was=$HEAP limit_was=$LIMIT r_was=$R st_was=$ST full code now start took seen="$W/least.jsonl" db best
+    case "$HEAP" in *g) high=$(( ${HEAP%g} * 1024 )) ;; *m) high=${HEAP%m} ;; *) note "least-$task-$a" "FAILED (heap $HEAP)"; return 1 ;; esac
+    low=64
+    attempt() {
+        jq -c 'select(.phase | IN("build", "search", "memory") | not)' "$r_was" > "$seen" || return 1
+        HEAP="${1}m"; R="$seen"; ST="$O/least-tries.tsv"  # a try with too little memory is no failure of the run
+        if [ "$task" = build ]; then fresh "$ROWS/db" && kit "least-build-$1-$a" build arm="$a" db="$W/db"
+        else get_arm "$a" "" && fresh "$DB" && kit "least-search-$1-$a" search arm="$a" db="$W/db" rids="$ROWS/rids" truth="$TRUTH"; fi
+        code=$?; now="$(speed "$task" "$a" "$seen")"; HEAP=$heap_was; R=$r_was; ST=$st_was; return $code
+    }
+    keep() { best="$(jq -r --arg a "$a" --arg p "$([ "$task" = build ] && echo build || echo memory)" 'select(.arm == $a and .phase == $p) | .peak_outside_heap_bytes' "$seen" | tail -1)"; }
+    start=$SECONDS
+    if ! attempt "$high" || [ -z "$now" ]; then
+        [ "${code:-1}" != 3 ] || { note "least-$task-$a" "not in this build"; return 0; }
+        note "least-$task-$a" "FAILED (with the full heap)"; return 1
+    fi
+    took=$((SECONDS - start)); full=$now; keep; local at=$now; LIMIT=$((3 * took + 30))
+    while awk -v h=$high -v l=$low 'BEGIN { exit !(h > l * 1.1) }'; do
+        mid=$(awk -v h=$high -v l=$low 'BEGIN { printf "%d", sqrt(h * l) }')
+        if attempt "$mid" && [ -n "$now" ] && awk -v t="$task" -v f="$full" -v n="$now" 'BEGIN { exit !(t == "build" ? n <= f / 0.8 : n >= f * 0.8) }'; then
+            high=$mid; at=$now; keep
+        else low=$mid; fi
+    done
+    LIMIT=$limit_was
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$task" "$a" "$high" "$(( ${best:-0} / 1000000 ))" "$full" "$at" >> "$O/least.tsv"
+    note "least-$task-$a" ok
+}
 note() { printf '%s\t%s\t0\n' "$1" "$2" | tee -a "$ST"; }
 # the files on the disk and out of the file cache, so that every arm reads, and is charged for, its own pages
 cold() { sync -f "$1" && find "$1" -type f -exec sh -c 'for f; do dd if="$f" iflag=nocache count=0 status=none; done' sh {} +; }
@@ -201,6 +239,9 @@ run() {
 
     for group in $GROUPS_RUN; do
         case "$group" in
+            least)
+                [ "$SIZE" = smoke ] || { WARM=5; SECS=5; }
+                for a in "${arms[@]}"; do least build "$a"; least search "$a"; done ;;
             search|filter)
                 for a in "${arms[@]}"; do get_arm "$a" "" && fresh "$DB" && kit "$group-$a" "$group" arm="$a" db="$W/db" rids="$ROWS/rids" truth="$TRUTH"; done ;;
             insert|update|delete)
@@ -241,4 +282,11 @@ HEAP_WAS=$HEAP; HEAP=1g
 kit summary summary set="$ABOUT" summary="$O/summary.md" label="$OUT" groups="${GROUPS_RUN// /,}" arms="$start_arms" host="$O/host.txt" statuses="$ST.final" throttled="$PCT" elapsed="$ELAPSED" \
     heap="$HEAP_WAS" memory="$MEM" build_threads=$BUILD_THREADS rep="$REP" opens="${OPENS// /,}" points=$POINTS ||
     { echo "# $OUT"; echo; cat "$ST"; echo; echo "INVALID $OUT (the summary failed, see summary.log)"; } > "$O/summary.md"
+if [ -s "$O/least.tsv" ]; then
+    { head -n -1 "$O/summary.md"; echo "## The smallest memory"; echo
+      echo "The smallest heap with which the work still goes at 80% of its speed with $HEAP_WAS of heap (found to 10%), and the peak outside the heap then."; echo
+      echo "| work | arm | heap MiB | outside MB | together MB | speed with the full heap | speed then |"; echo "|---|---|---|---|---|---|---|"
+      awk -F'\t' '{ u = $1 == "build" ? " s" : " searches/s"; printf "| %s | %s | %s | %s | %d | %s | %s |\n", $1, $2, $3, $4, $3 * 1.048576 + $4, $5 u, $6 u }' "$O/least.tsv"
+      echo; tail -1 "$O/summary.md"; } > "$O/summary.new" && mv "$O/summary.new" "$O/summary.md"
+fi
 tail -1 "$O/summary.md"
