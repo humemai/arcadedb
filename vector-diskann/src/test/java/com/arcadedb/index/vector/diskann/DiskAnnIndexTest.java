@@ -28,6 +28,7 @@ import com.arcadedb.index.vector.LSMVectorIndex;
 import com.arcadedb.index.vector.NativeVectorGraph;
 import com.arcadedb.index.vector.PredicateRidSet;
 import com.arcadedb.index.vector.VectorIndexReader;
+import com.arcadedb.index.vector.VectorUtils;
 import com.arcadedb.log.DefaultLogger;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -57,6 +58,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
@@ -73,6 +75,7 @@ import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.within;
 
 /** The write path of an index with {@code graphImplementation: diskann}. Takes the library the provider takes. */
 @Timeout(value = 4, unit = TimeUnit.MINUTES)
@@ -121,6 +124,11 @@ class DiskAnnIndexTest {
 
   /** A database with {@code rows} rows and the index created over them. */
   private Database create(final DatabaseFactory factory, final float[][] data, final List<RID> rids, final String metadata) {
+    return create(factory, data, rids, "COSINE", metadata);
+  }
+
+  private Database create(final DatabaseFactory factory, final float[][] data, final List<RID> rids, final String similarity,
+      final String metadata) {
     final Database db = factory.create();
     final var type = db.getSchema().buildDocumentType().withName("Doc").withTotalBuckets(1).create();
     type.createProperty("vector", Type.ARRAY_OF_FLOATS);
@@ -130,7 +138,7 @@ class DiskAnnIndexTest {
         rids.add(db.newDocument("Doc").set("vector", v).save().getIdentity());
     });
     db.command("sql",
-        "CREATE INDEX ON Doc (vector) LSM_VECTOR METADATA {\"dimensions\": 32, \"similarity\": \"COSINE\"" + metadata + "}");
+        "CREATE INDEX ON Doc (vector) LSM_VECTOR METADATA {\"dimensions\": 32, \"similarity\": \"" + similarity + "\"" + metadata + "}");
     return db;
   }
 
@@ -187,6 +195,208 @@ class DiskAnnIndexTest {
       assertThat(index(db).getStats()).doesNotContainKey("nativeGraphBuilds");
       assertThat(index(db).toJSON().has("graphImplementation")).isFalse();
     }
+  }
+
+  @Test
+  void dotProductsFindTheLargestAlsoOfRowsOfDifferentLengths() {
+    for (final boolean unit : new boolean[] { true, false })
+      for (final int bits : new int[] { 8, 4, 2, 1 }) {
+        final Random random = new Random(7);
+        final float[][] data = vectors(ROWS, 1);
+        for (final float[] v : data)
+          // 1, or anything from 1/4 to 4
+          stretch(v, unit ? 1 : (float) Math.pow(4, 2 * random.nextDouble() - 1));
+        final List<RID> rids = new ArrayList<>();
+        final String what = (unit ? "unit rows, " : "rows of different lengths, ") + bits + " bits";
+        try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db" + unit + bits).toString());
+            final Database db = create(factory, data, rids, "DOT_PRODUCT", NATIVE + ", \"graphCodeBits\": " + bits)) {
+          assertThat(reader(db).usesNativeGraph()).isTrue();
+          int found = 0;
+          final float[][] queries = vectors(100, 5);
+          for (final float[] query : queries) {
+            final Set<RID> nearest = new HashSet<>();
+            IntStream.range(0, ROWS).boxed().sorted(Comparator.comparingDouble(i -> -dot(query, data[i]))).limit(10)
+                .forEach(i -> nearest.add(rids.get(i)));
+            found += (int) search(db, query).stream().filter(nearest::contains).count();
+          }
+          // 2 bits are few for 32 dimensions, for cosine and Euclidean too
+          assertThat(found / 1000.0).as(what).isGreaterThan(bits == 2 ? 0.85 : 0.98);
+
+          // a longer one than all others, after the search has looked how long they are
+          final float[] longer = queries[3].clone();
+          stretch(longer, 40);
+          final RID rid = add(db, longer);
+          assertThat(search(db, queries[3])).first().isEqualTo(rid);
+          assertThat(distance(db, queries[3], rid)).isCloseTo((float) -(1 + dot(queries[3], longer)) / 2, within(1e-3f));
+          assertThat(search(db, new float[DIMENSIONS])).as("a query of zeros").hasSize(10);
+        }
+      }
+  }
+
+  @Test
+  void aGroupedSearchFillsTheNearestGroupsWithTheirNearestRows() {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    // rows of one centre are near each other: 20 groups that are, where the first is far behind the rows of others, or 400 that are not
+    for (final int groups : new int[] { 20, 401 })
+      try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db" + groups).toString());
+          final Database db = create(factory, data, rids, NATIVE)) {
+        final Map<RID, Integer> rowOf = new HashMap<>();
+        for (int i = 0; i < ROWS; i++)
+          rowOf.put(rids.get(i), i);
+        final AtomicInteger asked = new AtomicInteger();
+        final Function<RID, Object> key = rid -> {
+          asked.incrementAndGet();
+          final int group = rowOf.get(rid) % groups;
+          // null is a group of its own
+          return group == 7 ? null : group;
+        };
+        int found = 0, wanted = 0;
+        for (final float[] query : vectors(50, 5)) {
+          final Map<Object, Integer> taken = new HashMap<>();
+          final Set<RID> nearest = new HashSet<>();
+          for (final int i : IntStream.range(0, ROWS).boxed().sorted(Comparator.comparingDouble(i -> -dot(query, data[i]) / Math.sqrt(dot(data[i], data[i]))))
+              .toList()) {
+            final Object group = key.apply(rids.get(i));
+            if (taken.getOrDefault(group, 0) < 3 && (taken.containsKey(group) || taken.size() < 5)) {
+              taken.merge(group, 1, Integer::sum);
+              nearest.add(rids.get(i));
+            }
+          }
+          asked.set(0);
+          final List<Pair<RID, Float>> answer = index(db).findNeighborsFromVectorGrouped(query, 5, 3, 0, null, key);
+          assertThat(asked.get()).as("keys read").isLessThanOrEqualTo(ROWS);
+          assertThat(answer).isSortedAccordingTo(Comparator.comparing(Pair::getSecond));
+          wanted += nearest.size();
+          found += (int) answer.stream().map(Pair::getFirst).filter(nearest::contains).count();
+
+          // only two groups, and nothing beyond a distance
+          final Set<Object> two = new HashSet<>(List.of(1, 2));
+          final float bound = answer.get(answer.size() - 1).getSecond();
+          assertThat(index(db).findNeighborsFromVectorForGroups(query, two, 3, 0, null, key, Float.POSITIVE_INFINITY)).hasSize(6)
+              .allMatch(p -> rowOf.get(p.getFirst()) % groups == 1 || rowOf.get(p.getFirst()) % groups == 2);
+          assertThat(index(db).findNeighborsFromVectorForGroups(query, two, 3, 0, null, key, bound))
+              .allMatch(p -> p.getSecond() < bound);
+        }
+        assertThat(found / (double) wanted).as("%d groups", groups).isGreaterThan(0.95);
+        rids.clear();
+      }
+  }
+
+  @Test
+  void aGroupedSearchWithoutAGraphLooksAtEveryRow() {
+    // two vectors only: nothing to train codes on. The nearest 9,000 rows are of one group
+    final float[][] data = new float[9010][];
+    for (int i = 0; i < data.length; i++)
+      data[i] = one(i < 9000 ? 1 : 2);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
+        final Database db = create(factory, data, rids, NATIVE)) {
+      final Set<RID> far = new HashSet<>(rids.subList(9000, 9010));
+      assertThat(index(db).findNeighborsFromVectorGrouped(one(1), 2, 1, 10, null, far::contains)).hasSize(2);
+      assertThat(stat(db, "nativeGraphBuilds")).isZero();
+    }
+  }
+
+  @Test
+  void aRowWhoseGroupCannotBeReadIsLeftOut() {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
+        final Database db = create(factory, data, rids, NATIVE)) {
+      final RID nearest = search(db, data[5]).getFirst();
+      final Set<RID> asked = new HashSet<>();
+      final List<Pair<RID, Float>> answer = index(db).findNeighborsFromVectorGrouped(data[5], 5, 1, 0, null, rid -> {
+        assertThat(asked.add(rid)).as("asked once").isTrue();
+        if (rid.equals(nearest))
+          throw new IllegalStateException("the record is gone");
+        return rid;
+      });
+      assertThat(answer).hasSize(5).extracting(Pair::getFirst).doesNotContain(nearest);
+    }
+  }
+
+  @Test
+  void theLongestRowsAreAtTheEnd() {
+    final float[][] data = vectors(ROWS, 1);
+    for (int i = 0; i < ROWS; i++)
+      stretch(data[i], i < ROWS / 2 ? 1 : 100);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString())) {
+      try (final Database db = create(factory, data, rids, "DOT_PRODUCT", NATIVE)) {
+        checkLargest(db, data, rids);
+      }
+      // from the file, so that no row was measured on its way into the graph; and what a transaction writes is no measure
+      try (final Database db = factory.open()) {
+        db.begin();
+        final float[] shorter = new float[DIMENSIONS];
+        shorter[0] = 1e-3f;
+        for (final RID rid : rids)
+          update(db, rid, shorter);
+        search(db, data[3]);
+        db.rollback();
+        checkLargest(db, data, rids);
+        assertThat(stat(db, "nativeGraphLoads")).isEqualTo(1);
+      }
+    }
+  }
+
+  private static void checkLargest(final Database db, final float[][] data, final List<RID> rids) {
+    for (final float[] query : vectors(50, 5)) {
+      final int largest = IntStream.range(0, ROWS).boxed().max(Comparator.comparingDouble(i -> dot(query, data[i]))).orElseThrow();
+      assertThat(search(db, query)).first().isEqualTo(rids.get(largest));
+    }
+  }
+
+  @Test
+  void byteVectorsGetAGraph() {
+    final Random random = new Random(3);
+    final List<byte[]> data = new ArrayList<>();
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString())) {
+      try (final Database db = factory.create()) {
+        final var type = db.getSchema().buildDocumentType().withName("Doc").withTotalBuckets(1).create();
+        type.createProperty("vector", Type.BINARY);
+        db.transaction(() -> {
+          for (int i = 0; i < ROWS; i++) {
+            final byte[] v = new byte[DIMENSIONS];
+            random.nextBytes(v);
+            data.add(v);
+            rids.add(db.newDocument("Doc").set("vector", v).save().getIdentity());
+          }
+        });
+        db.command("sql", "CREATE INDEX ON Doc (vector) LSM_VECTOR METADATA {\"dimensions\": 32, \"similarity\": \"COSINE\", \"encoding\": \"INT8\"" + NATIVE + "}");
+        assertThat(reader(db).usesNativeGraph()).isTrue();
+        final byte[] added = new byte[DIMENSIONS];
+        random.nextBytes(added);
+        data.add(added);
+        db.transaction(() -> rids.add(db.newDocument("Doc").set("vector", added).save().getIdentity()));
+        assertThat(reader(db).nativeWalk().live()).isEqualTo(ROWS + 1);
+        checkBytes(db, data, rids);
+      }
+      try (final Database db = factory.open()) {
+        checkBytes(db, data, rids);
+        assertThat(stat(db, "nativeGraphLoads")).isEqualTo(1);
+      }
+    }
+  }
+
+  private static void checkBytes(final Database db, final List<byte[]> data, final List<RID> rids) {
+    for (int i = 0; i <= ROWS; i += 50)
+      assertThat(search(db, VectorUtils.dequantizeInt8ToFloat(data.get(i)))).first().isEqualTo(rids.get(i));
+  }
+
+  private static void stretch(final float[] v, final float length) {
+    final float by = (float) (length / Math.sqrt(dot(v, v)));
+    for (int i = 0; i < v.length; i++)
+      v[i] *= by;
+  }
+
+  private static double dot(final float[] a, final float[] b) {
+    double sum = 0;
+    for (int i = 0; i < a.length; i++)
+      sum += (double) a[i] * b[i];
+    return sum;
   }
 
   @Test

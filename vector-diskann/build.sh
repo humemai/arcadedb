@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # build.sh <out dir> [test]: the engine classes of this worktree, the native library, the module (and its test). No Maven.
+# TEST names one test instead of all of them (class#method).
 # Needs JDK 25 (JAVA_HOME), cargo, and the engine's dependency jars as a ':' list in DEPS_CP.
 # LIBS: the output of native/build-platforms.sh, which goes into the module's jar; the test then takes its library from there.
 set -euo pipefail
@@ -52,4 +53,4 @@ rm -rf -- "$O/test"; mkdir -p "$O/test/classes" "$O/test/tmp"
 cp -r "$M/src/test/resources/." "$O/test/classes/"
 # the limit ends a hang that the test's own cannot interrupt, so that it frees its slot
 (cd "$O/test" && timeout -k 10 900 "$J/java" -Xmx1g -ea -Djava.io.tmpdir="$O/test/tmp" --enable-native-access=ALL-UNNAMED --add-modules jdk.incubator.vector "${library[@]}" \
-    -cp "$O/arcadedb-vector-diskann.jar:$O/arcadedb-engine.jar:$O/test/classes:$CP" Run com.arcadedb.index.vector.diskann.DiskAnnIndexTest)
+    -cp "$O/arcadedb-vector-diskann.jar:$O/arcadedb-engine.jar:$O/test/classes:$CP" Run "${TEST:-com.arcadedb.index.vector.diskann.DiskAnnIndexTest}")

@@ -19,6 +19,7 @@
 package com.arcadedb.server.ha.raft;
 
 import com.arcadedb.index.vector.NativeVectorGraph;
+import com.arcadedb.index.vector.NativeVectorGraph.Distance;
 
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -56,22 +57,22 @@ public class BruteForceVectorGraph implements NativeVectorGraph.Provider {
   }
 
   @Override
-  public NativeVectorGraph create(final boolean cosine, final int degree, final int maxDegree, final int buildBeam, final float alpha,
+  public NativeVectorGraph create(final Distance distance, final int degree, final int maxDegree, final int buildBeam, final float alpha,
       final int codeBits, final float[][] sample) {
     final Runnable hook = beforeNextCreate;
     beforeNextCreate = null;
     if (hook != null)
       hook.run();
-    return new Graph(cosine);
+    return new Graph(distance);
   }
 
   @Override
-  public NativeVectorGraph.Saved load(final Path file, final boolean cosine, final int dimensions, final String tag) {
+  public NativeVectorGraph.Saved load(final Path file, final Distance distance, final int dimensions, final String tag) {
     try (final DataInputStream in = new DataInputStream(Files.newInputStream(file))) {
       if (!in.readUTF().equals(tag))
         throw new IllegalStateException("another tag");
       final byte[] payload = in.readNBytes(in.readInt());
-      final Graph graph = new Graph(cosine);
+      final Graph graph = new Graph(distance);
       for (int i = in.readInt(); i > 0; i--) {
         final long id = in.readLong();
         final float[] vector = new float[dimensions];
@@ -87,12 +88,12 @@ public class BruteForceVectorGraph implements NativeVectorGraph.Provider {
 
   private static final class Graph implements NativeVectorGraph {
     private final Map<Long, float[]> rows = new ConcurrentHashMap<>();
-    private final boolean            cosine;
+    private final Distance           distance;
 
     private final AtomicBoolean closed = new AtomicBoolean();
 
-    Graph(final boolean cosine) {
-      this.cosine = cosine;
+    Graph(final Distance distance) {
+      this.distance = distance;
       OPEN.incrementAndGet();
     }
 
@@ -134,7 +135,11 @@ public class BruteForceVectorGraph implements NativeVectorGraph.Provider {
         bb += (double) b[i] * b[i];
         squared += (double) (a[i] - b[i]) * (a[i] - b[i]);
       }
-      return cosine ? 1 - dot / Math.sqrt(aa * bb) : squared;
+      return switch (distance) {
+        case COSINE -> 1 - dot / Math.sqrt(aa * bb);
+        case DOT_PRODUCT -> -dot;
+        case EUCLIDEAN -> squared;
+      };
     }
 
     @Override

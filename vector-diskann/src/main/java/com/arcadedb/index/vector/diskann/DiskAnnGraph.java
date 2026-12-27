@@ -39,7 +39,8 @@ import static java.lang.foreign.ValueLayout.JAVA_LONG;
  * writes, and {@link #saveBeside} with inserts, a part at a time. {@link #close()} waits for the calls that run and refuses later ones. Run with {@code --enable-native-access=ALL-UNNAMED}.
  */
 public final class DiskAnnGraph implements AutoCloseable {
-  public enum Metric {L2, COSINE}
+  /** In the order of the library's numbers for them. */
+  public enum Metric {L2, COSINE, DOT}
 
   /**
    * {@code degree}: links after pruning; {@code maxDegree}: links a node may collect before it; {@code buildBeam}: L of an insert;
@@ -69,7 +70,7 @@ public final class DiskAnnGraph implements AutoCloseable {
     }
   }
 
-  private static final int ABI = 6;
+  private static final int ABI = 7;
   /** Codes of native/src/lib.rs. */
   static final int NOT_FOUND = -2;
   static final int EXISTS    = -3;

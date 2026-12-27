@@ -136,6 +136,10 @@ impl G {
 }
 
 fn load(path: &Path, tag: &[u8]) -> Result<G, c_int> {
+    load_as(path, tag, DG_METRIC_COSINE)
+}
+
+fn load_as(path: &Path, tag: &[u8], metric: c_int) -> Result<G, c_int> {
     let p = CString::new(path.to_str().unwrap()).unwrap();
     let mut h = std::ptr::null_mut();
     // SAFETY: a C string, a tag with its length, a place for the handle
@@ -143,7 +147,7 @@ fn load(path: &Path, tag: &[u8]) -> Result<G, c_int> {
         dg_load(
             p.as_ptr(),
             DIM as u32,
-            DG_METRIC_COSINE,
+            metric,
             tag.as_ptr(),
             tag.len() as u32,
             &mut h,
@@ -176,13 +180,12 @@ fn recall_of(
     metric: c_int,
 ) -> f64 {
     let distance = |a: &[f32], b: &[f32]| -> f64 {
-        if metric == DG_METRIC_COSINE {
-            cosine(a, b)
-        } else {
-            let pairs = a.iter().zip(b);
-            pairs
-                .map(|(x, y)| (f64::from(*x) - f64::from(*y)).powi(2))
-                .sum()
+        let pairs = a.iter().zip(b);
+        let pairs = pairs.map(|(x, y)| (f64::from(*x), f64::from(*y)));
+        match metric {
+            DG_METRIC_COSINE => cosine(a, b),
+            DG_METRIC_DOT => -pairs.map(|(x, y)| x * y).sum::<f64>(),
+            _ => pairs.map(|(x, y)| (x - y).powi(2)).sum(),
         }
     };
     let mut hit = 0;
@@ -256,7 +259,7 @@ fn deleting_the_row_the_start_point_copies_keeps_the_start_point() {
     let copied: Vec<u64> = (0..2000u64)
         .filter(|&i| {
             let mut code = vec![0u8; graph.coder.code_bytes()];
-            let unit = prepared(true, &data[i as usize]).unwrap();
+            let unit = prepared(Metric::Cosine, &data[i as usize]).unwrap();
             graph.coder.encode(&mut code, &unit).unwrap();
             code == start
         })
@@ -410,7 +413,8 @@ fn a_save_beside_writes_leaves_out_later_rows_and_stops_when_told() {
     for slot in 0..graph.store.slots() as u32 {
         graph.store.links(slot, &mut list);
         assert!(
-            list.iter().all(|&x| graph.store.state(x) != crate::store::FREE),
+            list.iter()
+                .all(|&x| graph.store.state(x) != crate::store::FREE),
             "a link to a slot that was free in the file"
         );
     }
@@ -553,7 +557,7 @@ fn every_width_searches_deletes_saves_and_loads() {
     let queries = rows(50, 43);
     // fewer bits order the candidates worse, so more of them are compared again
     for (bits, candidates) in [(8, 30), (4, 30), (2, 60), (1, 300)] {
-        for metric in [DG_METRIC_COSINE, DG_METRIC_L2] {
+        for metric in [DG_METRIC_COSINE, DG_METRIC_L2, DG_METRIC_DOT] {
             let g = G::with_bits(&data, metric, bits);
             std::thread::scope(|s| {
                 for t in 0..4 {
@@ -576,22 +580,64 @@ fn every_width_searches_deletes_saves_and_loads() {
                 unreached <= 10,
                 "{bits} bits: {unreached} rows cannot be reached"
             );
+            // rows of other lengths differ in one more number
+            let candidates = candidates * if metric == DG_METRIC_DOT { 2 } else { 1 };
             let found = recall_of(&g, &data, &live, &queries, candidates, metric);
             assert!(
                 found >= 0.95,
                 "{bits} bits, metric {metric}: recall {found}"
             );
-            if metric != DG_METRIC_COSINE {
+            if metric == DG_METRIC_L2 {
                 continue;
             }
             let path = scratch("width");
             assert_eq!(g.save(&path, b"w"), DG_OK);
-            let again = load(&path, b"w").unwrap();
+            let again = load_as(&path, b"w", metric).unwrap();
             for q in &queries {
                 assert_eq!(g.search(q, 10, 64), again.search(q, 10, 64), "{bits} bits");
             }
             assert_eq!(again.insert(9000, &data[1]), DG_OK);
             std::fs::remove_file(path).unwrap();
+        }
+    }
+}
+
+/// `n` rows of lengths from 1 to `longest`: half of them of each, or spread evenly.
+fn uneven(n: usize, seed: u64, longest: f32, half: bool) -> Vec<Vec<f32>> {
+    let mut data = rows(n, seed);
+    for (i, v) in data.iter_mut().enumerate() {
+        let part = (i * 7919 % 1009) as f32 / 1008.0;
+        let part = if half { part.round() } else { part };
+        let length = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let to = 1.0 + (longest - 1.0) * part;
+        v.iter_mut().for_each(|x| *x *= to / length);
+    }
+    data
+}
+
+#[test]
+fn dot_products_of_rows_of_any_length() {
+    for (longest, half) in [(1.0, false), (4.0, false), (16.0, true), (100.0, false)] {
+        let mut data = uneven(5100, 41, longest, half);
+        let queries = data.split_off(5000);
+        // the codes are made from rows that are not among the longest
+        let mut sample = data.clone();
+        sample.sort_by_key(|v| v.iter().map(|x| x * x).sum::<f32>().to_bits());
+        let g = G::new(&sample[..4900], DG_METRIC_DOT);
+        for (i, v) in data.iter().enumerate() {
+            assert_eq!(g.insert(i as u64, v), DG_OK);
+        }
+        let mut live: HashSet<u64> = (0..data.len() as u64).collect();
+        for again in [false, true] {
+            // short rows are on a path as well as long ones
+            assert_eq!(g.walk(), (live.len() as u64, 0), "1 to {longest}, {again}");
+            let found = recall_of(&g, &data, &live, &queries, 30, DG_METRIC_DOT);
+            assert!(found >= 0.95, "1 to {longest}, {again}: recall {found}");
+            for id in (0..data.len() as u64).step_by(3) {
+                if live.remove(&id) {
+                    assert_eq!(g.delete(id), DG_OK);
+                }
+            }
         }
     }
 }

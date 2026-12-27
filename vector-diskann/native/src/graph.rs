@@ -61,12 +61,12 @@ fn now<F: Future>(f: F) -> ANNResult<F::Output> {
 }
 
 impl Graph {
-    fn search_accessor<'a>(&'a self, v: &[f32]) -> ANNResult<Search<'a>> {
-        Ok(Search {
+    fn search_accessor(&self, query: Query) -> Search<'_> {
+        Search {
             ix: self,
-            query: self.coder.query(v)?,
+            query,
             list: Vec::with_capacity(self.store.max_degree),
-        })
+        }
     }
 
     /// `v` is prepared (unit length for cosine).
@@ -92,7 +92,7 @@ impl Graph {
             self.store.set_id(slot, id);
             self.store.set_state(slot, LIVE);
             let mut access = Insert {
-                search: self.search_accessor(v)?,
+                search: self.search_accessor(self.coder.row(v)?),
                 prune: Prune { ix: self },
             };
             now(insert::insert(&mut access, &self.config, slot))?
@@ -250,7 +250,7 @@ impl Graph {
     pub fn search(&self, v: &[f32], knn: Knn, ids: &mut [u64], d: &mut [f32]) -> ANNResult<usize> {
         let _n = self.names.read();
         let _g = self.store.epochs.enter();
-        let mut accessor = self.search_accessor(v)?;
+        let mut accessor = self.search_accessor(self.coder.query(v)?);
         let mut out = IdDistance::new(ids, d);
         now(<Knn as graph::Search<u32>>::search(
             knn,
@@ -274,7 +274,7 @@ impl Graph {
     ) -> ANNResult<usize> {
         let _n = self.names.read();
         let _g = self.store.epochs.enter();
-        let accessor = self.search_accessor(v)?;
+        let accessor = self.search_accessor(self.coder.query(v)?);
         let mut slots = Vec::with_capacity(among.len());
         // in parts, so that writers get the lock in between
         for part in among.chunks(512) {

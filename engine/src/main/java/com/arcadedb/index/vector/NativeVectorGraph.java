@@ -28,6 +28,15 @@ import java.nio.file.Path;
  * Inserts run beside inserts and searches. A failure throws a {@link RuntimeException}, and the caller then discards the graph.
  */
 public interface NativeVectorGraph extends AutoCloseable {
+  /** What makes rows near to a query. */
+  enum Distance {
+    /** squared */
+    EUCLIDEAN,
+    COSINE,
+    /** the larger the nearer, for rows and queries of any length */
+    DOT_PRODUCT
+  }
+
   /** Creates graphs of one implementation. The constructor fails when the implementation cannot run here. */
   interface Provider {
     /** The key value this provider answers to. */
@@ -36,13 +45,12 @@ public interface NativeVectorGraph extends AutoCloseable {
     /**
      * An empty graph. {@code sample} gives its codes their center and scale and places its start point.
      *
-     * @param cosine   cosine distance, else squared Euclidean
      * @param codeBits bits per dimension of the codes: 8, 4, 2, or 1
      */
-    NativeVectorGraph create(boolean cosine, int degree, int maxDegree, int buildBeam, float alpha, int codeBits, float[][] sample);
+    NativeVectorGraph create(Distance distance, int degree, int maxDegree, int buildBeam, float alpha, int codeBits, float[][] sample);
 
     /** The graph {@link NativeVectorGraph#save} wrote. Throws when the file is damaged or was written with another tag. */
-    Saved load(Path file, boolean cosine, int dimensions, String tag);
+    Saved load(Path file, Distance distance, int dimensions, String tag);
   }
 
   /** A loaded graph and what was saved beside it. */

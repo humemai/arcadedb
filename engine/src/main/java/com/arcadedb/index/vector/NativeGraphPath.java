@@ -249,7 +249,7 @@ final class NativeGraphPath {
     if (apart.size() >= MIN_DISTINCT || index.isUnscorable(vector))
       return;
     final float[] candidate = vector.clone();
-    if (cosine())
+    if (index.getMetadata().similarityFunction == VectorSimilarityFunction.COSINE)
       normalize(candidate);
     synchronized (apart) {
       if (apart.size() >= MIN_DISTINCT)
@@ -848,7 +848,7 @@ final class NativeGraphPath {
       once.clear();
 
       final var metadata = index.getMetadata();
-      final NativeVectorGraph built = implementation.create(cosine(), degree(), metadata.maxConnections, metadata.beamWidth,
+      final NativeVectorGraph built = implementation.create(distance(), degree(), metadata.maxConnections, metadata.beamWidth,
           metadata.alphaDiversityRelaxation, metadata.graphCodeBits, sample.toArray(float[][]::new));
       sample.clear();
       boolean done = false;
@@ -877,8 +877,12 @@ final class NativeGraphPath {
     write();
   }
 
-  private boolean cosine() {
-    return index.getMetadata().similarityFunction != VectorSimilarityFunction.EUCLIDEAN;
+  private NativeVectorGraph.Distance distance() {
+    return switch (index.getMetadata().similarityFunction) {
+      case COSINE -> NativeVectorGraph.Distance.COSINE;
+      case DOT_PRODUCT -> NativeVectorGraph.Distance.DOT_PRODUCT;
+      case EUCLIDEAN -> NativeVectorGraph.Distance.EUCLIDEAN;
+    };
   }
 
   private int degree() {
@@ -1037,7 +1041,7 @@ final class NativeGraphPath {
    * How many candidates per wanted row are scored again on the stored vectors: {@code graphRerankFactor} when the index sets one,
    * else what the width of the codes needs (fewer bits order the candidates worse).
    */
-  private int overfetch() {
+  int overfetch() {
     final var metadata = index.getMetadata();
     if (metadata.graphRerankFactor > 0)
       return metadata.graphRerankFactor;
@@ -1381,7 +1385,7 @@ final class NativeGraphPath {
     NativeVectorGraph loaded = null;
     boolean taken = false;
     try {
-      final NativeVectorGraph.Saved saved = implementation.load(file, cosine(), index.getMetadata().dimensions, tag());
+      final NativeVectorGraph.Saved saved = implementation.load(file, distance(), index.getMetadata().dimensions, tag());
       loaded = saved.graph();
       if (saved.payload().length % SNAPSHOT_ROW_BYTES != 0)
         throw new IllegalStateException("its row table is cut short");
@@ -1435,8 +1439,7 @@ final class NativeGraphPath {
       final VectorFloat<?> vector = vts.createFloatVector(query);
       final Ranking ranking = new Ranking(vector, locations, allowList, overlay, guard);
       final int best = (int) Math.min(Integer.MAX_VALUE, (long) k * (rerank < 0 ? overfetch() : Math.max(1, rerank)));
-      final int beam = efSearch > 0 ? efSearch : index.getMetadata().efSearchConfigured ? index.getMetadata().efSearch :
-          LSMVectorIndex.DEFAULT_SEARCH_BEAM_FLOOR;
+      final int beam = beam(efSearch);
       final boolean byGraph = graph != null && !index.isUnscorable(query);
       // read before the graph is asked: a row leaves the queue only once the graph has it
       final int[] noted = byGraph ? noted() : new int[0];
@@ -1490,6 +1493,11 @@ final class NativeGraphPath {
         index.exactScan().mergeWithDeltaScan(vector, k, allowList, results, overlay, guard);
       return results;
     });
+  }
+
+  int beam(final int efSearch) {
+    return efSearch > 0 ? efSearch : index.getMetadata().efSearchConfigured ? index.getMetadata().efSearch :
+        LSMVectorIndex.DEFAULT_SEARCH_BEAM_FLOOR;
   }
 
   /** The ids of the rows a filter may let pass; null when they are more than {@code most}, or it cannot tell without a test of every row. */

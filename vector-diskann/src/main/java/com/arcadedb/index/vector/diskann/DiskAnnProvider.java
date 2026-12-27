@@ -47,11 +47,19 @@ public final class DiskAnnProvider implements NativeVectorGraph.Provider {
     return "diskann";
   }
 
+  private static DiskAnnGraph.Metric metric(final NativeVectorGraph.Distance distance) {
+    return switch (distance) {
+      case EUCLIDEAN -> DiskAnnGraph.Metric.L2;
+      case COSINE -> DiskAnnGraph.Metric.COSINE;
+      case DOT_PRODUCT -> DiskAnnGraph.Metric.DOT;
+    };
+  }
+
   @Override
-  public NativeVectorGraph create(final boolean cosine, final int degree, final int maxDegree, final int buildBeam, final float alpha,
+  public NativeVectorGraph create(final NativeVectorGraph.Distance distance, final int degree, final int maxDegree, final int buildBeam, final float alpha,
       final int codeBits, final float[][] sample) {
     try {
-      return wrap(DiskAnnGraph.create(library, cosine ? DiskAnnGraph.Metric.COSINE : DiskAnnGraph.Metric.L2,
+      return wrap(DiskAnnGraph.create(library, metric(distance),
           new DiskAnnGraph.Settings(degree, maxDegree, buildBeam, alpha, codeBits), sample));
     } catch (final DiskAnnGraph.DiskAnnException e) {
       if (e.code() != DiskAnnGraph.FULL)
@@ -61,9 +69,9 @@ public final class DiskAnnProvider implements NativeVectorGraph.Provider {
   }
 
   @Override
-  public NativeVectorGraph.Saved load(final Path file, final boolean cosine, final int dimensions, final String tag) {
+  public NativeVectorGraph.Saved load(final Path file, final NativeVectorGraph.Distance distance, final int dimensions, final String tag) {
     final DiskAnnGraph graph = DiskAnnGraph.load(library, file, dimensions,
-        cosine ? DiskAnnGraph.Metric.COSINE : DiskAnnGraph.Metric.L2, tag);
+        metric(distance), tag);
     boolean done = false;
     try {
       final NativeVectorGraph.Saved saved = new NativeVectorGraph.Saved(wrap(graph), graph.payload());

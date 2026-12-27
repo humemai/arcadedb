@@ -14,6 +14,7 @@
 use crate::codes::{self, Coder};
 use crate::graph::Graph;
 use crate::store::{CHUNK, FREE, FROZEN, LIVE, START, Store};
+use diskann_vector::distance::Metric;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
@@ -90,7 +91,11 @@ fn write(
     o.u32(tag.len() as u32)?;
     o.bytes(tag)?;
     o.u32(graph.coder.dim() as u32)?;
-    o.u8(u8::from(graph.coder.cosine))?;
+    o.u8(match graph.coder.similarity {
+        Metric::Cosine => 1,
+        Metric::InnerProduct => 2,
+        _ => 0,
+    })?;
     o.u32(s.degree as u32)?;
     o.u32(s.max_degree as u32)?;
     o.u32(s.l_build as u32)?;
@@ -201,8 +206,8 @@ pub fn save_beside(
     beside: &Beside,
 ) -> io::Result<()> {
     let file = File::create(path)?;
-    let done = write(graph, settings, tag, payload, &file, Some(beside))
-        .and_then(|()| file.sync_all());
+    let done =
+        write(graph, settings, tag, payload, &file, Some(beside)).and_then(|()| file.sync_all());
     if done.is_err() {
         let _ = std::fs::remove_file(path);
     }
@@ -276,7 +281,7 @@ impl From<io::Error> for LoadError {
     }
 }
 
-pub fn load(path: &Path, dim: usize, cosine: bool) -> Result<Loaded, LoadError> {
+pub fn load(path: &Path, dim: usize, similarity: Metric) -> Result<Loaded, LoadError> {
     let mut file = File::open(path)?;
     check_crc(&mut file)?;
     let file_len = file.metadata()?.len();
@@ -295,10 +300,13 @@ pub fn load(path: &Path, dim: usize, cosine: bool) -> Result<Loaded, LoadError> 
     let mut tag = vec![0; tag_len];
     i.0.read_exact(&mut tag)?;
     let (file_dim, metric) = (i.u32()? as usize, i.u8()?);
-    if metric > 1 {
-        return Err(bad("unknown metric").into());
-    }
-    if file_dim != dim || (metric == 1) != cosine {
+    let saved_similarity = match metric {
+        0 => Metric::L2,
+        1 => Metric::Cosine,
+        2 => Metric::InnerProduct,
+        _ => return Err(bad("unknown metric").into()),
+    };
+    if file_dim != dim || saved_similarity != similarity {
         return Err(LoadError::Other(format!(
             "the file holds dimension {file_dim}, metric {metric}"
         )));
@@ -319,7 +327,7 @@ pub fn load(path: &Path, dim: usize, cosine: bool) -> Result<Loaded, LoadError> 
     let mut saved = vec![0; len];
     i.0.read_exact(&mut saved)?;
     let kind = codes::kind(width).ok_or_else(|| bad("unknown code width"))?;
-    let coder = Coder::load(kind, cosine, dim, &saved).map_err(bad)?;
+    let coder = Coder::load(kind, similarity, dim, &saved).map_err(bad)?;
     if saved_bytes != coder.code_bytes() {
         return Err(bad("a code size that does not fit the dimension").into());
     }

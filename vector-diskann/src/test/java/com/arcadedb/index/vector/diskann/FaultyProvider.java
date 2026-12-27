@@ -42,13 +42,13 @@ public final class FaultyProvider implements NativeVectorGraph.Provider {
   }
 
   @Override
-  public NativeVectorGraph create(final boolean cosine, final int degree, final int maxDegree, final int buildBeam, final float alpha,
+  public NativeVectorGraph create(final NativeVectorGraph.Distance distance, final int degree, final int maxDegree, final int buildBeam, final float alpha,
       final int codeBits, final float[][] sample) {
-    return faulty(real.create(cosine, degree, maxDegree, buildBeam, alpha, codeBits, sample));
+    return faulty(real.create(distance, degree, maxDegree, buildBeam, alpha, codeBits, sample));
   }
 
   @Override
-  public NativeVectorGraph.Saved load(final Path file, final boolean cosine, final int dimensions, final String tag) {
+  public NativeVectorGraph.Saved load(final Path file, final NativeVectorGraph.Distance distance, final int dimensions, final String tag) {
     final CountDownLatch hold = holdLoad;
     if (hold != null)
       try {
@@ -59,7 +59,7 @@ public final class FaultyProvider implements NativeVectorGraph.Provider {
         Thread.currentThread().interrupt();
         throw new IllegalStateException(e);
       }
-    final NativeVectorGraph.Saved saved = real.load(file, cosine, dimensions, tag);
+    final NativeVectorGraph.Saved saved = real.load(file, distance, dimensions, tag);
     return new NativeVectorGraph.Saved(faulty(saved.graph()), saved.payload());
   }
 
