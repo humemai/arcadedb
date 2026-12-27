@@ -766,13 +766,18 @@ final class NativeGraphPath {
             room.release();
             continue;
           }
+          // an array of its own when the record layer read it: the other one is free again
+          final boolean own = v != scratch;
+          if (own)
+            spare.add(scratch);
           pool.execute(() -> {
             try {
               built.insert(id, v);
             } catch (final Throwable e) {
               failure.compareAndSet(null, e);
             } finally {
-              spare.add(scratch);
+              if (!own)
+                spare.add(scratch);
               room.release();
             }
           });

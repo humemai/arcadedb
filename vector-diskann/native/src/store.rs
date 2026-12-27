@@ -260,7 +260,7 @@ unsafe impl<T: Send + Sync> Send for Part<T> {}
 // SAFETY: as above
 unsafe impl<T: Send + Sync> Sync for Part<T> {}
 
-/// The codes and the links of [`TOGETHER`] chunks, or of the first one.
+/// The codes and the links of [`TOGETHER`] chunks, or of one.
 struct Piece {
     codes: Arc<Rows<Line>>,
     links: Arc<Rows<AtomicU32>>,
@@ -268,6 +268,8 @@ struct Piece {
 
 /// The slots `n * CHUNK..(n + 1) * CHUNK`.
 struct Chunk {
+    /// which chunk of its [`Piece`] it is
+    place: usize,
     /// 64 bytes more than the slots need: the codes start `lead` bytes in, at a 64-byte boundary
     codes: Part<Line>,
     lead: usize,
@@ -288,24 +290,29 @@ impl Chunk {
     ) -> Result<Self, String> {
         let codes = CHUNK * lines_per_slot + 64 / STEP;
         let links = CHUNK * (max_degree + 1);
-        // the first chunk is a piece of its own, on small pages: a small graph takes up no more memory than it needs
-        let (place, chunks) = match number {
-            0 => (0, 1),
-            _ => ((number - 1) % TOGETHER, TOGETHER),
-        };
-        let piece = match before {
-            Some(before) if place > 0 => Piece {
-                codes: before.codes.whole.clone(),
-                links: before.links.whole.clone(),
-            },
-            _ => Piece {
+        let piece = |chunks: usize| -> Result<Piece, String> {
+            Ok(Piece {
                 codes: Arc::new(Rows::new(chunks * codes, number > 0)?),
                 links: Arc::new(Rows::new(chunks * links, number > 0)?),
-            },
+            })
+        };
+        let (piece, place) = match before {
+            Some(before) if before.place + 1 < before.codes.whole.len() / codes => {
+                let whole = Piece {
+                    codes: before.codes.whole.clone(),
+                    links: before.links.whole.clone(),
+                };
+                (whole, before.place + 1)
+            }
+            // the first chunk is a piece of its own, on small pages: a small graph takes up no more memory than it needs
+            _ if number == 0 => (piece(1)?, 0),
+            // where memory counts when it is asked for and not when it is written to, there may be room for one chunk and not for many
+            _ => (piece(TOGETHER).or_else(|_| piece(1))?, 0),
         };
         let codes = Part::new(&piece.codes, place, codes);
         Ok(Self {
             lead: codes.as_ptr().addr().wrapping_neg() % 64,
+            place,
             codes,
             links: Part::new(&piece.links, place, links),
             state: zeroed(CHUNK)?.try_into().expect("CHUNK values"),
