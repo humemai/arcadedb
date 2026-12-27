@@ -7608,6 +7608,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       json.put("graphImplementation", metadata.graphImplementation);
     if (metadata.graphCodeBits != 8)
       json.put("graphCodeBits", metadata.graphCodeBits);
+    if (metadata.declaredQuantization() != metadata.quantizationType)
+      json.put("graphQuantization", metadata.declaredQuantization().name());
     if (metadata.graphRerankFactor != 0)
       json.put("graphRerankFactor", metadata.graphRerankFactor);
     // Every remaining knob is written too, so the persisted definition is complete: a setting that only lives until

@@ -179,7 +179,7 @@ public class BucketLSMVectorIndexBuilder extends BucketIndexBuilder {
    * @param quantizationType the quantization type
    */
   public BucketLSMVectorIndexBuilder withQuantization(final VectorQuantizationType quantizationType) {
-    vectorMetadata().quantizationType = quantizationType;
+    vectorMetadata().setQuantization(quantizationType);
     return this;
   }
 
@@ -293,6 +293,7 @@ public class BucketLSMVectorIndexBuilder extends BucketIndexBuilder {
    */
   @Override
   public Index create() {
+    vectorMetadata().takeQuantizationAsCodes();
     if (dimensionsDeclared)
       LSMVectorIndexMetadata.checkDimensionsBound(vectorMetadata().dimensions, database.getConfiguration());
     if (graphParametersDeclared)

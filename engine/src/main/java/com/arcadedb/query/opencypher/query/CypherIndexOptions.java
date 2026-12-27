@@ -276,11 +276,11 @@ final class CypherIndexOptions {
     settings.remove("similarity");
 
     settings.remove("quantization");
-    switch (metadata.quantizationType) {
+    switch (metadata.declaredQuantization()) {
     case NONE -> config.put(VECTOR_QUANTIZATION_TYPE, "none");
     case INT8 -> config.put(VECTOR_QUANTIZATION_TYPE, "scalar");
     case BINARY -> config.put(VECTOR_QUANTIZATION_TYPE, "binary");
-    default -> config.put("quantization", metadata.quantizationType.name());
+    default -> config.put("quantization", metadata.declaredQuantization().name());
     }
 
     // vector.hnsw.m is doubled into maxConnections, so an odd degree has no Neo4j spelling

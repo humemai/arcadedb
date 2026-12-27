@@ -236,7 +236,7 @@ public class TypeLSMVectorIndexBuilder extends TypeIndexBuilder {
    * @param quantizationType the quantization type
    */
   public TypeLSMVectorIndexBuilder withQuantization(final VectorQuantizationType quantizationType) {
-    vectorMetadata().quantizationType = quantizationType;
+    vectorMetadata().setQuantization(quantizationType);
     return this;
   }
 
@@ -378,6 +378,7 @@ public class TypeLSMVectorIndexBuilder extends TypeIndexBuilder {
   @Override
   public TypeIndex create() {
     final LSMVectorIndexMetadata vectorMetadata = vectorMetadata();
+    vectorMetadata.takeQuantizationAsCodes();
     // Said once, here, not once per bucket index; the statement is not refused, since existing DDL may already carry both settings (issue #10514)
     if (vectorMetadata.fusedPQ && vectorMetadata.pqClusters != 256)
       LogManager.instance().log(this, Level.WARNING,

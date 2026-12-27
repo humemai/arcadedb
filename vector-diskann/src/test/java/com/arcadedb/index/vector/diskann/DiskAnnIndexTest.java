@@ -28,6 +28,8 @@ import com.arcadedb.index.vector.LSMVectorIndex;
 import com.arcadedb.index.vector.NativeVectorGraph;
 import com.arcadedb.index.vector.PredicateRidSet;
 import com.arcadedb.index.vector.VectorIndexReader;
+import com.arcadedb.index.vector.VectorQuantizationType;
+import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.index.vector.VectorUtils;
 import com.arcadedb.log.DefaultLogger;
 import com.arcadedb.log.LogManager;
@@ -494,6 +496,69 @@ class DiskAnnIndexTest {
         assertThat(search(db, data[7])).first().isEqualTo(rids.get(7));
         assertThat(stat(db, "nativeGraphLoads")).isZero();
         assertThat(stat(db, "nativeGraphBuilds")).isEqualTo(1);
+      }
+    }
+  }
+
+  @Test
+  void aQuantizationSaysHowSmallTheCodesOfTheGraphAre() {
+    final float[][] data = vectors(ROWS, 1);
+    final Map<String, Integer> widths = Map.of("\"quantization\": \"NONE\"", 8, "\"quantization\": \"INT8\"", 8,
+        "\"quantization\": \"BINARY\"", 1, "\"quantization\": \"PRODUCT\"", 2,
+        "\"quantization\": \"BINARY\", \"graphCodeBits\": 4", 4);
+    int n = 0;
+    for (final var width : widths.entrySet()) {
+      final List<RID> rids = new ArrayList<>();
+      try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db" + n++).toString())) {
+        try (final Database db = create(factory, data, rids, NATIVE + ", " + width.getKey())) {
+          assertThat(reader(db).usesNativeGraph()).as(width.getKey()).isTrue();
+          assertThat(index(db).getMetadata().graphCodeBits).as(width.getKey()).isEqualTo(width.getValue());
+          // no second set of codes in the pages
+          assertThat(index(db).getMetadata().quantizationType).isEqualTo(VectorQuantizationType.NONE);
+          assertSameDeclarationOnly(db, width.getKey());
+        }
+        try (final Database db = factory.open()) {
+          assertSameDeclarationOnly(db, width.getKey());
+          assertThat(index(db).getMetadata().graphCodeBits).as(width.getKey()).isEqualTo(width.getValue());
+          for (int i = 0; i < 20; i++)
+            assertThat(search(db, data[i])).first().isEqualTo(rids.get(i));
+          assertThat(stat(db, "nativeGraphBuilds")).isZero();
+        }
+      }
+    }
+  }
+
+  /** A guarded declaration passes with the quantization of the index, which is also the one the schema shows, and is refused with any other. */
+  private void assertSameDeclarationOnly(final Database db, final String declared) {
+    final Object shown = index(db).getMetadata().getUserSettings().get("quantization");
+    for (final String quantization : List.of("NONE", "INT8", "BINARY", "PRODUCT")) {
+      final String again = "CREATE INDEX IF NOT EXISTS ON Doc (vector) LSM_VECTOR METADATA {\"dimensions\": 32" + NATIVE
+          + ", \"quantization\": \"" + quantization + "\"}";
+      if (declared.contains("\"" + quantization + "\"")) {
+        assertThat(shown).isEqualTo(quantization);
+        db.command("sql", again);
+      } else
+        assertThatThrownBy(() -> db.command("sql", again)).hasStackTraceContaining("quantization");
+    }
+  }
+
+  @Test
+  void aQuantizationOfTheJavaBuilderCountsBeforeAndAfterTheGraph() {
+    final JSONObject graph = new JSONObject("{\"graphImplementation\": \"diskann\"}");
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString()); final Database db = factory.create()) {
+      for (final boolean before : new boolean[] { true, false }) {
+        final var type = db.getSchema().createDocumentType("Doc" + before, 1);
+        type.createProperty("vector", Type.ARRAY_OF_FLOATS);
+        final var builder = db.getSchema().buildTypeIndex(type.getName(), new String[] { "vector" }).withLSMVectorType().withDimensions(32);
+        if (before)
+          builder.withQuantization(VectorQuantizationType.BINARY);
+        builder.withMetadata(graph);
+        if (!before)
+          builder.withQuantization(VectorQuantizationType.BINARY);
+        final LSMVectorIndex index = (LSMVectorIndex) builder.create().getIndexesOnBuckets()[0];
+        assertThat(index.getMetadata().graphCodeBits).isEqualTo(1);
+        assertThat(index.getMetadata().quantizationType).isEqualTo(VectorQuantizationType.NONE);
+        assertThat(index.getMetadata().declaredQuantization()).isEqualTo(VectorQuantizationType.BINARY);
       }
     }
   }

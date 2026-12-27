@@ -107,6 +107,13 @@ public class LSMVectorIndexMetadata extends IndexMetadata {
   public String                   graphImplementation      = GRAPH_JVECTOR;
   /** Bits per dimension of the codes a {@code diskann} graph keeps in memory: 8, 4, 2, or 1. JVector ignores it. */
   public int                      graphCodeBits            = 8;
+  /** Whether {@link #graphCodeBits} was given, and so wins over what a quantization stands for. */
+  private boolean                 graphCodeBitsConfigured;
+  /**
+   * The quantization that {@link #graphCodeBits} came from, or {@code null}. {@link #quantizationType} is about the index pages, which hold
+   * no codes for a graph that has its own: see {@link #takeQuantizationAsCodes}.
+   */
+  private VectorQuantizationType  graphQuantization;
   /** Candidates per wanted row that a {@code diskann} search scores again on the stored vectors; 0: chosen by {@link #graphCodeBits}. */
   public int                      graphRerankFactor        = 0;
   public int                      efSearch                 = 100;  // Search beam width (higher = better recall but slower)
@@ -190,6 +197,8 @@ public class LSMVectorIndexMetadata extends IndexMetadata {
     copy.rerankOversample = rerankOversample;
     copy.graphImplementation = graphImplementation;
     copy.graphCodeBits = graphCodeBits;
+    copy.graphCodeBitsConfigured = graphCodeBitsConfigured;
+    copy.graphQuantization = graphQuantization;
     copy.graphRerankFactor = graphRerankFactor;
     return copy;
   }
@@ -285,6 +294,29 @@ public class LSMVectorIndexMetadata extends IndexMetadata {
       setGraphRerankFactor(metadataInt(json, "graphRerankFactor"));
   }
 
+  /**
+   * Of an index that is about to be created: a graph other than JVector's has codes of its own, so for it a quantization says how small they
+   * are, and the index pages hold no second set.
+   */
+  void takeQuantizationAsCodes() {
+    if (GRAPH_JVECTOR.equals(graphImplementation) || quantizationType == VectorQuantizationType.NONE)
+      return;
+    if (!graphCodeBitsConfigured)
+      graphCodeBits = switch (quantizationType) {
+        case NONE, INT8 -> 8;
+        case BINARY -> 1;
+        // what its default, a byte for four dimensions, comes to
+        case PRODUCT -> 2;
+      };
+    graphQuantization = quantizationType;
+    quantizationType = VectorQuantizationType.NONE;
+  }
+
+  /** The quantization the index was declared with, whether the index pages hold its codes or the graph does. */
+  public VectorQuantizationType declaredQuantization() {
+    return graphQuantization == null ? quantizationType : graphQuantization;
+  }
+
   public void setGraphRerankFactor(final int graphRerankFactor) {
     if (graphRerankFactor < 0 || graphRerankFactor > 1000)
       throw new IndexException("Invalid graphRerankFactor: " + graphRerankFactor + ". Supported values: 0 (by the code width) to 1000");
@@ -295,6 +327,7 @@ public class LSMVectorIndexMetadata extends IndexMetadata {
     if (graphCodeBits != 8 && graphCodeBits != 4 && graphCodeBits != 2 && graphCodeBits != 1)
       throw new IndexException("Invalid graphCodeBits: " + graphCodeBits + ". Supported values: 8, 4, 2, 1");
     this.graphCodeBits = graphCodeBits;
+    this.graphCodeBitsConfigured = true;
   }
 
   public void setGraphImplementation(final String graphImplementation) {
@@ -321,7 +354,7 @@ public class LSMVectorIndexMetadata extends IndexMetadata {
       case "dimensions" -> dimensions;
       case "sizeOnFirstVector" -> sizeOnFirstVector;
       case "similarity" -> similarityFunction;
-      case "quantization" -> quantizationType;
+      case "quantization" -> declaredQuantization();
       case "encoding" -> encoding;
       case "maxConnections" -> maxConnections;
       case "beamWidth" -> beamWidth;
@@ -409,10 +442,15 @@ public class LSMVectorIndexMetadata extends IndexMetadata {
    */
   public void setQuantization(final String quantization) {
     try {
-      this.quantizationType = VectorQuantizationType.valueOf(quantization.toUpperCase(Locale.ROOT));
+      setQuantization(VectorQuantizationType.valueOf(quantization.toUpperCase(Locale.ROOT)));
     } catch (final IllegalArgumentException e) {
       throw new IndexException("Invalid quantization type: " + quantization + ". Supported values: NONE, INT8, BINARY, PRODUCT");
     }
+  }
+
+  public void setQuantization(final VectorQuantizationType quantizationType) {
+    this.quantizationType = quantizationType;
+    this.graphQuantization = null;
   }
 
   /**
@@ -687,5 +725,8 @@ public class LSMVectorIndexMetadata extends IndexMetadata {
 
     if (metadata.has("graphRerankFactor"))
       setGraphRerankFactor(metadataInt(metadata, "graphRerankFactor"));
+
+    if (metadata.has("graphQuantization"))
+      this.graphQuantization = VectorQuantizationType.valueOf(metadata.getString("graphQuantization"));
   }
 }
