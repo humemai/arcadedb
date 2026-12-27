@@ -2046,6 +2046,65 @@ class DiskAnnIndexTest {
   }
 
   @Test
+  void rowsThatDidNotFitGoInWhenTheLimitIsRaised() throws Exception {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    final float[][] more = vectors(3000, 70_000);
+    final List<RID> added = new ArrayList<>();
+    final long again = NativeGraphRoom.again(0);
+    GlobalConfiguration.VECTOR_INDEX_NATIVE_MAX_RAM.setValue(1);
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
+        final Database db = create(factory, data, rids, NATIVE)) {
+      search(db, data[0]);
+      assertThat(stat(db, "nativeGraphBuilds")).isEqualTo(1);
+      db.transaction(() -> {
+        for (final float[] v : more)
+          added.add(db.newDocument("Doc").set("vector", v).save().getIdentity());
+      });
+      // 4,096 rows fit, less the start point
+      assertThat(stat(db, "nativeGraphRowsOutside")).isEqualTo(ROWS + more.length - 4095);
+      for (int i = 0; i < more.length; i += 100)
+        assertThat(search(db, more[i])).contains(added.get(i));
+      GlobalConfiguration.VECTOR_INDEX_NATIVE_MAX_RAM.setValue(100);
+      final long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+      while (stat(db, "nativeGraphRowsOutside") > 0 && System.nanoTime() < end) {
+        search(db, data[0]);
+        Thread.sleep(20);
+      }
+      assertThat(reader(db).nativeWalk().live()).isEqualTo(ROWS + more.length);
+      assertThat(stat(db, "nativeGraphBuilds")).isEqualTo(1);
+    } finally {
+      NativeGraphRoom.again(again);
+      GlobalConfiguration.VECTOR_INDEX_NATIVE_MAX_RAM.reset();
+    }
+  }
+
+  @Test
+  void aSavedGraphThatDoesNotFitForItsDeletedRowsIsBuiltAnew() {
+    final int rows = 12_000;
+    final float[][] data = vectors(rows, 1);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString())) {
+      try (final Database db = create(factory, data, rids, NATIVE)) {
+        search(db, data[0]);
+        db.transaction(() -> {
+          for (int i = 100; i < rows - 1000; i++)
+            delete(db, rids.get(i));
+        });
+      }
+      GlobalConfiguration.VECTOR_INDEX_NATIVE_MAX_RAM.setValue(1);
+      try (final Database db = factory.open()) {
+        assertThat(search(db, data[20])).contains(rids.get(20));
+        assertThat(stat(db, "nativeGraphLoads")).isZero();
+        assertThat(stat(db, "nativeGraphBuilds")).isEqualTo(1);
+        assertThat(reader(db).nativeWalk().live()).isEqualTo(1100);
+      }
+    } finally {
+      GlobalConfiguration.VECTOR_INDEX_NATIVE_MAX_RAM.reset();
+    }
+  }
+
+  @Test
   void theMemoryForGraphsIsHalfOfWhatTheHeapLeaves() {
     final long gb = 1L << 30;
     assertThat(NativeGraphRoom.byDefault(64 * gb, 16 * gb)).isEqualTo(24 * gb);

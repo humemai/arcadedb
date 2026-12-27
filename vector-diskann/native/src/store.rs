@@ -376,11 +376,12 @@ struct Chunk {
 }
 
 impl Chunk {
-    /// Chunk `number`, in the piece of `before` where that has room for it.
+    /// Chunk `number`, in the piece of `before` where that has room for it, else in a new one, for [`TOGETHER`] chunks if `together`.
     fn new(
         lines_per_slot: usize,
         max_degree: usize,
         number: usize,
+        together: bool,
         before: Option<&Self>,
     ) -> Result<Self, String> {
         // before the large piece, which may take the last room there is
@@ -406,7 +407,8 @@ impl Chunk {
             // the first chunk is a piece of its own, on small pages: a small graph takes up no more memory than it needs
             _ if number == 0 => (piece(1)?, 0),
             // where memory counts when it is asked for and not when it is written to, there may be room for one chunk and not for many
-            _ => (piece(TOGETHER).or_else(|_| piece(1))?, 0),
+            _ if together => (piece(TOGETHER).or_else(|_| piece(1))?, 0),
+            _ => (piece(1)?, 0),
         };
         let codes = Part::new(&piece.codes, place, codes);
         Ok(Self {
@@ -480,10 +482,13 @@ impl Store {
         let place = self.chunks.get(n / CHUNK).ok_or("every slot is used")?;
         let bytes = CHUNK * self.slot_bytes();
         self.budget.take(bytes)?;
+        let used = self.budget.used.load(Ordering::Relaxed);
         let chunk = Chunk::new(
             self.lines_per_slot,
             self.max_degree,
             n / CHUNK,
+            // the chunks after this one are counted when they are used, but some systems count their memory from now on
+            self.budget.check(used, (TOGETHER - 1) * bytes).is_ok(),
             n.checked_sub(1)
                 .and_then(|last| self.at(last as u32))
                 .map(|(before, _)| before),

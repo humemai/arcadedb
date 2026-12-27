@@ -57,8 +57,13 @@ public class BruteForceVectorGraph implements NativeVectorGraph.Provider {
   }
 
   @Override
+  public void limit(final long bytes) {
+    // it counts none
+  }
+
+  @Override
   public NativeVectorGraph create(final Distance distance, final int degree, final int maxDegree, final int buildBeam, final float alpha,
-      final int codeBits, final float[][] sample) {
+      final int codeBits, final float[][] sample, final long rows) {
     final Runnable hook = beforeNextCreate;
     beforeNextCreate = null;
     if (hook != null)
