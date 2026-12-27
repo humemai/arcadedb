@@ -2,7 +2,7 @@
 
 A DiskANN3 graph behind ArcadeDB's `LSM_VECTOR` index, to measure it beside JVector. Not a part of the build: no `pom.xml`.
 
-- `native/`: a Rust library with a small C interface over the DiskANN3 crates (`diskann`, pinned and unmodified). The graph and its codes live in native memory.
+- `native/`: a Rust library with a small C interface over the DiskANN3 crates (`diskann`, pinned and unmodified). The graph and its codes live in native memory. On Linux they ask for large pages (`madvise`), all but the first 4,096 rows of a graph, where the system gives them to those who ask.
 - `src/main/java`: the FFM binding (Java 22 or later), the provider the engine loads, and `Bench`, the measuring program.
 - `build.sh <out dir> [test]`: builds without Maven. `kit/make-kit.sh` puts a build into a folder a host can run (`kit/run_ab.sh`, or `kit/run_ab_e.sh`: both indexes at equal recall, one label per group of measurements, described at its head).
 
@@ -41,3 +41,5 @@ recall@10 at search beam 96, factor 1 / default factor, and bytes per row in mem
 Spherical 8-bit is not offered: at the pinned revision it fails to encode a 768d unit vector (a sum does not fit in 16 bits).
 
 Linux x86-64 only. The library is built for any x86-64 CPU and picks AVX2 or AVX-512 code when it runs.
+
+The library is compiled for every x86-64 processor and picks its distance code when it runs. `diskann_vector`'s prefetch helpers do nothing in such a build (they need compile-time AVX2), so `store.rs` has its own. On ARM the crates pick their fast code when they are compiled only, with `neon`, `dotprod`, and `fhm`: a plain `aarch64` build scores with scalar code.

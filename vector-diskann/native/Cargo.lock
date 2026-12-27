@@ -18,6 +18,7 @@ dependencies = [
  "diskann-utils",
  "diskann-vector",
  "diskann-wide",
+ "libc",
  "parking_lot",
  "rand",
 ]

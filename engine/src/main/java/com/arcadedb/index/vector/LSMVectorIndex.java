@@ -4185,6 +4185,19 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * @return the vector, or {@code null} when the id is no longer live or the payload cannot be read back
    */
   float[] readPersistedVectorArray(final int vectorId) {
+    return readPersistedVectorArray(vectorId, null, null);
+  }
+
+  /**
+   * {@link #readPersistedVectorArray(int)} for a caller that reads many vectors one after the other: {@code reader} is its own and
+   * serves them all, and {@code scratch} receives each of them. The caller holds the database read lock.
+   *
+   * @param reader  {@code null} for one of this read only, which then takes the lock itself
+   * @param scratch {@code null} for a new array
+   *
+   * @return the vector, in {@code scratch} or in an array never to be modified, or {@code null} as above
+   */
+  float[] readPersistedVectorArray(final int vectorId, final StoredVectorReader reader, final float[] scratch) {
     final VectorLocationIndex locations = vectorIndex();
     if (locations == null)
       return null;
@@ -4204,9 +4217,12 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
         if (rid == null)
           return null;
         // Read where the record lies on its page when it can be (issue #11298), through the record layer otherwise
-        final StoredVectorReader reader = storedVectorReader();
         try {
-          vector = getDatabase().executeInReadLock(() -> reader.read(rid, null));
+          if (reader == null) {
+            final StoredVectorReader once = storedVectorReader();
+            vector = getDatabase().executeInReadLock(() -> once.read(rid, scratch));
+          } else
+            vector = reader.read(rid, scratch);
         } catch (final IllegalArgumentException e) {
           // WARNING, not FINE: an index whose vectors cannot be read back is silently losing rows from searches.
           LogManager.instance().log(this, Level.WARNING,

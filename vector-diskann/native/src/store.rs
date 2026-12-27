@@ -13,6 +13,7 @@ use parking_lot::{Mutex, RwLock};
 use std::alloc::Layout;
 use std::cell::UnsafeCell;
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 pub const FREE: u8 = 0;
@@ -49,8 +50,8 @@ unsafe impl Zeroed for AtomicPtr<Chunk> {}
 /// Codes are laid out in steps of this many bytes: a narrow code does not pay for a whole cache line.
 const STEP: usize = 16;
 
-/// [`STEP`] bytes of codes. Aligned to 16 only, so that `alloc_zeroed` is the allocator's `calloc`: pages that are never written are never resident
-/// (above the allocator's own alignment it is an allocation and a `memset`). A chunk starts its codes at the first 64-byte boundary.
+/// [`STEP`] bytes of codes. Aligned to 16 only, so that where `alloc_zeroed` makes them it is the allocator's `calloc`: pages that are never written
+/// are never resident (above the allocator's own alignment it is an allocation and a `memset`). A chunk starts its codes at the first 64-byte boundary.
 #[repr(C, align(16))]
 struct Line(UnsafeCell<[u8; STEP]>);
 // SAFETY: bytes; who may write them and when is the module's rule above
@@ -71,6 +72,109 @@ fn zeroed<T: Zeroed>(n: usize) -> Result<Box<[T]>, String> {
     }
     // SAFETY: n values of T, all zero (valid by `Zeroed`), allocated by the global allocator with the layout of [T; n]
     Ok(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, n)) })
+}
+
+/// Zeroed values, on large pages where the system has them and `large` asks for them. A search reads a few hundred rows that lie
+/// anywhere in the graph: with 4 KB pages a good part of its time is the lookup of addresses.
+///
+/// Mapped here and not by the allocator, which writes its header into the first page before anybody can ask for large ones.
+#[cfg(target_os = "linux")]
+struct Rows<T> {
+    at: std::ptr::NonNull<T>,
+    n: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl<T: Zeroed> Rows<T> {
+    fn new(n: usize, large: bool) -> Result<Self, String> {
+        const { assert!(align_of::<T>() <= 4096) };
+        let bytes = Layout::array::<T>(n).map_err(|e| e.to_string())?.size();
+        // SAFETY: a new private mapping, at a place the system chooses
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            return Err(format!("out of memory ({bytes} bytes)"));
+        }
+        if large {
+            // SAFETY: the mapping made above. Only a wish: where it is refused, all works as before
+            unsafe { libc::madvise(p, bytes, libc::MADV_HUGEPAGE) };
+        }
+        let at = std::ptr::NonNull::new(p.cast()).ok_or("a mapping at address 0")?;
+        Ok(Self { at, n })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<T> std::ops::Deref for Rows<T> {
+    type Target = [T];
+
+    #[inline]
+    fn deref(&self) -> &[T] {
+        // SAFETY: n values of T, all zero (valid by `Zeroed`) or written since, mapped until the drop and aligned to a page
+        unsafe { std::slice::from_raw_parts(self.at.as_ptr(), self.n) }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<T> Drop for Rows<T> {
+    fn drop(&mut self) {
+        // SAFETY: the mapping of `new`, which nobody else has any more
+        unsafe { libc::munmap(self.at.as_ptr().cast(), self.n * size_of::<T>()) };
+    }
+}
+
+// SAFETY: it owns its values, as a box does
+#[cfg(target_os = "linux")]
+unsafe impl<T: Send> Send for Rows<T> {}
+// SAFETY: as above
+#[cfg(target_os = "linux")]
+unsafe impl<T: Sync> Sync for Rows<T> {}
+
+#[cfg(not(target_os = "linux"))]
+struct Rows<T>(Box<[T]>);
+
+#[cfg(not(target_os = "linux"))]
+impl<T: Zeroed> Rows<T> {
+    fn new(n: usize, _large: bool) -> Result<Self, String> {
+        zeroed(n).map(Self)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl<T> std::ops::Deref for Rows<T> {
+    type Target = [T];
+
+    #[inline]
+    fn deref(&self) -> &[T] {
+        &self.0
+    }
+}
+
+/// The cache line at `line` will be read soon.
+///
+/// Not `diskann_vector::prefetch_cache_line` on x86-64: that does nothing unless the whole library is compiled for AVX2, and this one is compiled for
+/// every x86-64 processor and picks its distance code when it runs. The instruction itself is part of SSE, which all of them have.
+#[inline(always)]
+fn read_soon(line: *const u8) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: a prefetch hint reads nothing
+    unsafe {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        _mm_prefetch::<_MM_HINT_T0>(line.cast());
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    // SAFETY: as above
+    unsafe {
+        diskann_vector::prefetch_cache_line(line.cast())
+    };
 }
 
 /// Two reader counters and an epoch number. A reader counts itself in the current epoch's counter; the epoch advances only when the other counter
@@ -118,25 +222,92 @@ pub struct Free {
     pub minted: usize,
 }
 
+/// How many chunks get their codes and links in one piece: a chunk is no multiple of a large page (2 MB), so alone it would leave parts on small
+/// ones. What is not written yet takes no memory, up to a large page.
+const TOGETHER: usize = 16;
+
+/// The part of one chunk of [`Rows`] that several share.
+struct Part<T> {
+    at: *const T,
+    n: usize,
+    /// keeps `at` good
+    whole: Arc<Rows<T>>,
+}
+
+impl<T> Part<T> {
+    /// The `i`-th part of `n` values.
+    fn new(whole: &Arc<Rows<T>>, i: usize, n: usize) -> Self {
+        Self {
+            at: whole[i * n..][..n].as_ptr(),
+            n,
+            whole: whole.clone(),
+        }
+    }
+}
+
+impl<T> std::ops::Deref for Part<T> {
+    type Target = [T];
+
+    #[inline]
+    fn deref(&self) -> &[T] {
+        // SAFETY: the range was checked in `new`, and the values live as long as `whole`
+        unsafe { std::slice::from_raw_parts(self.at, self.n) }
+    }
+}
+
+// SAFETY: shared access to values that threads may share, and a counted reference to them
+unsafe impl<T: Send + Sync> Send for Part<T> {}
+// SAFETY: as above
+unsafe impl<T: Send + Sync> Sync for Part<T> {}
+
+/// The codes and the links of [`TOGETHER`] chunks, or of the first one.
+struct Piece {
+    codes: Arc<Rows<Line>>,
+    links: Arc<Rows<AtomicU32>>,
+}
+
 /// The slots `n * CHUNK..(n + 1) * CHUNK`.
 struct Chunk {
     /// 64 bytes more than the slots need: the codes start `lead` bytes in, at a 64-byte boundary
-    codes: Box<[Line]>,
+    codes: Part<Line>,
     lead: usize,
     /// `max_degree + 1` words per slot: the length, then the neighbors
-    links: Box<[AtomicU32]>,
+    links: Part<AtomicU32>,
     state: Box<[AtomicU8; CHUNK]>,
     ids: Box<[AtomicU64; CHUNK]>,
     locks: Box<[RwLock<()>]>,
 }
 
 impl Chunk {
-    fn new(lines_per_slot: usize, max_degree: usize) -> Result<Self, String> {
-        let codes: Box<[Line]> = zeroed(CHUNK * lines_per_slot + 64 / STEP)?;
+    /// Chunk `number`, in the piece of `before` where that has room for it.
+    fn new(
+        lines_per_slot: usize,
+        max_degree: usize,
+        number: usize,
+        before: Option<&Self>,
+    ) -> Result<Self, String> {
+        let codes = CHUNK * lines_per_slot + 64 / STEP;
+        let links = CHUNK * (max_degree + 1);
+        // the first chunk is a piece of its own, on small pages: a small graph takes up no more memory than it needs
+        let (place, chunks) = match number {
+            0 => (0, 1),
+            _ => ((number - 1) % TOGETHER, TOGETHER),
+        };
+        let piece = match before {
+            Some(before) if place > 0 => Piece {
+                codes: before.codes.whole.clone(),
+                links: before.links.whole.clone(),
+            },
+            _ => Piece {
+                codes: Arc::new(Rows::new(chunks * codes, number > 0)?),
+                links: Arc::new(Rows::new(chunks * links, number > 0)?),
+            },
+        };
+        let codes = Part::new(&piece.codes, place, codes);
         Ok(Self {
             lead: codes.as_ptr().addr().wrapping_neg() % 64,
             codes,
-            links: zeroed(CHUNK * (max_degree + 1))?,
+            links: Part::new(&piece.links, place, links),
             state: zeroed(CHUNK)?.try_into().expect("CHUNK values"),
             ids: zeroed(CHUNK)?.try_into().expect("CHUNK values"),
             locks: (0..CHUNK / LOCK_GROUP).map(|_| RwLock::new(())).collect(),
@@ -190,7 +361,14 @@ impl Store {
     fn grow(&self, _free: &mut Free) -> Result<(), String> {
         let n = self.slots();
         let place = self.chunks.get(n / CHUNK).ok_or("every slot is used")?;
-        let chunk = Box::new(Chunk::new(self.lines_per_slot, self.max_degree)?);
+        let chunk = Box::new(Chunk::new(
+            self.lines_per_slot,
+            self.max_degree,
+            n / CHUNK,
+            n.checked_sub(1)
+                .and_then(|last| self.at(last as u32))
+                .map(|(before, _)| before),
+        )?);
         place.store(Box::into_raw(chunk), Ordering::Release);
         self.slots.store(n + CHUNK, Ordering::Release);
         Ok(())
@@ -292,9 +470,7 @@ impl Store {
         // every cache line the code touches: it need not start on one
         let skew = p.addr() % 64;
         for at in (0..skew + self.code_bytes).step_by(64) {
-            let line = p.wrapping_add(at).wrapping_sub(skew);
-            // SAFETY: a prefetch hint reads nothing
-            unsafe { diskann_vector::prefetch_cache_line(line.cast::<i8>()) };
+            read_soon(p.wrapping_add(at).wrapping_sub(skew));
         }
     }
 

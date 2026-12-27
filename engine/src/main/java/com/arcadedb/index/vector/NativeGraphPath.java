@@ -726,13 +726,16 @@ final class NativeGraphPath {
             final DatabaseInternal database = index.getDatabase();
             DatabaseContext.INSTANCE.init(database);
             try {
+              final StoredVectorReader reader = index.storedVectorReader();
+              final float[] scratch = new float[index.getMetadata().dimensions];
               for (int i = next.getAndIncrement(); i < ids.length && failure.get() == null && !closed; i = next.getAndIncrement()) {
                 theirs.check();
-                final float[] v = index.readPersistedVectorArray(ids[i]);
+                final int id = ids[i];
+                final float[] v = database.executeInReadLock(() -> index.readPersistedVectorArray(id, reader, scratch));
                 if (v == null)
-                  missed.add(ids[i]);
+                  missed.add(id);
                 else
-                  built.insert(ids[i], v);
+                  built.insert(id, v);
               }
             } catch (final Throwable e) {
               failure.compareAndSet(null, e);
@@ -741,8 +744,10 @@ final class NativeGraphPath {
             }
           });
       } else {
-        // the vectors read and not yet inserted
+        // the vectors read and not yet inserted, and the arrays of those that are
         final Semaphore room = new Semaphore(threads * 64);
+        final Queue<float[]> spare = new ConcurrentLinkedQueue<>();
+        final StoredVectorReader reader = index.storedVectorReader();
         for (int i = 0; i < ids.length && failure.get() == null && !closed; i++) {
           try {
             guard.check();
@@ -751,18 +756,23 @@ final class NativeGraphPath {
             break;
           }
           final int id = ids[i];
-          final float[] v = index.readPersistedVectorArray(id);
+          room.acquireUninterruptibly();
+          final float[] given = spare.poll();
+          final float[] scratch = given != null ? given : new float[index.getMetadata().dimensions];
+          final float[] v = index.getDatabase().executeInReadLock(() -> index.readPersistedVectorArray(id, reader, scratch));
           if (v == null) {
             unreadable.add(id);
+            spare.add(scratch);
+            room.release();
             continue;
           }
-          room.acquireUninterruptibly();
           pool.execute(() -> {
             try {
               built.insert(id, v);
             } catch (final Throwable e) {
               failure.compareAndSet(null, e);
             } finally {
+              spare.add(scratch);
               room.release();
             }
           });
@@ -1325,6 +1335,9 @@ final class NativeGraphPath {
     private final Set<RID>                 allowList;
     private final TransactionVectorOverlay overlay;
     private final WorkGuard                guard;
+    // one for all candidates: the search holds the database read lock, and a vector is done with once it is scored
+    private final StoredVectorReader       reader  = index.storedVectorReader();
+    private final float[]                  scratch = new float[index.getMetadata().dimensions];
     private int                            scored;
 
     Ranking(final VectorFloat<?> query, final VectorLocationIndex locations, final Set<RID> allowList,
@@ -1349,7 +1362,7 @@ final class NativeGraphPath {
       final RID rid = locations.getRid(id);
       if (rid == null || (overlay != null && overlay.supersedes(rid)) || (filtered && !allowList.contains(rid)))
         return;
-      final float[] stored = index.readPersistedVectorArray(id);
+      final float[] stored = index.readPersistedVectorArray(id, reader, scratch);
       if (stored == null)
         return;
       final var similarity = index.getMetadata().similarityFunction;
