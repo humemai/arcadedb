@@ -28,6 +28,7 @@ import com.arcadedb.index.vector.LSMVectorIndex;
 import com.arcadedb.index.vector.NativeVectorGraph;
 import com.arcadedb.index.vector.PredicateRidSet;
 import com.arcadedb.index.vector.VectorIndexReader;
+import com.arcadedb.index.vector.VectorUtils;
 import com.arcadedb.log.DefaultLogger;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -57,6 +58,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
@@ -231,6 +233,94 @@ class DiskAnnIndexTest {
           assertThat(search(db, new float[DIMENSIONS])).as("a query of zeros").hasSize(10);
         }
       }
+  }
+
+  @Test
+  void aGroupedSearchFillsTheNearestGroupsWithTheirNearestRows() {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    // rows of one centre are near each other: 20 groups that are, where the first is far behind the rows of others, or 400 that are not
+    for (final int groups : new int[] { 20, 401 })
+      try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db" + groups).toString());
+          final Database db = create(factory, data, rids, NATIVE)) {
+        final Map<RID, Integer> rowOf = new HashMap<>();
+        for (int i = 0; i < ROWS; i++)
+          rowOf.put(rids.get(i), i);
+        final AtomicInteger asked = new AtomicInteger();
+        final Function<RID, Object> key = rid -> {
+          asked.incrementAndGet();
+          final int group = rowOf.get(rid) % groups;
+          // null is a group of its own
+          return group == 7 ? null : group;
+        };
+        int found = 0, wanted = 0;
+        for (final float[] query : vectors(50, 5)) {
+          final Map<Object, Integer> taken = new HashMap<>();
+          final Set<RID> nearest = new HashSet<>();
+          for (final int i : IntStream.range(0, ROWS).boxed().sorted(Comparator.comparingDouble(i -> -dot(query, data[i]) / Math.sqrt(dot(data[i], data[i]))))
+              .toList()) {
+            final Object group = key.apply(rids.get(i));
+            if (taken.getOrDefault(group, 0) < 3 && (taken.containsKey(group) || taken.size() < 5)) {
+              taken.merge(group, 1, Integer::sum);
+              nearest.add(rids.get(i));
+            }
+          }
+          asked.set(0);
+          final List<Pair<RID, Float>> answer = index(db).findNeighborsFromVectorGrouped(query, 5, 3, 0, null, key);
+          assertThat(asked.get()).as("keys read").isLessThanOrEqualTo(ROWS);
+          assertThat(answer).isSortedAccordingTo(Comparator.comparing(Pair::getSecond));
+          wanted += nearest.size();
+          found += (int) answer.stream().map(Pair::getFirst).filter(nearest::contains).count();
+
+          // only two groups, and nothing beyond a distance
+          final Set<Object> two = new HashSet<>(List.of(1, 2));
+          final float bound = answer.get(answer.size() - 1).getSecond();
+          assertThat(index(db).findNeighborsFromVectorForGroups(query, two, 3, 0, null, key, Float.POSITIVE_INFINITY)).hasSize(6)
+              .allMatch(p -> rowOf.get(p.getFirst()) % groups == 1 || rowOf.get(p.getFirst()) % groups == 2);
+          assertThat(index(db).findNeighborsFromVectorForGroups(query, two, 3, 0, null, key, bound))
+              .allMatch(p -> p.getSecond() < bound);
+        }
+        assertThat(found / (double) wanted).as("%d groups", groups).isGreaterThan(0.95);
+        rids.clear();
+      }
+  }
+
+  @Test
+  void byteVectorsGetAGraph() {
+    final Random random = new Random(3);
+    final List<byte[]> data = new ArrayList<>();
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString())) {
+      try (final Database db = factory.create()) {
+        final var type = db.getSchema().buildDocumentType().withName("Doc").withTotalBuckets(1).create();
+        type.createProperty("vector", Type.BINARY);
+        db.transaction(() -> {
+          for (int i = 0; i < ROWS; i++) {
+            final byte[] v = new byte[DIMENSIONS];
+            random.nextBytes(v);
+            data.add(v);
+            rids.add(db.newDocument("Doc").set("vector", v).save().getIdentity());
+          }
+        });
+        db.command("sql", "CREATE INDEX ON Doc (vector) LSM_VECTOR METADATA {\"dimensions\": 32, \"similarity\": \"COSINE\", \"encoding\": \"INT8\"" + NATIVE + "}");
+        assertThat(reader(db).usesNativeGraph()).isTrue();
+        final byte[] added = new byte[DIMENSIONS];
+        random.nextBytes(added);
+        data.add(added);
+        db.transaction(() -> rids.add(db.newDocument("Doc").set("vector", added).save().getIdentity()));
+        assertThat(reader(db).nativeWalk().live()).isEqualTo(ROWS + 1);
+        checkBytes(db, data, rids);
+      }
+      try (final Database db = factory.open()) {
+        checkBytes(db, data, rids);
+        assertThat(stat(db, "nativeGraphLoads")).isEqualTo(1);
+      }
+    }
+  }
+
+  private static void checkBytes(final Database db, final List<byte[]> data, final List<RID> rids) {
+    for (int i = 0; i <= ROWS; i += 50)
+      assertThat(search(db, VectorUtils.dequantizeInt8ToFloat(data.get(i)))).first().isEqualTo(rids.get(i));
   }
 
   private static void stretch(final float[] v, final float length) {

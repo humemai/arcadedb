@@ -43,7 +43,9 @@ import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.logging.Level;
@@ -241,8 +243,10 @@ final class VectorGroupedSearch {
 
       // A statement already terminated, or already past its deadline, gets no search at all (issue #9896)
       guard.check();
-      if (index.nativeGraph() != null)
-        throw new UnsupportedOperationException("Grouped vector search is not in the native graph prototype");
+      final NativeGraphPath nativeGraph = index.nativeGraph();
+      if (nativeGraph != null)
+        return groupedByNativeGraph(nativeGraph, queryVector, limit, groupSize, efSearch, allowList, groupKeyResolver, onlyGroups,
+            maxDistance, guard);
       index.ensureGraphAvailable(guard);
       index.rebuildScheduler().rebuildGraphBeforeSearch(guard);
 
@@ -543,6 +547,55 @@ final class VectorGroupedSearch {
     } finally {
       final long elapsed = System.currentTimeMillis() - startTime;
       index.metrics().addSearchLatency(elapsed);
+    }
+  }
+
+  /**
+   * The nearest rows of a native graph, offered to the group cap nearest first, and four times as many again while groups are open: the
+   * graph cannot go on where it stopped. It ends where the JVector walk ends: at the last row, at {@code maxDistance}, or at the budget.
+   */
+  private List<Pair<RID, Float>> groupedByNativeGraph(final NativeGraphPath graph, final float[] query, final int limit, final int groupSize,
+      final int efSearch, final Set<RID> allowList, final Function<RID, Object> groupKeyResolver, final Set<Object> onlyGroups,
+      final float maxDistance, final WorkGuard guard) {
+    // ranked on the stored vectors like those of a search for as many rows; more than there are changes nothing
+    final long rows = Math.max(1, index.vectorIndex().size()) + LSMVectorIndex.pendingCount(index.transactionOverlay());
+    long wanted = Math.min(Integer.MAX_VALUE / GROUPED_SEARCH_CANDIDATE_BUDGET_FACTOR,
+        Math.max(Math.min((long) limit * groupSize, rows) * graph.overfetch(), graph.beam(efSearch)));
+    long budget = wanted * GROUPED_SEARCH_CANDIDATE_BUDGET_FACTOR;
+    // not many more than that: then all of them, which gives a complete answer. One more than there are shows that it was all
+    if (rows <= budget * 4)
+      budget = rows + 1;
+    // a key costs a read of the record
+    final Map<RID, Object> keys = new HashMap<>();
+    while (true) {
+      final List<Pair<RID, Float>> nearest = graph.search(query, (int) wanted, efSearch, 1, allowList, guard);
+      final GroupAdmissionState groups =
+          onlyGroups == null ? new GroupAdmissionState(limit, groupSize) : new GroupAdmissionState(onlyGroups, groupSize);
+      final List<Pair<RID, Float>> answer = new ArrayList<>();
+      boolean ended = nearest.size() < wanted;
+      int offered = 0;
+      for (final Pair<RID, Float> row : nearest) {
+        guard.checkPeriodically(++offered);
+        if (groups.isFull() || row.getSecond() >= maxDistance) {
+          ended = true;
+          break;
+        }
+        // not computeIfAbsent: a row without the property has the key null
+        final RID rid = row.getFirst();
+        if (!keys.containsKey(rid))
+          keys.put(rid, groupKeyResolver.apply(rid));
+        if (groups.admit(keys.get(rid)))
+          answer.add(row);
+      }
+      if (ended || groups.isFull() || wanted >= budget) {
+        if (onlyGroups == null && groups.distinctGroups() < limit)
+          if (ended)
+            index.metrics().incrementGroupedSearchesGroupsUnavailable();
+          else
+            index.metrics().incrementGroupedSearchesShortOfLimit();
+        return answer;
+      }
+      wanted = Math.min(wanted * 4, budget);
     }
   }
 
