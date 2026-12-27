@@ -928,6 +928,72 @@ class DiskAnnIndexTest {
   }
 
   @Test
+  void filteredNeighborsFollowAMoveAndAReusedIdAcrossReopen() {
+    final float[][] data = vectors(4000, 17);
+    // Two orthogonal queries. Give each a different set of close neighbors in each filter,
+    // with an unambiguous order. A global top ten filtered afterwards cannot fill either filter.
+    final float[][] queries = new float[2][DIMENSIONS];
+    queries[0][0] = queries[1][1] = 1;
+    data[0] = queries[0];
+    data[1] = queries[1];
+    for (final int start : new int[] { 2, 40, 400 })
+      for (int i = 0; i < 24; i++) {
+        final float[] v = queries[i % 2].clone();
+        v[2 + i / 2] = (start == 2 ? 0.40f : start == 40 ? 0.22f : 0.04f) + 0.01f * (i / 2);
+        data[start + i] = v;
+      }
+
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString())) {
+      final Map<RID, float[]> live;
+      try (final Database db = create(factory, data, rids, NATIVE)) {
+        live = expected(rids, data);
+        db.transaction(() -> db.lookupByRID(rids.get(1), true).asDocument().modify().set("n", 1).save());
+        checkEligibleNeighbors(db, queries, rids, live);
+        db.transaction(() -> {
+          update(db, rids.get(0), queries[1]);
+          delete(db, rids.get(1));
+        });
+        live.put(rids.get(0), queries[1]);
+        live.remove(rids.get(1));
+        checkEligibleNeighbors(db, queries, rids, live);
+      }
+      try (final Database db = factory.open()) {
+        checkEligibleNeighbors(db, queries, rids, live);
+        assertThat(stat(db, "nativeGraphLoads")).isEqualTo(1);
+        // Reuse the application ID with a different vector, without assuming the RID is reused.
+        db.transaction(() -> rids.set(1, db.newDocument("Doc").set("n", 1).set("vector", queries[0]).save().getIdentity()));
+        live.put(rids.get(1), queries[0]);
+        checkEligibleNeighbors(db, queries, rids, live);
+      }
+      try (final Database db = factory.open()) {
+        checkEligibleNeighbors(db, queries, rids, live);
+        assertThat(stat(db, "nativeGraphLoads")).isEqualTo(1);
+        try (final ResultSet rows = db.query("sql", "SELECT FROM Doc WHERE n = 1")) {
+          assertThat(rows.next().getIdentity()).contains(rids.get(1));
+          assertThat(rows.hasNext()).isFalse();
+        }
+      }
+    }
+  }
+
+  private static void checkEligibleNeighbors(final Database db, final float[][] queries, final List<RID> rids,
+      final Map<RID, float[]> live) {
+    for (final int percent : new int[] { 1, 10, 100 }) {
+      // Keep the deleted RID eligible until reinsertion. The index must exclude it itself.
+      final Set<RID> allowed = percent == 100 ? null : Set.copyOf(rids.subList(0, rids.size() * percent / 100));
+      for (final float[] query : queries) {
+        final List<RID> exact = nearest(live, query, rid -> allowed == null || allowed.contains(rid));
+        final List<Pair<RID, Float>> found = index(db).findNeighborsFromVector(query, 10, 200, allowed);
+        assertThat(found).as("eligible %d%%, query %s", percent, query[1]).extracting(Pair::getFirst)
+            .containsExactlyElementsOf(exact);
+        for (final Pair<RID, Float> hit : found)
+          assertThat(hit.getSecond()).isCloseTo((float) cosineDistance(live.get(hit.getFirst()), query), within(1e-5f));
+      }
+    }
+  }
+
+  @Test
   void aFilteredSearchFindsTheNearestOfTheRowsItLetsPass() {
     final float[][] data = vectors(ROWS, 1);
     final List<RID> rids = new ArrayList<>();
