@@ -550,6 +550,15 @@ final class VectorGroupedSearch {
     }
   }
 
+  /** As {@link GroupedSearchState}: a row whose key cannot be read is in no group. */
+  private Object keyOf(final RID rid, final Function<RID, Object> groupKeyResolver) {
+    try {
+      return groupKeyResolver.apply(rid);
+    } catch (final RuntimeException e) {
+      return GroupAdmissionState.UNRESOLVED;
+    }
+  }
+
   /**
    * The nearest rows of a native graph, offered to the group cap nearest first, and four times as many again while groups are open: the
    * graph cannot go on where it stopped. It ends where the JVector walk ends: at the last row, at {@code maxDistance}, or at the budget.
@@ -565,6 +574,10 @@ final class VectorGroupedSearch {
     // not many more than that: then all of them, which gives a complete answer. One more than there are shows that it was all
     if (rows <= budget * 4)
       budget = rows + 1;
+    graph.ensureBuilt(guard);
+    if (!graph.isBuilt())
+      // every search scores all rows
+      budget = wanted = rows + 1;
     // a key costs a read of the record
     final Map<RID, Object> keys = new HashMap<>();
     while (true) {
@@ -583,7 +596,7 @@ final class VectorGroupedSearch {
         // not computeIfAbsent: a row without the property has the key null
         final RID rid = row.getFirst();
         if (!keys.containsKey(rid))
-          keys.put(rid, groupKeyResolver.apply(rid));
+          keys.put(rid, keyOf(rid, groupKeyResolver));
         if (groups.admit(keys.get(rid)))
           answer.add(row);
       }

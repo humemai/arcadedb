@@ -105,9 +105,6 @@ final class NativeGraphPath {
   /** Apart: a cosine distance above this, or for Euclidean a squared distance above this share of the squared lengths. */
   private static final float APART = 1e-4f;
   private static final int SAMPLE = 25_000;
-  /** Dot products: how many times longer than the longest row a query is made, and how many rows are read to know that one. */
-  private static final int FAR          = 32;
-  private static final int LENGTHS_READ = 200;
   /**
    * A filter that lets no more rows pass has each of them compared by its code, which finds the nearest for certain. At 990,000 rows of 768
    * dimensions a filtered walk is as fast from 10,000 on, but still misses rows there.
@@ -152,8 +149,6 @@ final class NativeGraphPath {
   /** Vectors apart from each other, at most {@link #MIN_DISTINCT}; their number is read without the lock. */
   private final List<float[]> apart = new CopyOnWriteArrayList<>();
   private volatile boolean    rowsRead;
-  /** Dot products only: measured with the first search, and again when the rows changed as often as before. */
-  private volatile Longest    longest;
   /** One thread at a time reads the rows for them; writers offer theirs meanwhile. */
   private final Object        rowReading = new Object();
   /** A query's timeout stopped a build once: the next one is not bound to a deadline, or there would never be a graph. */
@@ -254,7 +249,7 @@ final class NativeGraphPath {
     if (apart.size() >= MIN_DISTINCT || index.isUnscorable(vector))
       return;
     final float[] candidate = vector.clone();
-    if (cosine())
+    if (index.getMetadata().similarityFunction == VectorSimilarityFunction.COSINE)
       normalize(candidate);
     synchronized (apart) {
       if (apart.size() >= MIN_DISTINCT)
@@ -853,7 +848,7 @@ final class NativeGraphPath {
       once.clear();
 
       final var metadata = index.getMetadata();
-      final NativeVectorGraph built = implementation.create(cosine(), degree(), metadata.maxConnections, metadata.beamWidth,
+      final NativeVectorGraph built = implementation.create(distance(), degree(), metadata.maxConnections, metadata.beamWidth,
           metadata.alphaDiversityRelaxation, metadata.graphCodeBits, sample.toArray(float[][]::new));
       sample.clear();
       boolean done = false;
@@ -882,55 +877,12 @@ final class NativeGraphPath {
     write();
   }
 
-  private boolean cosine() {
-    return index.getMetadata().similarityFunction == VectorSimilarityFunction.COSINE;
-  }
-
-  /**
-   * What the graph is asked for {@code query}. It knows cosine and Euclidean distances. For DOT_PRODUCT it is a Euclidean one asked with a
-   * vector in the direction of the query and far longer than the rows: |q - x|² = |q|² - 2qx + |x|², where the last part, the only one that
-   * is not the same for every row or the dot product, is then small. For rows of one length, which DOT_PRODUCT is made for, the order is
-   * exact; for others the ranking on the stored vectors makes up for the rest.
-   */
-  private float[] asked(final float[] query, final VectorLocationIndex locations) {
-    if (index.getMetadata().similarityFunction != VectorSimilarityFunction.DOT_PRODUCT)
-      return query;
-    final double length = length(query);
-    if (length == 0)
-      return query;
-    Longest rows = longest;
-    if (rows == null || changes.get() > 2 * rows.changes)
-      longest = rows = new Longest(longestOf(locations), changes.get());
-    final double factor = FAR * rows.length / length;
-    final float[] far = new float[query.length];
-    for (int i = 0; i < far.length; i++)
-      far[i] = (float) (query[i] * factor);
-    return far;
-  }
-
-  private record Longest(double length, long changes) {
-  }
-
-  /** The length of the longest of some rows, taken from all over the index. */
-  private double longestOf(final VectorLocationIndex locations) {
-    final int ids = locations.getNextId();
-    double longest = 0;
-    for (int i = 0, read = 0; i < SAMPLE && read < LENGTHS_READ; i++) {
-      final int id = (int) ((long) i * ids / SAMPLE);
-      final float[] v = locations.isLive(id) ? index.readPersistedVectorArray(id) : null;
-      if (v != null) {
-        longest = Math.max(longest, length(v));
-        read++;
-      }
-    }
-    return longest == 0 ? 1 : longest;
-  }
-
-  private static double length(final float[] v) {
-    double sum = 0;
-    for (final float x : v)
-      sum += (double) x * x;
-    return Math.sqrt(sum);
+  private NativeVectorGraph.Distance distance() {
+    return switch (index.getMetadata().similarityFunction) {
+      case COSINE -> NativeVectorGraph.Distance.COSINE;
+      case DOT_PRODUCT -> NativeVectorGraph.Distance.DOT_PRODUCT;
+      case EUCLIDEAN -> NativeVectorGraph.Distance.EUCLIDEAN;
+    };
   }
 
   private int degree() {
@@ -1433,7 +1385,7 @@ final class NativeGraphPath {
     NativeVectorGraph loaded = null;
     boolean taken = false;
     try {
-      final NativeVectorGraph.Saved saved = implementation.load(file, cosine(), index.getMetadata().dimensions, tag());
+      final NativeVectorGraph.Saved saved = implementation.load(file, distance(), index.getMetadata().dimensions, tag());
       loaded = saved.graph();
       if (saved.payload().length % SNAPSHOT_ROW_BYTES != 0)
         throw new IllegalStateException("its row table is cut short");
@@ -1489,7 +1441,6 @@ final class NativeGraphPath {
       final int best = (int) Math.min(Integer.MAX_VALUE, (long) k * (rerank < 0 ? overfetch() : Math.max(1, rerank)));
       final int beam = beam(efSearch);
       final boolean byGraph = graph != null && !index.isUnscorable(query);
-      final float[] asked = byGraph ? asked(query, locations) : query;
       // read before the graph is asked: a row leaves the queue only once the graph has it
       final int[] noted = byGraph ? noted() : new int[0];
       final int rows = locations.size();
@@ -1498,7 +1449,7 @@ final class NativeGraphPath {
       boolean byCodes = false;
       if (!ranking.filtered) {
         if (byGraph)
-          gathered = gather((g, wanted, effort) -> g.search(asked, wanted, effort), k, best, beam, 1, rows, Integer.MAX_VALUE, ranking);
+          gathered = gather((g, wanted, effort) -> g.search(query, wanted, effort), k, best, beam, 1, rows, Integer.MAX_VALUE, ranking);
       } else {
         listed = listed(allowList, locations, COMPARED, guard);
         if (listed == null && byGraph) {
@@ -1508,14 +1459,14 @@ final class NativeGraphPath {
           final int limit = predicate ? rows / 4 : allowList.size() / WALKED_PER_COMPARED;
           // a list can be compared instead of a walk with less than its beam; a predicate has only the scan of every row left
           if (predicate || beam / share <= limit)
-            gathered = gather((g, wanted, effort) -> g.search(asked, wanted, effort), best, best, beam, share, rows, limit, ranking);
+            gathered = gather((g, wanted, effort) -> g.search(query, wanted, effort), best, best, beam, share, rows, limit, ranking);
         }
         if (gathered != Gathered.ENOUGH && listed == null)
           listed = listed(allowList, locations, Integer.MAX_VALUE, guard);
         if (gathered == Gathered.GIVEN_UP && listed != null && listed.length > best && byGraph) {
           byCodes = true;
           final long[] among = Arrays.stream(listed).asLongStream().toArray();
-          gathered = gather((g, wanted, effort) -> g.nearestAmong(asked, among, wanted), best, best, 0, 1, among.length,
+          gathered = gather((g, wanted, effort) -> g.nearestAmong(query, among, wanted), best, best, 0, 1, among.length,
               Integer.MAX_VALUE, ranking);
         }
       }

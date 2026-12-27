@@ -151,6 +151,22 @@ impl PerRow8 {
         Ok(())
     }
 
+    /// The squared length, scaled, of the row that a code stands for. Of that one and not of the row itself: what the code gets wrong is then
+    /// in the distance and in the length alike, and falls out of [`Coder::distance`].
+    fn squared_length(&self, code: &[u8]) -> Option<f64> {
+        let (head, steps) = code.split_first_chunk::<{ Head::BYTES }>()?;
+        let head = Head::read(head);
+        let pairs = self.center.iter().zip(steps);
+        Some(
+            pairs
+                .map(|(c, x)| {
+                    let x = f64::from(head.low) + f64::from(head.step) * f64::from(*x);
+                    (f64::from(*c) * self.scale + x).powi(2)
+                })
+                .sum(),
+        )
+    }
+
     #[inline]
     fn between(&self, x: &[u8], y: &[u8]) -> Option<f32> {
         // the instructions of the CPU this runs on
@@ -266,13 +282,80 @@ enum Inner {
 pub enum Query {
     /// coded like a row: the library has no fast distance from floats to 8-bit codes
     PerRow(Vec<u8>),
+    /// coded like a row, to order rows by their dot product with it
+    Dot(Vec<u8>),
     Spherical(iface::QueryComputer),
+}
+
+/// Dot products: how a graph of distances orders rows by them.
+///
+/// Each row gets one more number, that brings its length to that of the longest row of the sample; the query gets a zero there and that same
+/// length. Then |q - x|² = 2 * longest² - 2 * q·x, so the nearest row is the one with the largest dot product, and the graph is one of rows on a
+/// sphere, as for cosine: the way to a short row is as good as to a long one. (Links chosen by the dot product itself all go to long rows: of
+/// rows with lengths from 1 to 16, 28% were on no path.)
+///
+/// A row that is longer than the longest of the sample would need the root of a number below zero. Between rows it has a zero there. A query
+/// takes the number itself, so its order is right for these rows as well.
+#[derive(Clone, Copy)]
+struct Sphere {
+    longest: f64,
+}
+
+impl Sphere {
+    /// of the number at the end of an 8-bit code
+    const BYTES: usize = 4;
+
+    fn of(sample: rowmajor::Ref<'_, f32>) -> Self {
+        let longest = sample.rows().map(squared_length).fold(0.0, f64::max).sqrt();
+        // rows that are all zero have any length
+        Self {
+            longest: if longest > 0.0 { longest } else { 1.0 },
+        }
+    }
+
+    /// The number that a row of this squared length gets, in units of 1 / `scale`; below zero for a row that is too long.
+    fn number(&self, squared_length: f64, scale: f64) -> f32 {
+        let missing = (self.longest * scale).powi(2) - squared_length;
+        (missing.abs().sqrt().min(LARGEST) * missing.signum()) as f32
+    }
+
+    /// A query with the length of the longest row.
+    fn query(&self, v: &[f32], length: f64) -> Vec<f32> {
+        let own = squared_length(v).sqrt();
+        let factor = if own > 0.0 { length / own } else { 1.0 };
+        v.iter().map(|x| (f64::from(*x) * factor) as f32).collect()
+    }
+
+    /// A row with its number behind it, all divided by the length of the longest one.
+    fn row(&self, v: &[f32]) -> Vec<f32> {
+        let number = self
+            .number(squared_length(v) / self.longest.powi(2), 1.0 / self.longest)
+            .max(0.0);
+        let most = f64::from(f32::MAX);
+        let scaled = v.iter().map(|x| f64::from(*x) / self.longest);
+        let scaled = scaled.map(|x| x.clamp(-most, most) as f32);
+        scaled.chain([number]).collect()
+    }
+}
+
+fn squared_length(v: &[f32]) -> f64 {
+    v.iter().map(|x| f64::from(*x).powi(2)).sum()
+}
+
+/// An 8-bit code and the number of [`Sphere`] behind it.
+#[inline]
+fn split(code: &[u8]) -> Option<(&[u8], f32)> {
+    let (code, number) = code.split_last_chunk::<{ Sphere::BYTES }>()?;
+    Some((code, f32::from_le_bytes(*number)))
 }
 
 pub struct Coder {
     inner: Inner,
     pub width: u32,
-    pub cosine: bool,
+    /// what rows are compared by: [`Metric::L2`], [`Metric::Cosine`], or [`Metric::InnerProduct`]
+    pub similarity: Metric,
+    /// for dot products only
+    sphere: Option<Sphere>,
     dim: usize,
 }
 
@@ -282,15 +365,25 @@ fn err<E: std::fmt::Display>(e: E) -> ANNError {
 
 impl Coder {
     /// The quantizer of `kind` for the rows of `sample` (prepared: unit length for cosine), the first of the graph.
-    pub fn train(kind: Kind, cosine: bool, sample: rowmajor::Ref<'_, f32>) -> Result<Self, String> {
+    pub fn train(
+        kind: Kind,
+        similarity: Metric,
+        sample: rowmajor::Ref<'_, f32>,
+    ) -> Result<Self, String> {
         let dim = sample.ncols();
+        let sphere = (similarity == Metric::InnerProduct).then(|| Sphere::of(sample));
         let (width, inner) = match kind {
             Kind::PerRow8 => (8, Inner::PerRow(PerRow8::of(sample)?)),
             Kind::Spherical(width, layout) => {
-                let metric = if cosine {
-                    SupportedMetric::Cosine
-                } else {
-                    SupportedMetric::SquaredL2
+                let metric = SupportedMetric::try_from(similarity).map_err(|e| e.to_string())?;
+                let longer: Vec<f32>;
+                let sample = match sphere {
+                    Some(s) => {
+                        longer = sample.rows().flat_map(|v| s.row(v)).collect();
+                        rowmajor::Ref::try_from_data(&longer, sample.nrows(), dim + 1)
+                            .map_err(|e| e.to_string())?
+                    }
+                    None => sample,
                 };
                 let q = SphericalQuantizer::train(
                     sample,
@@ -299,7 +392,11 @@ impl Coder {
                         target_dim: TargetDim::Same,
                     },
                     metric,
-                    PreScale::ReciprocalMeanNorm,
+                    // on the sphere every row has the length 1
+                    match sphere {
+                        Some(_) => PreScale::None,
+                        None => PreScale::ReciprocalMeanNorm,
+                    },
                     &mut rand::rngs::StdRng::seed_from_u64(SEED),
                     GlobalAllocator,
                 )
@@ -317,7 +414,8 @@ impl Coder {
         Ok(Self {
             inner,
             width,
-            cosine,
+            similarity,
+            sphere,
             dim,
         })
     }
@@ -328,15 +426,17 @@ impl Coder {
 
     /// The metric of [`Coder::between`] and [`Coder::distance`], which decides how the graph is pruned.
     pub fn metric(&self) -> Metric {
-        match &self.inner {
-            Inner::Spherical(..) if self.cosine => Metric::CosineNormalized,
+        match (&self.inner, self.similarity) {
+            (Inner::Spherical(..), Metric::Cosine | Metric::InnerProduct) => {
+                Metric::CosineNormalized
+            }
             _ => Metric::L2,
         }
     }
 
     pub fn code_bytes(&self) -> usize {
         match &self.inner {
-            Inner::PerRow(p) => p.code_bytes(),
+            Inner::PerRow(p) => p.code_bytes() + self.sphere.map_or(0, |_| Sphere::BYTES),
             Inner::Spherical(q, _) => q.bytes(),
         }
     }
@@ -345,24 +445,72 @@ impl Coder {
         if v.len() != self.dim {
             return Err(ANNError::message("wrong dimension"));
         }
-        match &self.inner {
-            Inner::PerRow(p) => p.encode(out, v),
-            Inner::Spherical(q, _) => q
+        match (&self.inner, self.sphere) {
+            (Inner::PerRow(p), None) => p.encode(out, v),
+            (Inner::PerRow(p), Some(s)) => {
+                let no_room = || err("no room for a code");
+                let (code, number) = out
+                    .split_last_chunk_mut::<{ Sphere::BYTES }>()
+                    .ok_or_else(no_room)?;
+                p.encode(code, v)?;
+                let length = p.squared_length(code).ok_or_else(no_room)?;
+                *number = s.number(length, p.scale).to_le_bytes();
+                Ok(())
+            }
+            (Inner::Spherical(q, _), Some(s)) => q
+                .compress(
+                    &s.row(v),
+                    iface::OpaqueMut::new(out),
+                    ScopedAllocator::global(),
+                )
+                .map_err(err),
+            (Inner::Spherical(q, _), None) => q
                 .compress(v, iface::OpaqueMut::new(out), ScopedAllocator::global())
                 .map_err(err),
         }
     }
 
+    /// A vector to find the nearest rows of.
     pub fn query(&self, v: &[f32]) -> ANNResult<Query> {
+        let Some(s) = self.sphere else {
+            return self.row(v);
+        };
         if v.len() != self.dim {
             return Err(ANNError::message("wrong dimension"));
         }
-        Ok(match &self.inner {
+        match &self.inner {
             Inner::PerRow(p) => {
                 let mut code = vec![0; p.code_bytes()];
-                p.encode(&mut code, v)?;
-                Query::PerRow(code)
+                p.encode(&mut code, &s.query(v, s.longest))?;
+                Ok(Query::Dot(code))
             }
+            Inner::Spherical(..) => {
+                let mut v = s.query(v, 1.0);
+                v.push(0.0);
+                self.spherical(&v)
+            }
+        }
+    }
+
+    /// A row that is on its way into the graph, to find the nearest other rows of.
+    pub fn row(&self, v: &[f32]) -> ANNResult<Query> {
+        if v.len() != self.dim {
+            return Err(ANNError::message("wrong dimension"));
+        }
+        match (&self.inner, self.sphere) {
+            (Inner::PerRow(_), _) => {
+                let mut code = vec![0; self.code_bytes()];
+                self.encode(&mut code, v)?;
+                Ok(Query::PerRow(code))
+            }
+            (Inner::Spherical(..), Some(s)) => self.spherical(&s.row(v)),
+            (Inner::Spherical(..), None) => self.spherical(v),
+        }
+    }
+
+    fn spherical(&self, v: &[f32]) -> ANNResult<Query> {
+        Ok(match &self.inner {
+            Inner::PerRow(_) => return Err(ANNError::message("not a spherical quantizer")),
             Inner::Spherical(q, layout) => Query::Spherical(
                 q.fused_query_computer(
                     v,
@@ -381,9 +529,14 @@ impl Coder {
     #[inline]
     pub fn distance(&self, query: &Query, code: &[u8]) -> Option<f32> {
         match (&self.inner, query) {
-            (Inner::PerRow(p), Query::PerRow(q)) => p.between(q, code),
+            (Inner::PerRow(_), Query::PerRow(q)) => self.between(q, code),
+            (Inner::PerRow(p), Query::Dot(q)) => {
+                let (code, number) = split(code)?;
+                Some(p.between(q, code)? + number * number.abs())
+            }
             (Inner::Spherical(..), Query::Spherical(q)) => {
-                q.evaluate_similarity(iface::Opaque::new(code)).ok()
+                let d = q.evaluate_similarity(iface::Opaque::new(code)).ok()?;
+                Some(self.sphere.map_or(d, |_| 1.0 + d))
             }
             _ => None,
         }
@@ -392,35 +545,56 @@ impl Coder {
     /// From a code to a code.
     #[inline]
     pub fn between(&self, x: &[u8], y: &[u8]) -> Option<f32> {
-        match &self.inner {
-            Inner::PerRow(p) => p.between(x, y),
-            Inner::Spherical(q, _) => q
-                .distance_computer_ref()
-                .evaluate(iface::Opaque::new(x), iface::Opaque::new(y))
-                .ok(),
+        match (&self.inner, self.sphere) {
+            (Inner::PerRow(p), None) => p.between(x, y),
+            (Inner::PerRow(p), Some(_)) => {
+                let ((x, a), (y, b)) = (split(x)?, split(y)?);
+                Some(p.between(x, y)? + (a.max(0.0) - b.max(0.0)).powi(2))
+            }
+            (Inner::Spherical(q, _), sphere) => {
+                let d = q
+                    .distance_computer_ref()
+                    .evaluate(iface::Opaque::new(x), iface::Opaque::new(y))
+                    .ok()?;
+                // of unit rows, minus the dot product: what the library calls normalized cosine is one more
+                Some(sphere.map_or(d, |_| 1.0 + d))
+            }
         }
     }
 
     /// The quantizer, for a saved graph.
     pub fn save(&self) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        if let Some(s) = self.sphere {
+            out.extend_from_slice(&s.longest.to_le_bytes());
+        }
         match &self.inner {
             Inner::PerRow(p) => {
-                let mut out = p.scale.to_le_bytes().to_vec();
+                out.extend_from_slice(&p.scale.to_le_bytes());
                 p.center
                     .iter()
                     .for_each(|x| out.extend_from_slice(&x.to_le_bytes()));
-                Ok(out)
             }
-            Inner::Spherical(q, _) => Ok(q
-                .serialize(GlobalAllocator)
-                .map_err(|e| e.to_string())?
-                .to_vec()),
+            Inner::Spherical(q, _) => {
+                out.extend_from_slice(&q.serialize(GlobalAllocator).map_err(|e| e.to_string())?);
+            }
         }
+        Ok(out)
     }
 
     /// What [`Coder::save`] wrote, for a graph of the same kind, metric and dimension.
-    pub fn load(kind: Kind, cosine: bool, dim: usize, saved: &[u8]) -> Result<Self, String> {
+    pub fn load(kind: Kind, similarity: Metric, dim: usize, saved: &[u8]) -> Result<Self, String> {
         let bad = || "quantizer out of range".to_string();
+        let (sphere, saved) = if similarity == Metric::InnerProduct {
+            let (longest, saved) = saved.split_first_chunk::<8>().ok_or_else(bad)?;
+            let longest = f64::from_le_bytes(*longest);
+            if !(longest > 0.0 && longest.is_finite()) {
+                return Err(bad());
+            }
+            (Some(Sphere { longest }), saved)
+        } else {
+            (None, saved)
+        };
         let (width, inner) = match kind {
             Kind::PerRow8 => {
                 let Some((scale, center)) = saved.split_first_chunk::<8>() else {
@@ -437,11 +611,8 @@ impl Coder {
             Kind::Spherical(width, layout) => {
                 let q = iface::try_deserialize::<GlobalAllocator, _>(saved, GlobalAllocator)
                     .map_err(|e| e.to_string())?;
-                let metric = if cosine {
-                    SupportedMetric::Cosine
-                } else {
-                    SupportedMetric::SquaredL2
-                };
+                let metric = SupportedMetric::try_from(similarity).map_err(|e| e.to_string())?;
+                let dim = dim + usize::from(sphere.is_some());
                 if q.nbits() != width as usize || q.full_dim() != dim || q.metric() != metric {
                     return Err(bad());
                 }
@@ -451,7 +622,8 @@ impl Coder {
         Ok(Self {
             inner,
             width,
-            cosine,
+            similarity,
+            sphere,
             dim,
         })
     }
@@ -500,6 +672,81 @@ mod tests {
                         (f64::from(d) - decoded).abs() <= 1e-6 * decoded + 1e-9,
                         "{dim}: {d} {decoded}"
                     );
+                }
+            }
+        }
+    }
+
+    /// The coded distance from a query is 2 * longest² - 2 * (query with the length of the longest row)·row, for rows that are longer as well.
+    #[test]
+    fn the_order_of_a_dot_query_is_the_one_of_the_dot_products() {
+        for dim in [1, 7, 32, 257, 768, 3072] {
+            // far from zero and of very different lengths
+            let rows: Vec<Vec<f32>> = (0..40)
+                .map(|r| {
+                    let length = (r % 8 + 1) as f32;
+                    row(r, dim).iter().map(|x| (x + 0.5) * length).collect()
+                })
+                .collect();
+            let of = |rows: &[Vec<f32>], width: u32| {
+                let sample = rows.concat();
+                let sample = rowmajor::Ref::try_from_data(&sample, rows.len(), dim).unwrap();
+                Coder::train(kind(width).unwrap(), Metric::InnerProduct, sample).unwrap()
+            };
+            // with all rows in the sample, and with the short ones only
+            for (width, coder) in [(8, of(&rows, 8)), (8, of(&rows[..3], 8)), (4, of(&rows, 4))] {
+                let longest = coder.sphere.unwrap().longest;
+                let scale = match &coder.inner {
+                    Inner::PerRow(p) => p.scale,
+                    Inner::Spherical(..) => 1.0 / longest,
+                };
+                let query = row(77, dim);
+                let asked = coder.query(&query).unwrap();
+                for v in &rows {
+                    let mut code = vec![0; coder.code_bytes()];
+                    coder.encode(&mut code, v).unwrap();
+                    let d = f64::from(coder.distance(&asked, &code).unwrap());
+                    let pairs = query.iter().zip(v);
+                    let dot: f64 = pairs.map(|(x, y)| f64::from(*x) * f64::from(*y)).sum();
+                    let cos = dot / squared_length(&query).sqrt() / longest;
+                    // the spherical one is half of it
+                    let exact = if width == 8 {
+                        2.0 * (longest * scale).powi(2) * (1.0 - cos)
+                    } else {
+                        1.0 - cos
+                    };
+                    // the turned codes hold the number behind the row too, so a short row is no more exact there
+                    let near = if width == 8 {
+                        0.02 * squared_length(v).sqrt() * longest * scale.powi(2)
+                    } else {
+                        1.0 / (dim as f64).sqrt()
+                    };
+                    assert!(
+                        (d - exact).abs() <= near,
+                        "{dim} {width}: {d} {exact} {near}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_dot_product_of_any_size_has_a_distance() {
+        for width in [8, 4, 1] {
+            for x in [1e-30f32, 1e18, 3e38] {
+                let sample: Vec<f32> = (0..32).map(|d| if d % 5 == 0 { x } else { 0.0 }).collect();
+                let sample = rowmajor::Ref::try_from_data(&sample, 4, 8).unwrap();
+                let coder =
+                    Coder::train(kind(width).unwrap(), Metric::InnerProduct, sample).unwrap();
+                for v in [[x; 8], [-x; 8], [0.0; 8]] {
+                    let mut code = vec![0; coder.code_bytes()];
+                    coder.encode(&mut code, &v).unwrap();
+                    for w in [[x; 8], [f32::MIN; 8], [0.0; 8]] {
+                        let d = coder.distance(&coder.query(&w).unwrap(), &code).unwrap();
+                        assert!(d.is_finite(), "{width} bits, {x}: {d}");
+                    }
+                    let d = coder.between(&code, &code).unwrap();
+                    assert!(d.is_finite(), "{width} bits, {x}: {d}");
                 }
             }
         }
@@ -575,15 +822,15 @@ mod tests {
     fn a_saved_quantizer_out_of_range_is_refused() {
         let good = Coder::train(
             Kind::PerRow8,
-            false,
+            Metric::L2,
             rowmajor::Ref::try_from_data(&row(1, 4), 1, 4).unwrap(),
         )
         .unwrap()
         .save()
         .unwrap();
-        assert!(Coder::load(Kind::PerRow8, false, 4, &good).is_ok());
-        assert!(Coder::load(Kind::PerRow8, false, 5, &good).is_err());
-        assert!(Coder::load(Kind::PerRow8, false, 4, &good[..good.len() - 1]).is_err());
+        assert!(Coder::load(Kind::PerRow8, Metric::L2, 4, &good).is_ok());
+        assert!(Coder::load(Kind::PerRow8, Metric::L2, 5, &good).is_err());
+        assert!(Coder::load(Kind::PerRow8, Metric::L2, 4, &good[..good.len() - 1]).is_err());
         for (at, b) in [
             (0, 0.0f64.to_le_bytes()),
             (0, f64::NAN.to_le_bytes()),
@@ -591,7 +838,7 @@ mod tests {
         ] {
             let mut bad = good.clone();
             bad[at..at + 8].copy_from_slice(&b);
-            assert!(Coder::load(Kind::PerRow8, false, 4, &bad).is_err());
+            assert!(Coder::load(Kind::PerRow8, Metric::L2, 4, &bad).is_err());
         }
     }
 }

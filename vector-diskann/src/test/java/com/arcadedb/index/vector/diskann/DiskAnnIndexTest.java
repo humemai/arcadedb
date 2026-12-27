@@ -286,6 +286,71 @@ class DiskAnnIndexTest {
   }
 
   @Test
+  void aGroupedSearchWithoutAGraphLooksAtEveryRow() {
+    // two vectors only: nothing to train codes on. The nearest 9,000 rows are of one group
+    final float[][] data = new float[9010][];
+    for (int i = 0; i < data.length; i++)
+      data[i] = one(i < 9000 ? 1 : 2);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
+        final Database db = create(factory, data, rids, NATIVE)) {
+      final Set<RID> far = new HashSet<>(rids.subList(9000, 9010));
+      assertThat(index(db).findNeighborsFromVectorGrouped(one(1), 2, 1, 10, null, far::contains)).hasSize(2);
+      assertThat(stat(db, "nativeGraphBuilds")).isZero();
+    }
+  }
+
+  @Test
+  void aRowWhoseGroupCannotBeReadIsLeftOut() {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
+        final Database db = create(factory, data, rids, NATIVE)) {
+      final RID nearest = search(db, data[5]).getFirst();
+      final Set<RID> asked = new HashSet<>();
+      final List<Pair<RID, Float>> answer = index(db).findNeighborsFromVectorGrouped(data[5], 5, 1, 0, null, rid -> {
+        assertThat(asked.add(rid)).as("asked once").isTrue();
+        if (rid.equals(nearest))
+          throw new IllegalStateException("the record is gone");
+        return rid;
+      });
+      assertThat(answer).hasSize(5).extracting(Pair::getFirst).doesNotContain(nearest);
+    }
+  }
+
+  @Test
+  void theLongestRowsAreAtTheEnd() {
+    final float[][] data = vectors(ROWS, 1);
+    for (int i = 0; i < ROWS; i++)
+      stretch(data[i], i < ROWS / 2 ? 1 : 100);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString())) {
+      try (final Database db = create(factory, data, rids, "DOT_PRODUCT", NATIVE)) {
+        checkLargest(db, data, rids);
+      }
+      // from the file, so that no row was measured on its way into the graph; and what a transaction writes is no measure
+      try (final Database db = factory.open()) {
+        db.begin();
+        final float[] shorter = new float[DIMENSIONS];
+        shorter[0] = 1e-3f;
+        for (final RID rid : rids)
+          update(db, rid, shorter);
+        search(db, data[3]);
+        db.rollback();
+        checkLargest(db, data, rids);
+        assertThat(stat(db, "nativeGraphLoads")).isEqualTo(1);
+      }
+    }
+  }
+
+  private static void checkLargest(final Database db, final float[][] data, final List<RID> rids) {
+    for (final float[] query : vectors(50, 5)) {
+      final int largest = IntStream.range(0, ROWS).boxed().max(Comparator.comparingDouble(i -> dot(query, data[i]))).orElseThrow();
+      assertThat(search(db, query)).first().isEqualTo(rids.get(largest));
+    }
+  }
+
+  @Test
   void byteVectorsGetAGraph() {
     final Random random = new Random(3);
     final List<byte[]> data = new ArrayList<>();

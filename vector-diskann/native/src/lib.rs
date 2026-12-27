@@ -31,7 +31,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use store::Store;
 
-pub const DG_ABI_VERSION: u32 = 6;
+pub const DG_ABI_VERSION: u32 = 7;
 pub const DG_OK: c_int = 0;
 pub const DG_E_ARG: c_int = -1;
 pub const DG_E_NOT_FOUND: c_int = -2;
@@ -42,6 +42,16 @@ pub const DG_E_INTERNAL: c_int = -8;
 
 pub const DG_METRIC_L2: c_int = 0;
 pub const DG_METRIC_COSINE: c_int = 1;
+pub const DG_METRIC_DOT: c_int = 2;
+
+fn similarity(metric: c_int) -> Option<Metric> {
+    match metric {
+        DG_METRIC_L2 => Some(Metric::L2),
+        DG_METRIC_COSINE => Some(Metric::Cosine),
+        DG_METRIC_DOT => Some(Metric::InnerProduct),
+        _ => None,
+    }
+}
 
 type R<T> = Result<T, (c_int, String)>;
 
@@ -103,16 +113,16 @@ pub struct Handle {
 
 impl Handle {
     fn prepared<'a>(&self, v: &'a [f32]) -> R<std::borrow::Cow<'a, [f32]>> {
-        prepared(self.graph.coder.cosine, v)
+        prepared(self.graph.coder.similarity, v)
     }
 }
 
 /// Unit length for cosine; every component finite.
-fn prepared(cosine: bool, v: &[f32]) -> R<std::borrow::Cow<'_, [f32]>> {
+fn prepared(similarity: Metric, v: &[f32]) -> R<std::borrow::Cow<'_, [f32]>> {
     if v.iter().any(|x| !x.is_finite()) {
         return arg("a vector component is not finite");
     }
-    if !cosine {
+    if similarity != Metric::Cosine {
         return Ok(v.into());
     }
     let norm = v.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
@@ -177,7 +187,7 @@ const START_SAMPLE: usize = 1000;
 /// rows, and lost recall for queries unlike the data.
 fn create(
     dim: usize,
-    cosine: bool,
+    similarity: Metric,
     settings: Settings,
     width: u32,
     sample: &[f32],
@@ -185,14 +195,14 @@ fn create(
     let rows = sample.len() / dim;
     let mut unit = Vec::with_capacity(sample.len());
     for row in sample.chunks_exact(dim) {
-        unit.extend_from_slice(&prepared(cosine, row)?);
+        unit.extend_from_slice(&prepared(similarity, row)?);
     }
     let view = rowmajor::Ref::try_from_data(&unit, rows, dim)
         .map_err(|e| (DG_E_ARG, format!("sample: {e}")))?;
     let Some(kind) = codes::kind(width) else {
         return arg("a code width is 8, 4, 2, or 1 bits");
     };
-    let coder = Coder::train(kind, cosine, view).map_err(internal)?;
+    let coder = Coder::train(kind, similarity, view).map_err(internal)?;
     // pseudo-random with a fixed seed, not every n-th row: data with a period would give a sample of one kind
     let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
     let mut order: Vec<usize> = (0..rows).collect();
@@ -210,10 +220,11 @@ fn create(
             .zip(row(i))
             .for_each(|(m, &v)| *m += v / take as f32);
     }
-    // cosine: the largest dot product with the mean; L2: the smallest distance to it
+    // cosine: the largest dot product with the mean; else the smallest distance to it, for dot products too: a row far out is on the way to
+    // few others
     let score = |r: &[f32]| -> f32 {
         let pairs = r.iter().zip(&mean);
-        if cosine {
+        if similarity == Metric::Cosine {
             pairs.map(|(a, b)| a * b).sum()
         } else {
             -pairs.map(|(a, b)| (a - b) * (a - b)).sum::<f32>()
@@ -309,8 +320,11 @@ pub unsafe extern "C" fn dg_create(
         if dim == 0 || dim > 1 << 16 || rows == 0 || rows > 1 << 24 || out.is_null() {
             return arg("dg_create: dim, rows, or out out of range");
         }
-        if !(metric == DG_METRIC_L2 || metric == DG_METRIC_COSINE) || !alpha.is_finite() {
-            return arg("dg_create: unknown metric or alpha");
+        let Some(similarity) = similarity(metric) else {
+            return arg("dg_create: unknown metric");
+        };
+        if !alpha.is_finite() {
+            return arg("dg_create: alpha out of range");
         }
         let settings = Settings {
             degree: degree as usize,
@@ -320,7 +334,7 @@ pub unsafe extern "C" fn dg_create(
         };
         // SAFETY: by this function's contract
         let sample = unsafe { slice(sample, rows as usize * dim) }?;
-        let handle = create(dim, metric == DG_METRIC_COSINE, settings, code_bits, sample)?;
+        let handle = create(dim, similarity, settings, code_bits, sample)?;
         // SAFETY: not null, and a place for a pointer by this function's contract
         unsafe { out.write(Box::into_raw(handle)) };
         Ok(())
@@ -594,14 +608,16 @@ pub unsafe extern "C" fn dg_load(
     guard(None, || {
         // SAFETY: by this function's contract
         let (file, tag) = unsafe { (path(file)?, slice(tag, tag_len as usize)?) };
-        if out.is_null() || dim == 0 || !(metric == DG_METRIC_L2 || metric == DG_METRIC_COSINE) {
-            return arg("dg_load: dim, metric, or out out of range");
+        let Some(similarity) = similarity(metric) else {
+            return arg("dg_load: unknown metric");
+        };
+        if out.is_null() || dim == 0 {
+            return arg("dg_load: dim or out out of range");
         }
-        let loaded =
-            persist::load(file, dim as usize, metric == DG_METRIC_COSINE).map_err(|e| match e {
-                LoadError::Io(e) => (DG_E_IO, format!("{}: {e}", file.display())),
-                LoadError::Other(m) => (DG_E_ARG, m),
-            })?;
+        let loaded = persist::load(file, dim as usize, similarity).map_err(|e| match e {
+            LoadError::Io(e) => (DG_E_IO, format!("{}: {e}", file.display())),
+            LoadError::Other(m) => (DG_E_ARG, m),
+        })?;
         if loaded.tag != tag {
             return arg("dg_load: the file belongs to another tag");
         }
