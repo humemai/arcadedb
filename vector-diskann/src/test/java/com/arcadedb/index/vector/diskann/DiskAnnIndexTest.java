@@ -25,6 +25,7 @@ import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.vector.LSMVectorIndex;
+import com.arcadedb.index.vector.NativeGraphRoom;
 import com.arcadedb.index.vector.NativeVectorGraph;
 import com.arcadedb.index.vector.PredicateRidSet;
 import com.arcadedb.index.vector.VectorIndexReader;
@@ -1946,31 +1947,112 @@ class DiskAnnIndexTest {
   }
 
   @Test
-  void withoutMemoryTheGraphIsNotBuiltAgainUntilItCouldFit() {
+  void aGraphWithoutMemoryForMoreRowsGoesOnAndTheOthersAreCompared() throws Exception {
     final float[][] data = vectors(ROWS, 1);
     final List<RID> rids = new ArrayList<>();
-    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
-        final Database db = create(factory, data, rids, NATIVE)) {
-      search(db, data[0]);
-      FaultyProvider.noRoom = true;
-      try {
-        final float[] v = one(70_000);
-        final RID added = add(db, v);
-        for (int i = 0; i < 3; i++)
-          assertThat(search(db, v)).contains(added);
+    final float[][] more = vectors(50, 70_000);
+    final List<RID> added = new ArrayList<>();
+    final long again = NativeGraphRoom.again(0);
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString())) {
+      try (final Database db = create(factory, data, rids, NATIVE)) {
+        search(db, data[0]);
+        FaultyProvider.noRoom = true;
+        db.transaction(() -> {
+          for (final float[] v : more)
+            added.add(db.newDocument("Doc").set("vector", v).save().getIdentity());
+        });
+        for (int round = 0; round < 3; round++)
+          for (int i = 0; i < more.length; i++)
+            assertThat(search(db, more[i])).contains(added.get(i));
+        assertThat(search(db, data[20])).contains(rids.get(20));
         assertThat(stat(db, "nativeGraphNoRoom")).isEqualTo(1);
         assertThat(stat(db, "nativeGraphBuilds")).isEqualTo(1);
-      } finally {
-        FaultyProvider.noRoom = false;
+        // taken out of the waiting ones too
+        db.transaction(() -> delete(db, added.get(7)));
+        assertThat(search(db, more[7])).doesNotContain(added.get(7));
+        assertThat(reader(db).nativeWalk().live()).isEqualTo(ROWS);
       }
-      // the data changed so that it could fit
+      // the saved graph knows that it lacks them, and there is no room yet
+      try (final Database db = factory.open()) {
+        for (int i = 0; i < more.length; i++)
+          if (i != 7)
+            assertThat(search(db, more[i])).contains(added.get(i));
+        assertThat(stat(db, "nativeGraphLoads")).isEqualTo(1);
+        assertThat(stat(db, "nativeGraphBuilds")).isZero();
+        assertThat(reader(db).nativeWalk().live()).isEqualTo(ROWS);
+        FaultyProvider.noRoom = false;
+        final long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        while (reader(db).nativeWalk().live() < ROWS + more.length - 1 && System.nanoTime() < end) {
+          search(db, data[0]);
+          Thread.sleep(20);
+        }
+        assertThat(reader(db).nativeWalk().live()).isEqualTo(ROWS + more.length - 1);
+        assertThat(stat(db, "nativeGraphRowsOutside")).isZero();
+        for (int i = 0; i < more.length; i++)
+          assertThat(search(db, more[i]).contains(added.get(i))).isEqualTo(i != 7);
+      }
+      // now it has them
+      try (final Database db = factory.open()) {
+        search(db, data[0]);
+        assertThat(stat(db, "nativeGraphLoads")).isEqualTo(1);
+        assertThat(stat(db, "nativeGraphLoadInserted")).isZero();
+      }
+    } finally {
+      FaultyProvider.noRoom = false;
+      NativeGraphRoom.again(again);
+    }
+  }
+
+  @Test
+  void aGraphThatWouldNotFitIsNotBuiltUntilItCouldOrIsAskedFor() {
+    final int rows = 24_000;
+    final float[][] data = vectors(rows, 1);
+    final List<RID> rids = new ArrayList<>();
+    GlobalConfiguration.VECTOR_INDEX_NATIVE_MAX_RAM.setValue(1);
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
+        final Database db = create(factory, data, rids, NATIVE)) {
+      for (int i = 0; i < 3; i++)
+        assertThat(search(db, data[i])).contains(rids.get(i));
+      assertThat(stat(db, "nativeGraphNoRoom")).isEqualTo(1);
+      assertThat(stat(db, "nativeGraphBuilds")).isZero();
+      // with fewer rows it fits
       db.transaction(() -> {
-        for (int i = 100; i < 400; i++)
+        for (int i = 100; i < rows - 2000; i++)
           delete(db, rids.get(i));
       });
       assertThat(search(db, data[20])).contains(rids.get(20));
-      assertThat(stat(db, "nativeGraphBuilds")).isEqualTo(2);
+      assertThat(stat(db, "nativeGraphBuilds")).isEqualTo(1);
+    } finally {
+      GlobalConfiguration.VECTOR_INDEX_NATIVE_MAX_RAM.reset();
     }
+  }
+
+  @Test
+  void aRebuildWithMoreMemoryBuildsWhatDidNotFit() {
+    final float[][] data = vectors(24_000, 1);
+    final List<RID> rids = new ArrayList<>();
+    GlobalConfiguration.VECTOR_INDEX_NATIVE_MAX_RAM.setValue(1);
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
+        final Database db = create(factory, data, rids, NATIVE)) {
+      search(db, data[0]);
+      assertThat(stat(db, "nativeGraphBuilds")).isZero();
+      GlobalConfiguration.VECTOR_INDEX_NATIVE_MAX_RAM.setValue(100);
+      db.command("sql", "REBUILD INDEX `" + index(db).getName() + "`").close();
+      assertThat(stat(db, "nativeGraphBuilds")).isEqualTo(1);
+      assertThat(search(db, data[20])).contains(rids.get(20));
+    } finally {
+      GlobalConfiguration.VECTOR_INDEX_NATIVE_MAX_RAM.reset();
+    }
+  }
+
+  @Test
+  void theMemoryForGraphsIsHalfOfWhatTheHeapLeaves() {
+    final long gb = 1L << 30;
+    assertThat(NativeGraphRoom.byDefault(64 * gb, 16 * gb)).isEqualTo(24 * gb);
+    // a container that gives the heap three quarters
+    assertThat(NativeGraphRoom.byDefault(4 * gb, 3 * gb)).isEqualTo(gb / 2);
+    assertThat(NativeGraphRoom.byDefault(10 * gb, 10 * gb)).isEqualTo(gb);
+    assertThat(NativeGraphRoom.byDefault(10 * gb, 30 * gb)).isEqualTo(gb);
   }
 
   @Test

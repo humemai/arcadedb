@@ -273,6 +273,8 @@ pub enum LoadError {
     Io(io::Error),
     /// The file is good and is of another dimension or metric.
     Other(String),
+    /// there is no memory for it
+    Full(String),
 }
 
 impl From<io::Error> for LoadError {
@@ -335,7 +337,7 @@ pub fn load(path: &Path, dim: usize, similarity: Metric) -> Result<Loaded, LoadE
     if slots == 0 {
         return Err(bad("no start point").into());
     }
-    let no_room = |e| LoadError::Other(format!("room for {slots} slots: {e}"));
+    let no_room = |e| LoadError::Full(format!("room for {slots} slots: {e}"));
     let store = Store::new(saved_bytes, settings.max_degree).map_err(no_room)?;
     let mut ids = HashMap::new();
     let mut free_slots = HashSet::new();

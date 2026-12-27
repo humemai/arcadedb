@@ -1941,6 +1941,11 @@ public enum GlobalConfiguration {
       Set to 0 to retry as soon as the next trigger fires.""",
       Integer.class, 30_000),
 
+  VECTOR_INDEX_NATIVE_MAX_RAM("arcadedb.vectorIndex.nativeMaxRAM", SCOPE.JVM,
+      """
+      Maximum memory (in MB) that the native graphs of all vector indexes (those with a graphImplementation other than jvector)       may take together. It lies outside the JVM heap. A graph with 768 dimensions at 8 bits takes about 1 GB per million rows, and       REBUILD INDEX holds the old and the new one. 0 (default): half of what the maximum heap leaves of the memory of the machine or       container, at least a tenth of all. An index whose graph would not fit has none, and its searches compare every row. A graph       that cannot grow any more goes on, and searches also compare the rows it lacks.""",
+      Long.class, 0L),
+
   VECTOR_INDEX_NATIVE_GRAPH_LOAD_AT_OPEN("arcadedb.vectorIndex.nativeGraphLoadAtOpen", SCOPE.DATABASE,
       """
       Whether opening a database starts loading, in the background, the saved native graphs of its vector indexes (those with a \

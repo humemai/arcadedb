@@ -42,12 +42,17 @@ public interface NativeVectorGraph extends AutoCloseable {
     /** The key value this provider answers to. */
     String name();
 
+    /** The memory outside the heap that all graphs of the process may take, in bytes. What is there stays. */
+    void limit(long bytes);
+
     /**
      * An empty graph. {@code sample} gives its codes their center and scale and places its start point.
      *
      * @param codeBits bits per dimension of the codes: 8, 4, 2, or 1
+     * @param rows     how many will be inserted: a {@link NoRoomException} at once when the limit leaves no room for them
      */
-    NativeVectorGraph create(Distance distance, int degree, int maxDegree, int buildBeam, float alpha, int codeBits, float[][] sample);
+    NativeVectorGraph create(Distance distance, int degree, int maxDegree, int buildBeam, float alpha, int codeBits, float[][] sample,
+        long rows);
 
     /** The graph {@link NativeVectorGraph#save} wrote. Throws when the file is damaged or was written with another tag. */
     Saved load(Path file, Distance distance, int dimensions, String tag);
@@ -61,7 +66,7 @@ public interface NativeVectorGraph extends AutoCloseable {
   record Walk(long live, long unreached) {
   }
 
-  /** There is no memory for more of the graph: it is not built again until it could fit. */
+  /** There is no memory for more of the graph. What it holds stays good. */
   final class NoRoomException extends RuntimeException {
     public NoRoomException(final String message) {
       super(message);

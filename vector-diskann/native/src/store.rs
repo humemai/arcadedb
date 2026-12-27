@@ -47,6 +47,54 @@ unsafe impl Zeroed for AtomicU64 {}
 // SAFETY: a null pointer
 unsafe impl Zeroed for AtomicPtr<Chunk> {}
 
+/// The memory of graphs, counted by the chunk, and how much of it there may be.
+pub struct Budget {
+    used: AtomicUsize,
+    most: AtomicUsize,
+}
+
+/// All graphs of the process.
+pub static ALL: Budget = Budget::new(usize::MAX);
+
+impl Budget {
+    pub const fn new(most: usize) -> Self {
+        Self {
+            used: AtomicUsize::new(0),
+            most: AtomicUsize::new(most),
+        }
+    }
+
+    /// What is there already stays, also above it.
+    pub fn limit(&self, most: usize) {
+        self.most.store(most, Ordering::Relaxed);
+    }
+
+    fn check(&self, used: usize, more: usize) -> Result<usize, String> {
+        let most = self.most.load(Ordering::Relaxed);
+        used.checked_add(more).filter(|&sum| sum <= most).ok_or_else(|| {
+            format!("{more} bytes more than the {used} in use are above the limit of {most} for native graphs")
+        })
+    }
+
+    fn take(&self, bytes: usize) -> Result<(), String> {
+        let mut used = self.used.load(Ordering::Relaxed);
+        loop {
+            let sum = self.check(used, bytes)?;
+            match self
+                .used
+                .compare_exchange_weak(used, sum, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return Ok(()),
+                Err(now) => used = now,
+            }
+        }
+    }
+
+    fn give(&self, bytes: usize) {
+        self.used.fetch_sub(bytes, Ordering::Relaxed);
+    }
+}
+
 /// Codes are laid out in steps of this many bytes: a narrow code does not pay for a whole cache line.
 const STEP: usize = 16;
 
@@ -374,6 +422,7 @@ impl Chunk {
 }
 
 pub struct Store {
+    budget: &'static Budget,
     pub code_bytes: usize,
     lines_per_slot: usize,
     pub max_degree: usize,
@@ -390,16 +439,26 @@ impl Drop for Store {
             // SAFETY: from `Box::into_raw` in `grow`, and nobody else has the store any more
             drop(unsafe { Box::from_raw(*c.get_mut()) });
         }
+        self.budget.give(*self.slots.get_mut() * self.slot_bytes());
     }
 }
 
 impl Store {
     /// A store with its first chunk, which holds the start point's slot.
     pub fn new(code_bytes: usize, max_degree: usize) -> Result<Self, String> {
+        Self::within(&ALL, code_bytes, max_degree)
+    }
+
+    pub fn within(
+        budget: &'static Budget,
+        code_bytes: usize,
+        max_degree: usize,
+    ) -> Result<Self, String> {
         if code_bytes == 0 || max_degree == 0 {
             return Err("code size or degree out of range".into());
         }
         let s = Self {
+            budget,
             code_bytes,
             lines_per_slot: code_bytes.div_ceil(STEP),
             max_degree,
@@ -419,17 +478,39 @@ impl Store {
     fn grow(&self, _free: &mut Free) -> Result<(), String> {
         let n = self.slots();
         let place = self.chunks.get(n / CHUNK).ok_or("every slot is used")?;
-        let chunk = Box::new(Chunk::new(
+        let bytes = CHUNK * self.slot_bytes();
+        self.budget.take(bytes)?;
+        let chunk = Chunk::new(
             self.lines_per_slot,
             self.max_degree,
             n / CHUNK,
             n.checked_sub(1)
                 .and_then(|last| self.at(last as u32))
                 .map(|(before, _)| before),
-        )?);
-        place.store(Box::into_raw(chunk), Ordering::Release);
+        )
+        .inspect_err(|_| self.budget.give(bytes))?;
+        place.store(Box::into_raw(Box::new(chunk)), Ordering::Release);
         self.slots.store(n + CHUNK, Ordering::Release);
         Ok(())
+    }
+
+    /// What a slot counts in the budget: its codes, links, state, and id, and its entry in the map of ids, whose table is up to half empty.
+    fn slot_bytes(&self) -> usize {
+        self.lines_per_slot * STEP + (self.max_degree + 1) * 4 + 1 + 8 + 32
+    }
+
+    /// Whether so many rows more would fit now. It keeps no place for them.
+    pub fn room(&self, rows: usize) -> Result<(), String> {
+        let chunks = (self.free.lock().minted.saturating_add(rows))
+            .saturating_sub(self.slots())
+            .div_ceil(CHUNK);
+        if chunks == 0 {
+            return Ok(());
+        }
+        let bytes = chunks.saturating_mul(CHUNK * self.slot_bytes());
+        self.budget
+            .check(self.budget.used.load(Ordering::Relaxed), bytes)
+            .map(|_| ())
     }
 
     /// The slots that have memory, the start point's included.
@@ -622,5 +703,42 @@ impl Store {
     pub fn bytes_used(&self) -> usize {
         let n = self.free.lock().minted;
         n * (self.lines_per_slot * STEP + (self.max_degree + 1) * 4 + 1 + 8)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_store_grows_up_to_the_budget_and_gives_back_what_it_took() {
+        static BUDGET: Budget = Budget::new(usize::MAX);
+        let used = || BUDGET.used.load(Ordering::Relaxed);
+        let first = Store::within(&BUDGET, 48, 8).unwrap();
+        let chunk = used();
+        assert!(chunk > CHUNK * (48 + 9 * 4));
+        BUDGET.limit(3 * chunk);
+        // the start point has a slot
+        first.room(3 * CHUNK - 1).unwrap();
+        assert!(first.room(3 * CHUNK).is_err());
+        assert!(first.room(usize::MAX).is_err());
+        let second = Store::within(&BUDGET, 48, 8).unwrap();
+        let mut taken = 0;
+        while first.acquire().is_some() {
+            taken += 1;
+        }
+        assert_eq!((taken, used()), (2 * CHUNK - 1, 3 * chunk));
+        assert!(Store::within(&BUDGET, 48, 8).is_err());
+        assert_eq!(used(), 3 * chunk);
+        // what another one gives back is there for this one
+        drop(second);
+        assert!(first.acquire().is_some());
+        // a limit below what is in use takes nothing away, and nothing more is given
+        BUDGET.limit(chunk);
+        assert_eq!(first.slots(), 3 * CHUNK);
+        assert!(first.room(1).is_ok(), "there is a free slot");
+        assert!(first.room(CHUNK).is_err());
+        drop(first);
+        assert_eq!(used(), 0);
     }
 }

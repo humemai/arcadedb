@@ -33,11 +33,13 @@ import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.utility.IntHashSet;
 import com.arcadedb.utility.Pair;
 import com.arcadedb.utility.VectorApiSupport;
+import com.sun.management.OperatingSystemMXBean;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 
 import java.io.IOException;
+import java.lang.management.ManagementFactory;
 import java.nio.ByteBuffer;
 import java.nio.FloatBuffer;
 import java.nio.file.DirectoryStream;
@@ -155,6 +157,10 @@ final class NativeGraphPath {
   private final Object        rowReading = new Object();
   /** A query's timeout stopped a build once: the next one is not bound to a deadline, or there would never be a graph. */
   private volatile boolean    stoppedByDeadline;
+  /** After no memory for a row, how long until such rows are tried again. */
+  static volatile long        roomAgainNanos = TimeUnit.SECONDS.toNanos(10);
+  /** While not 0, the graph had no memory for a row, and the rows of {@link #unread} are not tried again before this {@link System#nanoTime}. */
+  private volatile long       noRoomUntil;
   /** The live rows when there was no memory for the graph: no build until there are fewer, or a REBUILD. */
   private volatile long       noRoomRows = Long.MAX_VALUE;
   private int                 noRoom;
@@ -331,11 +337,36 @@ final class NativeGraphPath {
         current.insert(id, vector);
       changes.incrementAndGet();
     } catch (final NativeVectorGraph.NoRoomException e) {
-      noRoom(e);
-      discard(current, "insert", e);
+      changes.incrementAndGet();
+      leaveOut(id, e);
     } catch (final RuntimeException e) {
       discard(current, "insert", e);
     }
+  }
+
+  /** A row the graph has no memory for. The graph goes on without it, and searches rank the row by its vector, as one that could not be read. */
+  private void leaveOut(final int id, final NativeVectorGraph.NoRoomException cause) {
+    // not in a save's table of the rows that the graph has
+    absent.add(id);
+    unread.add(id);
+    waitForRoom(cause.getMessage());
+  }
+
+  private synchronized void waitForRoom(final String cause) {
+    if (noRoomUntil == 0) {
+      noRoom++;
+      LogManager.instance().log(this, Level.WARNING,
+          "There is no memory for more rows in the native graph of index '%s' (%s): searches compare each of the rows it lacks, and get slower with their number. Raise %s, or use fewer bits per dimension",
+          index.getName(), cause, GlobalConfiguration.VECTOR_INDEX_NATIVE_MAX_RAM.getKey());
+    }
+    // never 0
+    noRoomUntil = System.nanoTime() + roomAgainNanos | 1;
+  }
+
+  /** Whether rows that the graph lacks are to be tried again. */
+  private boolean unreadDue() {
+    final long until = noRoomUntil;
+    return !unread.isEmpty() && (until == 0 || System.nanoTime() - until > 0);
   }
 
   /**
@@ -403,8 +434,10 @@ final class NativeGraphPath {
   void delete(final int[] ids, final int count) {
     if (graph == null)
       return;
-    for (int i = 0; i < count; i++)
+    for (int i = 0; i < count; i++) {
       absent.remove(ids[i]);
+      unread.remove(ids[i]);
+    }
     bury(ids, count);
     changes.addAndGet(count);
     final int most = Math.max(MOST_DEAD, index.vectorIndex().size() / 5);
@@ -424,9 +457,9 @@ final class NativeGraphPath {
   /** Refused when a sweep waits already: that one begins after this and sees everything there is now. */
   private void sweepLater() {
     sweeper.execute(() -> {
-      if (hasNotedRows() || !unread.isEmpty()) {
+      if (hasNotedRows() || unreadDue()) {
         DatabaseContext.INSTANCE.init(index.getDatabase());
-        absorb(true);
+        absorb(unreadDue());
       }
       while (takeOutOne())
         // between the deletes too, each of which takes long
@@ -605,7 +638,7 @@ final class NativeGraphPath {
    * Not done by the applying thread, which every database of the server waits for.
    */
   void takeInLater() {
-    if (hasNotedRows() || !unread.isEmpty())
+    if (hasNotedRows() || unreadDue())
       sweepLater();
   }
 
@@ -660,9 +693,14 @@ final class NativeGraphPath {
     final int[] gone = firstOf(departed, Integer.MAX_VALUE);
     delete(gone, gone.length);
     drop(departed, gone.length);
+    final long noRoom = noRoomUntil;
     if (unreadToo) {
-      arrived.addAll(unread);
-      unread.clear();
+      // with no room the last time, a few of them show whether there is some now
+      final int[] again = firstOf(unread, noRoom == 0 ? Integer.MAX_VALUE : ABSORBED_AT_ONCE);
+      for (final int id : again) {
+        arrived.add(id);
+        unread.remove(id);
+      }
     }
     // empty when a compaction renumbered meanwhile: it dropped the graph too, and the next build reads every row
     final int[] ids = firstOf(arrived, ABSORBED_AT_ONCE);
@@ -693,11 +731,17 @@ final class NativeGraphPath {
       insertAll(ids, vectors);
       for (int i = 0; i < ids.length; i++)
         if (vectors[i] != null) {
-          absent.remove(ids[i]);
+          if (!unread.contains(ids[i]))
+            absent.remove(ids[i]);
           // deleted while it was inserted
           if (locations.getRid(ids[i]) == null)
             delete(new int[] { ids[i] }, 1);
         }
+      synchronized (this) {
+        // there was room for all of these
+        if (unreadToo && noRoomUntil == noRoom)
+          noRoomUntil = 0;
+      }
     }
     drop(arrived, ids.length);
   }
@@ -731,7 +775,7 @@ final class NativeGraphPath {
       takeOutDead();
   }
 
-  private static int[] firstOf(final Queue<Integer> queue, final int most) {
+  private static int[] firstOf(final Collection<Integer> queue, final int most) {
     return queue.stream().limit(most).mapToInt(Integer::intValue).toArray();
   }
 
@@ -813,7 +857,7 @@ final class NativeGraphPath {
               final Set<Integer> unread = ConcurrentHashMap.newKeySet();
               unread.addAll(made.filled().unreadable());
               final CaughtUp caught = catchUp(made.graph(), rows.flip(), index.idsOfWholeEntries(guard), unread, guard);
-              done(made.graph(), ids.length, unread, caught.gone(), made.filled().readers(), start);
+              done(made.graph(), ids.length, unread, caught, made.filled().readers(), start);
             } finally {
               absorbing.unlock();
             }
@@ -859,7 +903,7 @@ final class NativeGraphPath {
           try {
             final Set<Integer> unread = ConcurrentHashMap.newKeySet();
             unread.addAll(made.filled().unreadable());
-            done(made.graph(), ids.length, unread, new int[0], made.filled().readers(), start);
+            done(made.graph(), ids.length, unread, null, made.filled().readers(), start);
           } finally {
             if (made.graph() != graph)
               made.graph().close();
@@ -896,12 +940,13 @@ final class NativeGraphPath {
       once.clear();
 
       final var metadata = index.getMetadata();
+      limitMemory();
       final NativeVectorGraph built = implementation.create(distance(), degree(), metadata.maxConnections, metadata.beamWidth,
-          metadata.alphaDiversityRelaxation, metadata.graphCodeBits, sample.toArray(float[][]::new));
+          metadata.alphaDiversityRelaxation, metadata.graphCodeBits, sample.toArray(float[][]::new), ids.length);
       sample.clear();
       boolean done = false;
       try {
-        final Made made = new Made(built, fill(built, ids, guard));
+        final Made made = new Made(built, fill(built, ids, null, guard));
         done = true;
         return made;
       } finally {
@@ -910,11 +955,26 @@ final class NativeGraphPath {
       }
   }
 
-  /** Publishes a graph just built and saves it. Commits are kept out. */
-  private void done(final NativeVectorGraph built, final int rows, final Set<Integer> unread, final int[] gone, final int readingThreads,
+  /** Tells the library how much memory the graphs may take: the setting may have changed since. */
+  private void limitMemory() {
+    final long configured = GlobalConfiguration.VECTOR_INDEX_NATIVE_MAX_RAM.getValueAsLong();
+    implementation.limit(configured > 0 ? Math.multiplyExact(configured, 1024L * 1024) : defaultLimit(
+        ((OperatingSystemMXBean) ManagementFactory.getOperatingSystemMXBean()).getTotalMemorySize(), Runtime.getRuntime().maxMemory()));
+  }
+
+  /**
+   * Half of what the heap leaves of the machine's, or the container's, memory: the other half is for the file cache and the JVM's own. A
+   * tenth of all where the heap leaves next to nothing.
+   */
+  static long defaultLimit(final long memory, final long heap) {
+    return Math.max((memory - heap) / 2, memory / 10);
+  }
+
+  /** Publishes a graph just built and saves it. Commits are kept out. {@code caught}: with what came meanwhile, or null. */
+  private void done(final NativeVectorGraph built, final int rows, final Set<Integer> unread, final CaughtUp caught, final int readingThreads,
       final long start) {
     relinked += built.relink();
-    if (!publish(built, rows + 1L, unread, gone))
+    if (!publish(built, rows + 1L, unread, caught))
       return;
     buildMillis = System.currentTimeMillis() - start;
     readers = readingThreads;
@@ -937,8 +997,11 @@ final class NativeGraphPath {
     return Math.max(1, index.getMetadata().maxConnections * 7 / 8);
   }
 
-  /** Puts {@code next} in place, which still holds the deleted rows {@code gone}; false when a close or a drop came meanwhile. */
-  private boolean publish(final NativeVectorGraph next, final long changed, final Set<Integer> unread, final int[] gone) {
+  /**
+   * Puts {@code next} in place, which still holds the deleted rows of {@code caught} and has no memory for others of it; false when a close
+   * or a drop came meanwhile.
+   */
+  private boolean publish(final NativeVectorGraph next, final long changed, final Set<Integer> unread, final CaughtUp caught) {
     final NativeVectorGraph old;
     synchronized (this) {
       if (closed) {
@@ -955,13 +1018,20 @@ final class NativeGraphPath {
       absent.clear();
       absent.addAll(unread);
       this.unread.clear();
+      noRoomUntil = 0;
+      if (caught != null && !caught.waiting().isEmpty()) {
+        absent.addAll(caught.waiting());
+        this.unread.addAll(caught.waiting());
+        waitForRoom(caught.waiting().size() + " rows wait");
+      }
     }
     // close waits for the searches that run on it; one that comes later finds it closed and reads the new one's absence as a scan
     if (old != null) {
       stopSaveBeside();
       old.close();
     }
-    bury(gone, gone.length);
+    if (caught != null)
+      bury(caught.gone(), caught.gone().length);
     return true;
   }
 
@@ -972,7 +1042,7 @@ final class NativeGraphPath {
    * Inserts the rows of {@code ids}. The workers read their own vectors unless the calling thread holds the database lock (a build
    * inside {@code CREATE INDEX}): a worker would then wait for it for ever, so the caller reads and the workers only insert.
    */
-  private Filled fill(final NativeVectorGraph built, final int[] ids, final WorkGuard guard) {
+  private Filled fill(final NativeVectorGraph built, final int[] ids, final Queue<Integer> waiting, final WorkGuard guard) {
     // the workers see the deadline and a cancel; an interrupt is the caller's
     final WorkGuard theirs = guard.withoutInterrupt();
     final int threads = threads();
@@ -998,7 +1068,7 @@ final class NativeGraphPath {
                 if (v == null)
                   missed.add(id);
                 else
-                  built.insert(id, v);
+                  insert(built, id, v, waiting);
               }
             } catch (final Throwable e) {
               failure.compareAndSet(null, e);
@@ -1035,7 +1105,7 @@ final class NativeGraphPath {
             spare.add(scratch);
           pool.execute(() -> {
             try {
-              built.insert(id, v);
+              insert(built, id, v, waiting);
             } catch (final Throwable e) {
               failure.compareAndSet(null, e);
             } finally {
@@ -1062,9 +1132,20 @@ final class NativeGraphPath {
       if (v == null)
         unreadable.add(id);
       else
-        built.insert(id, v);
+        insert(built, id, v, waiting);
     }
     return new Filled(unreadable, workersRead ? threads : 1);
+  }
+
+  /** {@code waiting}: takes the rows there is no memory for; null when the graph is no good without them. */
+  private static void insert(final NativeVectorGraph graph, final int id, final float[] vector, final Queue<Integer> waiting) {
+    try {
+      graph.insert(id, vector);
+    } catch (final NativeVectorGraph.NoRoomException e) {
+      if (waiting == null)
+        throw e;
+      waiting.add(id);
+    }
   }
 
   // ---------------------------------------------------------------- the saved graph
@@ -1371,7 +1452,7 @@ final class NativeGraphPath {
   }
 
   /** {@code gone}: the rows it still holds that the pages do not. */
-  private record CaughtUp(int inserted, int deleted, int unreadable, int[] gone) {
+  private record CaughtUp(int inserted, int deleted, int unreadable, int[] gone, Collection<Integer> waiting) {
   }
 
   /**
@@ -1415,9 +1496,10 @@ final class NativeGraphPath {
       if (i < ids.length && ids[i] == heldId)
         i++;
     }
-    final Filled filled = fill(target, Arrays.copyOf(missing, missingCount), guard);
+    final Queue<Integer> waiting = new ConcurrentLinkedQueue<>();
+    final Filled filled = fill(target, Arrays.copyOf(missing, missingCount), waiting, guard);
     unread.addAll(filled.unreadable());
-    return new CaughtUp(missingCount, removed, filled.unreadable().size(), gone.build().toArray());
+    return new CaughtUp(missingCount, removed, filled.unreadable().size(), gone.build().toArray(), waiting);
   }
 
   /**
@@ -1433,6 +1515,7 @@ final class NativeGraphPath {
     NativeVectorGraph loaded = null;
     boolean taken = false;
     try {
+      limitMemory();
       final NativeVectorGraph.Saved saved = implementation.load(file, distance(), index.getMetadata().dimensions, tag());
       loaded = saved.graph();
       if (saved.payload().length % SNAPSHOT_ROW_BYTES != 0)
@@ -1445,7 +1528,7 @@ final class NativeGraphPath {
       final long linked = loaded.relink();
       relinked += linked;
       taken = true;
-      if (publish(loaded, linked + caught.inserted() + caught.deleted(), unread, caught.gone())) {
+      if (publish(loaded, linked + caught.inserted() + caught.deleted(), unread, caught)) {
         loadMillis = System.currentTimeMillis() - start;
         loads++;
         inserted = caught.inserted();
@@ -1708,6 +1791,7 @@ final class NativeGraphPath {
     stats.put("nativeGraphLoadMillis", loadMillis);
     stats.put("nativeGraphSaves", (long) saves);
     stats.put("nativeGraphNoRoom", (long) noRoom);
+    stats.put("nativeGraphRowsOutside", (long) unread.size());
     stats.put("nativeGraphLoadInserted", inserted);
     stats.put("nativeGraphLoadDeleted", deleted);
     stats.put("nativeGraphRelinked", relinked);

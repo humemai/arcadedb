@@ -48,9 +48,14 @@ public final class FaultyProvider implements NativeVectorGraph.Provider {
   }
 
   @Override
+  public void limit(final long bytes) {
+    real.limit(bytes);
+  }
+
+  @Override
   public NativeVectorGraph create(final NativeVectorGraph.Distance distance, final int degree, final int maxDegree, final int buildBeam, final float alpha,
-      final int codeBits, final float[][] sample) {
-    return faulty(real.create(distance, degree, maxDegree, buildBeam, alpha, codeBits, sample));
+      final int codeBits, final float[][] sample, final long rows) {
+    return faulty(real.create(distance, degree, maxDegree, buildBeam, alpha, codeBits, sample, rows));
   }
 
   @Override

@@ -56,22 +56,40 @@ public final class DiskAnnProvider implements NativeVectorGraph.Provider {
   }
 
   @Override
+  public void limit(final long bytes) {
+    library.limit(bytes);
+  }
+
+  @Override
   public NativeVectorGraph create(final NativeVectorGraph.Distance distance, final int degree, final int maxDegree, final int buildBeam, final float alpha,
-      final int codeBits, final float[][] sample) {
+      final int codeBits, final float[][] sample, final long rows) {
+    DiskAnnGraph graph = null;
     try {
-      return wrap(DiskAnnGraph.create(library, metric(distance),
-          new DiskAnnGraph.Settings(degree, maxDegree, buildBeam, alpha, codeBits), sample));
+      graph = DiskAnnGraph.create(library, metric(distance), new DiskAnnGraph.Settings(degree, maxDegree, buildBeam, alpha, codeBits), sample);
+      graph.room(rows);
+      final NativeVectorGraph made = wrap(graph);
+      graph = null;
+      return made;
     } catch (final DiskAnnGraph.DiskAnnException e) {
-      if (e.code() != DiskAnnGraph.FULL)
-        throw e;
-      throw new NativeVectorGraph.NoRoomException(e.getMessage());
+      throw translated(e);
+    } finally {
+      if (graph != null)
+        graph.close();
     }
+  }
+
+  private static RuntimeException translated(final DiskAnnGraph.DiskAnnException e) {
+    return e.code() == DiskAnnGraph.FULL ? new NativeVectorGraph.NoRoomException(e.getMessage()) : e;
   }
 
   @Override
   public NativeVectorGraph.Saved load(final Path file, final NativeVectorGraph.Distance distance, final int dimensions, final String tag) {
-    final DiskAnnGraph graph = DiskAnnGraph.load(library, file, dimensions,
-        metric(distance), tag);
+    final DiskAnnGraph graph;
+    try {
+      graph = DiskAnnGraph.load(library, file, dimensions, metric(distance), tag);
+    } catch (final DiskAnnGraph.DiskAnnException e) {
+      throw translated(e);
+    }
     boolean done = false;
     try {
       final NativeVectorGraph.Saved saved = new NativeVectorGraph.Saved(wrap(graph), graph.payload());
@@ -90,10 +108,8 @@ public final class DiskAnnProvider implements NativeVectorGraph.Provider {
         try {
           graph.insert(id, vector);
         } catch (final DiskAnnGraph.DiskAnnException e) {
-          if (e.code() == DiskAnnGraph.FULL)
-            throw new NativeVectorGraph.NoRoomException(e.getMessage());
           if (e.code() != DiskAnnGraph.EXISTS)
-            throw e;
+            throw translated(e);
         }
       }
 

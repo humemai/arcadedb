@@ -70,7 +70,7 @@ public final class DiskAnnGraph implements AutoCloseable {
     }
   }
 
-  private static final int ABI = 7;
+  private static final int ABI = 8;
   /** Codes of native/src/lib.rs. */
   static final int NOT_FOUND = -2;
   static final int EXISTS    = -3;
@@ -78,7 +78,7 @@ public final class DiskAnnGraph implements AutoCloseable {
 
   /** The library's exports, bound once. */
   public static final class Library {
-    private final MethodHandle lastError, create, insert, delete, search, nearestAmong, remap, walk, relink, stats, save, saveBeside, load, payload, close;
+    private final MethodHandle lastError, create, insert, delete, search, nearestAmong, remap, walk, relink, stats, save, saveBeside, load, payload, close, limit, room;
 
     public Library(final Path file) {
       final Linker linker = Linker.nativeLinker();
@@ -112,6 +112,17 @@ public final class DiskAnnGraph implements AutoCloseable {
       payload = bind(linker, symbols, "dg_payload", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_LONG, ADDRESS));
       load = bind(linker, symbols, "dg_load", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, JAVA_INT, ADDRESS, JAVA_INT, ADDRESS));
       close = bind(linker, symbols, "dg_close", FunctionDescriptor.of(JAVA_INT, ADDRESS));
+      limit = bind(linker, symbols, "dg_limit", FunctionDescriptor.ofVoid(JAVA_LONG));
+      room = bind(linker, symbols, "dg_room", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_LONG));
+    }
+
+    /** The native bytes that all graphs of the process may take, their maps of ids included. What is there stays. */
+    public void limit(final long bytes) {
+      try {
+        limit.invokeExact(bytes);
+      } catch (final Throwable t) {
+        throw rethrow(t);
+      }
     }
 
     private static MethodHandle bind(final Linker linker, final SymbolLookup symbols, final String name, final FunctionDescriptor type) {
@@ -237,6 +248,11 @@ public final class DiskAnnGraph implements AutoCloseable {
       result[0] = out.get(JAVA_LONG, 0);
     });
     return result[0];
+  }
+
+  /** Fails with {@link #FULL} when so many rows more would not fit into the limit now. It keeps no place for them. */
+  public void room(final long rows) {
+    run((arena, graph) -> library.check((int) library.room.invokeExact(graph, rows)));
   }
 
   /** The native bytes of the slots in use (codes, links, states, ids; not the id map). */

@@ -31,7 +31,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use store::Store;
 
-pub const DG_ABI_VERSION: u32 = 7;
+pub const DG_ABI_VERSION: u32 = 8;
 pub const DG_OK: c_int = 0;
 pub const DG_E_ARG: c_int = -1;
 pub const DG_E_NOT_FOUND: c_int = -2;
@@ -281,6 +281,31 @@ unsafe fn with(h: *const Handle, f: impl FnOnce(&Handle) -> R<()>) -> c_int {
 #[unsafe(no_mangle)]
 pub extern "C" fn dg_abi_version() -> u32 {
     DG_ABI_VERSION
+}
+
+/// The memory that all graphs of the process may take, in bytes: their slots and maps of ids. Above it an insert, a load, or a new graph is
+/// `DG_E_FULL`; what is there stays.
+#[unsafe(no_mangle)]
+pub extern "C" fn dg_limit(bytes: u64) {
+    store::ALL.limit(usize::try_from(bytes).unwrap_or(usize::MAX));
+}
+
+/// `DG_E_FULL` when so many rows more would not fit into the memory of [`dg_limit`] now. It keeps no place for them.
+///
+/// # Safety
+/// `h` is a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dg_room(h: *const Handle, rows: u64) -> c_int {
+    // SAFETY: by this function's contract
+    unsafe {
+        with(h, |h| {
+            let rows = usize::try_from(rows).unwrap_or(usize::MAX);
+            h.graph
+                .store
+                .room(rows)
+                .map_err(|e| (DG_E_FULL, format!("room for {rows} rows: {e}")))
+        })
+    }
 }
 
 /// The text of the last error on the calling thread; valid until the next failing call on it.
@@ -593,7 +618,8 @@ pub unsafe extern "C" fn dg_save_beside(
     }
 }
 
-/// The graph that `dg_save` wrote. A damaged file is `DG_E_IO`; a file of another dimension, metric, or tag is `DG_E_ARG`.
+/// The graph that `dg_save` wrote. A damaged file is `DG_E_IO`; a file of another dimension, metric, or tag is `DG_E_ARG`;
+/// one there is no memory for is `DG_E_FULL`.
 ///
 /// # Safety
 /// `file` is a NUL-terminated path; `tag` holds `tag_len` bytes; `out` is a place for one pointer.
@@ -618,6 +644,7 @@ pub unsafe extern "C" fn dg_load(
         let loaded = persist::load(file, dim as usize, similarity).map_err(|e| match e {
             LoadError::Io(e) => (DG_E_IO, format!("{}: {e}", file.display())),
             LoadError::Other(m) => (DG_E_ARG, m),
+            LoadError::Full(m) => (DG_E_FULL, m),
         })?;
         if loaded.tag != tag {
             return arg("dg_load: the file belongs to another tag");
