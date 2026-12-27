@@ -43,6 +43,16 @@ An index whose metadata says `graphImplementation: diskann` keeps its live write
 
 The start point is a copy of one row, the closest to the mean of 1,000 sampled rows. Deleting that row keeps the copy (never returned), so its code stays in memory until the graph is built anew. The made-up start points tried before failed on one shape of data each (the mean: rows unreachable; the zero vector: recall for queries unlike the data).
 
+## Follower resync
+
+After a full snapshot install, the follower rebuilds its local graph from the replicated pages. `nativeGraphRows` counts live entries in the graph, independently of the size of their codes. The three-node resync test checks every remaining vector, then writes through both the leader and the restored follower. To run it with the native provider, set `JAR` to the absolute path of a module JAR containing the library for this platform. Run from the repository root on JDK 25.
+
+```sh
+./mvnw -pl ha-raft -am test -Dsurefire.failIfNoSpecifiedTests=false \
+  '-Dtest=VectorNativeGraphHATest#aFullFollowerResyncReplacesTheGraphAndReplicationContinues' \
+  -Darcadedb.test.requireDiskAnn=true -Dmaven.test.additionalClasspath="$JAR"
+```
+
 ## Code widths
 
 `graphCodeBits` in the index metadata sets the bits per dimension of the codes the graph holds and walks: 8 (default), 4, 2, or 1. Every quantizer is `diskann-quantization`'s: MinMax at 8 bits, spherical (its RaBitQ variant) below. MinMax gives every row its own range, so codes stay good when the data moves away from the first rows; only a center and a scale are taken from the sample, once. Distances are summed exactly: the `f32` sums of the library can put another row before an equal one. A search then ranks `graphRerankFactor` rows per wanted row on the stored vectors; 0, the default, means 3, or 10 at 1 bit, and the `rerank` option of `vector.neighbors` sets it for one query. A saved graph of another width is not loaded but built again.

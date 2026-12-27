@@ -249,6 +249,31 @@ class VectorNativeGraphHATest extends BaseRaftHATest {
   }
 
   @Test
+  void aFullFollowerResyncReplacesTheGraphAndReplicationContinues() {
+    final int leader = setUpIndex();
+    final int follower = (leader + 1) % getServerCount();
+    checkEveryNode();
+
+    update(leader, 0, 20);
+    delete(leader, 20, 20);
+    insert(leader, FIRST, 30);
+    checkEveryNode();
+
+    final LSMVectorIndex previous = vectorIndex(getServerDatabase(follower, getDatabaseName()));
+    getRaftPlugin(follower).getRaftHAServer().getStateMachine().resyncDatabaseFromLeader(getDatabaseName());
+    assertThat(vectorIndex(getServerDatabase(follower, getDatabaseName()))).isNotSameAs(previous);
+    checkEveryNode();
+    assertThat(stat(follower, "nativeGraphBuilds")).as("the follower rebuilds from the installed pages").isEqualTo(1L);
+    assertThat(stat(follower, "nativeGraphLoads")).as("a snapshot does not ship a node's graph").isZero();
+
+    // Both directions must work with the replacement database and its new index instance.
+    insert(leader, FIRST + 30, 10);
+    update(follower, 40, 20);
+    delete(follower, 60, 20);
+    checkEveryNode();
+  }
+
+  @Test
   void aCompactionOnTheLeaderLeavesEveryNodeWithARightGraph() throws Exception {
     BruteForceVectorGraph.OPEN.set(0);
     final int leader = setUpIndex();
@@ -390,8 +415,8 @@ class VectorNativeGraphHATest extends BaseRaftHATest {
       assertThat(stat(server, "nativeGraphFiltersScored")).as("scans on server %d", server).isEqualTo(scored);
       // deleted rows leave the graph on a thread of their own
       await().atMost(30, TimeUnit.SECONDS)
-          .untilAsserted(() -> assertThat(stat(server, "nativeGraphBytes")).as("rows in the graph of server %d", server)
-              .isEqualTo(live.size() * BruteForceVectorGraph.BYTES_PER_ROW));
+          .untilAsserted(() -> assertThat(stat(server, "nativeGraphRows")).as("rows in the graph of server %d", server)
+              .isEqualTo(live.size()));
     }
   }
 

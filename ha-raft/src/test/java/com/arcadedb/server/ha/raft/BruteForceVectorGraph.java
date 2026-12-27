@@ -38,7 +38,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Stands in for the DiskANN3 library, which the reactor does not build: every row compared, so that what the engine puts into a graph
- * is what a search over it answers. {@link #nativeBytes()} answers {@link #BYTES_PER_ROW} per row, so the index statistics count rows.
+ * is what a search over it answers. Tests that require the library exclude this provider by name.
  */
 public class BruteForceVectorGraph implements NativeVectorGraph.Provider {
   static final long BYTES_PER_ROW = 1000;
@@ -53,7 +53,7 @@ public class BruteForceVectorGraph implements NativeVectorGraph.Provider {
 
   @Override
   public String name() {
-    return "diskann";
+    return Boolean.getBoolean("arcadedb.test.requireDiskAnn") ? "test-only" : "diskann";
   }
 
   @Override

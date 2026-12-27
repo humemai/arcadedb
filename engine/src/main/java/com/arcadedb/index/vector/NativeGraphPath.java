@@ -2147,6 +2147,7 @@ final class NativeGraphPath {
     stats.put("nativeGraphFiltersCompared", compared.sum());
     stats.put("nativeGraphFiltersWalked", walked.sum());
     stats.put("nativeGraphFiltersScored", scored.sum());
+    stats.put("nativeGraphRows", onGraph(NativeVectorGraph::size, 0L));
     stats.put("nativeGraphBytes", onGraph(NativeVectorGraph::nativeBytes, 0L));
   }
 
