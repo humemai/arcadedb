@@ -46,7 +46,7 @@ pub struct Graph {
     pub coder: Coder,
     pub config: graph::Config,
     pub ids: parking_lot::Mutex<HashMap<u64, u32>>,
-    /// Inserts hold it for reading (they run beside each other); a delete, a remap, and a save hold it alone. Searches never take it.
+    /// Inserts and deletes hold it for reading (they run beside each other); a remap and a save hold it alone. Searches never take it.
     pub writes: parking_lot::RwLock<()>,
     /// A search reads ids while it holds this; `remap` renames with no search in between.
     pub names: parking_lot::RwLock<()>,
@@ -108,8 +108,7 @@ impl Graph {
 
     /// The library's in-place delete (two hops, 3 replacements). `Ok(false)`: the id is not there.
     pub fn delete(&self, id: u64) -> ANNResult<bool> {
-        // alone: the store promises inserts beside inserts only
-        let _w = self.writes.write();
+        let _w = self.writes.read();
         let _g = self.store.epochs.enter();
         let Some(slot) = self.ids.lock().remove(&id) else {
             return Ok(false);
@@ -623,6 +622,8 @@ impl<'a> inplace_delete::Access for Delete<'a> {
     ) -> impl Future<Output = ANNResult<()>> + Send {
         let store = &self.prune.ix.store;
         ids.retain(|i| store.readable(*i));
+        // the library reads the lists of all of them next
+        ids.iter().for_each(|i| store.prefetch_links(*i));
         std::future::ready(Ok(()))
     }
 }

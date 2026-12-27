@@ -183,6 +183,7 @@ class DiskAnnIndexTest {
   void restoreLogger() {
     LogManager.instance().setLogger(new DefaultLogger());
     FaultyProvider.slowDelete = 0;
+    FaultyProvider.failDelete = false;
   }
 
   @Test
@@ -1066,6 +1067,53 @@ class DiskAnnIndexTest {
         assertThat(stat(db, "nativeGraphDeadRows")).isZero();
       }
     }
+  }
+
+  @Test
+  void whatWaitsForTheDeletedRowsTakesThemOutOnSeveralThreads() throws Exception {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
+        final Database db = create(factory, data, rids, NATIVE)) {
+      final Map<RID, float[]> expected = expected(rids, data);
+      FaultyProvider.deleters.clear();
+      FaultyProvider.slowDelete = 5;
+      deleteFirst(db, rids, expected, 300);
+      assertThat(reader(db).nativeWalk().live()).isEqualTo(ROWS - 300);
+      assertThat(stat(db, "nativeGraphDeadRows")).isZero();
+      // this one and the background thread, and the free ones of the pool
+      assertThat(FaultyProvider.deleters).hasSizeGreaterThan(2);
+      assertHolds(db, expected, List.copyOf(expected.keySet()));
+    }
+  }
+
+  @Test
+  void aDeleteThatFailsOnOneOfSeveralThreadsDropsTheGraphAndTheNextSearchBuildsAnother() throws Exception {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
+        final Database db = create(factory, data, rids, NATIVE)) {
+      final Map<RID, float[]> expected = expected(rids, data);
+      final long builds = stat(db, "nativeGraphBuilds");
+      FaultyProvider.slowDelete = 5;
+      deleteFirst(db, rids, expected, 300);
+      FaultyProvider.failDelete = true;
+      reader(db).nativeWalk();
+      assertThat(stat(db, "nativeGraphDeadRows")).isZero();
+      FaultyProvider.failDelete = false;
+      assertHolds(db, expected, List.copyOf(expected.keySet()));
+      assertThat(stat(db, "nativeGraphBuilds")).isEqualTo(builds + 1);
+      assertThat(reader(db).nativeWalk().live()).isEqualTo(ROWS - 300);
+    }
+  }
+
+  private static void deleteFirst(final Database db, final List<RID> rids, final Map<RID, float[]> expected, final int count) {
+    db.transaction(() -> {
+      for (int i = 0; i < count; i++)
+        delete(db, rids.get(i));
+    });
+    for (int i = 0; i < count; i++)
+      expected.remove(rids.get(i));
   }
 
   @Test

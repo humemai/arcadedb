@@ -3,6 +3,8 @@ package com.arcadedb.index.vector.diskann;
 import com.arcadedb.index.vector.NativeVectorGraph;
 
 import java.nio.file.Path;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -23,6 +25,10 @@ public final class FaultyProvider implements NativeVectorGraph.Provider {
   static volatile CountDownLatch together;
   /** While not 0, how long a delete takes, in milliseconds. */
   static volatile int     slowDelete;
+  /** The threads that deleted. */
+  static final    Set<Thread> deleters = ConcurrentHashMap.newKeySet();
+  /** Every delete fails. */
+  static volatile boolean failDelete;
   /** The widest beam a search had. */
   static volatile int     widest;
   /** The times the engine asked for links to the rows that no search reaches. */
@@ -83,8 +89,11 @@ public final class FaultyProvider implements NativeVectorGraph.Provider {
 
       @Override
       public void delete(final long id) {
+        deleters.add(Thread.currentThread());
         if (slowDelete > 0)
           LockSupport.parkNanos(slowDelete * 1_000_000L);
+        if (failDelete)
+          throw new IllegalStateException("a delete that fails");
         graph.delete(id);
       }
 

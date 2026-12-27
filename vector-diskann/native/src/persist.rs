@@ -7,7 +7,7 @@
 //! The file is written under a temporary name, synced, and renamed; the folder is synced after. A load checks the CRC of the whole file before it
 //! reads anything into the index, and then every number against its bounds: a damaged file is an error, never an index with wrong answers.
 //!
-//! A save beside writes ([`save_beside`]) takes the slots a chunk at a time, so inserts run beside it and deletes come in between. Its file is a
+//! A save beside writes ([`save_beside`]) takes the slots a chunk at a time, so that inserts and deletes run beside it and a remap comes in between. Its file is a
 //! picture taken over some time: a link may point to a slot that is free in the file, which a load drops, or that holds another row than the link
 //! meant, which is only a poor link. Rows the file lacks or has too many are the caller's to put right from its own records.
 

@@ -642,6 +642,51 @@ fn dot_products_of_rows_of_any_length() {
     }
 }
 
+/// Deletes beside deletes, inserts, and searches: no search that starts after a delete finds the row, no row is lost, and the graph stays good.
+#[test]
+fn deletes_beside_deletes_inserts_and_searches() {
+    const THREADS: usize = 4;
+    let n = 3000usize;
+    let data = rows(3 * n, 41);
+    for bits in [8, 1] {
+        let g = G::with_bits(&data[..n], DG_METRIC_COSINE, bits);
+        (0..n).for_each(|i| assert_eq!(g.insert(i as u64, &data[i]), DG_OK));
+        for round in 0..2 {
+            let (gone, fresh) = (round * n, (round + 1) * n);
+            std::thread::scope(|s| {
+                for t in 0..THREADS {
+                    let (g, data) = (&g, &data);
+                    s.spawn(move || {
+                        for i in (t..n).step_by(THREADS) {
+                            // all but every tenth row goes, and as many come
+                            if i % 10 != 0 {
+                                assert_eq!(g.delete((gone + i) as u64), DG_OK);
+                                assert_eq!(g.insert((fresh + i) as u64, &data[fresh + i]), DG_OK);
+                                let found = g.search(&data[gone + i], 10, 50);
+                                assert!(!found.contains(&((gone + i) as u64)));
+                                assert!(!found.is_empty());
+                            }
+                        }
+                        for i in (t..n).step_by(THREADS).filter(|i| i % 10 == 0) {
+                            assert_eq!(g.insert((fresh + i) as u64, &data[fresh + i]), DG_OK);
+                            assert_eq!(g.delete((gone + i) as u64), DG_OK);
+                        }
+                    });
+                }
+            });
+        }
+        let live: HashSet<u64> = (2 * n as u64..3 * n as u64).collect();
+        let (rows, lost) = g.walk();
+        assert_eq!(rows, n as u64);
+        assert!(lost < 10, "{lost} rows are lost at {bits} bits");
+        let found = recall(&g, &data, &live, &data[2 * n..2 * n + 200]);
+        assert!(
+            found > if bits == 8 { 0.95 } else { 0.6 },
+            "{bits} bits: {found}"
+        );
+    }
+}
+
 #[test]
 fn another_width_than_the_four_is_refused() {
     let sample = [1.0f32; DIM];

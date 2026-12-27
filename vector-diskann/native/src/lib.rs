@@ -6,8 +6,8 @@
 //! Every export returns a code (`DG_OK` or a negative one) and runs inside `catch_unwind`. After a panic the handle answers `DG_E_INTERNAL` to
 //! everything but `dg_close`: a `parking_lot` lock does not mark the state it guarded, so nothing of it is trusted again.
 //!
-//! Threads: none are started here. Inserts run beside inserts and beside searches; delete, remap, walk, relink, and save run alone among writes;
-//! searches never wait for a writer's lock. `dg_save_beside` shares the writes lock with inserts, for a chunk of slots at a time. `dg_close` must run alone.
+//! Threads: none are started here. Inserts and deletes run beside each other and beside searches; remap, walk, relink, and save run alone among writes;
+//! searches never wait for a writer's lock. `dg_save_beside` shares the writes lock with inserts and deletes, for a chunk of slots at a time. `dg_close` must run alone.
 
 mod codes;
 mod graph;

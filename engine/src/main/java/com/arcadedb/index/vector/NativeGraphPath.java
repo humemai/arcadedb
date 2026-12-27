@@ -71,7 +71,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Function;
 import java.util.logging.Level;
 import java.util.stream.IntStream;
@@ -115,7 +117,7 @@ final class NativeGraphPath {
   static final String SNAPSHOT_EXTENSION = "." + NodeLocalFiles.NATIVE_GRAPH_EXTENSION;
   /** A save beside the commits begins when more rows changed since the last one than this, and than a tenth of the live rows. */
   private static final int    SAVE_AFTER = 10_000;
-  /** Rows deleted and still in the graph: with more than this, and than a tenth of the live rows, a commit takes its own out itself. */
+  /** Rows deleted and still in the graph: with more than this, and than a fifth of the live rows, a commit takes as many as it deletes out itself. */
   private static final int    MOST_DEAD = 10_000;
   private static final String SNAPSHOT_MARK_EXTENSION = ".mark";
   /** Id, bucket, and position. */
@@ -167,8 +169,11 @@ final class NativeGraphPath {
   private volatile Thread                     saver;
   /** Deleted, and not yet taken out of the graph. */
   private final    Queue<Integer>             dead      = new ConcurrentLinkedQueue<>();
-  /** Held while an id is taken from {@link #dead} and out of the graph. Fair: a save waits for one row, not for all of them. */
-  private final    ReentrantLock              sweeping  = new ReentrantLock(true);
+  /**
+   * Shared by the threads that take an id from {@link #dead} and out of the graph; whoever has it alone sees each id in one of the two or in
+   * neither. Fair: a save waits for one row of each thread, not for all of them.
+   */
+  private final    ReadWriteLock              sweeping  = new ReentrantReadWriteLock(true);
   private final    AtomicInteger              deadCount = new AtomicInteger();
   private final    ThreadPoolExecutor         sweeper;
   /** Rows that replicated entries made live, and deleted, and the graph has not taken yet. Added under the index write lock. */
@@ -349,12 +354,22 @@ final class NativeGraphPath {
         failure.compareAndSet(null, e);
       }
     };
+    // an insert takes far longer than handing it over, so two rows are worth a thread
+    together(ids.length / 2, work);
+    saveWhenDue();
+    if (failure.get() instanceof RuntimeException e)
+      throw e;
+    if (failure.get() instanceof Error e)
+      throw e;
+  }
+
+  /** Runs {@code work}, which must not throw, on this thread and on others of the query pool that are free, at most {@code most} in all. */
+  private void together(final int most, final Runnable work) {
     final QueryEngineManager pool = QueryEngineManager.getInstance();
     final List<Future<?>> helpers = new ArrayList<>();
     final Phaser running = new Phaser(1);
     try {
-      // an insert takes far longer than handing it over, so two rows are worth a thread
-      for (int i = Math.min(threads(), ids.length / 2) - 1; i > 0; i--)
+      for (int i = Math.min(threads(), most) - 1; i > 0; i--)
         helpers.add(pool.getExecutorService().submit(() -> {
           // negative: the commit went on without this one
           if (running.register() >= 0)
@@ -366,19 +381,17 @@ final class NativeGraphPath {
         }));
     } catch (final RejectedExecutionException e) {
       // the pool is closing: the calling thread does the rest
-    } catch (final Throwable e) {
-      failure.compareAndSet(null, e);
+    } finally {
+      // also when there was no memory for another helper: those that run already must not outlive this call
+      try {
+        work.run();
+      } finally {
+        running.arriveAndDeregister();
+        // a helper still in the queue would keep what the work holds until a worker takes it
+        pool.dropQueuedTasks(helpers);
+        running.awaitAdvance(0);
+      }
     }
-    work.run();
-    running.arriveAndDeregister();
-    // a helper still in the queue would keep the vectors of this commit until a worker takes it
-    pool.dropQueuedTasks(helpers);
-    running.awaitAdvance(0);
-    saveWhenDue();
-    if (failure.get() instanceof RuntimeException e)
-      throw e;
-    if (failure.get() instanceof Error e)
-      throw e;
   }
 
   private int threads() {
@@ -394,8 +407,8 @@ final class NativeGraphPath {
       absent.remove(ids[i]);
     bury(ids, count);
     changes.addAndGet(count);
-    for (int i = 0; i < count && deadCount.get() > Math.max(MOST_DEAD, index.vectorIndex().size() / 10); i++)
-      takeOutOne();
+    final int most = Math.max(MOST_DEAD, index.vectorIndex().size() / 5);
+    takeOut(Math.min(count, deadCount.get() - most));
     saveWhenDue();
   }
 
@@ -426,8 +439,12 @@ final class NativeGraphPath {
 
   /** Takes every deleted row out of the graph; when it returns, no other thread is at one that was deleted before. */
   void takeOutDead() {
+    takeOut(deadCount.get());
     while (takeOutOne())
       ;
+    // other threads may be at the last ones
+    sweeping.writeLock().lock();
+    sweeping.writeLock().unlock();
   }
 
   /** Takes out as many as there are now, while commits may add others. */
@@ -436,30 +453,56 @@ final class NativeGraphPath {
       ;
   }
 
+  /** A delete that failed, and the graph it failed in. */
+  private record Failed(NativeVectorGraph graph, RuntimeException cause) {
+  }
+
+  /** Takes out {@code most} at most, on several threads. */
+  private void takeOut(final int most) {
+    if (most <= 0)
+      return;
+    final AtomicInteger left = new AtomicInteger(most);
+    final AtomicReference<Failed> failed = new AtomicReference<>();
+    together(most / 2, () -> {
+      while (failed.get() == null && left.getAndDecrement() > 0 && takeOutOne(failed))
+        ;
+    });
+    // not by a helper: it would wait for a lock that this thread may hold
+    settle(failed.get());
+  }
+
   private boolean takeOutOne() {
-    NativeVectorGraph current = null;
-    RuntimeException failure = null;
-    sweeping.lock();
+    final AtomicReference<Failed> failed = new AtomicReference<>();
+    final boolean took = takeOutOne(failed);
+    settle(failed.get());
+    return took;
+  }
+
+  private void settle(final Failed failed) {
+    // a graph that was replaced or closed meanwhile has failed at nothing
+    if (failed != null && graph == failed.graph())
+      discard(failed.graph(), "delete", failed.cause());
+  }
+
+  private boolean takeOutOne(final AtomicReference<Failed> failed) {
+    sweeping.readLock().lock();
     try {
       final Integer id = dead.poll();
       if (id == null)
         return false;
+      final NativeVectorGraph current = graph;
       try {
-        current = graph;
         if (current != null)
           current.delete(id);
       } catch (final RuntimeException e) {
-        failure = e;
+        failed.compareAndSet(null, new Failed(current, e));
       } finally {
         deadCount.decrementAndGet();
       }
+      return true;
     } finally {
-      sweeping.unlock();
+      sweeping.readLock().unlock();
     }
-    // a graph that was replaced or closed meanwhile has failed at nothing
-    if (failure != null && graph == current)
-      discard(current, "delete", failure);
-    return true;
   }
 
   /** Under the index write lock and the data file lock, while a compaction renumbers: the new id of {@code oldIds[i]} is i. */
@@ -667,8 +710,8 @@ final class NativeGraphPath {
   /** The pending deletes, when one of them is of an id that is live again: only then do they have to come before the insert. */
   private void takeOutDeadOf(final int[] ids) {
     final boolean live;
-    // the thread of the deletes takes one out of the queue and out of the graph under this lock
-    sweeping.lock();
+    // others take one out of the queue and out of the graph under the shared lock
+    sweeping.writeLock().lock();
     try {
       if (dead.isEmpty())
         return;
@@ -677,7 +720,7 @@ final class NativeGraphPath {
         inserted.add(id);
       live = dead.stream().anyMatch(inserted::contains);
     } finally {
-      sweeping.unlock();
+      sweeping.writeLock().unlock();
     }
     if (live)
       takeOutDead();
@@ -1281,11 +1324,11 @@ final class NativeGraphPath {
   private ByteBuffer heldRows(final int[] ids) {
     final int[] gone;
     final Set<Integer> except = new HashSet<>(absent);
-    sweeping.lock();
+    sweeping.writeLock().lock();
     try {
       gone = Stream.of(dead, arrived, departed).flatMap(Queue::stream).mapToInt(Integer::intValue).sorted().distinct().toArray();
     } finally {
-      sweeping.unlock();
+      sweeping.writeLock().unlock();
     }
     for (final int id : gone)
       except.add(id);
