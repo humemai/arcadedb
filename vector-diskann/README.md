@@ -62,6 +62,8 @@ Spherical 8-bit is not offered: at the pinned revision it fails to encode a 768d
 
 `native/build-platforms.sh <dir>` makes all of them on one Linux machine, with Zig as the linker; `LIBS=<dir> build.sh …` puts them into the jar.
 
+The [platform workflow](../.github/workflows/diskann-platforms.yml) compares the packaged notices with the locked crates, then builds one test JAR with the production Java binding and the native libraries. The same JAR runs on Linux (glibc and Alpine, x86-64 and ARM), macOS ARM, and Windows x86-64. The smoke test checks library selection, inserts, deletes, saves, reopens, and checks the nearest row and saved metadata. Run the module tests separately for database behavior.
+
 | folder in the jar | C library | tried |
 | --- | --- | --- |
 | `linux-x86_64` | glibc 2.28 or later | all tests |

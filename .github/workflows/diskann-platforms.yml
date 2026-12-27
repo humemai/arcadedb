@@ -1,0 +1,82 @@
+name: DiskANN platform checks
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'vector-diskann/**'
+      - '.github/workflows/diskann-platforms.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: vector-diskann
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: corretto
+          java-version: '25'
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.13.4'
+          enable-cache: false
+      - name: Install Rust targets and verify dependency notices
+        working-directory: vector-diskann/native
+        run: |
+          rustup show active-toolchain
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-gnu aarch64-unknown-linux-musl aarch64-apple-darwin x86_64-pc-windows-gnu
+          bash licenses.sh > "$RUNNER_TEMP/notices.txt"
+          diff -u ../src/main/resources/META-INF/arcadedb-diskann-licenses.txt "$RUNNER_TEMP/notices.txt"
+      - name: Package the production binding and all native libraries in one test JAR
+        run: |
+          src=src/main/java/com/arcadedb/index/vector/diskann
+          javac --release 22 -d classes "$src/BundledLibrary.java" "$src/DiskAnnGraph.java" ci/PlatformSmoke.java
+          bash native/build-platforms.sh classes/META-INF/native/arcadedb-diskann
+          jar --create --file smoke.jar --main-class com.arcadedb.index.vector.diskann.PlatformSmoke -C classes . -C src/main/resources META-INF/arcadedb-diskann-licenses.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: diskann-platform-test
+          path: vector-diskann/smoke.jar
+          if-no-files-found: error
+          retention-days: 1
+
+  smoke:
+    needs: build
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            platform: linux-aarch64
+          - runner: macos-15
+            platform: macos-aarch64
+          - runner: windows-latest
+            platform: windows-x86_64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: diskann-platform-test
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: corretto
+          java-version: '25'
+      - name: Load, write, reopen, and search
+        run: java --enable-native-access=ALL-UNNAMED -jar smoke.jar ${{ matrix.platform }}
+      - name: Repeat on Alpine Linux
+        if: runner.os == 'Linux'
+        run: |
+          docker run --rm -v "$PWD/smoke.jar:/smoke.jar:ro" amazoncorretto:25-alpine-jdk \
+            java --enable-native-access=ALL-UNNAMED -jar /smoke.jar ${{ matrix.platform }}-musl
