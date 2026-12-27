@@ -86,7 +86,7 @@ import java.util.stream.Stream;
  * <p>
  * The graph is loaded or built from the index's pages by {@code CREATE INDEX}, or else on first use. A committed put is inserted
  * before the index write lock is taken and before its id is published; a delete is applied only once the commit can no longer be
- * undone; a rollback deletes what its commit had inserted. The delta buffer stays empty and nothing is rebuilt. Commits are kept
+ * undone; a rollback deletes what its commit had inserted. The delta buffer stays empty. Commits are kept
  * out by the data file lock while the first graph is built.
  * <p>
  * A commit only notes the ids it deletes: taking a row out of the graph repairs the links around it, one row at a time and alone among
@@ -170,6 +170,11 @@ final class NativeGraphPath {
   private final    AtomicLong                 changes = new AtomicLong();
   private volatile long                       savedChanges;
   private volatile long                       triedChanges;
+  /** Center of the sample used by the spherical quantizer. Empty at 8 bits. Replaced with the graph under the build lock. */
+  private volatile double[]                   trained = new double[0];
+  private volatile long                       checkedChanges;
+  private volatile long                       driftChecks;
+  private volatile long                       retrained;
   /** Held while the saved files are replaced, and for {@link #beside} and {@link #saver}. */
   private final    Object                     files   = new Object();
   /** The save beside the commits whose file is still wanted. */
@@ -873,7 +878,7 @@ final class NativeGraphPath {
               final Set<Integer> unread = ConcurrentHashMap.newKeySet();
               unread.addAll(made.filled().unreadable());
               final CaughtUp caught = catchUp(made.graph(), rows.flip(), index.idsOfWholeEntries(guard), unread, guard);
-              done(made.graph(), ids.length, unread, caught, made.filled().readers(), start);
+              done(made, ids.length, unread, caught, start);
             } finally {
               absorbing.unlock();
             }
@@ -919,7 +924,7 @@ final class NativeGraphPath {
           try {
             final Set<Integer> unread = ConcurrentHashMap.newKeySet();
             unread.addAll(made.filled().unreadable());
-            done(made.graph(), ids.length, unread, null, made.filled().readers(), start);
+            done(made, ids.length, unread, null, start);
           } finally {
             if (made.graph() != graph)
               made.graph().close();
@@ -930,7 +935,7 @@ final class NativeGraphPath {
     }
   }
 
-  private record Made(NativeVectorGraph graph, Filled filled) {
+  private record Made(NativeVectorGraph graph, Filled filled, double[] center) {
   }
 
   /** A new graph holding the rows of {@code ids}, not yet published; null when no vector of them can be read. */
@@ -946,10 +951,13 @@ final class NativeGraphPath {
       }
       if (once.isEmpty())
         return null;
-      synchronized (apart) {
-        for (final float[] v : apart)
-          once.add(FloatBuffer.wrap(v));
-      }
+      // A replacement needs the live distribution. The first distinct rows may all be gone by now.
+      if (graph == null || index.getMetadata().graphCodeBits == 8 || once.size() < MIN_DISTINCT)
+        synchronized (apart) {
+          for (final float[] v : apart)
+            once.add(FloatBuffer.wrap(v));
+        }
+      final double[] center = index.getMetadata().graphCodeBits == 8 ? new double[0] : distribution(once).center();
       final List<float[]> sample = new ArrayList<>(once.size());
       for (final FloatBuffer v : once)
         sample.add(v.array());
@@ -962,7 +970,7 @@ final class NativeGraphPath {
       sample.clear();
       boolean done = false;
       try {
-        final Made made = new Made(built, fill(built, ids, null, guard));
+        final Made made = new Made(built, fill(built, ids, null, guard), center);
         done = true;
         return made;
       } finally {
@@ -994,17 +1002,17 @@ final class NativeGraphPath {
   }
 
   /** Publishes a graph just built and saves it. Commits are kept out. {@code caught}: with what came meanwhile, or null. */
-  private void done(final NativeVectorGraph built, final int rows, final Set<Integer> unread, final CaughtUp caught, final int readingThreads,
-      final long start) {
+  private void done(final Made made, final int rows, final Set<Integer> unread, final CaughtUp caught, final long start) {
+    final NativeVectorGraph built = made.graph();
     relinked += built.relink();
-    if (!publish(built, rows + 1L, unread, caught))
+    if (!publish(built, rows + 1L, unread, caught, made.center()))
       return;
     buildMillis = System.currentTimeMillis() - start;
-    readers = readingThreads;
+    readers = made.filled().readers();
     builds++;
     LogManager.instance().log(this, Level.INFO,
         "Built the native graph of index '%s' from its pages: %d rows (%d unreadable) in %d ms, reading on %d thread(s)",
-        index.getName(), rows, unread.size(), buildMillis, readingThreads);
+        index.getName(), rows, unread.size(), buildMillis, readers);
     write();
   }
 
@@ -1024,7 +1032,8 @@ final class NativeGraphPath {
    * Puts {@code next} in place, which still holds the deleted rows of {@code caught} and has no memory for others of it; false when a close
    * or a drop came meanwhile.
    */
-  private boolean publish(final NativeVectorGraph next, final long changed, final Set<Integer> unread, final CaughtUp caught) {
+  private boolean publish(final NativeVectorGraph next, final long changed, final Set<Integer> unread, final CaughtUp caught,
+      final double[] center) {
     final NativeVectorGraph old;
     synchronized (this) {
       if (closed) {
@@ -1041,6 +1050,8 @@ final class NativeGraphPath {
         savedChanges = changes.get();
       else
         changes.addAndGet(changed);
+      trained = center;
+      checkedChanges = changes.get() - (caught == null ? 0L : (long) caught.inserted() + caught.deleted());
       absent.clear();
       absent.addAll(unread);
       this.unread.retainAll(caught == null ? Set.of() : caught.waiting());
@@ -1188,7 +1199,8 @@ final class NativeGraphPath {
   private String tag() {
     final var metadata = index.getMetadata();
     return index.getName() + '|' + metadata.similarityFunction + '|' + metadata.dimensions + '|' + degree() + '|'
-        + metadata.maxConnections + '|' + metadata.beamWidth + '|' + metadata.alphaDiversityRelaxation + '|' + metadata.graphCodeBits;
+        + metadata.maxConnections + '|' + metadata.beamWidth + '|' + metadata.alphaDiversityRelaxation + '|' + metadata.graphCodeBits
+        + (metadata.graphCodeBits == 8 ? "" : "|center1");
   }
 
   /**
@@ -1313,12 +1325,109 @@ final class NativeGraphPath {
     }
   }
 
+  // ---------------------------------------------------------------- drift of the spherical codes
+
+  private record Distribution(double[] center, double variance) {
+    boolean farFrom(final double[] origin) {
+      double squared = 0;
+      for (int d = 0; d < center.length; d++) {
+        final double difference = center[d] - origin[d];
+        squared += difference * difference;
+      }
+      // One current RMS radius. A few outliers increase the radius faster than they move the mean.
+      return variance > 0 && squared > variance;
+    }
+  }
+
+  /** Mean and mean squared distance to it, in the coordinates the quantizer sees (unit rows for cosine). */
+  private Distribution distribution(final Set<FloatBuffer> sample) {
+    final boolean cosine = distance() == NativeVectorGraph.Distance.COSINE;
+    final double[] mean = new double[index.getMetadata().dimensions];
+    double sum = 0;
+    int n = 0;
+    for (final FloatBuffer row : sample) {
+      final float[] v = row.array();
+      double scale = 1;
+      if (cosine) {
+        double squared = 0;
+        for (final float x : v)
+          squared += (double) x * x;
+        scale = 1 / Math.sqrt(squared);
+      }
+      n++;
+      for (int d = 0; d < mean.length; d++) {
+        final double value = v[d] * scale;
+        final double delta = value - mean[d];
+        mean[d] += delta / n;
+        sum += delta * (value - mean[d]);
+      }
+    }
+    return new Distribution(mean, sum / n);
+  }
+
+  private boolean checkDue() {
+    return trained.length > 0 && graph != null && changes.get() - checkedChanges >= Math.max(64, index.vectorIndex().size() / 5);
+  }
+
+  /** The count only schedules a check. Look at live rows, so deletes, aborted commits and a brief burst of unusual inserts cannot
+   * pass for a lasting move. Hold the build lock through the decision and replacement, just as for REBUILD INDEX. */
+  private void checkDrift() {
+    final WorkGuard guard = WorkGuard.forCommandDeadline(null);
+    index.underGraphBuildLock(guard, () -> {
+      // A schema change or close may hold the database exclusively and wait for this lock. Never wait for it here.
+      if (checkDue() && index.getDatabase().getEmbedded() instanceof final LocalDatabase database)
+        database.tryExecuteInReadLock(() -> checkDrift(guard));
+    });
+  }
+
+  private void checkDrift(final WorkGuard guard) {
+    final NativeVectorGraph current = graph;
+    if (closed || current == null || trained.length == 0)
+      return;
+    final Set<FloatBuffer> sample = new LinkedHashSet<>();
+    // Wait for the commit that scheduled us. Reading the vectors themselves does not keep commits out.
+    index.withCommitsKeptOut(() -> checkedChanges = changes.get());
+    try (final CommittedReadScope ignored = CommittedReadScope.open(index.getDatabase())) {
+      final VectorLocationIndex locations = index.vectorIndex();
+      final int size = locations.size();
+      final int wanted = Math.min(1024, size);
+      final var ids = locations.getAllVectorIds().iterator();
+      final var random = new java.util.Random(0x417263616465L);
+      int position = 0;
+      for (int i = 0; i < wanted && !closed; i++) {
+        final int target = random.nextInt((int) ((long) i * size / wanted), (int) ((long) (i + 1) * size / wanted));
+        while (position < target && ids.hasNext()) {
+          ids.nextInt();
+          position++;
+        }
+        if (!ids.hasNext())
+          break;
+        final float[] v = index.readPersistedVectorArray(ids.nextInt());
+        position++;
+        if (v != null)
+          sample.add(FloatBuffer.wrap(v));
+      }
+    }
+    driftChecks++;
+    if (sample.size() >= MIN_DISTINCT && distribution(sample).farFrom(trained) && graph == current && !closed) {
+      sample.clear();
+      final int before = builds;
+      rebuild(guard);
+      if (builds != before)
+        retrained++;
+    }
+  }
+
   // ---------------------------------------------------------------- the save beside the commits
+
+  private boolean saveDue() {
+    final long since = changes.get() - Math.max(savedChanges, triedChanges);
+    return since > SAVE_AFTER && since > index.vectorIndex().size() / 10;
+  }
 
   /** Starts a save on a thread of its own when enough rows changed; the calling thread may be committing, and goes on. */
   private void saveWhenDue() {
-    final long since = changes.get() - Math.max(savedChanges, triedChanges);
-    if (since <= SAVE_AFTER || since <= index.vectorIndex().size() / 10)
+    if (closed || (!saveDue() && !checkDue()))
       return;
     synchronized (files) {
       if (closed || saver != null || index.getDatabase().getMode() != ComponentFile.MODE.READ_WRITE)
@@ -1337,11 +1446,24 @@ final class NativeGraphPath {
   private void saveBeside() {
     final DatabaseInternal database = index.getDatabase();
     final long start = System.currentTimeMillis();
-    // a failed save is not tried again before as many rows changed once more
-    triedChanges = changes.get();
+    final long atStart = changes.get();
     Taken taken = null;
     try {
       DatabaseContext.INSTANCE.init(database);
+      if (checkDue())
+        try {
+          checkDrift();
+        } catch (final RuntimeException e) {
+          LogManager.instance().log(this, Level.WARNING, "Could not check or retrain the native graph of index '%s': %s",
+              index.getName(), e.toString());
+        } finally {
+          // A failed check must not start another thread immediately.
+          checkedChanges = Math.max(checkedChanges, atStart);
+        }
+      if (closed || !saveDue())
+        return;
+      // a failed save is not tried again before as many rows changed once more
+      triedChanges = changes.get();
       final Taken[] out = new Taken[1];
       index.underNativeBuildLocks(WorkGuard.forCommandDeadline(null), () -> {
         absorbing.lock();
@@ -1391,7 +1513,8 @@ final class NativeGraphPath {
         saver = null;
       }
       // as many rows may have changed meanwhile
-      saveWhenDue();
+      if (changes.get() != atStart)
+        saveWhenDue();
     }
   }
 
@@ -1424,7 +1547,11 @@ final class NativeGraphPath {
     }
   }
 
-  private static byte[] bytes(final ByteBuffer rows) {
+  private byte[] bytes(final ByteBuffer rows) {
+    if (trained.length > 0)
+      rows.putLong(changes.get() - checkedChanges);
+    for (final double value : trained)
+      rows.putDouble(value);
     return rows.position() == rows.capacity() ? rows.array() : Arrays.copyOf(rows.array(), rows.position());
   }
 
@@ -1447,7 +1574,7 @@ final class NativeGraphPath {
     if (gone.length == 0)
       return live;
     live.flip();
-    final ByteBuffer rows = ByteBuffer.allocate(Math.addExact(live.limit(), Math.multiplyExact(gone.length, SNAPSHOT_ROW_BYTES)));
+    final ByteBuffer rows = rowBuffer(Math.addExact(live.limit() / SNAPSHOT_ROW_BYTES, gone.length));
     int i = 0;
     while (live.hasRemaining() || i < gone.length)
       if (i == gone.length || live.hasRemaining() && live.getInt(live.position()) < gone[i])
@@ -1457,10 +1584,15 @@ final class NativeGraphPath {
     return rows;
   }
 
+  private ByteBuffer rowBuffer(final int count) {
+    final int extra = trained.length == 0 ? 0 : Long.BYTES + trained.length * Double.BYTES;
+    return ByteBuffer.allocate(Math.addExact(Math.multiplyExact(count, SNAPSHOT_ROW_BYTES), extra));
+  }
+
   /** Id and record of the rows of {@code ids}, ascending, without those of {@code except}. */
   private ByteBuffer rowTable(final int[] ids, final Set<Integer> except) {
     final VectorLocationIndex locations = index.vectorIndex();
-    final ByteBuffer rows = ByteBuffer.allocate(Math.multiplyExact(ids.length, SNAPSHOT_ROW_BYTES));
+    final ByteBuffer rows = rowBuffer(ids.length);
     for (final int id : ids) {
       final RID rid = except.contains(id) ? null : locations.getRid(id);
       if (rid != null)
@@ -1543,17 +1675,29 @@ final class NativeGraphPath {
       limitMemory();
       final NativeVectorGraph.Saved saved = implementation.load(file, distance(), index.getMetadata().dimensions, tag());
       loaded = saved.graph();
-      if (saved.payload().length % SNAPSHOT_ROW_BYTES != 0)
+      final ByteBuffer rows = ByteBuffer.wrap(saved.payload());
+      final double[] center = new double[index.getMetadata().graphCodeBits == 8 ? 0 : index.getMetadata().dimensions];
+      final int end = rows.limit() - (center.length == 0 ? 0 : Long.BYTES + center.length * Double.BYTES);
+      if (end < 0 || end % SNAPSHOT_ROW_BYTES != 0)
         throw new IllegalStateException("its row table is cut short");
+      final long unchecked = center.length == 0 ? 0 : rows.getLong(end);
+      for (int i = 0; i < center.length; i++)
+        center[i] = rows.getDouble(end + Long.BYTES + i * Double.BYTES);
+      rows.limit(end);
       final Set<Integer> unread = ConcurrentHashMap.newKeySet();
-      final CaughtUp caught = catchUp(loaded, ByteBuffer.wrap(saved.payload()), ids, unread, guard);
+      final CaughtUp caught = catchUp(loaded, rows, ids, unread, guard);
       if (loaded.size() > (long) ids.length + caught.gone().length)
         throw new IllegalStateException("it holds " + loaded.size() + " rows, the pages " + ids.length);
       // also when no row had to be caught up: a graph saved beside writes is a picture of no single moment
       final long linked = loaded.relink();
       relinked += linked;
       taken = true;
-      if (publish(loaded, linked + caught.inserted() + caught.deleted(), unread, caught)) {
+      if (publish(loaded, linked + caught.inserted() + caught.deleted(), unread, caught, center)) {
+        // Even a clean close may have saved the old graph before the check could run.
+        if (center.length > 0) {
+          checkedChanges -= unchecked;
+          saveWhenDue();
+        }
         loadMillis = System.currentTimeMillis() - start;
         loads++;
         inserted = caught.inserted();
@@ -1825,6 +1969,8 @@ final class NativeGraphPath {
 
   void stats(final Map<String, Long> stats) {
     stats.put("nativeGraphBuilds", (long) builds);
+    stats.put("nativeGraphDriftChecks", driftChecks);
+    stats.put("nativeGraphRetrained", retrained);
     stats.put("nativeGraphBuildMillis", buildMillis);
     stats.put("nativeGraphReaderThreads", (long) readers);
     stats.put("nativeGraphLoads", (long) loads);

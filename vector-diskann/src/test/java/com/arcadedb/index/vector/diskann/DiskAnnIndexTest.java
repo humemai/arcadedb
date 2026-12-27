@@ -437,6 +437,71 @@ class DiskAnnIndexTest {
   }
 
   @Test
+  void onlySphericalCodesRetrainWhenTheLiveRowsMoveFar() throws InterruptedException {
+    for (final int bits : new int[] { 4, 2, 1, 8 }) {
+      final List<RID> rids = new ArrayList<>();
+      final float[][] data = vectors(512, 1);
+      try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("shift" + bits).toString())) {
+        try (final Database db = create(factory, data, rids, NATIVE + ", \"graphCodeBits\": " + bits)) {
+          final float[][] still = vectors(data.length, 2);
+          // A whole replacement from the original distribution, with one outlier.
+          still[0][0] = 1000;
+          db.transaction(() -> {
+            for (int i = 0; i < still.length; i++)
+              update(db, rids.get(i), still[i]);
+          });
+          awaitNoSaveBeside();
+          assertThat(stat(db, "nativeGraphDriftChecks")).isEqualTo(bits == 8 ? 0 : 1);
+          assertThat(stat(db, "nativeGraphBuilds")).isEqualTo(1);
+        }
+        try (final Database db = factory.open()) {
+          search(db, data[1]);
+          assertThat(stat(db, "nativeGraphLoads")).isEqualTo(1);
+          final float[][] moved = vectors(data.length, 3);
+          db.transaction(() -> {
+            for (int i = 0; i < moved.length; i++) {
+              for (int d = 0; d < DIMENSIONS; d++)
+                moved[i][d] += 3;
+              update(db, rids.get(i), moved[i]);
+            }
+          });
+          awaitNoSaveBeside();
+          assertThat(stat(db, "nativeGraphBuilds")).as("%d bits", bits).isEqualTo(bits == 8 ? 0 : 1);
+          assertThat(stat(db, "nativeGraphRetrained")).isEqualTo(bits == 8 ? 0 : 1);
+          assertThat(search(db, moved[17])).contains(rids.get(17));
+        }
+        try (final Database db = factory.open()) {
+          search(db, data[0]);
+          awaitNoSaveBeside();
+          assertThat(stat(db, "nativeGraphLoads")).isEqualTo(1);
+          assertThat(stat(db, "nativeGraphBuilds")).isZero();
+        }
+      }
+    }
+  }
+
+  @Test
+  void gradualEuclideanDriftIsMeasuredFromTheTrainingRows() throws InterruptedException {
+    final float[][] data = vectors(1200, 7);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("gradual").toString());
+        final Database db = create(factory, data, rids, "EUCLIDEAN", NATIVE + ", \"graphCodeBits\": 2")) {
+      for (int step = 1; step <= 5; step++) {
+        db.transaction(() -> {
+          for (int i = 0; i < data.length; i++) {
+            for (int d = 0; d < DIMENSIONS; d++)
+              data[i][d] += 0.1f;
+            update(db, rids.get(i), data[i]);
+          }
+        });
+        awaitNoSaveBeside();
+        assertThat(stat(db, "nativeGraphRetrained")).as("step %d", step).isEqualTo(step < 4 ? 0 : 1);
+      }
+      assertThat(search(db, data[10])).contains(rids.get(10));
+    }
+  }
+
+  @Test
   void theRerankFactorIsASettingOfTheIndexAndOfAQuery() {
     final float[][] data = vectors(ROWS, 1);
     final float[][] queries = vectors(50, 3);
