@@ -4259,6 +4259,19 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * @return the vector, in {@code scratch} or in an array never to be modified, or {@code null} as above
    */
   float[] readPersistedVectorArray(final int vectorId, final StoredVectorReader reader, final float[] scratch) {
+    // locations that cannot be loaded are no unreadable vector: that failure goes to the caller
+    vectorIndex();
+    try {
+      return readPersistedVectorOrFail(vectorId, reader, scratch);
+    } catch (final Exception e) {
+      LogManager.instance().log(this, Level.FINE,
+          "Could not read back vector id=%d of index '%s': %s", vectorId, indexName, e.getMessage());
+      return null;
+    }
+  }
+
+  /** As {@link #readPersistedVectorArray}, but a read that failed, and may not fail again, is an exception: null says there is no vector. */
+  float[] readPersistedVectorOrFail(final int vectorId, final StoredVectorReader reader, final float[] scratch) {
     final VectorLocationIndex locations = vectorIndex();
     if (locations == null)
       return null;
@@ -4268,38 +4281,31 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     if (offsetAndFlag == VectorLocationIndex.ABSENT)
       return null;
 
-    try {
-      // Quantized pages first (INT8/BINARY); returns null when the index stores no vector of its own.
-      float[] vector = readVectorFromOffset(VectorLocationIndex.offsetOf(offsetAndFlag),
-          VectorLocationIndex.isCompactedOf(offsetAndFlag));
+    // Quantized pages first (INT8/BINARY); returns null when the index stores no vector of its own.
+    float[] vector = readVectorFromOffset(VectorLocationIndex.offsetOf(offsetAndFlag),
+        VectorLocationIndex.isCompactedOf(offsetAndFlag));
 
-      if (vector == null) {
-        final RID rid = locations.getRid(vectorId);
-        if (rid == null)
-          return null;
-        // Read where the record lies on its page when it can be (issue #11298), through the record layer otherwise
-        try {
-          if (reader == null) {
-            final StoredVectorReader once = storedVectorReader();
-            vector = getDatabase().executeInReadLock(() -> once.read(rid, scratch));
-          } else
-            vector = reader.read(rid, scratch);
-        } catch (final IllegalArgumentException e) {
-          // WARNING, not FINE: an index whose vectors cannot be read back is silently losing rows from searches.
-          LogManager.instance().log(this, Level.WARNING,
-              "Vector property '%s' has an unsupported type (RID=%s, vectorId=%d): %s",
-              vectorPropertyName(), rid, vectorId, e.getMessage());
-          return null;
-        }
+    if (vector == null) {
+      final RID rid = locations.getRid(vectorId);
+      if (rid == null)
+        return null;
+      // Read where the record lies on its page when it can be (issue #11298), through the record layer otherwise
+      try {
+        if (reader == null) {
+          final StoredVectorReader once = storedVectorReader();
+          vector = getDatabase().executeInReadLock(() -> once.read(rid, scratch));
+        } else
+          vector = reader.read(rid, scratch);
+      } catch (final IllegalArgumentException e) {
+        // WARNING, not FINE: an index whose vectors cannot be read back is silently losing rows from searches.
+        LogManager.instance().log(this, Level.WARNING,
+            "Vector property '%s' has an unsupported type (RID=%s, vectorId=%d): %s",
+            vectorPropertyName(), rid, vectorId, e.getMessage());
+        return null;
       }
-
-      if (vector != null && vector.length == metadata.dimensions && !isUnscorable(vector))
-        return vector;
-    } catch (final Exception e) {
-      LogManager.instance().log(this, Level.FINE,
-          "Could not read back vector id=%d of index '%s': %s", vectorId, indexName, e.getMessage());
     }
-    return null;
+
+    return vector != null && vector.length == metadata.dimensions && !isUnscorable(vector) ? vector : null;
   }
 
   /**

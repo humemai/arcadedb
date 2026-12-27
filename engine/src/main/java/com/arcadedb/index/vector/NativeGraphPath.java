@@ -174,7 +174,7 @@ final class NativeGraphPath {
   /** Rows that replicated entries made live, and deleted, and the graph has not taken yet. Added under the index write lock. */
   private final    Queue<Integer>             arrived   = new ConcurrentLinkedQueue<>();
   private final    Queue<Integer>             departed  = new ConcurrentLinkedQueue<>();
-  /** Rows of {@link #arrived} whose vector could not be read: searches still rank them. */
+  /** Rows of {@link #arrived} whose vector could not be read: searches still rank them, and every search has them tried again. */
   private final    Set<Integer>               unread    = ConcurrentHashMap.newKeySet();
   /**
    * Held while noted rows are taken in, and while they must wait: from the list of live rows of a build or a load to its publication, and
@@ -411,13 +411,16 @@ final class NativeGraphPath {
   /** Refused when a sweep waits already: that one begins after this and sees everything there is now. */
   private void sweepLater() {
     sweeper.execute(() -> {
-      do
+      if (hasNotedRows() || !unread.isEmpty()) {
+        DatabaseContext.INSTANCE.init(index.getDatabase());
+        absorb(true);
+      }
+      while (takeOutOne())
         // between the deletes too, each of which takes long
         if (hasNotedRows()) {
           DatabaseContext.INSTANCE.init(index.getDatabase());
-          absorb();
+          absorb(false);
         }
-      while (takeOutOne());
     });
   }
 
@@ -554,7 +557,7 @@ final class NativeGraphPath {
    * Not done by the applying thread, which every database of the server waits for.
    */
   void takeInLater() {
-    if (hasNotedRows())
+    if (hasNotedRows() || !unread.isEmpty())
       sweepLater();
   }
 
@@ -573,19 +576,19 @@ final class NativeGraphPath {
 
   /**
    * Brings the graph up to date with the noted rows. Never waits for a build, a save, or a schema change that holds what it needs, and
-   * never fails: the rows stay noted then, and the next call takes them.
+   * never fails: the rows stay noted then, and the next call takes them. {@code unreadToo}: those that could not be read, once.
    */
-  private void absorb() {
+  private void absorb(final boolean unreadToo) {
     try {
       if (!(index.getDatabase().getEmbedded() instanceof final LocalDatabase database))
         return;
-      for (boolean first = true; !closed && hasNotedRows(); first = false) {
-        final boolean unreadToo = first;
+      for (boolean again = unreadToo; !closed && (again || hasNotedRows()); again = false) {
+        final boolean withUnread = again;
         final boolean[] taken = new boolean[1];
         database.tryExecuteInReadLock(() -> {
           if (absorbing.tryLock())
             try (final CommittedReadScope ignored = CommittedReadScope.open(index.getDatabase())) {
-              takeIn(unreadToo);
+              takeIn(withUnread);
               taken[0] = true;
             } finally {
               absorbing.unlock();
@@ -615,6 +618,8 @@ final class NativeGraphPath {
     }
     // empty when a compaction renumbered meanwhile: it dropped the graph too, and the next build reads every row
     final int[] ids = firstOf(arrived, ABSORBED_AT_ONCE);
+    if (ids.length == 0)
+      return;
     if (graph == null)
       // the next build or load reads it from the pages; only what the codes can be trained on is kept
       for (int i = 0; i < ids.length && wantsTrainingVectors(); i++) {
@@ -627,12 +632,15 @@ final class NativeGraphPath {
       final VectorLocationIndex locations = index.vectorIndex();
       final float[][] vectors = new float[ids.length][];
       for (int i = 0; i < ids.length; i++) {
-        vectors[i] = index.readPersistedVectorArray(ids[i]);
-        if (vectors[i] == null && locations.getRid(ids[i]) != null) {
-          // a save leaves it out, a search reads it again, and so does this the next time
-          absent.add(ids[i]);
-          unread.add(ids[i]);
+        try {
+          vectors[i] = index.readPersistedVectorOrFail(ids[i], null, null);
+        } catch (final RuntimeException e) {
+          if (locations.getRid(ids[i]) != null)
+            unread.add(ids[i]);
         }
+        if (vectors[i] == null && locations.getRid(ids[i]) != null)
+          // a save leaves it out
+          absent.add(ids[i]);
       }
       insertAll(ids, vectors);
       for (int i = 0; i < ids.length; i++)
