@@ -73,6 +73,7 @@ import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.within;
 
 /** The write path of an index with {@code graphImplementation: diskann}. Needs {@code -Darcadedb.diskann.library=<the built library>}. */
 @Timeout(value = 4, unit = TimeUnit.MINUTES)
@@ -123,6 +124,11 @@ class DiskAnnIndexTest {
 
   /** A database with {@code rows} rows and the index created over them. */
   private Database create(final DatabaseFactory factory, final float[][] data, final List<RID> rids, final String metadata) {
+    return create(factory, data, rids, "COSINE", metadata);
+  }
+
+  private Database create(final DatabaseFactory factory, final float[][] data, final List<RID> rids, final String similarity,
+      final String metadata) {
     final Database db = factory.create();
     final var type = db.getSchema().buildDocumentType().withName("Doc").withTotalBuckets(1).create();
     type.createProperty("vector", Type.ARRAY_OF_FLOATS);
@@ -132,7 +138,7 @@ class DiskAnnIndexTest {
         rids.add(db.newDocument("Doc").set("vector", v).save().getIdentity());
     });
     db.command("sql",
-        "CREATE INDEX ON Doc (vector) LSM_VECTOR METADATA {\"dimensions\": 32, \"similarity\": \"COSINE\"" + metadata + "}");
+        "CREATE INDEX ON Doc (vector) LSM_VECTOR METADATA {\"dimensions\": 32, \"similarity\": \"" + similarity + "\"" + metadata + "}");
     return db;
   }
 
@@ -189,6 +195,55 @@ class DiskAnnIndexTest {
       assertThat(index(db).getStats()).doesNotContainKey("nativeGraphBuilds");
       assertThat(index(db).toJSON().has("graphImplementation")).isFalse();
     }
+  }
+
+  @Test
+  void dotProductsFindTheLargestAlsoOfRowsOfDifferentLengths() {
+    for (final boolean unit : new boolean[] { true, false })
+      for (final int bits : new int[] { 8, 4, 2, 1 }) {
+        final Random random = new Random(7);
+        final float[][] data = vectors(ROWS, 1);
+        for (final float[] v : data)
+          // 1, or anything from 1/4 to 4
+          stretch(v, unit ? 1 : (float) Math.pow(4, 2 * random.nextDouble() - 1));
+        final List<RID> rids = new ArrayList<>();
+        final String what = (unit ? "unit rows, " : "rows of different lengths, ") + bits + " bits";
+        try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db" + unit + bits).toString());
+            final Database db = create(factory, data, rids, "DOT_PRODUCT", NATIVE + ", \"graphCodeBits\": " + bits)) {
+          assertThat(reader(db).usesNativeGraph()).isTrue();
+          int found = 0;
+          final float[][] queries = vectors(100, 5);
+          for (final float[] query : queries) {
+            final Set<RID> nearest = new HashSet<>();
+            IntStream.range(0, ROWS).boxed().sorted(Comparator.comparingDouble(i -> -dot(query, data[i]))).limit(10)
+                .forEach(i -> nearest.add(rids.get(i)));
+            found += (int) search(db, query).stream().filter(nearest::contains).count();
+          }
+          // 2 bits are few for 32 dimensions, for cosine and Euclidean too
+          assertThat(found / 1000.0).as(what).isGreaterThan(bits == 2 ? 0.85 : 0.98);
+
+          // a longer one than all others, after the search has looked how long they are
+          final float[] longer = queries[3].clone();
+          stretch(longer, 40);
+          final RID rid = add(db, longer);
+          assertThat(search(db, queries[3])).first().isEqualTo(rid);
+          assertThat(distance(db, queries[3], rid)).isCloseTo((float) -(1 + dot(queries[3], longer)) / 2, within(1e-3f));
+          assertThat(search(db, new float[DIMENSIONS])).as("a query of zeros").hasSize(10);
+        }
+      }
+  }
+
+  private static void stretch(final float[] v, final float length) {
+    final float by = (float) (length / Math.sqrt(dot(v, v)));
+    for (int i = 0; i < v.length; i++)
+      v[i] *= by;
+  }
+
+  private static double dot(final float[] a, final float[] b) {
+    double sum = 0;
+    for (int i = 0; i < a.length; i++)
+      sum += (double) a[i] * b[i];
+    return sum;
   }
 
   @Test

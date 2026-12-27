@@ -1463,10 +1463,9 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   private synchronized void selectGraphImplementation() {
     if (nativeGraph != null || LSMVectorIndexMetadata.GRAPH_JVECTOR.equals(metadata.graphImplementation))
       return;
-    if (metadata.quantizationType != VectorQuantizationType.NONE || metadata.encoding != VectorEncoding.FLOAT32
-        || metadata.similarityFunction == VectorSimilarityFunction.DOT_PRODUCT) {
+    if (metadata.quantizationType != VectorQuantizationType.NONE || metadata.encoding != VectorEncoding.FLOAT32) {
       LogManager.instance().log(this, Level.WARNING,
-          "Vector index '%s' uses JVector: '%s' serves unquantized FLOAT32, cosine or Euclidean", indexName,
+          "Vector index '%s' uses JVector: '%s' serves unquantized FLOAT32", indexName,
           metadata.graphImplementation);
       return;
     }
