@@ -6437,7 +6437,11 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       if (lifted != null)
         for (int i = 0; i < undo.tombstonedCount; i++) {
           final int id = undo.tombstonedIds[i];
-          if (nativeGraph == null && lifted.contains(id) && !buffered.contains(id) && !graphReaches(id)) {
+          if (nativeGraph != null) {
+            // rows of other nodes are taken in without the commits' locks, so one of these can have been left out as deleted
+            if (lifted.contains(id) && isReplicated())
+              nativeGraph.arrived(id);
+          } else if (lifted.contains(id) && !buffered.contains(id) && !graphReaches(id)) {
             deltaBuffer.addDeltaEntryAsIs(new DeltaVectorEntry(id, undo.tombstonedRids[i], null));
             buffered.add(id);
           }

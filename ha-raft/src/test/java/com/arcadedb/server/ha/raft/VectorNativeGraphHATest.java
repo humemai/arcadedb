@@ -26,6 +26,7 @@ import com.arcadedb.index.vector.LSMVectorIndex;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.utility.Pair;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledForJreRange;
 
 import java.io.File;
 import java.util.HashMap;
@@ -41,6 +42,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
@@ -52,6 +54,7 @@ import static org.awaitility.Awaitility.await;
  * Every check asks each node that the graph holds exactly the live rows, and that a filtered search is answered from the graph's codes,
  * not by scoring every row.
  */
+@EnabledForJreRange(minVersion = 22, disabledReason = "below it an index keeps its JVector graph (NativeGraphPath.provider)")
 class VectorNativeGraphHATest extends BaseRaftHATest {
   private static final String TYPE_NAME  = "Doc";
   private static final int    DIMENSIONS = 16;
@@ -129,6 +132,80 @@ class VectorNativeGraphHATest extends BaseRaftHATest {
 
     checkEveryNode();
     assertThat(stat(follower, "nativeGraphBuilds")).isEqualTo(1L);
+  }
+
+  @Test
+  void aFilteredSearchLooksAtEveryAllowedRowWhileOneWaits() throws Exception {
+    final int leader = setUpIndex();
+    final int follower = (leader + 1) % getServerCount();
+    checkEveryNode();
+
+    final CountDownLatch applying = new CountDownLatch(1);
+    final CountDownLatch searched = new CountDownLatch(1);
+    holdTheApplyingThreads(applying, searched);
+    try {
+      insert(leader, FIRST, 1);
+      assertThat(applying.await(60, TimeUnit.SECONDS)).as("a follower has the row and its graph does not").isTrue();
+      await().atMost(30, TimeUnit.SECONDS).until(() -> rids(follower).containsKey(FIRST));
+      final Map<Integer, RID> rids = rids(follower);
+      final Set<RID> allowed = Set.of(rids.get(FIRST), rids.get(7));
+      assertThat(search(follower, embedding(7, 0), allowed)).as("a row of the graph").isEqualTo(rids.get(7));
+      await().atMost(30, TimeUnit.SECONDS).untilAsserted(
+          () -> assertThat(search(follower, embedding(FIRST, 0), allowed)).as("the row that waits").isEqualTo(rids.get(FIRST)));
+    } finally {
+      searched.countDown();
+      BruteForceVectorGraph.beforeInsert = null;
+    }
+    checkEveryNode();
+  }
+
+  @Test
+  void aCompactionWhileRowsOfAnotherNodeAreTakenIn() throws Exception {
+    final int leader = setUpIndex();
+    final int follower = (leader + 1) % getServerCount();
+    update(leader, 0, 100);
+    checkEveryNode();
+
+    final CountDownLatch applying = new CountDownLatch(1);
+    final CountDownLatch compacted = new CountDownLatch(1);
+    holdTheApplyingThreads(applying, compacted);
+    final FutureTask<Boolean> compaction = new FutureTask<>(() -> {
+      final LSMVectorIndex index = vectorIndex(getServerDatabase(leader, getDatabaseName()));
+      index.scheduleCompaction();
+      return index.compact();
+    });
+    // more rows than are taken in at a time
+    final FutureTask<Void> writes = new FutureTask<>(() -> insert(follower, 1000, 2500), null);
+    try {
+      new Thread(writes).start();
+      assertThat(applying.await(60, TimeUnit.SECONDS)).isTrue();
+      new Thread(compaction).start();
+      // it either renumbers now, or waits for the entry
+      try {
+        compaction.get(3, TimeUnit.SECONDS);
+      } catch (final TimeoutException e) {
+        // waits
+      }
+    } finally {
+      compacted.countDown();
+      BruteForceVectorGraph.beforeInsert = null;
+    }
+    writes.get(60, TimeUnit.SECONDS);
+    compaction.get(60, TimeUnit.SECONDS);
+    checkEveryNode();
+  }
+
+  private static void holdTheApplyingThreads(final CountDownLatch there, final CountDownLatch until) {
+    BruteForceVectorGraph.beforeInsert = () -> {
+      if (!Thread.currentThread().getName().contains("StateMachineUpdater"))
+        return;
+      there.countDown();
+      try {
+        until.await(60, TimeUnit.SECONDS);
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    };
   }
 
   @Test
@@ -281,12 +358,13 @@ class VectorNativeGraphHATest extends BaseRaftHATest {
       search(server, embedding(0, 0), all);
 
       final long compared = stat(server, "nativeGraphFiltersCompared");
+      final long scored = stat(server, "nativeGraphFiltersScored");
       for (final Map.Entry<Integer, Integer> row : live.entrySet())
         assertThat(search(server, embedding(row.getKey(), row.getValue()), all)).as("server %d, id %d", server, row.getKey())
             .isEqualTo(rids.get(row.getKey()));
       assertThat(stat(server, "nativeGraphFiltersCompared") - compared).as("answered by the graph on server %d", server)
           .isEqualTo(live.size());
-      assertThat(stat(server, "nativeGraphFiltersScored")).as("scans on server %d", server).isZero();
+      assertThat(stat(server, "nativeGraphFiltersScored")).as("scans on server %d", server).isEqualTo(scored);
       // deleted rows leave the graph on a thread of their own
       await().atMost(30, TimeUnit.SECONDS)
           .untilAsserted(() -> assertThat(stat(server, "nativeGraphBytes")).as("rows in the graph of server %d", server)

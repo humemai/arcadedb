@@ -400,9 +400,19 @@ final class NativeGraphPath {
       deadCount.incrementAndGet();
       dead.add(ids[i]);
     }
-    // refused when one waits already: that one begins after this and sees these ids too
     if (count > 0)
-      sweeper.execute(this::takeOutDead);
+      sweepLater();
+  }
+
+  /** Refused when a sweep waits already: that one begins after this and sees everything there is now. */
+  private void sweepLater() {
+    sweeper.execute(() -> {
+      if (hasNotedRows()) {
+        DatabaseContext.INSTANCE.init(index.getDatabase());
+        absorb();
+      }
+      takeOutDead();
+    });
   }
 
   /** Takes every deleted row out of the graph; when it returns, no other thread is at one that was deleted before. */
@@ -526,7 +536,14 @@ final class NativeGraphPath {
 
   // ---------------------------------------------------------------- rows of other nodes
 
-  /** Under the index write lock, after the locations have it. */
+  private boolean hasNotedRows() {
+    return !arrived.isEmpty() || !departed.isEmpty();
+  }
+
+  /**
+   * Under the index write lock, after the locations have it. Also for a row whose delete was taken back: the graph may have lost it, or
+   * never got it, while it was not live. One it still has is ignored.
+   */
   void arrived(final int id) {
     arrived.add(id);
   }
@@ -545,7 +562,7 @@ final class NativeGraphPath {
       if (!(index.getDatabase().getEmbedded() instanceof final LocalDatabase database))
         return;
       // asked again after the lock is released: rows noted meanwhile found it held
-      while (!closed && (!arrived.isEmpty() || !departed.isEmpty())) {
+      while (!closed && hasNotedRows()) {
         final boolean[] taken = new boolean[1];
         database.tryExecuteInReadLock(() -> {
           if (absorbing.tryLock())
@@ -572,6 +589,9 @@ final class NativeGraphPath {
     final int[] gone = firstOf(departed, Integer.MAX_VALUE);
     for (int left = arrived.size(); left > 0; ) {
       final int[] ids = firstOf(arrived, Math.min(left, ABSORBED_AT_ONCE));
+      if (ids.length == 0)
+        // a compaction renumbered meanwhile: it emptied the queue and dropped the graph, and the next build reads every row
+        return;
       if (graph == null)
         // the next build or load reads it from the pages; only what the codes can be trained on is kept
         for (int i = 0; i < ids.length && wantsTrainingVectors(); i++) {
@@ -631,7 +651,9 @@ final class NativeGraphPath {
       stoppedByDeadline = true;
       throw e;
     } finally {
-      absorb();
+      // not here: a search that built the graph has a deadline
+      if (hasNotedRows())
+        sweepLater();
     }
   }
 
@@ -1332,8 +1354,9 @@ final class NativeGraphPath {
   List<Pair<RID, Float>> search(final float[] query, final int requestedK, final int efSearch, final int rerank,
       final Set<RID> allowList, final WorkGuard guard) {
     ensureBuilt(guard);
-    // rows the applying thread could not hand over
-    absorb();
+    // rows the applying thread could not hand over: ranked below, and taken in by the thread of the deletes
+    if (hasNotedRows())
+      sweepLater();
     final TransactionVectorOverlay overlay = index.transactionOverlay();
     return index.underSearchLocks("Error performing vector search", null, () -> {
       final VectorLocationIndex locations = index.vectorIndex();
@@ -1373,11 +1396,12 @@ final class NativeGraphPath {
               Integer.MAX_VALUE, ranking);
         }
       }
-      for (final int id : noted)
-        ranking.add(id);
       // rows no path of the graph reaches, or a graph that went away: score what is left, as a JVector search does. What a graph that failed
       // answered before is no reason to stop, however many rows it was
       final boolean scan = ranking.results.size() < k || gathered == Gathered.FAILED;
+      // after that question: they say nothing about the other rows, and a scan of a short list has not looked at any yet
+      for (final int id : noted)
+        ranking.add(id);
       if (ranking.filtered && k > 0)
         (scan ? scored : byCodes ? compared : walked).increment();
       if (scan)

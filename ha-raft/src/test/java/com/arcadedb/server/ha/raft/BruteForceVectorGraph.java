@@ -47,6 +47,8 @@ public class BruteForceVectorGraph implements NativeVectorGraph.Provider {
   static final AtomicInteger OPEN = new AtomicInteger();
   /** Run by the next creation of a graph, then forgotten. */
   static volatile Runnable beforeNextCreate;
+  /** Run before every insert while it is set, on the thread that inserts. */
+  static volatile Runnable beforeInsert;
 
   @Override
   public String name() {
@@ -96,6 +98,9 @@ public class BruteForceVectorGraph implements NativeVectorGraph.Provider {
 
     @Override
     public void insert(final long id, final float[] vector) {
+      final Runnable hook = beforeInsert;
+      if (hook != null)
+        hook.run();
       if (rows.putIfAbsent(id, vector.clone()) != null)
         REFUSED.incrementAndGet();
     }
