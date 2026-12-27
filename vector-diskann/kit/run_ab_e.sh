@@ -158,11 +158,12 @@ kit() {
     printf '%s\t%s\t%s\n' "$name" "$verdict" $((SECONDS - start)) | tee -a "$ST"
     return $code
 }
-# one number of the last process of an arm: the seconds of its build, or its searches per second with 4 threads
+# one number of the last process of an arm: the seconds of its build, if it saved its graph, or its searches per second with 4 threads at
+# the higher of the two recalls
 speed() {
     case "$1" in
-        build) jq -r --arg a "$2" 'select(.arm == $a and .phase == "build") | .complete_seconds' "$3" | tail -1 ;;
-        search) jq -r --arg a "$2" 'select(.arm == $a and .phase == "search" and .threads == 4) | .searches_per_second' "$3" | sort -g | tail -1 ;;
+        build) jq -r --arg a "$2" 'select(.arm == $a and .phase == "build" and .graph_saved) | .complete_seconds' "$3" | tail -1 ;;
+        search) jq -rs --arg a "$2" 'map(select(.arm == $a and .phase == "search" and .threads == 4)) | max_by(.effort).searches_per_second // empty' "$3" ;;
     esac
 }
 # least TASK ARM: halves the range between a heap that is enough and one that is not, on a scale of ratios, until they are 10% apart
@@ -171,26 +172,30 @@ least() {
     case "$HEAP" in *g) high=$(( ${HEAP%g} * 1024 )) ;; *m) high=${HEAP%m} ;; *) note "least-$task-$a" "FAILED (heap $HEAP)"; return 1 ;; esac
     low=64
     attempt() {
+        now=""; code=setup
         jq -c 'select(.phase | IN("build", "search", "memory") | not)' "$r_was" > "$seen" || return 1
+        if [ "$task" = build ]; then fresh "$ROWS/db" || return 1; else get_arm "$a" "" && fresh "$DB" || return 1; fi
         HEAP="${1}m"; R="$seen"; ST="$O/least-tries.tsv"  # a try with too little memory is no failure of the run
-        if [ "$task" = build ]; then fresh "$ROWS/db" && kit "least-build-$1-$a" build arm="$a" db="$W/db"
-        else get_arm "$a" "" && fresh "$DB" && kit "least-search-$1-$a" search arm="$a" db="$W/db" rids="$ROWS/rids" truth="$TRUTH"; fi
+        start=$SECONDS
+        if [ "$task" = build ]; then kit "least-build-$1-$a" build arm="$a" db="$W/db"
+        else kit "least-search-$1-$a" search arm="$a" db="$W/db" rids="$ROWS/rids" truth="$TRUTH"; fi
         code=$?; now="$(speed "$task" "$a" "$seen")"; HEAP=$heap_was; R=$r_was; ST=$st_was; return $code
     }
     keep() { best="$(jq -r --arg a "$a" --arg p "$([ "$task" = build ] && echo build || echo memory)" 'select(.arm == $a and .phase == $p) | .peak_outside_heap_bytes' "$seen" | tail -1)"; }
-    start=$SECONDS
     if ! attempt "$high" || [ -z "$now" ]; then
         [ "${code:-1}" != 3 ] || { note "least-$task-$a" "not in this build"; return 0; }
         note "least-$task-$a" "FAILED (with the full heap)"; return 1
     fi
-    took=$((SECONDS - start)); full=$now; keep; local at=$now; LIMIT=$((3 * took + 30))
+    took=$((SECONDS - start)); full=$now; keep; local at=$now; LIMIT=$((3 * took + 30)); [ $LIMIT -lt $limit_was ] || LIMIT=$limit_was
     while awk -v h=$high -v l=$low 'BEGIN { exit !(h > l * 1.1) }'; do
         mid=$(awk -v h=$high -v l=$low 'BEGIN { printf "%d", sqrt(h * l) }')
         if attempt "$mid" && [ -n "$now" ] && awk -v t="$task" -v f="$full" -v n="$now" 'BEGIN { exit !(t == "build" ? n <= f / 0.8 : n >= f * 0.8) }'; then
             high=$mid; at=$now; keep
+        elif [ "$code" = setup ]; then LIMIT=$limit_was; note "least-$task-$a" "FAILED (no database for a try)"; return 1
         else low=$mid; fi
     done
     LIMIT=$limit_was
+    [ "$low" != 64 ] || high="$high or less"  # no try was too small
     printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$task" "$a" "$high" "$(( ${best:-0} / 1000000 ))" "$full" "$at" >> "$O/least.tsv"
     note "least-$task-$a" ok
 }
