@@ -50,9 +50,9 @@ Spherical 8-bit is not offered: at the pinned revision it fails to encode a 768d
 | folder in the jar | C library | tried |
 | --- | --- | --- |
 | `linux-x86_64` | glibc 2.28 or later | all tests |
-| `linux-x86_64-musl` | musl (Alpine) | TRIED_MUSL |
-| `linux-aarch64`, `linux-aarch64-simd` | glibc 2.28 or later | TRIED_ARM |
-| `linux-aarch64-musl`, `linux-aarch64-musl-simd` | musl (Alpine) | TRIED_ARMMUSL |
+| `linux-x86_64-musl` | musl (Alpine) | all tests |
+| `linux-aarch64`, `linux-aarch64-simd` | glibc 2.28 or later | all tests of `-simd`, on an emulated processor |
+| `linux-aarch64-musl`, `linux-aarch64-musl-simd` | musl (Alpine) | all tests of both, on an emulated processor |
 | `macos-aarch64` | | built only |
 | `windows-x86_64` | | built only |
 
