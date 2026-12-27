@@ -339,6 +339,9 @@ pub fn load(path: &Path, dim: usize, similarity: Metric) -> Result<Loaded, LoadE
     let store = Store::new(saved_bytes, settings.max_degree).map_err(no_room)?;
     let mut ids = HashMap::new();
     let mut free_slots = HashSet::new();
+    // a row that was deleted and inserted again while a save went on beside is in the file at both places; which one stays is all the same, as the
+    // caller compares the rows with its records
+    let mut second = Vec::new();
     for slot in 0..slots as u32 {
         let state = i.u8()?;
         // slot by slot: a wrong count ends at the end of the file, before it takes memory
@@ -352,10 +355,14 @@ pub fn load(path: &Path, dim: usize, similarity: Metric) -> Result<Loaded, LoadE
                 // SAFETY: the store is not shared yet
                 i.0.read_exact(unsafe { store.code_mut(slot) })?;
                 store.set_id(slot, id);
-                if state == LIVE && (id >= 1 << 63 || ids.insert(id, slot).is_some()) {
-                    return Err(bad("an id twice or out of range").into());
+                if state == LIVE && id >= 1 << 63 {
+                    return Err(bad("an id out of range").into());
                 }
-                store.set_state(slot, state);
+                if state == LIVE && *ids.entry(id).or_insert(slot) != slot {
+                    second.push(slot);
+                } else {
+                    store.set_state(slot, state);
+                }
             }
             _ => return Err(bad("a slot state out of place").into()),
         }
@@ -384,6 +391,7 @@ pub fn load(path: &Path, dim: usize, similarity: Metric) -> Result<Loaded, LoadE
             }
             free.queue.push_back(x);
         }
+        free.queue.extend(second);
     }
     // links to free slots, which a save beside writes and deletes in general leave: the rows that take these slots are others
     let mut list = Vec::new();

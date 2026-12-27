@@ -35,8 +35,8 @@ import static java.lang.foreign.ValueLayout.JAVA_LONG;
 /**
  * The FFM binding of the native DiskANN3 graph (native/src/lib.rs): rows are caller ids, the graph holds codes and links in native memory.
  * <p>
- * Calls may come from any thread. Inserts run beside inserts and searches; the library itself runs delete, remap, walk, relink, and save alone among
- * writes, and {@link #saveBeside} with inserts, a part at a time. {@link #close()} waits for the calls that run and refuses later ones. Run with {@code --enable-native-access=ALL-UNNAMED}.
+ * Calls may come from any thread. Inserts and deletes run beside each other and beside searches; the library itself runs remap, walk, relink, and
+ * save alone among writes, and {@link #saveBeside} beside inserts and deletes, a part at a time. {@link #close()} waits for the calls that run and refuses later ones. Run with {@code --enable-native-access=ALL-UNNAMED}.
  */
 public final class DiskAnnGraph implements AutoCloseable {
   /** In the order of the library's numbers for them. */

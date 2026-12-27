@@ -439,6 +439,27 @@ fn a_save_beside_writes_leaves_out_later_rows_and_stops_when_told() {
     assert!(!path.exists());
 }
 
+/// What a save beside writes leaves when a row is deleted and inserted again meanwhile.
+#[test]
+fn a_file_with_a_row_twice_loads_with_the_row_once() {
+    let data = rows(300, 29);
+    let (g, _) = built(&data);
+    // SAFETY: a live handle that only this thread uses
+    let graph = unsafe { &(*g.0).graph };
+    let slot = graph.ids.lock()[&7];
+    graph.store.set_id(slot, 3);
+    let path = scratch("twice");
+    assert_eq!(g.save(&path, b"t"), DG_OK);
+    let loaded = load(&path, b"t").unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!((loaded.walk().0, loaded.live_slots()), (299, 299));
+    assert_eq!(loaded.insert(7, &data[7]), DG_OK);
+    assert_eq!(loaded.delete(3), DG_OK);
+    assert_eq!(loaded.insert(3, &data[3]), DG_OK);
+    assert_eq!(loaded.delete(3), DG_OK);
+    assert_eq!((loaded.walk().0, loaded.live_slots()), (299, 299));
+}
+
 #[test]
 fn saves_beside_inserts_and_deletes_load() {
     for seed in [31, 37, 41] {

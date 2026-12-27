@@ -498,7 +498,9 @@ final class NativeGraphPath {
           current.delete(id);
       } catch (final Throwable e) {
         // the row may still be in the graph, and nothing would take it out any more
-        failed.compareAndSet(null, new Failed(current, e));
+        // of several, an error, which the caller gets
+        failed.accumulateAndGet(new Failed(current, e),
+            (first, other) -> first == null || other.cause() instanceof Error && !(first.cause() instanceof Error) ? other : first);
       } finally {
         deadCount.decrementAndGet();
       }
