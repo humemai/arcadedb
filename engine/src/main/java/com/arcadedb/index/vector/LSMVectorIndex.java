@@ -1456,9 +1456,9 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     if (nativeGraph != null || LSMVectorIndexMetadata.GRAPH_JVECTOR.equals(metadata.graphImplementation))
       return;
     if (metadata.quantizationType != VectorQuantizationType.NONE || metadata.encoding != VectorEncoding.FLOAT32
-        || metadata.similarityFunction == VectorSimilarityFunction.DOT_PRODUCT || isReplicated()) {
+        || metadata.similarityFunction == VectorSimilarityFunction.DOT_PRODUCT) {
       LogManager.instance().log(this, Level.WARNING,
-          "Vector index '%s' uses JVector: '%s' serves unquantized FLOAT32, cosine or Euclidean, on a single node", indexName,
+          "Vector index '%s' uses JVector: '%s' serves unquantized FLOAT32, cosine or Euclidean", indexName,
           metadata.graphImplementation);
       return;
     }
@@ -1498,6 +1498,16 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       work.run();
     } finally {
       graphBuildLock.unlock();
+    }
+  }
+
+  /** Runs {@code work} while no replicated page changes the locations of this index. */
+  void withReplicatedRowsKeptOut(final Runnable work) {
+    lock.readLock().lock();
+    try {
+      work.run();
+    } finally {
+      lock.readLock().unlock();
     }
   }
 
@@ -5718,6 +5728,10 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   @Override
   public void replicatedApplyConcluded() {
     replicatedAppliesInFlight.decrementAndGet();
+    // every page of the entry is published, so the records of its rows can be read
+    final NativeGraphPath graph = nativeGraph;
+    if (graph != null)
+      graph.absorb();
   }
 
   /**
@@ -7821,6 +7835,14 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     // The buffer goes with this instance once the queries still holding it are done, and its successor charges its
     // own: left open, the payloads of every retired instance would be counted against the database for good (#12379)
     deltaBuffer.closeDeltaPayloadAccount();
+    // The successor builds or loads its own graph, and a search still here scores the rows without one. A replicated compaction
+    // gave it another data file: the saved graph of this one goes too
+    if (nativeGraph != null) {
+      nativeGraph.close();
+      final DatabaseInternal database = getDatabase();
+      if (database.getMode() == ComponentFile.MODE.READ_WRITE && !database.getSchema().existsIndex(indexName))
+        NativeGraphPath.deleteSnapshot(database, indexName);
+    }
   }
 
   /**
@@ -9324,9 +9346,12 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
               if (queued == null)
                 queued = new IntHashSet();
               if (queued.add(id)) {
-                // No payload: deltaVectorOf() reads the vector back when a search scores the entry, and skips the entry
-                // when it cannot - the record this transaction carries may not be applied yet, or already deleted
-                deltaBuffer.queueDeltaEntry(new DeltaVectorEntry(id, rid, null));
+                if (nativeGraph != null)
+                  nativeGraph.arrived(id);
+                else
+                  // No payload: deltaVectorOf() reads the vector back when a search scores the entry, and skips the entry
+                  // when it cannot - the record this transaction carries may not be applied yet, or already deleted
+                  deltaBuffer.queueDeltaEntry(new DeltaVectorEntry(id, rid, null));
                 ++inserted;
               }
             }
@@ -9336,6 +9361,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
             if (tombstoned.add(id)) {
               // Do not let the shared search cache pin a vector that no longer exists (issue #5412)
               searchCaches.evictFromSearchCaches(id);
+              if (nativeGraph != null)
+                nativeGraph.departed(id);
             }
           }
         }
@@ -9362,7 +9389,8 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
           if (graphState == GraphState.IMMUTABLE || graphState == GraphState.LOADING)
             this.graphState = GraphState.MUTABLE;
           mutationsSinceSerialize.addAndGet(inserted + removed);
-          mutated = true;
+          // a native graph takes the rows in itself, nothing is rebuilt
+          mutated = nativeGraph == null;
         }
       } finally {
         lock.writeLock().unlock();

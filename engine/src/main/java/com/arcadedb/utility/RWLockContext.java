@@ -156,6 +156,18 @@ public class RWLockContext {
   /**
    * Executes a callback in an exclusive lock.
    */
+  /** Runs {@code work} under the read lock when that is free now; false, and nothing run, when it is not. */
+  public boolean tryExecuteInReadLock(final Runnable work) {
+    if (!tryReadLock())
+      return false;
+    try {
+      work.run();
+      return true;
+    } finally {
+      releaseReadLock();
+    }
+  }
+
   public <RET> RET executeInWriteLock(final Callable<RET> callable) {
     final ReentrantReadWriteLock.WriteLock[] wl = writeLock();
     try {

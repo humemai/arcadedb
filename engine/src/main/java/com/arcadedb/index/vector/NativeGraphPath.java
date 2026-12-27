@@ -46,6 +46,7 @@ import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -72,6 +73,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 import java.util.logging.Level;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 /**
  * Everything an {@link LSMVectorIndex} does with a {@link NativeVectorGraph} instead of its JVector graph (prototype).
@@ -83,6 +85,10 @@ import java.util.stream.IntStream;
  * <p>
  * A commit only notes the ids it deletes: taking a row out of the graph repairs the links around it, one row at a time and alone among
  * writes, which would keep every other commit waiting. A thread of its own does that; a search drops the ids that are not live meanwhile.
+ * <p>
+ * On a replicated database, the entries of other nodes reach the pages without any of that and without those locks: the index notes the
+ * rows they change ({@link #arrived}, {@link #departed}), and {@link #absorb} brings the graph up to date once the entry is applied. A
+ * row stays noted until the graph has it, and a search ranks the noted rows beside what the graph answers.
  * <p>
  * The graph is saved with commits kept out after a build, after a compaction, and at close, and beside the commits, on a thread of
  * its own, when many rows changed since.
@@ -163,6 +169,16 @@ final class NativeGraphPath {
   private final    ReentrantLock              sweeping  = new ReentrantLock(true);
   private final    AtomicInteger              deadCount = new AtomicInteger();
   private final    ThreadPoolExecutor         sweeper;
+  /** Rows that replicated entries made live, and deleted, and the graph has not taken yet. Added under the index write lock. */
+  private final    Queue<Integer>             arrived   = new ConcurrentLinkedQueue<>();
+  private final    Queue<Integer>             departed  = new ConcurrentLinkedQueue<>();
+  /**
+   * Held while noted rows are taken in, and while they must wait: from the list of live rows of a build or a load to its publication, and
+   * while a save takes its row table. Whoever releases it calls {@link #absorb}, for those who found it held.
+   */
+  private final    ReentrantLock              absorbing = new ReentrantLock();
+  /** Rows read and inserted at a time, so that their vectors are not all in memory at once. */
+  private static final int                    ABSORBED_AT_ONCE = 1024;
 
   NativeGraphPath(final LSMVectorIndex index, final NativeVectorGraph.Provider implementation) {
     this.index = index;
@@ -429,8 +445,34 @@ final class NativeGraphPath {
 
   /** Under the index write lock and the data file lock, while a compaction renumbers: the new id of {@code oldIds[i]} is i. */
   void renumber(final int[] oldIds) {
+    // never waited for under the index write lock: an absorber mid-way holds old ids, so the graph goes and is built anew
+    if (!absorbing.tryLock()) {
+      final NativeVectorGraph busy = graph;
+      arrived.clear();
+      departed.clear();
+      if (busy != null)
+        discard(busy, "remap", new IllegalStateException("rows of other nodes were being taken in"));
+      return;
+    }
+    try {
+      renumberHeld(oldIds);
+    } finally {
+      absorbing.unlock();
+    }
+  }
+
+  private void renumberHeld(final int[] oldIds) {
+    for (Integer id = departed.poll(); id != null; id = departed.poll()) {
+      deadCount.incrementAndGet();
+      dead.add(id);
+    }
     // their ids are about to be given to other rows
     takeOutDead();
+    for (int i = arrived.size(); i > 0; i--) {
+      final int renamed = Arrays.binarySearch(oldIds, arrived.poll());
+      if (renamed >= 0)
+        arrived.add(renamed);
+    }
     final NativeVectorGraph current = graph;
     if (current == null)
       return;
@@ -482,17 +524,93 @@ final class NativeGraphPath {
     }
   }
 
+  // ---------------------------------------------------------------- rows of other nodes
+
+  /** Under the index write lock, after the locations have it. */
+  void arrived(final int id) {
+    arrived.add(id);
+  }
+
+  /** Under the index write lock, after the locations dropped it. */
+  void departed(final int id) {
+    departed.add(id);
+  }
+
+  /**
+   * Brings the graph up to date with the noted rows. Never waits and never fails: the applying thread of the replication calls it, and a
+   * build, a save, or a schema change may hold what it needs. They stay noted then, and the next call takes them.
+   */
+  void absorb() {
+    try {
+      if (!(index.getDatabase().getEmbedded() instanceof final LocalDatabase database))
+        return;
+      // asked again after the lock is released: rows noted meanwhile found it held
+      while (!closed && (!arrived.isEmpty() || !departed.isEmpty())) {
+        final boolean[] taken = new boolean[1];
+        database.tryExecuteInReadLock(() -> {
+          if (absorbing.tryLock())
+            try (final CommittedReadScope ignored = CommittedReadScope.open(index.getDatabase())) {
+              takeIn();
+              taken[0] = true;
+            } finally {
+              absorbing.unlock();
+            }
+        });
+        if (!taken[0])
+          return;
+      }
+    } catch (final RuntimeException e) {
+      LogManager.instance().log(this, Level.WARNING, "The native graph of index '%s' did not take in replicated rows: %s", e,
+          index.getName(), e.toString());
+    }
+  }
+
+  /** Under {@link #absorbing}. A row leaves its queue only after the graph has it, so a search finds it in one of the two. */
+  private void takeIn() {
+    final VectorLocationIndex locations = index.vectorIndex();
+    // the deleted ones first: a row is noted as new before it is noted as deleted, so it is not inserted after its delete
+    final int[] gone = firstOf(departed, Integer.MAX_VALUE);
+    for (int left = arrived.size(); left > 0; ) {
+      final int[] ids = firstOf(arrived, Math.min(left, ABSORBED_AT_ONCE));
+      if (graph == null)
+        // the next build or load reads it from the pages; only what the codes can be trained on is kept
+        for (int i = 0; i < ids.length && wantsTrainingVectors(); i++) {
+          final float[] v = index.readPersistedVectorArray(ids[i]);
+          if (v != null)
+            offerTrainingVector(v);
+        }
+      else {
+        // pending deletes first, one of them may be of an id that is live again
+        takeOutDead();
+        final float[][] vectors = new float[ids.length][];
+        for (int i = 0; i < ids.length; i++) {
+          vectors[i] = index.readPersistedVectorArray(ids[i]);
+          if (vectors[i] == null && locations.getRid(ids[i]) != null)
+            absent.add(ids[i]);
+        }
+        insertAll(ids, vectors);
+        // deleted while it was inserted
+        for (int i = 0; i < ids.length; i++)
+          if (vectors[i] != null && locations.getRid(ids[i]) == null)
+            delete(new int[] { ids[i] }, 1);
+      }
+      for (int i = 0; i < ids.length; i++)
+        arrived.poll();
+      left -= ids.length;
+    }
+    delete(gone, gone.length);
+    for (int i = 0; i < gone.length; i++)
+      departed.poll();
+  }
+
+  private static int[] firstOf(final Queue<Integer> queue, final int most) {
+    return queue.stream().limit(most).mapToInt(Integer::intValue).toArray();
+  }
+
   // ---------------------------------------------------------------- build
 
   /** Builds the graph from the pages unless it is there, or its vectors do not differ enough to train the codes on. */
   void ensureBuilt(final WorkGuard guard) {
-    // asked here too: at a schema load the database is not yet wrapped by its replication, so the index could not tell then.
-    // Never built on a replicated database, since replicated pages do not reach it: searches score every row.
-    if (index.isReplicated()) {
-      // loaded at the open, which comes before the replication
-      drop();
-      return;
-    }
     if (graph != null || closed)
       return;
     index.vectorIndex();
@@ -512,6 +630,8 @@ final class NativeGraphPath {
     } catch (final TimeoutException e) {
       stoppedByDeadline = true;
       throw e;
+    } finally {
+      absorb();
     }
   }
 
@@ -520,7 +640,7 @@ final class NativeGraphPath {
    * while it is built, into the old graph, and are kept out only while the new one catches up with them.
    */
   void rebuild(final WorkGuard guard) {
-    if (closed || index.isReplicated())
+    if (closed)
       return;
     index.vectorIndex();
     index.deriveDimensionsFromData();
@@ -555,10 +675,16 @@ final class NativeGraphPath {
         boolean done = false;
         try {
           index.withCommitsKeptOut(() -> {
-            final Set<Integer> unread = ConcurrentHashMap.newKeySet();
-            unread.addAll(made.filled().unreadable());
-            final CaughtUp caught = catchUp(made.graph(), rows.flip(), index.vectorIndex().getAllVectorIds().toArray(), unread, guard);
-            done(made.graph(), ids.length, unread, caught.gone(), made.filled().readers(), start);
+            // rows of other nodes wait from the list of live rows to the publication, so that the new graph gets them
+            absorbing.lock();
+            try {
+              final Set<Integer> unread = ConcurrentHashMap.newKeySet();
+              unread.addAll(made.filled().unreadable());
+              final CaughtUp caught = catchUp(made.graph(), rows.flip(), index.vectorIndex().getAllVectorIds().toArray(), unread, guard);
+              done(made.graph(), ids.length, unread, caught.gone(), made.filled().readers(), start);
+            } finally {
+              absorbing.unlock();
+            }
           });
           done = true;
         } finally {
@@ -567,6 +693,7 @@ final class NativeGraphPath {
         }
       }
     });
+    absorb();
   }
 
   /**
@@ -574,6 +701,16 @@ final class NativeGraphPath {
    * the committed state, not what a caller's transaction has written.
    */
   private void build(final boolean mayLoad, final WorkGuard guard) {
+    // rows of other nodes wait from the list of live rows to the publication: a replicated apply does not take the commits' locks
+    absorbing.lock();
+    try {
+      buildFromPages(mayLoad, guard);
+    } finally {
+      absorbing.unlock();
+    }
+  }
+
+  private void buildFromPages(final boolean mayLoad, final WorkGuard guard) {
     final long start = System.currentTimeMillis();
     try (final CommittedReadScope ignored = CommittedReadScope.open(index.getDatabase())) {
       final int[] ids = index.vectorIndex().getAllVectorIds().toArray();
@@ -660,19 +797,6 @@ final class NativeGraphPath {
 
   private int degree() {
     return Math.max(1, index.getMetadata().maxConnections * 7 / 8);
-  }
-
-  private void drop() {
-    if (graph == null)
-      return;
-    final NativeVectorGraph current;
-    synchronized (this) {
-      current = graph;
-      graph = null;
-    }
-    stopSaveBeside();
-    if (current != null)
-      current.close();
   }
 
   /** Puts {@code next} in place, which still holds the deleted rows {@code gone}; false when a close or a drop came meanwhile. */
@@ -901,6 +1025,7 @@ final class NativeGraphPath {
       return;
     try {
       index.underNativeBuildLocks(WorkGuard.forCommandDeadline(null), this::write);
+      absorb();
     } catch (final RuntimeException e) {
       LogManager.instance().log(this, Level.WARNING,
           "The native graph of index '%s' was not saved (%s): the next open brings an older one up to date, or builds", index.getName(),
@@ -916,10 +1041,17 @@ final class NativeGraphPath {
       return;
     stopSaveBeside();
     final long start = System.currentTimeMillis();
+    // the graph must not take rows of other nodes while it is written
+    absorbing.lock();
     try {
       // the rows the graph holds: one it could not take is left out, so that a load tries it again
-      final int[] ids = index.vectorIndex().getAllVectorIds().toArray();
-      final ByteBuffer rows = heldRows(ids);
+      final int[][] ids = new int[1][];
+      final ByteBuffer[] table = new ByteBuffer[1];
+      index.withReplicatedRowsKeptOut(() -> {
+        ids[0] = index.vectorIndex().getAllVectorIds().toArray();
+        table[0] = heldRows(ids[0]);
+      });
+      final ByteBuffer rows = table[0];
       final long mark = mark();
       // no mark while the file is replaced: a stop in between leaves a graph that the next open does not take
       Files.deleteIfExists(markFile());
@@ -927,10 +1059,12 @@ final class NativeGraphPath {
       Files.writeString(markFile(), Long.toString(mark));
       savedChanges = count;
       saves++;
-      LogManager.instance().log(this, Level.INFO, "Saved the native graph of index '%s': %d rows in %d ms", index.getName(), ids.length,
-          System.currentTimeMillis() - start);
+      LogManager.instance().log(this, Level.INFO, "Saved the native graph of index '%s': %d rows in %d ms", index.getName(),
+          ids[0].length, System.currentTimeMillis() - start);
     } catch (final RuntimeException | IOException e) {
       LogManager.instance().log(this, Level.WARNING, "The native graph of index '%s' was not saved: %s", index.getName(), e.toString());
+    } finally {
+      absorbing.unlock();
     }
   }
 
@@ -964,7 +1098,15 @@ final class NativeGraphPath {
     try {
       DatabaseContext.INSTANCE.init(database);
       final Taken[] out = new Taken[1];
-      index.underNativeBuildLocks(WorkGuard.forCommandDeadline(null), () -> out[0] = take());
+      index.underNativeBuildLocks(WorkGuard.forCommandDeadline(null), () -> {
+        absorbing.lock();
+        try {
+          index.withReplicatedRowsKeptOut(() -> out[0] = take());
+        } finally {
+          absorbing.unlock();
+        }
+      });
+      absorb();
       taken = out[0];
       if (taken == null)
         return;
@@ -1042,18 +1184,21 @@ final class NativeGraphPath {
   }
 
   /**
-   * The table of a saved graph: the rows of the live {@code ids} that it holds, and the deleted ones still in it, with no record, which a
-   * load takes out.
+   * The table of a saved graph: the rows of the live {@code ids} that it holds, and with no record the deleted ones still in it and the
+   * noted ones of other nodes, which it may or may not hold. A load takes those out, and inserts the live ones again.
    */
   private ByteBuffer heldRows(final int[] ids) {
     final int[] gone;
+    final Set<Integer> except = new HashSet<>(absent);
     sweeping.lock();
     try {
-      gone = dead.stream().mapToInt(Integer::intValue).sorted().distinct().toArray();
+      gone = Stream.of(dead, arrived, departed).flatMap(Queue::stream).mapToInt(Integer::intValue).sorted().distinct().toArray();
     } finally {
       sweeping.unlock();
     }
-    final ByteBuffer live = rowTable(ids, absent);
+    for (final int id : gone)
+      except.add(id);
+    final ByteBuffer live = rowTable(ids, except);
     if (gone.length == 0)
       return live;
     live.flip();
@@ -1187,6 +1332,8 @@ final class NativeGraphPath {
   List<Pair<RID, Float>> search(final float[] query, final int requestedK, final int efSearch, final int rerank,
       final Set<RID> allowList, final WorkGuard guard) {
     ensureBuilt(guard);
+    // rows the applying thread could not hand over
+    absorb();
     final TransactionVectorOverlay overlay = index.transactionOverlay();
     return index.underSearchLocks("Error performing vector search", null, () -> {
       final VectorLocationIndex locations = index.vectorIndex();
@@ -1197,6 +1344,8 @@ final class NativeGraphPath {
       final int beam = efSearch > 0 ? efSearch : index.getMetadata().efSearchConfigured ? index.getMetadata().efSearch :
           LSMVectorIndex.DEFAULT_SEARCH_BEAM_FLOOR;
       final boolean byGraph = graph != null && !index.isUnscorable(query);
+      // read before the graph is asked: a row leaves the queue only once the graph has it
+      final int[] noted = byGraph ? firstOf(arrived, Integer.MAX_VALUE) : new int[0];
       final int rows = locations.size();
       int[] listed = null;
       Gathered gathered = Gathered.GIVEN_UP;
@@ -1224,6 +1373,8 @@ final class NativeGraphPath {
               Integer.MAX_VALUE, ranking);
         }
       }
+      for (final int id : noted)
+        ranking.add(id);
       // rows no path of the graph reaches, or a graph that went away: score what is left, as a JVector search does. What a graph that failed
       // answered before is no reason to stop, however many rows it was
       final boolean scan = ranking.results.size() < k || gathered == Gathered.FAILED;
@@ -1422,6 +1573,8 @@ final class NativeGraphPath {
     final NativeVectorGraph current = graph;
     graph = null;
     dead.clear();
+    arrived.clear();
+    departed.clear();
     sweeper.shutdown();
     if (current != null)
       current.close();
