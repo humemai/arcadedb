@@ -293,7 +293,7 @@ public class BucketLSMVectorIndexBuilder extends BucketIndexBuilder {
    */
   @Override
   public Index create() {
-    vectorMetadata().takeQuantizationAsCodes();
+    metadata = vectorMetadata().withQuantizationAsCodes();
     if (dimensionsDeclared)
       LSMVectorIndexMetadata.checkDimensionsBound(vectorMetadata().dimensions, database.getConfiguration());
     if (graphParametersDeclared)

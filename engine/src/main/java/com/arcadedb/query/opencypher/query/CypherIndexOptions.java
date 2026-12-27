@@ -276,6 +276,9 @@ final class CypherIndexOptions {
     settings.remove("similarity");
 
     settings.remove("quantization");
+    // the quantization alone would not say it when the index was declared with both
+    if (metadata.declaredQuantization() != metadata.quantizationType)
+      settings.put("graphCodeBits", metadata.graphCodeBits);
     switch (metadata.declaredQuantization()) {
     case NONE -> config.put(VECTOR_QUANTIZATION_TYPE, "none");
     case INT8 -> config.put(VECTOR_QUANTIZATION_TYPE, "scalar");

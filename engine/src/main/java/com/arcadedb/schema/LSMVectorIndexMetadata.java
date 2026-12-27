@@ -111,7 +111,7 @@ public class LSMVectorIndexMetadata extends IndexMetadata {
   private boolean                 graphCodeBitsConfigured;
   /**
    * The quantization that {@link #graphCodeBits} came from, or {@code null}. {@link #quantizationType} is about the index pages, which hold
-   * no codes for a graph that has its own: see {@link #takeQuantizationAsCodes}.
+   * no codes for a graph that has its own: see {@link #withQuantizationAsCodes}.
    */
   private VectorQuantizationType  graphQuantization;
   /** Candidates per wanted row that a {@code diskann} search scores again on the stored vectors; 0: chosen by {@link #graphCodeBits}. */
@@ -296,20 +296,23 @@ public class LSMVectorIndexMetadata extends IndexMetadata {
 
   /**
    * Of an index that is about to be created: a graph other than JVector's has codes of its own, so for it a quantization says how small they
-   * are, and the index pages hold no second set.
+   * are, and the index pages hold no second set. A copy when that changes something: this may be the definition of an index that exists.
    */
-  void takeQuantizationAsCodes() {
+  LSMVectorIndexMetadata withQuantizationAsCodes() {
     if (GRAPH_JVECTOR.equals(graphImplementation) || quantizationType == VectorQuantizationType.NONE)
-      return;
-    if (!graphCodeBitsConfigured)
-      graphCodeBits = switch (quantizationType) {
+      return this;
+    final LSMVectorIndexMetadata copy = copy(typeName, propertyNames == null ? null : propertyNames.toArray(new String[0]),
+        associatedBucketId);
+    if (!graphCodeBitsConfigured && graphCodeBits == 8)
+      copy.graphCodeBits = switch (quantizationType) {
         case NONE, INT8 -> 8;
         case BINARY -> 1;
         // what its default, a byte for four dimensions, comes to
         case PRODUCT -> 2;
       };
-    graphQuantization = quantizationType;
-    quantizationType = VectorQuantizationType.NONE;
+    copy.graphQuantization = quantizationType;
+    copy.quantizationType = VectorQuantizationType.NONE;
+    return copy;
   }
 
   /** The quantization the index was declared with, whether the index pages hold its codes or the graph does. */

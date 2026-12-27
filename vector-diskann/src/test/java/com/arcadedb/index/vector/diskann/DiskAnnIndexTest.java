@@ -36,6 +36,7 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.log.Logger;
+import com.arcadedb.schema.LSMVectorIndexMetadata;
 import com.arcadedb.schema.Type;
 import com.arcadedb.utility.Pair;
 import org.junit.jupiter.api.AfterEach;
@@ -560,6 +561,18 @@ class DiskAnnIndexTest {
         assertThat(index.getMetadata().quantizationType).isEqualTo(VectorQuantizationType.NONE);
         assertThat(index.getMetadata().declaredQuantization()).isEqualTo(VectorQuantizationType.BINARY);
       }
+      // a definition that the caller made, with a width set in its field: that counts, and the caller's definition stays as it is
+      final var type = db.getSchema().createDocumentType("Given", 1);
+      type.createProperty("vector", Type.ARRAY_OF_FLOATS);
+      final LSMVectorIndexMetadata given = new LSMVectorIndexMetadata("Given", new String[] { "vector" }, -1);
+      given.dimensions = 32;
+      given.graphImplementation = "diskann";
+      given.graphCodeBits = 4;
+      given.quantizationType = VectorQuantizationType.BINARY;
+      final LSMVectorIndex index = (LSMVectorIndex) db.getSchema().buildTypeIndex("Given", new String[] { "vector" }).withLSMVectorType()
+          .withMetadata(given).create().getIndexesOnBuckets()[0];
+      assertThat(index.getMetadata().graphCodeBits).isEqualTo(4);
+      assertThat(given.quantizationType).isEqualTo(VectorQuantizationType.BINARY);
     }
   }
 
