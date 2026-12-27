@@ -6,6 +6,15 @@ A DiskANN3 graph behind ArcadeDB's `LSM_VECTOR` index, to measure it beside JVec
 - `src/main/java`: the FFM binding (Java 22 or later), the provider the engine loads, and `Bench`, the measuring program.
 - `build.sh <out dir> [test]`: builds without Maven. `kit/make-kit.sh` puts a build into a folder a host can run (`kit/run_ab.sh`, or `kit/run_ab_e.sh`: both indexes at equal recall, one label per group of measurements, described at its head).
 
+## Native dependencies
+
+The jar includes the [crate versions, licenses, and notices](src/main/resources/META-INF/arcadedb-diskann-licenses.txt) for all targets, including build dependencies. After changing the lockfile or notices, run the following from `vector-diskann` with Cargo and `jq`. Review new license expressions and any additional notices in the crate sources.
+
+```bash
+file=src/main/resources/META-INF/arcadedb-diskann-licenses.txt
+bash native/licenses.sh > "$file.new" && mv "$file.new" "$file"
+```
+
 ## Using it
 
 An index whose metadata says `graphImplementation: diskann` keeps its live writes and searches in the DiskANN3 graph. The default, `jvector`, is unchanged. It needs the module jar, which holds the library for each platform and unpacks the right one into a new folder in the temporary directory to load it. Where nothing in that directory may be run, `-Darcadedb.diskann.library=<path>` names a copy. Without a library that loads, the index uses JVector and a warning says so once. A `quantization` beside it says how small the graph's codes are (`INT8`: 8 bits per dimension, `BINARY`: 1, `PRODUCT`: 2, whatever its other settings), unless `graphCodeBits` does. The index keeps no second set of codes in its pages, so where it falls back to JVector, that one walks the full vectors.

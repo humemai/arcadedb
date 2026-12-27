@@ -1,7 +1,11 @@
 vector-diskann (prototype)
 
 The native library links DiskANN (https://github.com/microsoft/DiskANN), unmodified, at commit b5030451cabbba0bd66cc3f7155a0d99051317ce:
-the crates diskann, diskann-quantization, diskann-utils, diskann-vector. MIT license, LICENSE-DiskANN.txt and NOTICE-DiskANN.txt here.
+the crates diskann, diskann-quantization, diskann-utils, diskann-vector, and diskann-wide. MIT license, LICENSE-DiskANN.txt and NOTICE-DiskANN.txt here.
+
+The module jar includes the crate list, licenses, and notices in META-INF/arcadedb-diskann-licenses.txt.
+
+native/src/codes.rs adapts the per-row quantizer from HumemDB (Apache License 2.0).
 
 native/src/graph.rs follows the shape of the accessors of diskann-inmem of DiskANN (Copyright (c) Microsoft Corporation, MIT license).
 
