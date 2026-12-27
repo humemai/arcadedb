@@ -93,7 +93,11 @@ impl Graph {
         let _t = self.turns.of(id);
         // before the guard: our own reader count would keep `acquire` from advancing the epoch
         let Some(slot) = self.store.acquire() else {
-            return Ok(Insertion::Full);
+            return Ok(if self.ids.lock().contains_key(&id) {
+                Insertion::Exists
+            } else {
+                Insertion::Full
+            });
         };
         let _g = self.store.epochs.enter();
         // the id is taken here, under one lock, so that two inserts of one id cannot both pass

@@ -149,7 +149,7 @@ final class NativeGraphPath {
   private final    LongAdder                  scored   = new LongAdder();
   /** Live ids the graph does not hold: unreadable or unscorable. */
   private final    Set<Integer>               absent  = ConcurrentHashMap.newKeySet();
-  private volatile boolean stale;// a saved graph that a read-only handle must not take
+  private volatile boolean stale;// a saved graph that must not be taken: a read-only handle cannot delete it, or it did not fit
   /** Vectors apart from each other, at most {@link #MIN_DISTINCT}; their number is read without the lock. */
   private final List<float[]> apart = new CopyOnWriteArrayList<>();
   private volatile boolean    rowsRead;
@@ -368,6 +368,30 @@ final class NativeGraphPath {
     noRoomUntil = System.nanoTime() + roomAgainNanos | 1;
   }
 
+  /** Has the rows that could not be read, or that there was no memory for, tried again, once each. */
+  private void retryUnread() {
+    limitMemory();
+    int before;
+    do {
+      before = unread.size();
+      // with no room the last time, a few of them show whether there is some now
+      final int most = noRoomUntil == 0 ? Integer.MAX_VALUE : ABSORBED_AT_ONCE;
+      // the vector of a row whose commit has not ended yet is not to be read
+      if (!index.tryWithCommitsKeptOut(1000, () -> {
+        for (final int id : unread.stream().limit(most).toList()) {
+          arrived.add(id);
+          unread.remove(id);
+        }
+      }))
+        return;
+      absorb();
+    } while (noRoomUntil != 0 && unreadDue() && unread.size() < before);
+    synchronized (this) {
+      if (unread.isEmpty() && !hasNotedRows())
+        noRoomUntil = 0;
+    }
+  }
+
   /** Whether rows that the graph lacks are to be tried again. */
   private boolean unreadDue() {
     final long until = noRoomUntil;
@@ -464,13 +488,15 @@ final class NativeGraphPath {
     sweeper.execute(() -> {
       if (hasNotedRows() || unreadDue()) {
         DatabaseContext.INSTANCE.init(index.getDatabase());
-        absorb(unreadDue());
+        if (unreadDue())
+          retryUnread();
+        absorb();
       }
       while (takeOutOne())
         // between the deletes too, each of which takes long
         if (hasNotedRows()) {
           DatabaseContext.INSTANCE.init(index.getDatabase());
-          absorb(false);
+          absorb();
         }
     });
   }
@@ -662,19 +688,18 @@ final class NativeGraphPath {
 
   /**
    * Brings the graph up to date with the noted rows. Never waits for a build, a save, or a schema change that holds what it needs, and
-   * never fails: the rows stay noted then, and the next call takes them. {@code unreadToo}: those that could not be read, once.
+   * never fails: the rows stay noted then, and the next call takes them.
    */
-  private void absorb(final boolean unreadToo) {
+  private void absorb() {
     try {
       if (!(index.getDatabase().getEmbedded() instanceof final LocalDatabase database))
         return;
-      for (boolean again = unreadToo; !closed && (again || hasNotedRows()); again = false) {
-        final boolean withUnread = again;
+      while (!closed && hasNotedRows()) {
         final boolean[] taken = new boolean[1];
         database.tryExecuteInReadLock(() -> {
           if (absorbing.tryLock())
             try (final CommittedReadScope ignored = CommittedReadScope.open(index.getDatabase())) {
-              takeIn(withUnread);
+              takeIn();
               taken[0] = true;
             } finally {
               absorbing.unlock();
@@ -694,22 +719,10 @@ final class NativeGraphPath {
    * its queue only after the graph has it, so a search finds it in one of the two. Which of a new row's insert and delete was noted first
    * does not matter: one that is not live is not read, and so not inserted.
    */
-  private void takeIn(final boolean unreadToo) {
+  private void takeIn() {
     final int[] gone = firstOf(departed, Integer.MAX_VALUE);
     delete(gone, gone.length);
     drop(departed, gone.length);
-    final long noRoom = noRoomUntil;
-    if (unreadToo) {
-      // with no room the last time, a few of them show whether there is some now
-      limitMemory();
-      final int most = noRoom == 0 ? Integer.MAX_VALUE : ABSORBED_AT_ONCE;
-      // one whose commit has not published it yet would not be read, and forgotten
-      final VectorLocationIndex locations = index.vectorIndex();
-      for (final int id : unread.stream().filter(id -> locations.getRid(id) != null).limit(most).toList()) {
-        arrived.add(id);
-        unread.remove(id);
-      }
-    }
     // empty when a compaction renumbered meanwhile: it dropped the graph too, and the next build reads every row
     final int[] ids = firstOf(arrived, ABSORBED_AT_ONCE);
     if (ids.length == 0)
@@ -745,11 +758,6 @@ final class NativeGraphPath {
           if (locations.getRid(ids[i]) == null)
             delete(new int[] { ids[i] }, 1);
         }
-      synchronized (this) {
-        // there was room for all of these
-        if (unreadToo && noRoomUntil == noRoom)
-          noRoomUntil = 0;
-      }
     }
     drop(arrived, ids.length);
   }
@@ -966,11 +974,15 @@ final class NativeGraphPath {
   /** Tells the library how much memory the graphs may take, when the setting has changed. */
   private void limitMemory() {
     final long configured = Math.max(0, GlobalConfiguration.VECTOR_INDEX_NATIVE_MAX_RAM.getValueAsLong());
-    if (configured == limitTold)
-      return;
-    limitTold = configured;
+    if (configured != limitTold)
+      tellLimit(implementation, configured);
+  }
+
+  private static synchronized void tellLimit(final NativeVectorGraph.Provider implementation, final long configured) {
     implementation.limit(configured > 0 ? Math.multiplyExact(configured, 1024L * 1024) : defaultLimit(
         ((OperatingSystemMXBean) ManagementFactory.getOperatingSystemMXBean()).getTotalMemorySize(), Runtime.getRuntime().maxMemory()));
+    // only now: who sees it goes on to ask for memory
+    limitTold = configured;
   }
 
   /**
@@ -1555,6 +1567,8 @@ final class NativeGraphPath {
       // it has the places of deleted rows too: a new one of the live rows may fit
       LogManager.instance().log(this, Level.WARNING, "There is no memory for the saved graph '%s' (%s): building from the pages", file,
           e.getMessage());
+      // every search would read it again while there are too few rows for a new one
+      stale = true;
       return false;
     } catch (final RuntimeException e) {
       // interrupted by a close: nothing is wrong with the file

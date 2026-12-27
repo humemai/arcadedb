@@ -1571,6 +1571,21 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     }
   }
 
+  /** {@link #withCommitsKeptOut} unless they do not leave the file free within {@code timeout} ms: false then. */
+  boolean tryWithCommitsKeptOut(final long timeout, final Runnable work) {
+    final int fileId = getFileId();
+    final LockManager.LOCK_STATUS locked = getDatabase().getTransactionManager().tryLockFile(fileId, timeout, Thread.currentThread());
+    if (locked == LockManager.LOCK_STATUS.NO)
+      return false;
+    try {
+      work.run();
+      return true;
+    } finally {
+      if (locked == LockManager.LOCK_STATUS.YES)
+        getDatabase().getTransactionManager().unlockFile(fileId, Thread.currentThread());
+    }
+  }
+
   /**
    * Load vectors from pages after schema has loaded metadata.
    * Called by LSMVectorIndexMutable.onAfterSchemaLoad() after dimensions are set from schema.json.
