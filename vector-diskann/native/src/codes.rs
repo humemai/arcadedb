@@ -168,7 +168,7 @@ impl PerRow8 {
     }
 
     #[inline]
-    fn between(&self, x: &[u8], y: &[u8]) -> Option<f32> {
+    fn between(&self, x: &[u8], y: &[u8]) -> Option<f64> {
         // the instructions of the CPU this runs on
         between(self.center.len(), x, y, |x, y| {
             diskann_wide::arch::dispatch2(Product, x, y)
@@ -257,7 +257,7 @@ fn between(
     x: &[u8],
     y: &[u8],
     product: impl FnOnce(&[u8], &[u8]) -> u64,
-) -> Option<f32> {
+) -> Option<f64> {
     let (a, x) = x.split_first_chunk::<{ Head::BYTES }>()?;
     let (b, y) = y.split_first_chunk::<{ Head::BYTES }>()?;
     if x.len() != dim || y.len() != dim {
@@ -270,7 +270,7 @@ fn between(
     let squares = s * s * f64::from(a.squares) + t * t * f64::from(b.squares)
         - 2.0 * s * t * product(x, y) as f64;
     let sums = 2.0 * low * (s * f64::from(a.sum) - t * f64::from(b.sum));
-    Some((squares + sums + low * low * dim as f64).max(0.0) as f32)
+    Some((squares + sums + low * low * dim as f64).max(0.0))
 }
 
 enum Inner {
@@ -303,7 +303,7 @@ struct Sphere {
 
 impl Sphere {
     /// of the number at the end of an 8-bit code
-    const BYTES: usize = 4;
+    const BYTES: usize = 8;
 
     fn of(sample: rowmajor::Ref<'_, f32>) -> Self {
         let longest = sample.rows().map(squared_length).fold(0.0, f64::max).sqrt();
@@ -314,9 +314,9 @@ impl Sphere {
     }
 
     /// The number that a row of this squared length gets, in units of 1 / `scale`; below zero for a row that is too long.
-    fn number(&self, squared_length: f64, scale: f64) -> f32 {
+    fn number(&self, squared_length: f64, scale: f64) -> f64 {
         let missing = (self.longest * scale).powi(2) - squared_length;
-        (missing.abs().sqrt().min(LARGEST) * missing.signum()) as f32
+        missing.abs().sqrt() * missing.signum()
     }
 
     /// A query with the length of the longest row.
@@ -330,7 +330,7 @@ impl Sphere {
     fn row(&self, v: &[f32]) -> Vec<f32> {
         let number = self
             .number(squared_length(v) / self.longest.powi(2), 1.0 / self.longest)
-            .max(0.0);
+            .max(0.0) as f32;
         let most = f64::from(f32::MAX);
         let scaled = v.iter().map(|x| f64::from(*x) / self.longest);
         let scaled = scaled.map(|x| x.clamp(-most, most) as f32);
@@ -342,11 +342,12 @@ fn squared_length(v: &[f32]) -> f64 {
     v.iter().map(|x| f64::from(*x).powi(2)).sum()
 }
 
-/// An 8-bit code and the number of [`Sphere`] behind it.
+/// An 8-bit code and the number of [`Sphere`] behind it. An `f64`: for a row much longer than the others the distance from a query is a small
+/// difference of large squares.
 #[inline]
-fn split(code: &[u8]) -> Option<(&[u8], f32)> {
+fn split(code: &[u8]) -> Option<(&[u8], f64)> {
     let (code, number) = code.split_last_chunk::<{ Sphere::BYTES }>()?;
-    Some((code, f32::from_le_bytes(*number)))
+    Some((code, f64::from_le_bytes(*number)))
 }
 
 pub struct Coder {
@@ -532,7 +533,7 @@ impl Coder {
             (Inner::PerRow(_), Query::PerRow(q)) => self.between(q, code),
             (Inner::PerRow(p), Query::Dot(q)) => {
                 let (code, number) = split(code)?;
-                Some(p.between(q, code)? + number * number.abs())
+                Some((p.between(q, code)? + number * number.abs()) as f32)
             }
             (Inner::Spherical(..), Query::Spherical(q)) => {
                 let d = q.evaluate_similarity(iface::Opaque::new(code)).ok()?;
@@ -546,10 +547,10 @@ impl Coder {
     #[inline]
     pub fn between(&self, x: &[u8], y: &[u8]) -> Option<f32> {
         match (&self.inner, self.sphere) {
-            (Inner::PerRow(p), None) => p.between(x, y),
+            (Inner::PerRow(p), None) => Some(p.between(x, y)? as f32),
             (Inner::PerRow(p), Some(_)) => {
                 let ((x, a), (y, b)) = (split(x)?, split(y)?);
-                Some(p.between(x, y)? + (a.max(0.0) - b.max(0.0)).powi(2))
+                Some((p.between(x, y)? + (a.max(0.0) - b.max(0.0)).powi(2)) as f32)
             }
             (Inner::Spherical(q, _), sphere) => {
                 let d = q
@@ -669,7 +670,7 @@ mod tests {
                     assert_eq!(Some(d), plain, "{dim}");
                     let decoded = of_the_decoded(x, y);
                     assert!(
-                        (f64::from(d) - decoded).abs() <= 1e-6 * decoded + 1e-9,
+                        (d - decoded).abs() <= 1e-6 * decoded + 1e-9,
                         "{dim}: {d} {decoded}"
                     );
                 }
@@ -727,6 +728,26 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn rows_far_longer_than_the_sample_keep_their_order() {
+        let sample: Vec<f32> = (0..10).flat_map(|r| row(r, 32)).collect();
+        let sample = rowmajor::Ref::try_from_data(&sample, 10, 32).unwrap();
+        let coder = Coder::train(Kind::PerRow8, Metric::InnerProduct, sample).unwrap();
+        let query = row(77, 32);
+        let asked = coder.query(&query).unwrap();
+        for power in [10, 20, 30, 40] {
+            let long = 2f32.powi(power);
+            // toward the query, and away from it
+            let d = [1.0, 0.1, -0.1, -1.0].map(|x| {
+                let v: Vec<f32> = query.iter().map(|q| q * x * long).collect();
+                let mut code = vec![0; coder.code_bytes()];
+                coder.encode(&mut code, &v).unwrap();
+                coder.distance(&asked, &code).unwrap()
+            });
+            assert!(d.is_sorted_by(|a, b| a < b), "2^{power}: {d:?}");
         }
     }
 

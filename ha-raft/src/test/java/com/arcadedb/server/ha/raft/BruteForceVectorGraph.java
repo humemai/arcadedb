@@ -19,6 +19,7 @@
 package com.arcadedb.server.ha.raft;
 
 import com.arcadedb.index.vector.NativeVectorGraph;
+import com.arcadedb.index.vector.NativeVectorGraph.Distance;
 
 import java.io.DataInputStream;
 import java.io.DataOutputStream;

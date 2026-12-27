@@ -562,6 +562,7 @@ final class VectorGroupedSearch {
   /**
    * The nearest rows of a native graph, offered to the group cap nearest first, and four times as many again while groups are open: the
    * graph cannot go on where it stopped. It ends where the JVector walk ends: at the last row, at {@code maxDistance}, or at the budget.
+   * The graph finds rows by their codes, so {@code maxDistance} ends it only once as many more rows were looked at as for any answer.
    */
   private List<Pair<RID, Float>> groupedByNativeGraph(final NativeGraphPath graph, final float[] query, final int limit, final int groupSize,
       final int efSearch, final Set<RID> allowList, final Function<RID, Object> groupKeyResolver, final Set<Object> onlyGroups,
@@ -589,8 +590,10 @@ final class VectorGroupedSearch {
       int offered = 0;
       for (final Pair<RID, Float> row : nearest) {
         guard.checkPeriodically(++offered);
-        if (groups.isFull() || row.getSecond() >= maxDistance) {
-          ended = true;
+        if (groups.isFull())
+          break;
+        if (row.getSecond() >= maxDistance) {
+          ended |= (long) offered * graph.overfetch() <= nearest.size();
           break;
         }
         // not computeIfAbsent: a row without the property has the key null
