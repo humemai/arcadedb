@@ -201,6 +201,11 @@ public final class ParallelRecordScan {
     return scan.getWorkerCount();
   }
 
+  /** See {@link ParallelTypeScan#getLastRunWorkerCount()}. */
+  public int getLastRunWorkerCount() {
+    return scan.getLastRunWorkerCount();
+  }
+
   /**
    * How many workers a parallel scan of the buckets {@code bucketIds}, planned now for the command {@code context} belongs to,
    * would run on: 1 when it would stay sequential, under a row of an enclosing statement included, as {@link #plan} decides.

@@ -348,7 +348,7 @@ public class AggregateProjectionCalculationStep extends ProjectionCalculationSte
           if (!containsSame(partials, partial))
             partials.add(partial);
 
-        workers = Math.max(workers, scan.getWorkerCount());
+        workers = Math.max(workers, scan.getLastRunWorkerCount());
         units += scan.getUnitCount();
         scan = input.source().nextParallelAggregationRound(context);
       }

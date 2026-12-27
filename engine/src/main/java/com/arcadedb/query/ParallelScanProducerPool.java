@@ -21,6 +21,8 @@ package com.arcadedb.query;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.utility.DedicatedThreadPool;
 
+import java.util.concurrent.atomic.AtomicInteger;
+
 /**
  * JVM-wide dedicated executor for the BLOCKING producer tasks of parallel bucket scans
  * ({@code FetchFromTypeExecutionStep.syncPullParallel}). Lazy singleton; daemon threads, so the
@@ -65,6 +67,14 @@ import com.arcadedb.utility.DedicatedThreadPool;
  * inside another: when two are open, or when a setting under twice the number of cores leaves no thread, the next one still ends,
  * on the thread of its consumer.
  * <p>
+ * <b>Why callers that run at the same time share the width (fork issue #962).</b> A caller that waits for its parallel work to end,
+ * such as an aggregation, is one of the workers of it. With several of them, a full width each gives more runnable threads than cores:
+ * each statement then needs more CPU time, and fewer of them finish. So each takes {@link #getScanWidth()} divided by the number of
+ * such callers, at least itself, decided when the work starts (see {@link #share()}). The width does not change while the work runs: work that
+ * starts alone keeps it all after others come, and work that starts beside others keeps its part after they end, so a long one can
+ * then leave cores idle. A scan that hands out its rows is not counted and keeps the full width: its consumer can leave it open for any
+ * time, with its producers parked, which costs no CPU.
+ * <p>
  * <b>Operator note: concurrency ceiling.</b> Each producer occupies its thread for the whole
  * bucket scan whenever its consumer is slower (the common case), so the number of concurrently
  * PROGRESSING parallel scans is roughly (pool threads / producers of one scan); further queries'
@@ -98,6 +108,41 @@ public final class ParallelScanProducerPool extends DedicatedThreadPool {
     }
   }
 
+  /** The threads that are in a {@link Share} now. */
+  private final AtomicInteger        sharingCallers = new AtomicInteger();
+  private final ThreadLocal<Boolean> sharing        = new ThreadLocal<>();
+
+  /** The part of the width that one caller of blocking parallel work has, from {@link #share()} until it is closed. */
+  public final class Share implements AutoCloseable {
+    private final int     width;
+    private final boolean counted;
+
+    private Share() {
+      // A SHARE WITHIN A SHARE OF THE SAME THREAD IS NOT ANOTHER CALLER: THE OUTER ONE WAITS FOR IT
+      counted = sharing.get() == null;
+      final int callers;
+      if (counted) {
+        sharing.set(Boolean.TRUE);
+        callers = sharingCallers.incrementAndGet();
+      } else
+        callers = sharingCallers.get();
+      width = Math.max(1, getScanWidth() / Math.max(1, callers));
+    }
+
+    /** The most threads to use, the caller included. */
+    public int width() {
+      return width;
+    }
+
+    @Override
+    public void close() {
+      if (counted) {
+        sharing.remove();
+        sharingCallers.decrementAndGet();
+      }
+    }
+  }
+
   private ParallelScanProducerPool() {
     // 0 = auto-size to twice the available cores (with a floor of DEFAULT_THREADS_FLOOR cores). An explicit positive value
     // wins, so an operator can cap the pool on very high core-count machines where that many blocking
@@ -117,6 +162,16 @@ public final class ParallelScanProducerPool extends DedicatedThreadPool {
 
   private static int threads(final int configured) {
     return configured > 0 ? configured : 2 * autoSizeThreads(0);
+  }
+
+  /** Counts the current thread as a caller of blocking parallel work until the result is closed, on the same thread. */
+  public Share share() {
+    return new Share();
+  }
+
+  /** How many threads are in a {@link #share()} now. */
+  public int getSharingCallers() {
+    return sharingCallers.get();
   }
 
   /**
