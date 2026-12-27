@@ -95,6 +95,10 @@ class VectorSnapshotShipTest {
       Files.writeString(dir.resolve(graph + "." + LSMVectorIndexGraphManifest.FILE_EXT), "manifest");
       Files.writeString(dir.resolve(graph + "." + LSMVectorIndexOrdinalMapFile.FILE_EXT), "ordinal map");
       Files.writeString(dir.resolve(index + "." + LSMVectorIndexPQFile.FILE_EXT), "codebooks");
+      Files.writeString(dir.resolve(index + ".diskann"), "native graph");
+      Files.writeString(dir.resolve(index + ".diskann.mark"), "its mark");
+      Files.writeString(dir.resolve(index + ".diskann.tmp.beside"), "a save in flight");
+      Files.writeString(dir.resolve(index + ".diskann.tmp.17.2"), "another");
       // THE LEGACY PQ NAME createPQFileWithFallback STILL MIGRATES FROM: THE BASE NAME UP TO ITS FIRST DOT
       Files.writeString(dir.resolve("Doc_0_123456789." + LSMVectorIndexPQFile.FILE_EXT), "legacy codebooks");
       Files.writeString(dir.resolve(TransactionManager.LAST_TX_ID_FILE_NAME), "12345678");

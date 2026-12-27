@@ -114,7 +114,9 @@ import java.util.PrimitiveIterator;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -498,6 +500,12 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * of the entry is written until the last one is published, see {@link #hasReplicatedApplyInFlight()}.
    */
   private final AtomicInteger replicatedAppliesInFlight = new AtomicInteger();
+
+  /** The thread at one of {@link #replicatedAppliesInFlight}. */
+  private volatile Thread applyingThread;
+
+  /** Where the live ids go when the entries in flight conclude, see {@link #idsOfWholeEntries}; null when nobody waits for them. */
+  private volatile CompletableFuture<int[]> idsWanted;
 
   /**
    * The records whose vector a commit replay put in this index and whose transaction has not concluded yet (issue #13323), with
@@ -1509,6 +1517,49 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     } finally {
       lock.readLock().unlock();
     }
+  }
+
+  /**
+   * The live ids while no replicated entry is half applied: a row of one can be in the locations before its record is written, and would
+   * be read with the vector it had before. The rows of an entry that starts later are noted ({@link NativeGraphPath#arrived}). For one
+   * caller at a time, which holds the graph build lock. An entry never waits for that lock, so this waits for one entry at most: the
+   * applying thread hands the ids over at its end.
+   */
+  int[] idsOfWholeEntries(final WorkGuard guard) {
+    vectorIndex();
+    final CompletableFuture<int[]> wanted = new CompletableFuture<>();
+    // before the first look, so that an entry that ends right after it sees this
+    idsWanted = wanted;
+    try {
+      while (true) {
+        final int[] ids = idsUnlessApplying();
+        if (ids != null)
+          return ids;
+        guard.check();
+        try {
+          return wanted.get(50, TimeUnit.MILLISECONDS);
+        } catch (final java.util.concurrent.TimeoutException e) {
+          // looks again, for the guard
+        }
+      }
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new IndexException("Interrupted while waiting for a replicated entry of index '" + indexName + "'", e);
+    } catch (final ExecutionException e) {
+      throw new IndexException("Cannot list the rows of index '" + indexName + "'", e.getCause());
+    } finally {
+      idsWanted = null;
+    }
+  }
+
+  private int[] idsUnlessApplying() {
+    final int[][] ids = new int[1][];
+    withReplicatedRowsKeptOut(() -> {
+      // not for the entry this very thread is at
+      if (replicatedAppliesInFlight.get() == 0 || applyingThread == Thread.currentThread())
+        ids[0] = vectorIndex().getAllVectorIds().toArray();
+    });
+    return ids[0];
   }
 
   void withCommitsKeptOut(final Runnable work) {
@@ -5719,6 +5770,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
   @Override
   public void replicatedApplyStarted() {
     replicatedAppliesInFlight.incrementAndGet();
+    applyingThread = Thread.currentThread();
   }
 
   /**
@@ -5727,7 +5779,17 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    */
   @Override
   public void replicatedApplyConcluded() {
+    applyingThread = null;
     replicatedAppliesInFlight.decrementAndGet();
+    final CompletableFuture<int[]> wanted = idsWanted;
+    if (wanted != null)
+      try {
+        final int[] ids = idsUnlessApplying();
+        if (ids != null)
+          wanted.complete(ids);
+      } catch (final RuntimeException e) {
+        wanted.completeExceptionally(e);
+      }
     // every page of the entry is published, so the records of its rows can be read
     final NativeGraphPath graph = nativeGraph;
     if (graph != null)

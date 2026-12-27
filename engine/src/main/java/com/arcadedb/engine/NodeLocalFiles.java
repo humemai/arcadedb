@@ -42,7 +42,7 @@ import com.arcadedb.schema.LocalSchema;
  * wherever leadership used to be and none elsewhere.</li>
  * <li>An LSM vector index's proximity graph and everything derived from it (issue #9751): the {@code .vecgraph}
  * component, its {@code .vecgraphfp} manifest and {@code .vecordmap} ordinal map, and the {@code .vecpq} product
- * quantization. Every node builds its own graph, on the inner database instance and without the WAL (issues #8292,
+ * quantization, or the {@code .diskann} file of a native implementation. Every node builds its own graph, on the inner database instance and without the WAL (issues #8292,
  * #8905), from the vectors the index pages DO replicate, so the graph pages carry different bytes on every node - the
  * JVector build is parallel and not deterministic - and the PQ codebooks are trained from the same node-local pass.
  * The three plain side files are not shipped by a snapshot at all; the {@code .vecgraph} component is shipped EMPTY
@@ -65,6 +65,9 @@ import com.arcadedb.schema.LocalSchema;
  * nor declared node-local.
  */
 public final class NodeLocalFiles {
+  /** The saved graph of a native vector graph implementation, {@code <data file>.diskann}: every node builds its own. */
+  public static final String NATIVE_GRAPH_EXTENSION = "diskann";
+
   public static final String DATABASE_LOCK_FILE_NAME  = "database.lck";
   public static final String GAV_CSR_FILE_PREFIX      = "gav-";
   public static final String GAV_CSR_FILE_EXTENSION   = ".csr";
@@ -100,14 +103,18 @@ public final class NodeLocalFiles {
   /**
    * True when {@code fileName} is an LSM vector index's node-locally built graph or one of the files derived from it:
    * the {@code .vecgraph} component, the {@code .vecgraphfp} manifest, the {@code .vecordmap} ordinal map and the
-   * {@code .vecpq} product quantization (issue #9751). Matched by the final extension, which is how every one of their
-   * writers names them ({@code <base>.<ext>}); a write in flight ends in {@code .tmp} instead and is not matched here.
+   * {@code .vecpq} product quantization (issue #9751), and the {@code .diskann} graph of a native implementation with its
+   * {@code .mark}, also while they are written ({@code .diskann.tmp.*}). The others are matched by the final extension, which
+   * is how every one of their writers names them ({@code <base>.<ext>}); a write in flight ends in {@code .tmp} instead and is not matched here.
    */
   public static boolean isVectorGraphFileName(final String fileName) {
     return endsWithExtension(fileName, LSMVectorIndexGraphFile.FILE_EXT)
         || endsWithExtension(fileName, LSMVectorIndexGraphManifest.FILE_EXT)
         || endsWithExtension(fileName, LSMVectorIndexOrdinalMapFile.FILE_EXT)
-        || endsWithExtension(fileName, LSMVectorIndexPQFile.FILE_EXT);
+        || endsWithExtension(fileName, LSMVectorIndexPQFile.FILE_EXT)
+        || endsWithExtension(fileName, NATIVE_GRAPH_EXTENSION)
+        || endsWithExtension(fileName, NATIVE_GRAPH_EXTENSION + ".mark")
+        || fileName.contains("." + NATIVE_GRAPH_EXTENSION + ".tmp.");
   }
 
   /**

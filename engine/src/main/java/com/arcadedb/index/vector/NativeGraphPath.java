@@ -25,6 +25,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.engine.NodeLocalFiles;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.QueryEngineManager;
@@ -110,7 +111,7 @@ final class NativeGraphPath {
   private static final int COMPARED = 40_000;
   /** A place in the beam of a walk costs about as much as this many compared codes. */
   private static final int WALKED_PER_COMPARED = 16;
-  static final String SNAPSHOT_EXTENSION = ".diskann";
+  static final String SNAPSHOT_EXTENSION = "." + NodeLocalFiles.NATIVE_GRAPH_EXTENSION;
   /** A save beside the commits begins when more rows changed since the last one than this, and than a tenth of the live rows. */
   private static final int    SAVE_AFTER = 10_000;
   /** Rows deleted and still in the graph: with more than this, and than a tenth of the live rows, a commit takes its own out itself. */
@@ -600,14 +601,21 @@ final class NativeGraphPath {
             offerTrainingVector(v);
         }
       else {
-        // pending deletes first, one of them may be of an id that is live again
-        takeOutDead();
+        takeOutDeadOf(ids);
         final float[][] vectors = new float[ids.length][];
-        for (int i = 0; i < ids.length; i++) {
+        int unread = 0;
+        for (int i = 0; i < ids.length; i++)
           vectors[i] = index.readPersistedVectorArray(ids[i]);
-          if (vectors[i] == null && locations.getRid(ids[i]) != null)
+        for (int i = 0; i < ids.length; i++)
+          // once more, as a build does
+          if (vectors[i] == null && (vectors[i] = index.readPersistedVectorArray(ids[i])) == null && locations.getRid(ids[i]) != null) {
             absent.add(ids[i]);
-        }
+            ++unread;
+          }
+        if (unread > 0)
+          LogManager.instance().log(this, Level.WARNING,
+              "The native graph of index '%s' lacks %d row(s) of another node whose vector cannot be read: the next load tries them again",
+              index.getName(), unread);
         insertAll(ids, vectors);
         // deleted while it was inserted
         for (int i = 0; i < ids.length; i++)
@@ -621,6 +629,25 @@ final class NativeGraphPath {
     delete(gone, gone.length);
     for (int i = 0; i < gone.length; i++)
       departed.poll();
+  }
+
+  /** The pending deletes, when one of them is of an id that is live again: only then do they have to come before the insert. */
+  private void takeOutDeadOf(final int[] ids) {
+    final boolean live;
+    // the thread of the deletes takes one out of the queue and out of the graph under this lock
+    sweeping.lock();
+    try {
+      if (dead.isEmpty())
+        return;
+      final IntHashSet inserted = new IntHashSet(ids.length * 2);
+      for (final int id : ids)
+        inserted.add(id);
+      live = dead.stream().anyMatch(inserted::contains);
+    } finally {
+      sweeping.unlock();
+    }
+    if (live)
+      takeOutDead();
   }
 
   private static int[] firstOf(final Queue<Integer> queue, final int most) {
@@ -680,8 +707,9 @@ final class NativeGraphPath {
         final int[][] taken = new int[1][];
         final ByteBuffer[] table = new ByteBuffer[1];
         index.withCommitsKeptOut(() -> {
-          taken[0] = index.vectorIndex().getAllVectorIds().toArray();
-          table[0] = rowTable(taken[0], Set.of());
+          table[0] = rowTable(index.idsOfWholeEntries(guard), Set.of());
+          // not one that a replicated entry deleted in between: the table would not say that the graph has it
+          taken[0] = idsOf(table[0]);
         });
         final int[] ids = taken[0];
         final ByteBuffer rows = table[0];
@@ -702,7 +730,7 @@ final class NativeGraphPath {
             try {
               final Set<Integer> unread = ConcurrentHashMap.newKeySet();
               unread.addAll(made.filled().unreadable());
-              final CaughtUp caught = catchUp(made.graph(), rows.flip(), index.vectorIndex().getAllVectorIds().toArray(), unread, guard);
+              final CaughtUp caught = catchUp(made.graph(), rows.flip(), index.idsOfWholeEntries(guard), unread, guard);
               done(made.graph(), ids.length, unread, caught.gone(), made.filled().readers(), start);
             } finally {
               absorbing.unlock();
@@ -735,7 +763,7 @@ final class NativeGraphPath {
   private void buildFromPages(final boolean mayLoad, final WorkGuard guard) {
     final long start = System.currentTimeMillis();
     try (final CommittedReadScope ignored = CommittedReadScope.open(index.getDatabase())) {
-      final int[] ids = index.vectorIndex().getAllVectorIds().toArray();
+      final int[] ids = index.idsOfWholeEntries(guard);
       if (mayLoad && load(ids, start, guard))
         return;
       // a file that could not be used was not counted on above; a load that a close cut short is not made up for by a build
@@ -1244,6 +1272,13 @@ final class NativeGraphPath {
         rows.putInt(id).putInt(rid.getBucketId()).putLong(rid.getPosition());
     }
     return rows;
+  }
+
+  private static int[] idsOf(final ByteBuffer table) {
+    final int[] ids = new int[table.position() / SNAPSHOT_ROW_BYTES];
+    for (int i = 0; i < ids.length; i++)
+      ids[i] = table.getInt(i * SNAPSHOT_ROW_BYTES);
+    return ids;
   }
 
   /** {@code gone}: the rows it still holds that the pages do not. */

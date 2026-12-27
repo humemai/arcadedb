@@ -1638,6 +1638,35 @@ class DiskAnnIndexTest {
   }
 
   @Test
+  void aBuildAndALoadWaitForTheReplicatedEntryThatIsBeingApplied() throws Exception {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString())) {
+      create(factory, data, rids, NATIVE).close();
+      for (final String made : List.of("nativeGraphLoads", "nativeGraphBuilds")) {
+        try (final Database db = factory.open()) {
+          final LSMVectorIndex index = index(db);
+          // half applied: its vectors can be in the locations before its records are written
+          final Thread applying = new Thread(index::replicatedApplyStarted);
+          applying.start();
+          applying.join();
+          final CompletableFuture<List<RID>> found = CompletableFuture.supplyAsync(() -> search(db, data[0]));
+          assertThatThrownBy(() -> found.get(1, TimeUnit.SECONDS)).isInstanceOf(java.util.concurrent.TimeoutException.class);
+          assertThat(stat(db, made)).isZero();
+          index.replicatedApplyConcluded();
+          assertThat(found.get(1, TimeUnit.MINUTES)).contains(rids.get(0));
+          assertThat(stat(db, made)).isEqualTo(1);
+          // and one that stands still stops no search that has a graph
+          index.replicatedApplyStarted();
+          assertThat(search(db, data[1])).contains(rids.get(1));
+          index.replicatedApplyConcluded();
+        }
+        deleteSnapshots();
+      }
+    }
+  }
+
+  @Test
   void aBuildStopsAtTheQuerysTimeout() {
     // enough rows that a build takes far longer than the timeout
     final float[][] data = vectors(20_000, 1);
