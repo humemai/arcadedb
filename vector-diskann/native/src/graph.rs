@@ -48,8 +48,26 @@ pub struct Graph {
     pub ids: parking_lot::Mutex<HashMap<u64, u32>>,
     /// Inserts and deletes hold it for reading (they run beside each other); a remap and a save hold it alone. Searches never take it.
     pub writes: parking_lot::RwLock<()>,
+    /// An insert and a delete hold the one of their id: a delete that came while its row is still being inserted would retire a slot that the insert
+    /// then makes live.
+    pub turns: Turns,
     /// A search reads ids while it holds this; `remap` renames with no search in between.
     pub names: parking_lot::RwLock<()>,
+}
+
+/// A lock for each of many groups of ids: writes of two ids hardly ever meet in one.
+pub struct Turns(Box<[parking_lot::Mutex<()>]>);
+
+impl Default for Turns {
+    fn default() -> Self {
+        Self((0..1024).map(|_| parking_lot::Mutex::new(())).collect())
+    }
+}
+
+impl Turns {
+    fn of(&self, id: u64) -> parking_lot::MutexGuard<'_, ()> {
+        self.0[id as usize % self.0.len()].lock()
+    }
 }
 
 /// Every future of a provider that works in memory is ready at the first poll.
@@ -72,6 +90,7 @@ impl Graph {
     /// `v` is prepared (unit length for cosine).
     pub fn insert(&self, id: u64, v: &[f32]) -> ANNResult<Insertion> {
         let _w = self.writes.read();
+        let _t = self.turns.of(id);
         // before the guard: our own reader count would keep `acquire` from advancing the epoch
         let Some(slot) = self.store.acquire() else {
             return Ok(Insertion::Full);
@@ -107,8 +126,12 @@ impl Graph {
     }
 
     /// The library's in-place delete (two hops, 3 replacements). `Ok(false)`: the id is not there.
+    ///
+    /// It repairs link lists beside other writes. The library reads a list, chooses, and writes it, so of two that repair one list at once the later
+    /// wins, as with two inserts. What that costs was measured: no more rows are lost with four threads than with one.
     pub fn delete(&self, id: u64) -> ANNResult<bool> {
         let _w = self.writes.read();
+        let _t = self.turns.of(id);
         let _g = self.store.epochs.enter();
         let Some(slot) = self.ids.lock().remove(&id) else {
             return Ok(false);

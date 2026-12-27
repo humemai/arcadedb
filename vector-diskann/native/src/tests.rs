@@ -119,6 +119,15 @@ impl G {
         (live, unreached)
     }
 
+    /// The slots a search can return, whether or not the graph knows their ids.
+    fn live_slots(&self) -> usize {
+        // SAFETY: a live handle
+        let store = unsafe { &(*self.0).graph.store };
+        (0..store.slots() as u32)
+            .filter(|&slot| store.state(slot) == crate::store::LIVE)
+            .count()
+    }
+
     fn save(&self, path: &Path, tag: &[u8]) -> c_int {
         let p = CString::new(path.to_str().unwrap()).unwrap();
         // SAFETY: a live handle, a C string, a tag with its length
@@ -685,6 +694,39 @@ fn deletes_beside_deletes_inserts_and_searches() {
             "{bits} bits: {found}"
         );
     }
+}
+
+/// A delete that comes while its row is being inserted: after both, either the graph has the row and its id, or neither. A row without an id would
+/// stay in the answers until its slot is used again.
+#[test]
+fn a_delete_waits_for_the_insert_of_its_row() {
+    let data = rows(100, 47);
+    let g = G::with_bits(&data, DG_METRIC_COSINE, 8);
+    (1..100).for_each(|i| assert_eq!(g.insert(i as u64, &data[i]), DG_OK));
+    let both = std::sync::Barrier::new(2);
+    // counted, as a thread that panics would leave the other at the barrier
+    let mut wrong = 0;
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            for round in 0..20_000 {
+                both.wait();
+                // at another moment of the insert each time
+                (0..round % 200).for_each(|_| std::hint::spin_loop());
+                g.delete(0);
+                both.wait();
+            }
+        });
+        for _ in 0..20_000 {
+            both.wait();
+            wrong += (g.insert(0, &data[0]) != DG_OK) as usize;
+            both.wait();
+            // the other thread waits for the next round
+            let live = g.live_slots();
+            let known = g.delete(0) == DG_OK;
+            wrong += (live != 99 + known as usize) as usize;
+        }
+    });
+    assert_eq!(wrong, 0);
 }
 
 #[test]

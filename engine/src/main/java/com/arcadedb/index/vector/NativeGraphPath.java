@@ -454,7 +454,7 @@ final class NativeGraphPath {
   }
 
   /** A delete that failed, and the graph it failed in. */
-  private record Failed(NativeVectorGraph graph, RuntimeException cause) {
+  private record Failed(NativeVectorGraph graph, Throwable cause) {
   }
 
   /** Takes out {@code most} at most, on several threads. */
@@ -482,6 +482,8 @@ final class NativeGraphPath {
     // a graph that was replaced or closed meanwhile has failed at nothing
     if (failed != null && graph == failed.graph())
       discard(failed.graph(), "delete", failed.cause());
+    if (failed != null && failed.cause() instanceof Error e)
+      throw e;
   }
 
   private boolean takeOutOne(final AtomicReference<Failed> failed) {
@@ -494,7 +496,8 @@ final class NativeGraphPath {
       try {
         if (current != null)
           current.delete(id);
-      } catch (final RuntimeException e) {
+      } catch (final Throwable e) {
+        // the row may still be in the graph, and nothing would take it out any more
         failed.compareAndSet(null, new Failed(current, e));
       } finally {
         deadCount.decrementAndGet();
@@ -574,7 +577,7 @@ final class NativeGraphPath {
   }
 
   /** A graph that failed is never used again: the next search builds another from the pages. A commit does not fail on it. */
-  private synchronized void discard(final NativeVectorGraph failed, final String operation, final RuntimeException cause) {
+  private synchronized void discard(final NativeVectorGraph failed, final String operation, final Throwable cause) {
     LogManager.instance().log(this, Level.SEVERE, "The %s in the native graph of index '%s' failed: the graph is dropped",
         cause, operation, index.getName());
     if (graph == failed) {

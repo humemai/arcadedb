@@ -1075,6 +1075,7 @@ class DiskAnnIndexTest {
     final List<RID> rids = new ArrayList<>();
     try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
         final Database db = create(factory, data, rids, NATIVE)) {
+      db.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_GRAPH_BUILD_PARALLELISM, 4);
       final Map<RID, float[]> expected = expected(rids, data);
       FaultyProvider.deleters.clear();
       FaultyProvider.slowDelete = 5;
@@ -1093,6 +1094,7 @@ class DiskAnnIndexTest {
     final List<RID> rids = new ArrayList<>();
     try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
         final Database db = create(factory, data, rids, NATIVE)) {
+      db.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_GRAPH_BUILD_PARALLELISM, 4);
       final Map<RID, float[]> expected = expected(rids, data);
       final long builds = stat(db, "nativeGraphBuilds");
       FaultyProvider.slowDelete = 5;

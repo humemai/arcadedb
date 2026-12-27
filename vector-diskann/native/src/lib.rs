@@ -167,6 +167,7 @@ fn assemble(
             config,
             ids: parking_lot::Mutex::new(ids),
             writes: parking_lot::RwLock::new(()),
+            turns: Default::default(),
             names: parking_lot::RwLock::new(()),
         },
         settings,
