@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # build.sh <out dir> [test]: the engine classes of this worktree, the native library, the module (and its test). No Maven.
 # Needs JDK 25 (JAVA_HOME), cargo, and the engine's dependency jars as a ':' list in DEPS_CP.
+# LIBS: the output of native/build-platforms.sh, which goes into the module's jar; the test then takes its library from there.
 set -euo pipefail
 M="$(cd "$(dirname "$0")" && pwd)"; W="$(dirname "$M")"; O="${1:?out directory}"; J="${JAVA_HOME:?}/bin"; CP="${DEPS_CP:?}"
 mkdir -p "$O"; O="$(cd "$O" && pwd)"
@@ -29,6 +30,10 @@ cp "${CARGO_TARGET_DIR:-$O/cargo}/release/libarcadedb_diskann.so" "$O/"
 rm -rf -- "$O/module"; mkdir -p "$O/module"
 "$J/javac" -J-Xmx1g --release 22 --add-modules jdk.incubator.vector -proc:none -Xlint:all,-incubating -d "$O/module" -cp "$O/arcadedb-engine.jar:$CP" $(find "$M/src/main/java" -name '*.java')
 cp -r "$M/src/main/resources/." "$O/module/"
+library=(-Darcadedb.diskann.library="$O/libarcadedb_diskann.so")
+if [ -n "${LIBS:-}" ]; then
+    mkdir -p "$O/module/META-INF/native/arcadedb-diskann"; cp -r "$LIBS/." "$O/module/META-INF/native/arcadedb-diskann/"; library=()
+fi
 "$J/jar" --create --file "$O/arcadedb-vector-diskann.jar" -C "$O/module" .
 # what each part was built from: the commit checked out, and the last one that changed the part's own sources
 part() { # NAME PATHSPEC...
@@ -46,5 +51,5 @@ rm -rf -- "$O/test"; mkdir -p "$O/test/classes" "$O/test/tmp"
 "$J/javac" -J-Xmx1g --release 25 -proc:none -nowarn -d "$O/test/classes" -cp "$O/arcadedb-vector-diskann.jar:$O/arcadedb-engine.jar:$CP" $(find "$M/src/test/java" -name '*.java') ${RUNNER:?a main class that runs named JUnit classes}
 cp -r "$M/src/test/resources/." "$O/test/classes/"
 # the limit ends a hang that the test's own cannot interrupt, so that it frees its slot
-(cd "$O/test" && timeout -k 10 900 "$J/java" -Xmx1g -ea -Djava.io.tmpdir="$O/test/tmp" --enable-native-access=ALL-UNNAMED --add-modules jdk.incubator.vector -Darcadedb.diskann.library="$O/libarcadedb_diskann.so" \
+(cd "$O/test" && timeout -k 10 900 "$J/java" -Xmx1g -ea -Djava.io.tmpdir="$O/test/tmp" --enable-native-access=ALL-UNNAMED --add-modules jdk.incubator.vector "${library[@]}" \
     -cp "$O/arcadedb-vector-diskann.jar:$O/arcadedb-engine.jar:$O/test/classes:$CP" Run com.arcadedb.index.vector.diskann.DiskAnnIndexTest)

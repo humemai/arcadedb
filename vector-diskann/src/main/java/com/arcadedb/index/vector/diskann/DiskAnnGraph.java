@@ -80,7 +80,6 @@ public final class DiskAnnGraph implements AutoCloseable {
     private final MethodHandle lastError, create, insert, delete, search, nearestAmong, remap, walk, relink, stats, save, saveBeside, load, payload, close;
 
     public Library(final Path file) {
-      checkPlatform();
       final Linker linker = Linker.nativeLinker();
       final SymbolLookup symbols = SymbolLookup.libraryLookup(file, Arena.global());
       final var abi = bind(linker, symbols, "dg_abi_version", FunctionDescriptor.of(JAVA_INT));
@@ -116,14 +115,6 @@ public final class DiskAnnGraph implements AutoCloseable {
 
     private static MethodHandle bind(final Linker linker, final SymbolLookup symbols, final String name, final FunctionDescriptor type) {
       return linker.downcallHandle(symbols.find(name).orElseThrow(() -> new IllegalStateException("No symbol " + name)), type);
-    }
-
-    /** Any x86-64 CPU does: the library picks AVX2 or AVX-512 code when it runs, and plain code where there is neither. */
-    private static void checkPlatform() {
-      final String os = System.getProperty("os.name");
-      final String arch = System.getProperty("os.arch");
-      if (!"Linux".equals(os) || !"amd64".equals(arch))
-        throw new UnsupportedOperationException("The DiskANN prototype runs on Linux x86-64 only, not on " + os + " " + arch);
     }
 
     private void check(final int code) throws Throwable {

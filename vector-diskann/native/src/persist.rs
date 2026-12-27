@@ -175,9 +175,20 @@ pub fn save(
         let _ = std::fs::remove_file(&tmp);
         return done;
     }
-    let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
     // the file is in place from here on: an error says only that its name may not survive a power cut
+    sync_name(path)
+}
+
+#[cfg(unix)]
+fn sync_name(path: &Path) -> io::Result<()> {
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
     File::open(dir.unwrap_or(Path::new("."))).and_then(|d| d.sync_all())
+}
+
+/// Windows opens no folder as a file, and offers no way to sync a name.
+#[cfg(not(unix))]
+fn sync_name(_: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 /// Writes and syncs `path` while writes go on; the caller renames it into place if it still wants it then. No file is left after an error.

@@ -17,22 +17,29 @@ package com.arcadedb.index.vector.diskann;
 
 import com.arcadedb.index.vector.NativeVectorGraph;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 import java.nio.file.Path;
 
-/** The engine's way to a {@link DiskAnnGraph}: loads the library named by {@code -Darcadedb.diskann.library}, or fails. */
+/**
+ * The engine's way to a {@link DiskAnnGraph}: loads the library named by {@code -Darcadedb.diskann.library}, or else the one the jar
+ * has for this machine, or fails. The property is for a system that lets nothing in its temporary folder be run.
+ */
 public final class DiskAnnProvider implements NativeVectorGraph.Provider {
   public static final String LIBRARY_PROPERTY = "arcadedb.diskann.library";
 
-  private final DiskAnnGraph.Library library;
+  private final DiskAnnGraph.Library library = library();
 
-  public DiskAnnProvider() {
+  static DiskAnnGraph.Library library() {
     final String file = System.getProperty(LIBRARY_PROPERTY);
-    if (file == null)
-      throw new IllegalStateException("-D" + LIBRARY_PROPERTY + " does not name the native library");
-    library = new DiskAnnGraph.Library(Path.of(file));
+    try {
+      return file != null ? new DiskAnnGraph.Library(Path.of(file)) : BundledLibrary.with(DiskAnnGraph.Library::new);
+    } catch (final IOException e) {
+      throw new UncheckedIOException("The native library could not be unpacked: name a copy with -D" + LIBRARY_PROPERTY, e);
+    }
   }
 
   @Override
