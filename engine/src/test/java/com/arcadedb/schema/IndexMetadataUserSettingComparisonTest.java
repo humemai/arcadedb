@@ -68,6 +68,9 @@ class IndexMetadataUserSettingComparisonTest {
     samples.put("pqTrainingLimit", new Object[] { 10_000, 20_000 });
     samples.put("fusedPQ", new Object[] { true, false });
     samples.put("rerankOversample", new Object[] { 0, 10 });
+    samples.put("graphImplementation", new Object[] { "jvector", "diskann" });
+    samples.put("graphRerankFactor", new Object[] { 3, 5 });
+    samples.put("graphCodeBits", new Object[] { 8, 4 });
     // "sizeOnFirstVector" is compared by sizeOnFirstVectorIsSatisfiedBySizedIndex: once the index has its dimensions the setting
     // has taken effect, so a request for it is satisfied whatever the index holds
     samples.put("sizeOnFirstVector", null);
