@@ -140,12 +140,12 @@ class VectorNativeGraphHATest extends BaseRaftHATest {
     final int follower = (leader + 1) % getServerCount();
     checkEveryNode();
 
-    final CountDownLatch applying = new CountDownLatch(1);
+    final CountDownLatch inserting = new CountDownLatch(1);
     final CountDownLatch searched = new CountDownLatch(1);
-    holdTheApplyingThreads(applying, searched);
+    holdTheThreadsThatTakeRowsIn(inserting, searched);
     try {
       insert(leader, FIRST, 1);
-      assertThat(applying.await(60, TimeUnit.SECONDS)).as("a follower has the row and its graph does not").isTrue();
+      assertThat(inserting.await(60, TimeUnit.SECONDS)).as("a follower has the row and its graph does not").isTrue();
       await().atMost(30, TimeUnit.SECONDS).until(() -> rids(follower).containsKey(FIRST));
       final Map<Integer, RID> rids = rids(follower);
       final Set<RID> allowed = Set.of(rids.get(FIRST), rids.get(7));
@@ -166,9 +166,9 @@ class VectorNativeGraphHATest extends BaseRaftHATest {
     update(leader, 0, 100);
     checkEveryNode();
 
-    final CountDownLatch applying = new CountDownLatch(1);
+    final CountDownLatch inserting = new CountDownLatch(1);
     final CountDownLatch compacted = new CountDownLatch(1);
-    holdTheApplyingThreads(applying, compacted);
+    holdTheThreadsThatTakeRowsIn(inserting, compacted);
     final FutureTask<Boolean> compaction = new FutureTask<>(() -> {
       final LSMVectorIndex index = vectorIndex(getServerDatabase(leader, getDatabaseName()));
       index.scheduleCompaction();
@@ -178,9 +178,8 @@ class VectorNativeGraphHATest extends BaseRaftHATest {
     final FutureTask<Void> writes = new FutureTask<>(() -> insert(follower, 1000, 2500), null);
     try {
       new Thread(writes).start();
-      assertThat(applying.await(60, TimeUnit.SECONDS)).isTrue();
+      assertThat(inserting.await(60, TimeUnit.SECONDS)).isTrue();
       new Thread(compaction).start();
-      // it either renumbers now, or waits for the entry
       try {
         compaction.get(3, TimeUnit.SECONDS);
       } catch (final TimeoutException e) {
@@ -195,9 +194,9 @@ class VectorNativeGraphHATest extends BaseRaftHATest {
     checkEveryNode();
   }
 
-  private static void holdTheApplyingThreads(final CountDownLatch there, final CountDownLatch until) {
+  private static void holdTheThreadsThatTakeRowsIn(final CountDownLatch there, final CountDownLatch until) {
     BruteForceVectorGraph.beforeInsert = () -> {
-      if (!Thread.currentThread().getName().contains("StateMachineUpdater"))
+      if (!Thread.currentThread().getName().contains("NativeGraphUpkeep"))
         return;
       there.countDown();
       try {

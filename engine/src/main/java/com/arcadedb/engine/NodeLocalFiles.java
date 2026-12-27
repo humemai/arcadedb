@@ -24,6 +24,8 @@ import com.arcadedb.index.vector.LSMVectorIndexOrdinalMapFile;
 import com.arcadedb.index.vector.LSMVectorIndexPQFile;
 import com.arcadedb.schema.LocalSchema;
 
+import java.util.regex.Pattern;
+
 /**
  * The files the engine writes into a database directory that belong to the NODE holding the copy rather than to the
  * database itself (issue #9638): two nodes holding the same data can each have a different one, or one can have none at
@@ -67,6 +69,8 @@ import com.arcadedb.schema.LocalSchema;
 public final class NodeLocalFiles {
   /** The saved graph of a native vector graph implementation, {@code <data file>.diskann}: every node builds its own. */
   public static final String NATIVE_GRAPH_EXTENSION = "diskann";
+  private static final Pattern NATIVE_GRAPH_IN_FLIGHT =
+      Pattern.compile("\\." + NATIVE_GRAPH_EXTENSION + "\\.tmp\\.(beside|\\d+\\.\\d+)$");
 
   public static final String DATABASE_LOCK_FILE_NAME  = "database.lck";
   public static final String GAV_CSR_FILE_PREFIX      = "gav-";
@@ -114,7 +118,7 @@ public final class NodeLocalFiles {
         || endsWithExtension(fileName, LSMVectorIndexPQFile.FILE_EXT)
         || endsWithExtension(fileName, NATIVE_GRAPH_EXTENSION)
         || endsWithExtension(fileName, NATIVE_GRAPH_EXTENSION + ".mark")
-        || fileName.contains("." + NATIVE_GRAPH_EXTENSION + ".tmp.");
+        || NATIVE_GRAPH_IN_FLIGHT.matcher(fileName).find();
   }
 
   /**

@@ -5793,7 +5793,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     // every page of the entry is published, so the records of its rows can be read
     final NativeGraphPath graph = nativeGraph;
     if (graph != null)
-      graph.absorb();
+      graph.takeInLater();
   }
 
   /**

@@ -114,11 +114,13 @@ class VectorSnapshotShipTest {
     void dataFilesThatMerelyLookLikeVectorSideFilesAreStillChecksummed(@TempDir final Path dir) throws Exception {
       Files.writeString(dir.resolve("vecgraph_0.1.65536.v0.bucket"), "a bucket of a type named vecgraph");
       Files.writeString(dir.resolve("vecpq_0.2.65536.v0.bucket"), "a bucket of a type named vecpq");
+      Files.writeString(dir.resolve("a.diskann.tmp.b_0.3.65536.v0.bucket"), "a bucket of a type named a.diskann.tmp.b");
       Files.writeString(dir.resolve("vecordmap"), "a file named only the extension, with no base name");
 
       final Map<String, Long> checksums = SnapshotManager.computeFileChecksums(dir.toFile());
 
-      assertThat(checksums).containsOnlyKeys("vecgraph_0.1.65536.v0.bucket", "vecpq_0.2.65536.v0.bucket", "vecordmap");
+      assertThat(checksums).containsOnlyKeys("vecgraph_0.1.65536.v0.bucket", "vecpq_0.2.65536.v0.bucket",
+          "a.diskann.tmp.b_0.3.65536.v0.bucket", "vecordmap");
     }
 
     /**
