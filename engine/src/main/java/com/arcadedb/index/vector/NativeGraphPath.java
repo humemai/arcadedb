@@ -165,6 +165,9 @@ final class NativeGraphPath {
   private volatile long       noRoomUntil;
   /** The live rows when there was no memory for the graph: no build until there are fewer, or a REBUILD. */
   private volatile long       noRoomRows = Long.MAX_VALUE;
+  /** A temporary second graph can exhaust the process-wide budget while a different index first opens. */
+  private static final AtomicLong replacementsReleased = new AtomicLong();
+  private volatile long blockedAt;
   private int                 noRoom;
   /** The rows changed, and other changes of the graph, ever; how many of them the saved file has, and how many a save began with. */
   private final    AtomicLong                 changes = new AtomicLong();
@@ -174,10 +177,12 @@ final class NativeGraphPath {
   private volatile double[]                   trained = new double[0];
   private volatile long                       checkedChanges;
   private volatile long                       retryAfter;
+  /** A jump may exceed the old quantizer's range before even one new row can be inserted. */
+  private volatile boolean                    failedInsert;
   private volatile long                       driftChecks;
   private volatile long                       retrained;
   /** Only the build lock holder and its fill workers see this flag. A flush can ask the automatic build to give way. */
-  private boolean                             automatic;
+  private volatile boolean                    automatic;
   private volatile boolean                    flushing;
   /** Held while the saved files are replaced, and for {@link #beside} and {@link #saver}. */
   private final    Object                     files   = new Object();
@@ -524,6 +529,9 @@ final class NativeGraphPath {
 
   /** Takes out as many as there are now, while commits may add others. */
   void takeOutDeadOfNow() {
+    // Compaction has set its flag. Let the automatic build give way BEFORE opening a replication recording session.
+    if (automatic)
+      index.underGraphBuildLock(WorkGuard.forCommandDeadline(null), () -> { });
     for (int i = deadCount.get(); i > 0 && takeOutOne(); i--)
       ;
   }
@@ -658,6 +666,7 @@ final class NativeGraphPath {
     LogManager.instance().log(this, Level.SEVERE, "The %s in the native graph of index '%s' failed: the graph is dropped",
         cause, operation, index.getName());
     if (graph == failed) {
+      failedInsert = trained.length > 0 && "insert".equals(operation);
       graph = null;
       stopSaveBeside();
       failed.close();
@@ -814,7 +823,7 @@ final class NativeGraphPath {
       return;
     index.vectorIndex();
     index.deriveDimensionsFromData();
-    if (index.getMetadata().dimensions < 1 || index.vectorIndex().size() >= noRoomRows)
+    if (index.getMetadata().dimensions < 1 || blockedForMemory())
       return;
     // still stopped by a cancel of the statement
     final WorkGuard bound = stoppedByDeadline ? WorkGuard.forDeadline("the build of the native graph", Long.MAX_VALUE) : guard;
@@ -823,8 +832,10 @@ final class NativeGraphPath {
       if ((stale || !Files.exists(snapshotFile())) && !enoughToTrain(bound))
         return;
       index.underNativeBuildLocks(bound, () -> {
-        if (graph == null && !closed && index.vectorIndex().size() < noRoomRows)
+        if (graph == null && !closed && !blockedForMemory()) {
+          blockedAt = replacementsReleased.get();
           build(true, bound);
+        }
       });
     } catch (final TimeoutException e) {
       stoppedByDeadline = true;
@@ -832,6 +843,10 @@ final class NativeGraphPath {
     } finally {
       takeInLater();
     }
+  }
+
+  private boolean blockedForMemory() {
+    return index.vectorIndex().size() >= noRoomRows && blockedAt == replacementsReleased.get();
   }
 
   /**
@@ -845,6 +860,7 @@ final class NativeGraphPath {
     index.deriveDimensionsFromData();
     if (index.getMetadata().dimensions < 1 || !enoughToTrain(guard))
       return;
+    noRoomRows = Long.MAX_VALUE;
     replace(guard, false);
   }
 
@@ -854,6 +870,8 @@ final class NativeGraphPath {
         return;
       automatic = retrain;
       try (final CommittedReadScope ignored = CommittedReadScope.open(index.getDatabase())) {
+        if (automatic && index.isCompacting())
+          throw new TimeoutException("The graph is being compacted");
         final long start = System.currentTimeMillis();
         // Taken with commits kept out: an id that is published and not committed yet would be read with its row's old vector, and
         // then counted as held. No compaction renames ids while the graph build lock is held
@@ -884,21 +902,29 @@ final class NativeGraphPath {
           // Repair the replacement before taking the commit lock. Catch-up inserts link themselves.
           if (automatic)
             relinked += made.graph().relink();
+          final Set<Integer> unread = ConcurrentHashMap.newKeySet();
+          unread.addAll(made.filled().unreadable());
+          final Queue<ByteBuffer> added = new java.util.ArrayDeque<>();
+          if (automatic)
+            fillNewRows(made.graph(), ids, added, unread, guard);
           index.withCommitsKeptOut(() -> {
             final WorkGuard bound = commitGuard(guard);
             // rows of other nodes wait from the list of live rows to the publication, so that the new graph gets them
             if (automatic) {
-              if (!absorbing.tryLock())
-                throw new TimeoutException("The graph is taking in replicated rows");
+              try {
+                if (!absorbing.tryLock(bound.millisToDeadline() / 2, TimeUnit.MILLISECONDS))
+                  throw new TimeoutException("The graph is taking in replicated rows");
+              } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new TimeoutException("Interrupted waiting for replicated rows");
+              }
             } else
               absorbing.lock();
             try {
               if (graph == null)
                 // as in a build
                 takeOutDead();
-              final Set<Integer> unread = ConcurrentHashMap.newKeySet();
-              unread.addAll(made.filled().unreadable());
-              final CaughtUp caught = catchUp(made.graph(), rows.flip(), index.idsOfWholeEntries(bound), unread, bound);
+              final CaughtUp caught = catchUp(made.graph(), rows.flip(), added, index.idsOfWholeEntries(bound), unread, bound);
               bound.check();
               done(made, ids.length, unread, caught, start);
             } finally {
@@ -909,6 +935,8 @@ final class NativeGraphPath {
         } finally {
           if (!done && made.graph() != graph)
             made.graph().close();
+          if (automatic)
+            replacementsReleased.incrementAndGet();
         }
       } finally {
         automatic = false;
@@ -923,6 +951,33 @@ final class NativeGraphPath {
       return guard;
     final long timeout = index.getDatabase().getConfiguration().getValueAsLong(GlobalConfiguration.COMMIT_LOCK_TIMEOUT);
     return WorkGuard.forDeadline("automatic native graph catch-up", System.currentTimeMillis() + Math.max(1, timeout / 2));
+  }
+
+  /**
+   * A long build can accumulate more inserts than will fit in the final commit pause. Take successive snapshots of just the
+   * new ids, then read and insert beside the commits. Each table extends the previous one in id order (the build lock excludes
+   * renumbering). The final pass still checks every id and RID, including those deleted or changed since each snapshot.
+   */
+  private void fillNewRows(final NativeVectorGraph target, final int[] original, final Queue<ByteBuffer> added,
+      final Set<Integer> unread, final WorkGuard guard) {
+    int last = original.length == 0 ? -1 : original[original.length - 1];
+    for (int round = 0; round < 4 && (long) index.highestVectorId() - last >= 64; round++) {
+      final int after = last;
+      final ByteBuffer[] table = new ByteBuffer[1];
+      index.withCommitsKeptOut(() -> {
+        final WorkGuard bound = commitGuard(guard);
+        final int[] live = index.idsOfWholeEntries(bound);
+        final int position = Arrays.binarySearch(live, after);
+        final int first = position < 0 ? -position - 1 : position + 1;
+        table[0] = rowTable(Arrays.copyOfRange(live, first, live.length), Set.of(), bound);
+      });
+      final int[] ids = idsOf(table[0], guard);
+      if (ids.length == 0)
+        return;
+      unread.addAll(fill(target, ids, null, guard).unreadable());
+      added.add(table[0].flip());
+      last = ids[ids.length - 1];
+    }
   }
 
   /**
@@ -984,14 +1039,14 @@ final class NativeGraphPath {
       if (once.isEmpty())
         return null;
       // A replacement needs the live distribution. The first distinct rows may all be gone by now.
-      if (!automatic)
+      if (!automatic && !failedInsert)
         synchronized (apart) {
           for (final float[] v : apart)
             once.add(FloatBuffer.wrap(v));
         }
       final Distribution distribution = index.getMetadata().graphCodeBits == 8 ? null : distribution(once);
       // Confirm on the actual training sample: deduplication can weight clusters differently at different sample sizes.
-      if (automatic && (!distribution.farFrom(trained) || !enoughSpread(once)))
+      if (automatic && (!distribution.farFrom(trained) || !enoughSpread(once, distribution.center())))
         return null;
       final double[] center = distribution == null ? new double[0] : distribution.center();
       final List<float[]> sample = new ArrayList<>(once.size());
@@ -1010,8 +1065,11 @@ final class NativeGraphPath {
         done = true;
         return made;
       } finally {
-        if (!done)
+        if (!done) {
           built.close();
+          if (automatic)
+            replacementsReleased.incrementAndGet();
+        }
       }
   }
 
@@ -1089,6 +1147,7 @@ final class NativeGraphPath {
       else
         changes.addAndGet(changed);
       trained = center;
+      failedInsert = false;
       retryAfter = 0;
       checkedChanges = changes.get() - (caught == null ? 0L : (long) caught.inserted() + caught.deleted());
       absent.clear();
@@ -1124,7 +1183,7 @@ final class NativeGraphPath {
   /** Do not wait behind an exclusive schema operation that could itself be waiting for the build lock. */
   private float[] readBeside(final int id, final StoredVectorReader reader, final float[] scratch) {
     final float[][] result = new float[1][];
-    if (closed || flushing || !(index.getDatabase().getEmbedded() instanceof final LocalDatabase database)
+    if (closed || flushing || index.isCompacting() || !(index.getDatabase().getEmbedded() instanceof final LocalDatabase database)
         || !database.tryExecuteInReadLock(() -> result[0] = index.readPersistedVectorArray(id, reader, scratch)))
       throw new TimeoutException("The automatic native graph build gave way to a flush or schema change");
     return result[0];
@@ -1426,12 +1485,16 @@ final class NativeGraphPath {
   }
 
   /** A large shift toward almost identical rows is not a suitable sample to train on. */
-  private boolean enoughSpread(final Set<FloatBuffer> sample) {
+  private boolean enoughSpread(final Set<FloatBuffer> sample, final double[] center) {
     final List<float[]> distinct = new ArrayList<>();
     for (final FloatBuffer row : sample) {
       final float[] v = row.array().clone();
       if (distance() == NativeVectorGraph.Distance.COSINE)
         normalize(v);
+      else if (distance() == NativeVectorGraph.Distance.EUCLIDEAN)
+        // A translation changes no Euclidean distance. Compare separation relative to the new center.
+        for (int d = 0; d < v.length; d++)
+          v[d] = (float) (v[d] - center[d]);
       if (apartFrom(v, distinct)) {
         distinct.add(v);
         if (distinct.size() == MIN_DISTINCT)
@@ -1443,7 +1506,8 @@ final class NativeGraphPath {
 
   private boolean checkDue() {
     final long count = changes.get();
-    return trained.length > 0 && graph != null && count >= retryAfter && count - checkedChanges >= Math.max(64, index.vectorIndex().size() / 5);
+    return trained.length > 0 && count >= retryAfter
+        && (failedInsert || graph != null && count - checkedChanges >= Math.max(64, index.vectorIndex().size() / 5));
   }
 
   /** The count only schedules a check. Look at live rows, so deletes, aborted commits and a brief burst of unusual inserts cannot
@@ -1451,14 +1515,14 @@ final class NativeGraphPath {
   private void checkDrift() {
     final WorkGuard guard = WorkGuard.forCommandDeadline(null);
     index.underGraphBuildLock(guard, () -> {
-      if (checkDue() && !flushing)
+      if (checkDue() && !flushing && !index.isCompacting())
         checkDrift(guard);
     });
   }
 
   private void checkDrift(final WorkGuard guard) {
     final NativeVectorGraph current = graph;
-    if (closed || current == null || trained.length == 0)
+    if (closed || current == null && !failedInsert || trained.length == 0)
       return;
     final Set<FloatBuffer> sample = new LinkedHashSet<>();
     // Wait for the commit that scheduled us. Reading the vectors themselves does not keep commits out.
@@ -1491,7 +1555,7 @@ final class NativeGraphPath {
       final int before = builds;
       try {
         replace(guard, true);
-      } catch (final RuntimeException e) {
+      } catch (final RuntimeException | OutOfMemoryError e) {
         // A second graph may not fit. Avoid attempting the same build on every insert. A reopen tries again.
         retryAfter = changes.get() + Math.max(64, index.vectorIndex().size() / 5);
         throw e;
@@ -1502,6 +1566,7 @@ final class NativeGraphPath {
       }
     }
     checkedChanges = at[0];
+    failedInsert = false;
   }
 
   // ---------------------------------------------------------------- the save beside the commits
@@ -1540,7 +1605,9 @@ final class NativeGraphPath {
       if (checkDue())
         try {
           checkDrift();
-        } catch (final RuntimeException e) {
+        } catch (final RuntimeException | OutOfMemoryError e) {
+          if (e instanceof OutOfMemoryError)
+            retryAfter = changes.get() + Math.max(64, index.vectorIndex().size() / 5);
           LogManager.instance().log(this, Level.WARNING, "Could not check or retrain the native graph of index '%s': %s",
               index.getName(), e.toString());
         }
@@ -1704,8 +1771,8 @@ final class NativeGraphPath {
    * Inserts into {@code target} the live rows that {@code rows} lacks, and lists the ones that the pages no longer hold. Ids that cannot be
    * read are added to {@code unread}.
    */
-  private CaughtUp catchUp(final NativeVectorGraph target, final ByteBuffer rows, final int[] ids, final Set<Integer> unread,
-      final WorkGuard guard) {
+  private CaughtUp catchUp(final NativeVectorGraph target, ByteBuffer rows, final Queue<ByteBuffer> added, final int[] ids,
+      final Set<Integer> unread, final WorkGuard guard) {
     final VectorLocationIndex locations = index.vectorIndex();
     // the live ids the graph lacks: never more than the live ones
     final int[] missing = new int[ids.length];
@@ -1714,8 +1781,13 @@ final class NativeGraphPath {
     int removed = 0;
     int i = 0;
     // both ascend by id
-    while (rows.hasRemaining() || i < ids.length) {
+    int prefilled = 0;
+    while (rows.hasRemaining() || !added.isEmpty() || i < ids.length) {
       guard.checkPeriodically(i + removed);
+      if (!rows.hasRemaining() && !added.isEmpty()) {
+        rows = added.remove();
+        prefilled += rows.remaining() / SNAPSHOT_ROW_BYTES;
+      }
       final int heldId = rows.hasRemaining() ? rows.getInt(rows.position()) : Integer.MAX_VALUE;
       if (i < ids.length && ids[i] < heldId) {
         missing[missingCount++] = ids[i++];
@@ -1745,7 +1817,7 @@ final class NativeGraphPath {
     final Set<Integer> waiting = ConcurrentHashMap.newKeySet();
     final Filled filled = fill(target, Arrays.copyOf(missing, missingCount), waiting, guard);
     unread.addAll(filled.unreadable());
-    return new CaughtUp(missingCount, removed, filled.unreadable().size(), gone.build().toArray(), waiting);
+    return new CaughtUp(prefilled + missingCount, removed, filled.unreadable().size(), gone.build().toArray(), waiting);
   }
 
   /**
@@ -1774,7 +1846,7 @@ final class NativeGraphPath {
         center[i] = rows.getDouble(end + Long.BYTES + i * Double.BYTES);
       rows.limit(end);
       final Set<Integer> unread = ConcurrentHashMap.newKeySet();
-      final CaughtUp caught = catchUp(loaded, rows, ids, unread, guard);
+      final CaughtUp caught = catchUp(loaded, rows, new java.util.ArrayDeque<>(), ids, unread, guard);
       if (loaded.size() > (long) ids.length + caught.gone().length)
         throw new IllegalStateException("it holds " + loaded.size() + " rows, the pages " + ids.length);
       // also when no row had to be caught up: a graph saved beside writes is a picture of no single moment

@@ -39,6 +39,8 @@ public final class FaultyProvider implements NativeVectorGraph.Provider {
   /** The same for a load of a saved graph. */
   static volatile CountDownLatch holdLoad;
   static volatile CountDownLatch loadHeld;
+  static volatile CountDownLatch holdCreate;
+  static volatile CountDownLatch createHeld;
 
   private final DiskAnnProvider real = new DiskAnnProvider();
 
@@ -55,6 +57,16 @@ public final class FaultyProvider implements NativeVectorGraph.Provider {
   @Override
   public NativeVectorGraph create(final NativeVectorGraph.Distance distance, final int degree, final int maxDegree, final int buildBeam, final float alpha,
       final int codeBits, final float[][] sample, final long rows) {
+    final CountDownLatch hold = holdCreate;
+    if (hold != null)
+      try {
+        createHeld.countDown();
+        if (!hold.await(60, TimeUnit.SECONDS))
+          throw new IllegalStateException("the replacement was never let go");
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new IllegalStateException(e);
+      }
     return faulty(real.create(distance, degree, maxDegree, buildBeam, alpha, codeBits, sample, rows));
   }
 

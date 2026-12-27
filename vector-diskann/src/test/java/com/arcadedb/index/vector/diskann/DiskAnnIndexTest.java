@@ -482,6 +482,46 @@ class DiskAnnIndexTest {
   }
 
   @Test
+  void aLargeEuclideanOffsetStillRetrainsAndTakesWritesDuringTheBuild() throws InterruptedException {
+    final float[][] data = vectors(512, 1);
+    final List<RID> rids = new ArrayList<>();
+    final float[][] more = vectors(100, 8);
+    for (final float[][] group : List.of(data, more))
+      for (final float[] row : group)
+        for (int d = 0; d < DIMENSIONS; d++)
+          row[d] += 200;
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("offset").toString())) {
+      try (final Database db = create(factory, vectors(data.length, 1), rids, "EUCLIDEAN", NATIVE + ", \"graphCodeBits\": 2")) {
+        FaultyProvider.createHeld = new CountDownLatch(1);
+        FaultyProvider.holdCreate = new CountDownLatch(1);
+        try {
+          db.transaction(() -> {
+            for (int i = 0; i < data.length; i++)
+              update(db, rids.get(i), data[i]);
+          });
+          assertThat(FaultyProvider.createHeld.await(10, TimeUnit.SECONDS)).isTrue();
+          db.transaction(() -> {
+            for (final float[] row : more)
+              rids.add(db.newDocument("Doc").set("vector", row).save().getIdentity());
+            delete(db, rids.get(0));
+          });
+        } finally {
+          FaultyProvider.holdCreate.countDown();
+          FaultyProvider.holdCreate = null;
+        }
+        awaitNoSaveBeside();
+        assertThat(stat(db, "nativeGraphRetrained")).isEqualTo(1);
+        assertThat(reader(db).nativeWalk().live()).isEqualTo(rids.size() - 1);
+        assertThat(search(db, more[7])).contains(rids.get(data.length + 7));
+      }
+      try (final Database db = factory.open()) {
+        assertThat(search(db, more[7])).contains(rids.get(data.length + 7));
+        assertThat(stat(db, "nativeGraphLoads")).isEqualTo(1);
+      }
+    }
+  }
+
+  @Test
   void aTightClusterDoesNotTrainTheReplacementOrPreventALaterCheck() throws InterruptedException {
     final float[][] data = vectors(512, 1);
     final List<RID> rids = new ArrayList<>();
