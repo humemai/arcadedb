@@ -19,6 +19,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.TimeoutException;
@@ -476,6 +477,57 @@ class DiskAnnIndexTest {
           assertThat(stat(db, "nativeGraphLoads")).isEqualTo(1);
           assertThat(stat(db, "nativeGraphBuilds")).isZero();
         }
+      }
+    }
+  }
+
+  @Test
+  void aTightClusterDoesNotTrainTheReplacementOrPreventALaterCheck() throws InterruptedException {
+    final float[][] data = vectors(512, 1);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("spread").toString())) {
+      create(factory, data, rids, NATIVE + ", \"graphCodeBits\": 2").close();
+      try (final Database db = factory.open()) {
+        search(db, data[1]);
+        for (final boolean tight : new boolean[] { true, false }) {
+          final float[][] moved = vectors(data.length, 2);
+          db.transaction(() -> {
+            for (int i = 0; i < moved.length; i++) {
+              for (int d = 0; d < DIMENSIONS; d++)
+                moved[i][d] = 3 + moved[i][d] * (tight ? 0.0001f : 1);
+              update(db, rids.get(i), moved[i]);
+            }
+          });
+          awaitNoSaveBeside();
+          assertThat(stat(db, "nativeGraphRetrained")).isEqualTo(tight ? 0 : 1);
+        }
+      }
+    }
+  }
+
+  @Test
+  void aCheckBlockedByAnExclusiveOperationIsStillDueAfterReopen() throws InterruptedException {
+    final float[][] data = vectors(512, 1);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("deferred").toString())) {
+      try (final Database db = create(factory, data, rids, NATIVE + ", \"graphCodeBits\": 4")) {
+        final LocalDatabase embedded = (LocalDatabase) ((DatabaseInternal) db).getEmbedded();
+        embedded.executeInWriteLock(() -> {
+          db.transaction(() -> {
+            for (final float[] v : vectors(160, 2))
+              db.newDocument("Doc").set("vector", v).save();
+          });
+          awaitNoSaveBeside();
+          assertThat(stat(db, "nativeGraphDriftChecks")).isZero();
+          return null;
+        });
+      }
+      try (final Database db = factory.open()) {
+        search(db, data[1]);
+        awaitNoSaveBeside();
+        assertThat(stat(db, "nativeGraphLoads")).isEqualTo(1);
+        assertThat(stat(db, "nativeGraphDriftChecks")).isEqualTo(1);
+        assertThat(stat(db, "nativeGraphBuilds")).isZero();
       }
     }
   }
