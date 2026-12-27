@@ -4290,19 +4290,11 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       if (rid == null)
         return null;
       // Read where the record lies on its page when it can be (issue #11298), through the record layer otherwise
-      try {
-        if (reader == null) {
-          final StoredVectorReader once = storedVectorReader();
-          vector = getDatabase().executeInReadLock(() -> once.read(rid, scratch));
-        } else
-          vector = reader.read(rid, scratch);
-      } catch (final IllegalArgumentException e) {
-        // WARNING, not FINE: an index whose vectors cannot be read back is silently losing rows from searches.
-        LogManager.instance().log(this, Level.WARNING,
-            "Vector property '%s' has an unsupported type (RID=%s, vectorId=%d): %s",
-            vectorPropertyName(), rid, vectorId, e.getMessage());
-        return null;
-      }
+      if (reader == null) {
+        final StoredVectorReader once = storedVectorReader();
+        vector = getDatabase().executeInReadLock(() -> once.read(rid, scratch));
+      } else
+        vector = reader.read(rid, scratch);
     }
 
     return vector != null && vector.length == metadata.dimensions && !isUnscorable(vector) ? vector : null;

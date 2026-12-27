@@ -21,6 +21,7 @@ package com.arcadedb.server.ha.raft;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
+import com.arcadedb.event.BeforeRecordReadListener;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.vector.LSMVectorIndex;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -157,6 +158,29 @@ class VectorNativeGraphHATest extends BaseRaftHATest {
       BruteForceVectorGraph.beforeInsert = null;
     }
     checkEveryNode();
+  }
+
+  @Test
+  void aRowWhoseReadFailedIsReadAgain() {
+    final int leader = setUpIndex();
+    final int follower = (leader + 1) % getServerCount();
+    checkEveryNode();
+
+    final Set<RID> failed = ConcurrentHashMap.newKeySet();
+    final BeforeRecordReadListener failsOnce = rid -> {
+      if (Thread.currentThread().getName().startsWith("ArcadeDB-NativeGraphUpkeep") && failed.add(rid))
+        throw new IllegalArgumentException("the first read of " + rid);
+      return true;
+    };
+    final Database database = getServerDatabase(follower, getDatabaseName());
+    database.getEvents().registerListener(failsOnce);
+    try {
+      insert(leader, FIRST, 5);
+      await().atMost(30, TimeUnit.SECONDS).untilAsserted(() -> assertThat(failed).hasSize(5));
+      checkEveryNode();
+    } finally {
+      database.getEvents().unregisterListener(failsOnce);
+    }
   }
 
   @Test

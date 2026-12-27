@@ -294,9 +294,21 @@ final class StoredVectorReader {
   private float[] readThroughDatabase(final RID rid) {
     final Document doc = (Document) database.lookupByRID(rid, false);
     final Object raw = doc.get(propertyName);
-    if (raw == null)
+    if (raw == null) {
+      if (doc.has(propertyName))
+        // the serializer logged why, and answers null: of an external value, a read that may work the next time
+        throw new IllegalStateException("Property '" + propertyName + "' of " + rid + " could not be read");
       return null;
-    final float[] vector = VectorUtils.toFloatArray(raw, encoding);
+    }
+    final float[] vector;
+    try {
+      vector = VectorUtils.toFloatArray(raw, encoding);
+    } catch (final RuntimeException e) {
+      // WARNING, not FINE: an index whose vectors cannot be read back is silently losing rows from searches.
+      LogManager.instance().log(this, Level.WARNING, "Vector property '%s' has an unsupported type (RID=%s): %s", propertyName, rid,
+          e.getMessage());
+      return null;
+    }
     return vector.length == dimensions && usable(vector) ? vector : null;
   }
 
