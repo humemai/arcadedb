@@ -8,7 +8,7 @@ A DiskANN3 graph behind ArcadeDB's `LSM_VECTOR` index, to measure it beside JVec
 
 ## Using it
 
-An index whose metadata says `graphImplementation: diskann` keeps its live writes and searches in the DiskANN3 graph. The default, `jvector`, is unchanged. It needs the module jar and `-Darcadedb.diskann.library=<path of libarcadedb_diskann.so>`; without them the index uses JVector and a warning says so once. Quantization, `INT8` vectors, and `DOT_PRODUCT` also stay on JVector.
+An index whose metadata says `graphImplementation: diskann` keeps its live writes and searches in the DiskANN3 graph. The default, `jvector`, is unchanged. It needs the module jar, which holds the library for each platform and unpacks the right one into a new folder in the temporary directory to load it. Where nothing in that directory may be run, `-Darcadedb.diskann.library=<path>` names a copy. Without a library that loads, the index uses JVector and a warning says so once. Quantization, `INT8` vectors, and `DOT_PRODUCT` also stay on JVector.
 
 - A committed put is in the graph when put returns; the rows of one commit go in side by side, on the query workers and the committing thread. A delete leaves the graph once the commit can no longer be undone. A failed commit takes its inserts back.
 - There is no delta buffer and no rebuild. A search walks the graph, drops ids that are no longer live, and ranks on the stored vectors.
@@ -41,6 +41,17 @@ recall@10 at search beam 96, factor 1 / default factor, and bytes per row in mem
 
 Spherical 8-bit is not offered: at the pinned revision it fails to encode a 768d unit vector (a sum does not fit in 16 bits).
 
-Linux x86-64 only. The library is built for any x86-64 CPU and picks AVX2 or AVX-512 code when it runs.
+## Platforms
 
-The library is compiled for every x86-64 processor and picks its distance code when it runs. `diskann_vector`'s prefetch helpers do nothing in such a build (they need compile-time AVX2), so `store.rs` has its own. On ARM the crates pick their fast code when they are compiled only, with `neon`, `dotprod`, and `fhm`: a plain `aarch64` build scores with scalar code.
+`native/build-platforms.sh <dir>` makes all of them on one Linux machine, with Zig as the linker; `LIBS=<dir> build.sh …` puts them into the jar.
+
+| folder in the jar | C library | tried |
+| --- | --- | --- |
+| `linux-x86_64` | glibc 2.28 or later | all tests |
+| `linux-x86_64-musl` | musl (Alpine) | TRIED_MUSL |
+| `linux-aarch64`, `linux-aarch64-simd` | glibc 2.28 or later | TRIED_ARM |
+| `linux-aarch64-musl`, `linux-aarch64-musl-simd` | musl (Alpine) | TRIED_ARMMUSL |
+| `macos-aarch64` | | built only |
+| `windows-x86_64` | | built only |
+
+On x86-64 the library is compiled for every processor and picks AVX2 or AVX-512 code when it runs. `diskann_vector`'s prefetch helpers do nothing in such a build (they need compile-time AVX2), so `store.rs` has its own. On ARM the crates pick their fast code only when they are compiled, with `neon`, `dotprod`, and `fhm`: a plain `aarch64` build scores with scalar code. So Linux on ARM has a second library, `-simd`, and the binding asks the system (`getauxval`) whether the processor has those instructions. Every Apple processor has them.

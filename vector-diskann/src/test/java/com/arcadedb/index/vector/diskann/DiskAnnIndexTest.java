@@ -74,14 +74,14 @@ import java.util.stream.Stream;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** The write path of an index with {@code graphImplementation: diskann}. Needs {@code -Darcadedb.diskann.library=<the built library>}. */
+/** The write path of an index with {@code graphImplementation: diskann}. Takes the library the provider takes. */
 @Timeout(value = 4, unit = TimeUnit.MINUTES)
 class DiskAnnIndexTest {
   private static final int DIMENSIONS = 32;
   private static final int ROWS       = 2000;
   private static final String NATIVE  = ", \"graphImplementation\": \"diskann\"";
 
-  private final DiskAnnGraph.Library library = new DiskAnnGraph.Library(Path.of(System.getProperty("arcadedb.diskann.library")));
+  private final DiskAnnGraph.Library library = DiskAnnProvider.library();
 
   @TempDir
   Path directory;
@@ -1735,7 +1735,10 @@ class DiskAnnIndexTest {
       }
       assertThat(messages.stream().filter(m -> m.contains("is not available"))).hasSize(1);
     } finally {
-      System.setProperty("arcadedb.diskann.library", file);
+      if (file != null)
+        System.setProperty("arcadedb.diskann.library", file);
+      else
+        System.clearProperty("arcadedb.diskann.library");
       VectorIndexReader.forgetNativeProviderForTest();
     }
   }
