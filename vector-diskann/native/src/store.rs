@@ -288,6 +288,10 @@ impl Chunk {
         number: usize,
         before: Option<&Self>,
     ) -> Result<Self, String> {
+        // before the large piece, which may take the last room there is
+        let state = zeroed(CHUNK)?.try_into().expect("CHUNK values");
+        let ids = zeroed(CHUNK)?.try_into().expect("CHUNK values");
+        let locks = (0..CHUNK / LOCK_GROUP).map(|_| RwLock::new(())).collect();
         let codes = CHUNK * lines_per_slot + 64 / STEP;
         let links = CHUNK * (max_degree + 1);
         let piece = |chunks: usize| -> Result<Piece, String> {
@@ -315,9 +319,9 @@ impl Chunk {
             place,
             codes,
             links: Part::new(&piece.links, place, links),
-            state: zeroed(CHUNK)?.try_into().expect("CHUNK values"),
-            ids: zeroed(CHUNK)?.try_into().expect("CHUNK values"),
-            locks: (0..CHUNK / LOCK_GROUP).map(|_| RwLock::new(())).collect(),
+            state,
+            ids,
+            locks,
         })
     }
 }
