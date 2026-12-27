@@ -94,22 +94,32 @@ jobs:
   # PostgresType mapping of the wire) lives in postgresw. -am builds the modules it needs from this tree. The engine tests of the
   # postgresql packages run in the job above: the patterns below match none of them, as they would take four minutes more here
   # (fork issue #810). So a test class of postgresw belongs in a directory named postgres, not postgresql.
+  # In a row they take 15 minutes, so two jobs share them by the letter after PostgreSQL in the name of the class. The second
+  # pattern is everything that the first does not match, a new class among them.
   wire-tests:
-    name: Wire module unit tests
+    name: Wire module unit tests (${{ matrix.shard }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: PostgreSQL I to Z
+            tests: '%regex[.*/postgres/(.*/)?PostgreSQL[I-Z][^/]*Test\.class]'
+          - shard: all others
+            tests: '%regex[.*/postgres/(.*/)?(?!PostgreSQL[I-Z][^/]*Test\.class)[^/]*Test\.class],**/handler/postgresql/**/*Test.java'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up JDK 21 and Maven
         uses: ./.github/actions/pg-maven-setup
 
-      # The first pattern is every unit test of the wire module (fork issue #282), whose package is com.arcadedb.postgres, the second
-      # is the HTTP handlers of the server for the language. The wire tests of the language (fork issue #12) are among the first: they
-      # extend PostgresWireProtocolTestBase, which is package private, so they are named PostgreSQL*Test there. They start an
-      # in-process server, which discovers the Gremlin plugin on its class path, and that plugin needs the TinkerPop classes of the
-      # shaded gremlin jar: so this step is a package-phase build. They connect with the JDBC driver of PostgreSQL, and psql and
-      # psycopg run in containers.
+      # The patterns with postgres are every unit test of the wire module (fork issue #282), whose package is
+      # com.arcadedb.postgres; the last one is the HTTP handlers of the server for the language. The wire tests of the
+      # language (fork issue #12) extend PostgresWireProtocolTestBase, which is package private, so they are named
+      # PostgreSQL*Test there. They start an in-process server, which discovers the Gremlin plugin on its class path, and
+      # that plugin needs the TinkerPop classes of the shaded gremlin jar: so this step is a package-phase build. They
+      # connect with the JDBC driver of PostgreSQL, and psql and psycopg run in containers.
       - name: Every test of the language outside the engine matches a pattern of this job
         run: |
           if find . -path ./engine -prune -o -path '*/src/test/*/postgresql/*Test.java' ! -path '*/handler/postgresql/*' -print | grep .; then
@@ -118,7 +128,7 @@ jobs:
           fi
 
       - name: Run the unit tests of the wire module and of the HTTP handlers
-        run: ./mvnw package --batch-mode --errors --show-version -pl postgresw -am "-Dsurefire.includes=**/postgres/**/*Test.java,**/handler/postgresql/**/*Test.java"
+        run: ./mvnw package --batch-mode --errors --show-version -pl postgresw -am "-Dsurefire.includes=${{ matrix.tests }}"
 
       # What the psql corpus (fork issue #12, W3) got from real PostgreSQL 18 and from this server, one file per case. A new case has its
       # expected output here: review it and commit it to postgresw/src/test/resources/pgwire/expected.
@@ -126,7 +136,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: pg-wire-corpus
+          name: pg-wire-corpus-${{ strategy.job-index }}
           path: postgresw/target/pgwire/
           if-no-files-found: ignore
           retention-days: 30
@@ -136,8 +146,8 @@ jobs:
         run: bash .github/scripts/pg_maven_report.sh
 
   # The integration tests of the wire module (fork issue #282). Surefire excludes *IT classes, so the job above runs none of them.
-  # In a row they take about ten minutes, nearly half of that in two classes, so two jobs share them: one runs those two, the
-  # other every other class of the module, a new one among them. -DskipTests leaves the unit tests out, and
+  # In a row they take over 20 minutes, most of that in the classes that start a cluster, so three jobs share them; the last runs
+  # every class of the module that the others do not name, a new one among them. -DskipTests leaves the unit tests out, and
   # failIfNoSpecifiedTests lets the modules that -am builds, which have no class of the pattern, pass.
   wire-integration-tests:
     name: Wire module integration tests (${{ matrix.shard }})
@@ -149,8 +159,10 @@ jobs:
         include:
           - shard: follower forwarding and JDBC
             tests: "**/postgres/PostgresFollowerForwardingIT.java,**/postgres/PostgresWJdbcIT.java"
+          - shard: other followers
+            tests: "**/postgres/PostgresFollower*IT.java,!**/postgres/PostgresFollowerForwardingIT.java"
           - shard: all others
-            tests: "**/postgres/**/*IT.java,!**/postgres/PostgresFollowerForwardingIT.java,!**/postgres/PostgresWJdbcIT.java"
+            tests: "**/postgres/**/*IT.java,!**/postgres/PostgresFollower*IT.java,!**/postgres/PostgresWJdbcIT.java"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
