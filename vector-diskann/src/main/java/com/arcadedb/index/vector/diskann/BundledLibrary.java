@@ -23,12 +23,16 @@ import java.lang.foreign.ValueLayout;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.function.Function;
 
 /** The native library of this machine, taken out of the jar ({@code native/build-platforms.sh} makes them). */
 final class BundledLibrary {
   private static final String FOLDER = "/META-INF/native/arcadedb-diskann/";
   private static final String PREFIX = "arcadedb-diskann-";
+  private static final String SIMD   = "-simd";
 
   // Linux on ARM: the bits of getauxval(AT_HWCAP) for the dot products of bytes and of half floats
   private static final long AT_HWCAP       = 16;
@@ -45,14 +49,15 @@ final class BundledLibrary {
   static <T> T with(final Function<Path, T> use) throws IOException {
     final String os = System.getProperty("os.name");
     final boolean windows = os.startsWith("Windows");
+    final String name = System.mapLibraryName("arcadedb_diskann");
     if (windows)
-      removeLeftovers();
-    final String resource = FOLDER + platform(os, System.getProperty("os.arch")) + "/" + System.mapLibraryName("arcadedb_diskann");
-    try (final InputStream in = BundledLibrary.class.getResourceAsStream(resource)) {
+      removeLeftovers(name);
+    final String platform = platform(os, System.getProperty("os.arch"));
+    try (final InputStream in = open(platform, name)) {
       if (in == null)
-        throw new UnsupportedOperationException("The jar has no " + resource);
+        throw new UnsupportedOperationException("The jar has no " + name + " for " + platform);
       final Path folder = Files.createTempDirectory(PREFIX);
-      final Path file = folder.resolve(resource.substring(resource.lastIndexOf('/') + 1));
+      final Path file = folder.resolve(name);
       try {
         Files.copy(in, file);
         return use.apply(file);
@@ -64,6 +69,13 @@ final class BundledLibrary {
         }
       }
     }
+  }
+
+  /** A jar can have been made without the faster one of the two libraries for ARM: the other one runs there too. */
+  private static InputStream open(final String platform, final String name) {
+    final InputStream in = BundledLibrary.class.getResourceAsStream(FOLDER + platform + "/" + name);
+    return in != null || !platform.endsWith(SIMD) ? in :
+        BundledLibrary.class.getResourceAsStream(FOLDER + platform.substring(0, platform.length() - SIMD.length()) + "/" + name);
   }
 
   /** The folder of the jar for this machine. */
@@ -79,7 +91,7 @@ final class BundledLibrary {
       return "windows-" + cpu;
     if (!"Linux".equals(os))
       return os + "-" + cpu;
-    return "linux-" + cpu + (isMusl() ? "-musl" : "") + ("aarch64".equals(cpu) && hasDotProducts() ? "-simd" : "");
+    return "linux-" + cpu + (isMusl() ? "-musl" : "") + ("aarch64".equals(cpu) && hasDotProducts() ? SIMD : "");
   }
 
   /** Whether this process runs on musl, the C library of Alpine: a library made for the other one does not load. */
@@ -102,15 +114,19 @@ final class BundledLibrary {
     }
   }
 
-  private static void removeLeftovers() throws IOException {
+  /** Only what this class made, and only an hour later: another process may be about to load its own. */
+  private static void removeLeftovers(final String name) throws IOException {
+    final FileTime before = FileTime.from(Instant.now().minus(1, ChronoUnit.HOURS));
     try (final DirectoryStream<Path> folders = Files.newDirectoryStream(Path.of(System.getProperty("java.io.tmpdir")), PREFIX + "*")) {
       for (final Path folder : folders)
-        try (final DirectoryStream<Path> files = Files.newDirectoryStream(folder)) {
-          for (final Path file : files)
+        try {
+          final Path file = folder.resolve(name);
+          if (Files.exists(file) && Files.getLastModifiedTime(file).compareTo(before) < 0) {
             Files.delete(file);
-          Files.delete(folder);
+            Files.delete(folder);
+          }
         } catch (final IOException e) {
-          // in use by another process
+          // in use by another process, or there is more in it
         }
     }
   }

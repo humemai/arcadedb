@@ -81,8 +81,6 @@ class DiskAnnIndexTest {
   private static final int ROWS       = 2000;
   private static final String NATIVE  = ", \"graphImplementation\": \"diskann\"";
 
-  private final DiskAnnGraph.Library library = DiskAnnProvider.library();
-
   @TempDir
   Path directory;
 
@@ -1745,6 +1743,7 @@ class DiskAnnIndexTest {
 
   @Test
   void theBindingCarriesErrorsDeleteRemapSaveAndLoad(@TempDir final Path directory) {
+    final DiskAnnGraph.Library library = DiskAnnProvider.library();
     final float[][] data = vectors(500, 3);
     final Path file = directory.resolve("graph");
     try (final DiskAnnGraph graph = DiskAnnGraph.create(library, DiskAnnGraph.Metric.COSINE, DiskAnnGraph.Settings.DEFAULT, data)) {
