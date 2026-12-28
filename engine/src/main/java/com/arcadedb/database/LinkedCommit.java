@@ -213,7 +213,9 @@ public final class LinkedCommit {
       if (link <= 0 || RID.linkOf(vertex.getBucketId()) != link)
         return false;
       final CrossEdge sibling = new CrossEdge(holder, other, edge, local(other, vertex), true);
-      return Boolean.FALSE.equals(pointedBack(sibling));
+      // Link use can start recovery inside an unrelated transaction on the other database.
+      // Only a committed removal of the pointer lets this delete proceed.
+      return Boolean.FALSE.equals(inTransaction(other, () -> pointedBack(sibling)));
     }
   }
 
