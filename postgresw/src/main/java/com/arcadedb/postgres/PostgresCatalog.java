@@ -1320,6 +1320,8 @@ public class PostgresCatalog {
     final Answer answer;
     try {
       answer = project(statement, List.of(), List.of(new Row()), context(database, userName, settings, false), Map.of(), true, null);
+    } catch (final HiddenRelation e) {
+      return DECLINED;
     } catch (final PostgresCatalogExpression.BudgetExceeded e) {
       throw new WorkLimitExceeded();
     }

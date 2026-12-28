@@ -1138,6 +1138,13 @@ class PostgresTypeCatalogTest {
       assertThat(resolve("select array[null] as ids from pg_database").columns.get("ids")).isSameAs(PostgresType.ARRAY_TEXT);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = { "\"pg_class\" c", "generate_series(1, 1) g, pg_class c" })
+    void hiddenNameInSessionProbeIsDeclined(final String from) {
+      final String query = "select pg_catalog.version(), (select count(*) from " + from + " where pg_class.relname = 'x')";
+      assertThat(PostgresCatalog.resolveProbe(query, database, USER, null)).isSameAs(PostgresCatalog.DECLINED);
+    }
+
     @Test
     void hiddenNameCannotSilentlyDisableAFilter() {
       assertThat(resolve("select c.relname from pg_class c where pg_class.relname = 'Missing'"))
