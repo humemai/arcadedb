@@ -207,7 +207,7 @@ public final class LinkedCommit {
 
   public static void edgeDeleted(final DatabaseInternal database, final RID edge, final RID vertex) {
     if (database.getTransactionIfExists() instanceof TransactionContext tx && tx.isApplyingLinkedChanges())
-      return;
+      throw new TransactionException("Cannot delete another linked edge " + edge + " while applying a linked commit");
     final DatabaseInternal target = DatabaseLinks.targetOfDelete(database, RID.linkOf(vertex.getBucketId()));
     if (target == null)
       return;
@@ -738,7 +738,8 @@ public final class LinkedCommit {
 
   private static void deleteEdge(final DatabaseInternal database, final RID rid, final RID destination) {
     final Edge edge = edgeInto(database, rid, destination);
-    if (edge != null && !database.deleteRecordReportingVeto(edge))
+    // The destination is gone or its pointer is missing. Skip only this edge's incoming entry.
+    if (edge != null && !database.deleteEdgeSkippingEndpoint(edge, destination, Vertex.DIRECTION.IN))
       // AS THE DELETE OF A VERTEX WITH A LOCAL EDGE A LISTENER REFUSES TO DELETE
       throw RecordVetoedException.ofDelete(edge.getIdentity());
   }

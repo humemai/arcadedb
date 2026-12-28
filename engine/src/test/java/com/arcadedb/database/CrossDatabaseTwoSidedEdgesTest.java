@@ -419,6 +419,30 @@ class CrossDatabaseTwoSidedEdgesTest {
     assertThat(products.countType("Product", true)).isZero();
   }
 
+  /** Deleting the bike removes its edge in orders, which would cascade to another edge in a third database. */
+  @Test
+  void aCascadeWhileApplyingALinkedDeleteRollsBackBothEdges() {
+    withMakers((makers, maker) -> {
+      final var parent = orders.getSchema().getType("Contains");
+      parent.createProperty("id", Integer.class);
+      parent.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, "id");
+      final var child = orders.getSchema().createEdgeType("DependsOn");
+      child.createProperty("pid", Integer.class);
+      child.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "pid");
+      child.setCustomValue(ForeignKey.CUSTOM_KEY, ForeignKey.toJson(List.of(new ForeignKey("edge_key", List.of("pid"),
+          "Contains", List.of("id"), ForeignKey.Action.CASCADE, ForeignKey.Action.NO_ACTION, ForeignKey.Deferral.NOT_DEFERRABLE))));
+      final RID edge = connect("id", 1);
+      final RID linkedMaker = DatabaseLinks.newRID(orders, "makers", maker);
+      orders.transaction(() -> order.asVertex().newEdge("DependsOn", linkedMaker, "pid", 1));
+
+      assertThatThrownBy(() -> products.transaction(() -> bike.asVertex().delete()))
+          .hasStackTraceContaining("Cannot delete another linked edge");
+      assertConnected(orders, products, edge);
+      orders.transaction(() -> assertThat(order.asVertex().countEdges(Vertex.DIRECTION.OUT, "DependsOn")).isEqualTo(1));
+      makers.transaction(() -> assertThat(maker.asVertex().countEdges(Vertex.DIRECTION.IN, "DependsOn")).isEqualTo(1));
+    });
+  }
+
   @Test
   void deletingAVertexWithTheOtherDatabaseClosedIsRefused() {
     connect();
