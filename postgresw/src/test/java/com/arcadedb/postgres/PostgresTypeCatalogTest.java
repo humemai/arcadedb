@@ -1119,6 +1119,24 @@ class PostgresTypeCatalogTest {
     }
 
     @Test
+    void unnestDeclinesArrayValuedElementsRatherThanReturningNestedRows() {
+      assertThat(resolve("select c.conname, k.x from pg_constraint c, unnest(array[c.conkey]) k(x)"))
+          .isSameAs(PostgresCatalog.DECLINED);
+    }
+
+    @Test
+    void unnestDeclinesIncompatibleColumnTypesInAnArray() {
+      assertThat(resolve("select k.x from pg_type t, unnest(array[t.oid, t.typname]) k(x)"))
+          .isSameAs(PostgresCatalog.DECLINED);
+    }
+
+    @Test
+    void negatedNullBoundProducesNoSeriesRowsForAnUnmatchedType() {
+      assertThat(rowsOf("select g.n from pg_type t left join pg_class c on c.oid = t.typrelid, "
+          + "generate_series(-c.relnatts, -1) g(n) where t.oid = 23")).isEmpty();
+    }
+
+    @Test
     void nullArrayAndEmptyCatalogStillHaveAnElementType() {
       assertThat(rowsOf("select c.relname, o.opt from pg_class c left join unnest(c.reloptions) o(opt) on true"))
           .isNotEmpty().allMatch(row -> row.get(1) == null);

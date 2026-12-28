@@ -2038,8 +2038,6 @@ public class PostgresCatalog {
   // The wire type alone does not distinguish an always-NULL array from a varchar. Index vectors are
   // also rendered as text on the wire, while expressions see their elements.
   private static boolean acceptsColumn(final FromEntry source, final String name, final ArgumentKind kind) {
-    if (kind == ArgumentKind.ELEMENT)
-      return true;
     if (source.function != null || source.derived != null)
       return kind == ArgumentKind.INTEGER && "generate_series".equals(source.function);
     final PostgresType type = declaredType(source.relation, name);

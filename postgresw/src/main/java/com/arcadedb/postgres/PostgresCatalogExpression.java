@@ -327,12 +327,12 @@ abstract class PostgresCatalogExpression {
 
   /** The shapes a table function can check before there is a row to evaluate its arguments against. */
   enum ArgumentKind {
-    ARRAY, INTEGER, ELEMENT;
+    ARRAY, INTEGER;
 
     boolean accepts(final Object value) {
       if (value == UNKNOWN)
         return false;
-      return value == null || this == ELEMENT || (this == ARRAY ? value instanceof List<?>
+      return value == null || (this == ARRAY ? value instanceof List<?>
           : value instanceof Long || value instanceof Integer || value instanceof Short || value instanceof Byte);
     }
   }
@@ -344,7 +344,9 @@ abstract class PostgresCatalogExpression {
     if (this instanceof Literal literal)
       return kind.accepts(literal.value);
     if (this instanceof ArrayConstructor array)
-      return kind == ArgumentKind.ARRAY && array.elements.stream().allMatch(e -> e.canBind(ArgumentKind.ELEMENT, column));
+      // Only bind one-dimensional integer constructors. An array-valued element would require
+      // multidimensional flattening and mixed element types would require SQL coercion.
+      return kind == ArgumentKind.ARRAY && array.elements.stream().allMatch(e -> e.canBind(ArgumentKind.INTEGER, column));
     if (this instanceof Negate negate)
       return kind != ArgumentKind.ARRAY && negate.operand.canBind(ArgumentKind.INTEGER, column);
     if (this instanceof FunctionCall call && "coalesce".equals(call.name))
@@ -1086,8 +1088,8 @@ abstract class PostgresCatalogExpression {
     @Override
     Object evaluate(final Resolver resolver) {
       final Object value = operand.evaluate(resolver);
-      if (value == UNKNOWN)
-        return UNKNOWN;
+      if (value == null || value == UNKNOWN)
+        return value;
       if (value instanceof Number n)
         return n instanceof Double || n instanceof Float ? (Object) (-n.doubleValue()) : (Object) (-n.longValue());
       return UNKNOWN;
