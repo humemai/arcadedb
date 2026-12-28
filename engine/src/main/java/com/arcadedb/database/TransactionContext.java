@@ -6049,6 +6049,8 @@ public class TransactionContext implements Transaction {
         foreignKeys.resolveAgain();
         // what SET CONSTRAINTS and the declarations put off is due now
         foreignKeys.checkPostponed(key -> false);
+        // A cascade can delete a vertex with a linked edge after the commit path was chosen.
+        checkLinkedChangesAreCoordinated();
         referencedFiles = foreignKeys.referencedFiles();
       } catch (final RuntimeException e) {
         rollback();

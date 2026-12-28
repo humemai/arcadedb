@@ -34,7 +34,9 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.ForeignKey;
 import com.arcadedb.schema.LocalSchema;
+import com.arcadedb.schema.Schema;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.FailPoints;
@@ -46,6 +48,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.io.IOException;
@@ -1183,6 +1186,35 @@ class CrossDatabaseTwoSidedEdgesTest {
     if (orders.isTransactionActive())
       orders.rollback();
     assertThat(orders.countType("Contains", true)).isEqualTo(pointers(products).size()).isZero();
+  }
+
+  /** A cascade at commit can owe the other database a deletion of the edge or of its incoming pointer. */
+  @ParameterizedTest
+  @ValueSource(booleans = { true, false })
+  void aCascadeAtCommitCannotAddTheFirstLinkedChange(final boolean source) {
+    final Database db = source ? orders : products;
+    final RID child = source ? order : bike;
+    final var parentType = db.getSchema().createDocumentType("Parent");
+    parentType.createProperty("id", Integer.class);
+    parentType.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, "id");
+    final var childType = db.getSchema().getType(source ? "Order" : "Product");
+    childType.createProperty("pid", Integer.class);
+    childType.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "pid");
+    childType.setCustomValue(ForeignKey.CUSTOM_KEY, ForeignKey.toJson(List.of(new ForeignKey("parent_key", List.of("pid"),
+        "Parent", List.of("id"), ForeignKey.Action.CASCADE, ForeignKey.Action.NO_ACTION, ForeignKey.Deferral.NOT_DEFERRABLE))));
+    db.transaction(() -> {
+      db.newDocument("Parent").set("id", 1).save();
+      child.asVertex().modify().set("pid", 1).save();
+    });
+    final RID edge = connect("quantity", 3);
+
+    db.begin();
+    db.command("sql", "DELETE FROM Parent").close();
+    assertThatThrownBy(db::commit).hasStackTraceContaining("changed edges into a linked database");
+    assertThat(db.isTransactionActive()).isFalse();
+    assertThat(db.countType("Parent", true)).isEqualTo(1);
+    assertThat(db.countType(childType.getName(), true)).isEqualTo(1);
+    assertConnected(orders, products, edge);
   }
 
   /** {@code @in} of an edge of a bidirectional type moves to a linked vertex through its property. */

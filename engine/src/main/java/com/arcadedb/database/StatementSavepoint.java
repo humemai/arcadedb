@@ -393,27 +393,15 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
     }
     try {
       final DatabaseInternal database = tx.getDatabase();
-      final int index = pendingRecords.size();
-      if (index == pendingDirty.length) {
-        pendingDirty = Arrays.copyOf(pendingDirty, index << 1);
-        pendingAssigned = Arrays.copyOf(pendingAssigned, index << 1);
-        pendingUnsaved = Arrays.copyOf(pendingUnsaved, index << 1);
-      }
       if (segment) {
-        pendingSnapshots.add(((MutableEdgeSegment) record).snapshotContent());
-        pendingBuffers.add(null);
+        keepSnapshot(record, ((MutableEdgeSegment) record).snapshotContent(), null, false, false, false);
       } else if (directory) {
-        pendingSnapshots.add(((StripeDirectory) record).snapshotContent());
-        pendingBuffers.add(null);
+        keepSnapshot(record, ((StripeDirectory) record).snapshotContent(), null, false, false, false);
       } else {
         final MutableDocument document = (MutableDocument) record;
-        pendingSnapshots.add(database.getSerializer().serializeForRead(database, document).getNotReusable());
-        pendingBuffers.add(document.getBuffer());
-        pendingDirty[index] = document.isDirty();
-        pendingAssigned[index] = document.arePropertiesAssigned();
-        pendingUnsaved[index] = document.isAssignedAfterSave();
+        keepSnapshot(record, database.getSerializer().serializeForRead(database, document).getNotReusable(),
+            document.getBuffer(), document.isDirty(), document.arePropertiesAssigned(), document.isAssignedAfterSave());
       }
-      pendingRecords.add(record);
     } catch (final RuntimeException e) {
       markUnrestorable("the record " + rid + ", updated by an earlier statement of the transaction, cannot be kept (" + e.getMessage() + ")");
     }
@@ -747,7 +735,7 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
         snapshotted = new RidHashSet(16);
       if (snapshotted.add(rid))
         keepSnapshot(record, newer.pendingSnapshots.get(i), newer.pendingBuffers.get(i), newer.pendingDirty[i],
-            newer.pendingAssigned[i]);
+            newer.pendingAssigned[i], newer.pendingUnsaved[i]);
     }
     if (newer.queuedInStatement != null) {
       if (queuedInStatement == null)
@@ -761,14 +749,16 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
   }
 
   private void keepSnapshot(final Record record, final Binary snapshot, final Binary buffer, final boolean dirty,
-      final boolean assigned) {
+      final boolean assigned, final boolean unsaved) {
     final int index = pendingRecords.size();
     if (index == pendingDirty.length) {
       pendingDirty = Arrays.copyOf(pendingDirty, index << 1);
       pendingAssigned = Arrays.copyOf(pendingAssigned, index << 1);
+      pendingUnsaved = Arrays.copyOf(pendingUnsaved, index << 1);
     }
     pendingDirty[index] = dirty;
     pendingAssigned[index] = assigned;
+    pendingUnsaved[index] = unsaved;
     pendingSnapshots.add(snapshot);
     pendingBuffers.add(buffer);
     pendingRecords.add(record);
