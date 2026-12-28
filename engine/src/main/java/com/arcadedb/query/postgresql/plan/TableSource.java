@@ -2233,6 +2233,10 @@ public final class TableSource implements RelationSource {
       value = column.read(record);
     else {
       final Edge edge = record instanceof Edge found ? found : record.asEdge();
+      final RID rid = column.kind() == Column.Kind.SOURCE ? edge.getOut() : edge.getIn();
+      if (!isLocal(rid))
+        throw new PostgreSQLEvaluationException("23503", "the link " + edge.getIdentity() + " of table \"" + edge.getTypeName()
+            + "\" has no value for " + column.name() + ": the record " + rid + " is not a row of the local table \"" + key.table() + "\"");
       final Vertex end = key.endOf(edge, column, near);
       if (near != null)
         values[endRecordSlots[i]] = end;
@@ -2247,8 +2251,15 @@ public final class TableSource implements RelationSource {
       values[ownRecordSlot] = record.getIdentity();
   }
 
+  /** A linked record can have the same type name as a local row. Its identity, not its endpoints, says where it is stored. */
+  public static boolean isLocal(final RID rid) {
+    return rid == null || RID.linkOf(rid.getBucketId()) == 0;
+  }
+
   /** Whether a record is a row of this table: of the type, or of a subtype unless the read is {@code ONLY}. */
   private boolean belongs(final Document record) {
+    if (!isLocal(record.getIdentity()))
+      return false;
     final String typeName = record.getTypeName();
     if (typeName == null || typeName.equals(table.name()))
       return true;
@@ -2392,7 +2403,10 @@ public final class TableSource implements RelationSource {
       return Collections.emptyIterator();
     final Record record;
     try {
-      record = database.lookupByRID(new RID(text), true);
+      final RID rid = new RID(text);
+      if (!isLocal(rid))
+        return Collections.emptyIterator();
+      record = database.lookupByRID(rid, true);
     } catch (final RuntimeException e) {
       // not a record id, or a record that does not exist: no row has this id
       return Collections.emptyIterator();

@@ -1052,17 +1052,21 @@ public final class WritePlanner {
     for (final Column column : table.columns())
       if (column.kind() == kind && column.endKey() != null)
         return linkKeys.row(db, table, column, value, toEngine(db, table, column, value));
-    return endpoint(db, table, nameOf(table, kind), (String) value,
+    return endpoint(db, table, kind, (String) value,
         kind == Column.Kind.SOURCE ? table.sourceTable() : table.targetTable());
   }
 
   /** The vertex that an endpoint column names: it has to exist, and to be of the declared endpoint table when there is one. */
-  private static Vertex endpoint(final Database db, final Table table, final String column, final String text, final String declared) {
+  private static Vertex endpoint(final Database db, final Table table, final Column.Kind kind, final String text, final String declared) {
+    final String column = nameOf(table, kind);
     if (declared != null)
       requireRead(db, declared);
     Record found = null;
     try {
-      found = db.lookupByRID(new RID(text), true);
+      // An edge belongs to its source. Only an untyped target may be in a linked database.
+      final RID rid = new RID(text);
+      if (TableSource.isLocal(rid) || kind == Column.Kind.TARGET && declared == null)
+        found = db.lookupByRID(rid, true);
     } catch (final RuntimeException notFound) {
       // reported below with the one SQLSTATE of a reference that has no target
     }
@@ -2064,7 +2068,8 @@ public final class WritePlanner {
     RID rid = null;
     try {
       rid = new RID(text);
-      target = db.lookupByRID(rid, true);
+      if (linked == null || TableSource.isLocal(rid))
+        target = db.lookupByRID(rid, true);
     } catch (final RuntimeException notFound) {
       // reported below with the one SQLSTATE of a reference that has no target
     }
