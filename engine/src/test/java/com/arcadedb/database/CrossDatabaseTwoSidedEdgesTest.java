@@ -419,8 +419,10 @@ class CrossDatabaseTwoSidedEdgesTest {
     assertThat(products.countType("Product", true)).isZero();
   }
 
-  @Test
-  void aListenerCanDeleteAnotherEdgeAlreadyScheduledForDeletion() {
+  @ParameterizedTest
+  @ValueSource(booleans = { false, true })
+  void aListenerCanDeleteAnotherEdgeAlreadyScheduledForDeletion(final boolean interrupt) {
+    registerPropertyNames();
     final RID first = connect("quantity", 1);
     final RID second = connect("quantity", 2);
     final AtomicInteger calls = new AtomicInteger();
@@ -431,8 +433,18 @@ class CrossDatabaseTwoSidedEdgesTest {
     };
     orders.getSchema().getType("Contains").getEvents().registerListener(deleteOther);
     try {
+      if (interrupt)
+        failAt(FailPoints.COMMIT_BEFORE_WAL, 2);
       products.transaction(() -> bike.asVertex().delete());
+      if (interrupt) {
+        FailPoints.disarmAll();
+        assertThat(pendingNotes(products)).isPositive();
+        assertThat(calls.getAndSet(0)).isEqualTo(2);
+        assertThat(LinkedCommit.settleInterrupted((DatabaseInternal) products, 0)).isTrue();
+        assertThat(pendingNotes(products)).isZero();
+      }
     } finally {
+      FailPoints.disarmAll();
       orders.getSchema().getType("Contains").getEvents().unregisterListener(deleteOther);
     }
     assertThat(calls.get()).isEqualTo(2);

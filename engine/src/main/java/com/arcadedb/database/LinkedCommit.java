@@ -208,6 +208,9 @@ public final class LinkedCommit {
   private record ScheduledDelete(RID edge, RID destination) {
   }
 
+  private record MissingDestination(RID vertex) {
+  }
+
   private static final class UnplannedDeleteException extends TransactionException {
     private UnplannedDeleteException(final RID edge) {
       super("Cannot delete another linked edge " + edge + " while applying a linked commit");
@@ -219,6 +222,9 @@ public final class LinkedCommit {
       // A listener can get to another edge of the vertex before the loop in apply does.
       if (tx.getAttachment(ScheduledDelete.class.getName()) instanceof Set<?> scheduled
           && scheduled.contains(new ScheduledDelete(edge, vertex)))
+        return;
+      // Recovery handles one edge at a time. Other edges ending in the same absent vertex have no pointer to remove either.
+      if (tx.getAttachment(MissingDestination.class.getName()) instanceof MissingDestination missing && missing.vertex().equals(vertex))
         return;
       throw new UnplannedDeleteException(edge);
     }
@@ -984,11 +990,18 @@ public final class LinkedCommit {
       // THE VERTEX WAS DELETED: BY THE COMMIT THAT WAS INTERRUPTED, OR BY ANOTHER ONE BEFORE THE POINTER GOT TO IT
       if (!fromHolder || present == null || !inTransaction(noted.other(),
           () -> addPointer(noted.other(), noted.vertex(), pointer, linked(noted.other(), linkToHolder, source))))
-        inTransaction(noted.holder(), () -> {
-          deleteEdge(noted.holder(), noted.edge(), destination);
-          return null;
-        });
+        recoverDeletion(noted, destination, present == null);
     }
+  }
+
+  private static void recoverDeletion(final CrossEdge edge, final RID destination, final boolean missing) {
+    inTransaction(edge.holder(), () -> {
+      if (missing)
+        edge.holder().getTransaction().setAttachmentOutsideStatements(MissingDestination.class.getName(),
+            new MissingDestination(destination));
+      deleteEdge(edge.holder(), edge.edge(), destination);
+      return null;
+    });
   }
 
   // ------------------------------------------------------------------------------------------------------------------------------
@@ -1093,10 +1106,7 @@ public final class LinkedCommit {
     try {
       final BrokenSide broken = brokenSideOf(edge);
       if (broken == BrokenSide.DESTINATION)
-        inTransaction(edge.holder, () -> {
-          deleteEdge(edge.holder, edge.edge, destinationOf(edge));
-          return null;
-        });
+        recoverDeletion(edge, destinationOf(edge), true);
       else if (broken != null)
         settleEdge(edge, true);
       return brokenSideOf(edge) == null;
