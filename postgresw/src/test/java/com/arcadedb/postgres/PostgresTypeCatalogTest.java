@@ -1099,6 +1099,30 @@ class PostgresTypeCatalogTest {
     }
 
     @Test
+    void constantSeriesOnTheRightUsesTheJoinIndex() {
+      assertThat(rowsOf("select t.typname, g.n from pg_type t join generate_series(1, 100000) g(n) on g.n = t.oid"))
+          .contains(List.of("int4", 23L));
+    }
+
+    @Test
+    void invalidTableFunctionIsDeclinedEvenWhenNoLeftRowSurvives() {
+      assertThat(resolve("select s.r from pg_type t, generate_series(1, nope) s(r) where t.oid = 0"))
+          .isSameAs(PostgresCatalog.DECLINED);
+      assertThat(resolve("select k.x from pg_type t, unnest(t.no_such_column) k(x) where t.oid = 0"))
+          .isSameAs(PostgresCatalog.DECLINED);
+      assertThat(resolve("select s.r from pg_type t, generate_series(1) s(r) where t.oid = 0"))
+          .isSameAs(PostgresCatalog.DECLINED);
+    }
+
+    @Test
+    void tableFunctionAliasesMustBeDistinctInTheCatalogRow() {
+      assertThat(resolve("select u.x, u.\"X\" from pg_database d, unnest(array[1], array[2]) u(x, \"X\")"))
+          .isSameAs(PostgresCatalog.DECLINED);
+      assertThat(resolve("select u.ordinality from pg_database d, unnest(array[7]) with ordinality u(\"Ordinality\")"))
+          .isSameAs(PostgresCatalog.DECLINED);
+    }
+
+    @Test
     void unnestPadsShorterArraysAndRestartsOrdinalityForEachBinding() {
       assertThat(rowsOf("select s.r, u.x, u.y, u.n from pg_database d, generate_series(1, 2) s(r), "
           + "unnest(array[s.r], array[7, 8]) with ordinality u(x, y, n) order by s.r, u.n"))

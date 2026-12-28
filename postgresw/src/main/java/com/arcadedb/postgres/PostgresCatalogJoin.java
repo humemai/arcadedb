@@ -99,6 +99,11 @@ final class PostgresCatalogJoin {
   record Access(String column, PostgresCatalogExpression key) {
   }
 
+  /** A table function may read the entries already bound on its left. */
+  interface PerBinding {
+    List<Map<String, Object>> rows(Evaluator evaluator, Map<String, Object>[] bound, boolean[] nulled);
+  }
+
   /**
    * The rows one FROM entry can be bound to.
    *
@@ -108,11 +113,6 @@ final class PostgresCatalogJoin {
    * @param accesses the equalities that find the rows of the entry by one of its columns: those of {@code matching} for an outer
    *                 join, any condition of the statement otherwise
    */
-  /** A table function may read the entries already bound on its left. */
-  interface PerBinding {
-    List<Map<String, Object>> rows(Evaluator evaluator, Map<String, Object>[] bound, boolean[] nulled);
-  }
-
   record Source(List<Map<String, Object>> rows, Map<String, Object> nullRow, boolean outer,
                 List<PostgresCatalogExpression> matching, List<Access> accesses, PerBinding perBinding) {
   }

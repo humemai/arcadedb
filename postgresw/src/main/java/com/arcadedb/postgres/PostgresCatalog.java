@@ -1828,10 +1828,12 @@ public class PostgresCatalog {
     if (size > PostgresCatalogJoin.MAX_ENTRIES)
       throw new PostgresCatalogExpression.BudgetExceeded();
 
-    // What each entry reads, built once: the rows of a relation, or of a derived table or a table function
+    // Build static inputs once. A table function may also depend on earlier inputs.
     final JoinedEntry[] entries = new JoinedEntry[size];
     for (int i = 0; i < size; i++) {
-      entries[i] = joinedEntry(from.get(i), from, context, outer);
+      final FromEntry entry = from.get(i);
+      entries[i] = entry.function == null ? joinedEntry(entry, context, outer)
+          : tableFunction(entry, from.subList(0, i), entries, context, outer);
       if (entries[i] == null)
         return DECLINED;
     }
@@ -1950,11 +1952,8 @@ public class PostgresCatalog {
     }
   }
 
-  /** The rows of a FROM entry: those of the relation, the answer of the derived table, or the rows the table function produces. */
-  private static JoinedEntry joinedEntry(final FromEntry entry, final List<FromEntry> from, final Context context,
-      final RowResolver outer) {
-    if (entry.function != null)
-      return tableFunction(entry, from, context, outer);
+  /** Rows of a relation or the answer of a derived table. */
+  private static JoinedEntry joinedEntry(final FromEntry entry, final Context context, final RowResolver outer) {
     if (entry.derived != null)
       return derivedTable(entry, context, outer);
     if (context.relational && LANGUAGE_RELATIONS.containsKey(entry.relation)) {
@@ -2036,13 +2035,13 @@ public class PostgresCatalog {
   }
 
   /** Table functions in FROM see the rows bound on their left, including the outer query in a correlated subquery. */
-  private static JoinedEntry tableFunction(final FromEntry entry, final List<FromEntry> from, final Context context,
-      final RowResolver outer) {
+  private static JoinedEntry tableFunction(final FromEntry entry, final List<FromEntry> left, final JoinedEntry[] entries,
+      final Context context, final RowResolver outer) {
     final List<List<PostgresCatalogToken>> tokens = splitTopLevel(entry.functionArguments);
     if (tokens == null || tokens.isEmpty())
       return null;
     final boolean unnest = "unnest".equals(entry.function);
-    if (!unnest && !"generate_series".equals(entry.function))
+    if (!unnest && (!"generate_series".equals(entry.function) || tokens.size() < 2 || tokens.size() > 3))
       return null;
 
     final List<PostgresCatalogExpression> arguments = new ArrayList<>(tokens.size());
@@ -2065,7 +2064,8 @@ public class PostgresCatalog {
       for (int i = 0; i < entry.columnAliases.size(); i++)
         columns.set(i, entry.columnAliases.get(i));
     }
-    if (new HashSet<>(columns).size() != columns.size())
+    final Map<String, Object> nullRow = nullColumns(columns);
+    if (nullRow.size() != columns.size())
       return null;
 
     final PostgresCatalogJoin.PerBinding expand = (evaluator, bound, nulled) -> {
@@ -2103,7 +2103,35 @@ public class PostgresCatalog {
       }
       return rows;
     };
-    return new JoinedEntry(columns, List.of(), nullColumns(columns), expand);
+    // Resolve the arguments before the join, even if its left input will be empty. A lookup
+    // of a left column sees a known NULL here. Lookups in an enclosing query are constant for
+    // this join. Subqueries use the same resolver for their correlated references.
+    final Row probe = new Row();
+    probe.keys = new String[left.size()];
+    for (int i = 0; i < left.size(); i++) {
+      probe.keys[i] = Integer.toString(i);
+      probe.relations.put(probe.keys[i], entries[i].nullRow());
+    }
+    final boolean[] dependent = { false };
+    final RowResolver resolver = new RowResolver(probe, null, left, context, null) {
+      @Override
+      public Object column(final String qualifier, final String name) {
+        final Object value = super.column(qualifier, name);
+        if (value != PostgresCatalogExpression.UNKNOWN) {
+          dependent[0] = true;
+          return value;
+        }
+        if (outer != null && (qualifier == null || entryIndex(left, qualifier) < 0))
+          return outer.column(qualifier, name);
+        return PostgresCatalogExpression.UNKNOWN;
+      }
+    };
+    try {
+      final List<Map<String, Object>> rows = expand.rows((argument, bound, nulled) -> argument.evaluateCharged(resolver), null, null);
+      return dependent[0] ? new JoinedEntry(columns, List.of(), nullRow, expand) : new JoinedEntry(columns, rows, nullRow);
+    } catch (final PostgresCatalogJoin.Declined e) {
+      return null;
+    }
   }
 
   /**
@@ -2148,7 +2176,6 @@ public class PostgresCatalog {
     }
     return values;
   }
-
 
   private static Map<String, Object> nullColumns(final Collection<String> names) {
     final Map<String, Object> columns = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
