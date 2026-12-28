@@ -1577,8 +1577,16 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     if (holders == null)
       return false;
     final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
-    final Object own = context == null || context.getTransactionDepth() == 0 ? null : context.getTransactionAt(0).getAttachment(OWED);
-    return holders.stream().anyMatch(holder -> holder != own);
+    // Match owed(): an after-completion callback can start a transaction above one that has ended.
+    if (context != null)
+      for (int level = 0; level < context.getTransactionDepth(); level++) {
+        final TransactionContext transaction = context.getTransactionAt(level);
+        if (transaction.isActive()) {
+          final Object own = transaction.getAttachment(OWED);
+          return holders.stream().anyMatch(holder -> holder != own);
+        }
+      }
+    return !holders.isEmpty();
   }
 
   /**

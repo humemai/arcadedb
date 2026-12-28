@@ -145,6 +145,22 @@ class OwedAfterTransactionTest extends TestHelper {
   }
 
   @Test
+  void aTransactionStartedByACompletionCallbackRecognizesItsOwnIndex() {
+    rows("CREATE TABLE t (id integer)");
+    rows("CREATE INDEX i ON t (id)");
+    database.begin();
+    ((DatabaseInternal) database).getTransaction().addAfterCompletionCallbackIfAbsent("rename", () ->
+        database.transaction(() -> {
+          rows("ALTER INDEX i RENAME TO j");
+          rows("ALTER INDEX j RENAME TO k");
+        }));
+    database.commit();
+    // Exceptions in callbacks are logged, so check the committed result outside the callback.
+    rows("DROP INDEX k");
+    assertThat(database.getSchema().getType("t").getPolymorphicIndexByProperties("id")).isNull();
+  }
+
+  @Test
   void aCommittedIndexDoesNotWaitForTheNextAutocommitStatement() throws Exception {
     rows("CREATE TABLE t (id integer)");
     rows("CREATE INDEX i ON t (id)");
