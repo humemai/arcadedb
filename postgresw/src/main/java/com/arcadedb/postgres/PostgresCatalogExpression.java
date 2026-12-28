@@ -332,8 +332,13 @@ abstract class PostgresCatalogExpression {
     boolean accepts(final Object value) {
       if (value == UNKNOWN)
         return false;
-      return value == null || (this == ARRAY ? value instanceof List<?>
-          : value instanceof Long || value instanceof Integer || value instanceof Short || value instanceof Byte);
+      if (value == null)
+        return true;
+      // PostgreSQL flattens every dimension. This evaluator only expands one, so reject
+      // nested values whether they came from a literal, a subquery, or a bound row.
+      if (this == ARRAY)
+        return value instanceof List<?> elements && elements.stream().noneMatch(List.class::isInstance);
+      return value instanceof Long || value instanceof Integer || value instanceof Short || value instanceof Byte;
     }
   }
 

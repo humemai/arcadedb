@@ -1119,6 +1119,24 @@ class PostgresTypeCatalogTest {
     }
 
     @Test
+    void unnestDeclinesNestedConstantsWithOrdinality() {
+      assertThat(resolve("select k.x, k.n from pg_database d, "
+          + "unnest(array[array[1,2], array[3,4]]) with ordinality k(x, n)")).isSameAs(PostgresCatalog.DECLINED);
+    }
+
+    @Test
+    void unnestDeclinesNestedConstantsBeforePadding() {
+      assertThat(resolve("select k.x, k.y from pg_database d, unnest(array[array[1,2]], array[7,8]) k(x, y)"))
+          .isSameAs(PostgresCatalog.DECLINED);
+    }
+
+    @Test
+    void unnestDeclinesNestedArraysFromOuterRows() {
+      assertThat(resolve("select array(select k.n from unnest(array[a.keys]) with ordinality k(x, n)) "
+          + "from (select array[1,2] as keys from pg_database) a")).isSameAs(PostgresCatalog.DECLINED);
+    }
+
+    @Test
     void unnestDeclinesArrayValuedElementsRatherThanReturningNestedRows() {
       assertThat(resolve("select c.conname, k.x from pg_constraint c, unnest(array[c.conkey]) k(x)"))
           .isSameAs(PostgresCatalog.DECLINED);

@@ -2163,13 +2163,15 @@ public class PostgresCatalog {
       // A later alias in this FROM clause cannot shadow a column from the outer query here.
       final RowResolver resolver = new RowResolver(rowIn, nulled, left, context, outer);
       final List<Object> values = Arrays.asList(constants.clone());
-      for (final int i : dependent)
-        values.set(i, arguments.get(i).evaluateCharged(resolver));
+      for (final int i : dependent) {
+        final Object value = arguments.get(i).evaluateCharged(resolver);
+        if (!kind.accepts(value))
+          throw new PostgresCatalogJoin.Declined();
+        values.set(i, value);
+      }
       final List<List<?>> arrays = new ArrayList<>(width);
       if (unnest) {
         for (final Object value : values) {
-          if (value != null && !(value instanceof List<?>))
-            throw new PostgresCatalogJoin.Declined();
           arrays.add(value == null ? List.of() : (List<?>) value);
         }
       } else {
