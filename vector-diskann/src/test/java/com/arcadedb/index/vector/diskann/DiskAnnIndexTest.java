@@ -191,6 +191,65 @@ class DiskAnnIndexTest {
     FaultyProvider.failDelete = false;
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = { false, true })
+  void cypherFollowsTheNativeIndexAcrossChangesAndReopen(final boolean edges) {
+    final float[][] data = vectors(512, 38);
+    final String name = directory.resolve("db").toString();
+    final List<RID> rows = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(name);
+        final Database db = factory.create()) {
+      db.command("sql", "CREATE " + (edges ? "EDGE" : "VERTEX") + " TYPE Doc BUCKETS 1");
+      db.command("sql", "CREATE PROPERTY Doc.vector ARRAY_OF_FLOATS");
+      db.command("sql", "CREATE PROPERTY Doc.n INTEGER");
+      if (edges)
+        db.command("sql", "CREATE VERTEX TYPE Endpoint");
+      db.transaction(() -> {
+        final var from = edges ? db.newVertex("Endpoint").save() : null;
+        final var to = edges ? db.newVertex("Endpoint").save() : null;
+        for (int i = 0; i < data.length; i++) {
+          final var record = edges ? from.newEdge("Doc", to) : db.newVertex("Doc");
+          rows.add(record.set("n", i, "vector", data[i]).save().getIdentity());
+        }
+      });
+      db.command("sql", "CREATE INDEX ON Doc (vector) LSM_VECTOR METADATA {\"dimensions\": 32, \"similarity\": \"COSINE\"" + NATIVE + "}");
+      checkCypherNeighbors(db, edges, data[9], 9, data.length);
+      // The exact match moves to a different record in the same commit that removes the original.
+      db.transaction(() -> {
+        delete(db, rows.get(9));
+        update(db, rows.get(7), data[9]);
+      });
+      checkCypherNeighbors(db, edges, data[9], 7, data.length - 1);
+    }
+    try (final DatabaseFactory factory = new DatabaseFactory(name);
+        final Database db = factory.open()) {
+      checkCypherNeighbors(db, edges, data[9], 7, data.length - 1);
+      assertThat(stat(db, "nativeGraphLoads")).isEqualTo(1);
+    }
+  }
+
+  private static void checkCypherNeighbors(final Database db, final boolean edges, final float[] query, final int expected,
+      final int live) {
+    assertThat(reader(db).usesNativeGraph()).isTrue();
+    final String procedure = edges ? "queryRelationships" : "queryNodes";
+    final String item = edges ? "relationship" : "node";
+    final String call = "CALL db.index.vector." + procedure + "('Doc[vector]', 10, $v) YIELD " + item
+        + " AS hit, score RETURN hit.n AS n, score";
+    final List<Integer> ids = new ArrayList<>();
+    try (final ResultSet rs = db.query("opencypher", call, Map.of("v", query))) {
+      while (rs.hasNext()) {
+        final var row = rs.next();
+        if (ids.isEmpty())
+          assertThat(((Number) row.getProperty("score")).doubleValue()).isCloseTo(1.0, within(1e-5));
+        ids.add(row.getProperty("n"));
+      }
+    }
+    assertThat(ids).hasSize(10).doesNotHaveDuplicates().startsWith(expected);
+    if (expected != 9)
+      assertThat(ids).doesNotContain(9);
+    assertThat(stat(db, "nativeGraphRows")).isEqualTo(live);
+  }
+
   @Test
   void theDefaultKeepsJVector() {
     final List<RID> rids = new ArrayList<>();
