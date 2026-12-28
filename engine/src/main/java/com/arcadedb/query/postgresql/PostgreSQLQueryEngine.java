@@ -721,7 +721,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
    * nested level leaves its changes to the one around it, however it ends, so that the outermost transaction decides (fork issues
    * #864 and #865).
    */
-  private final class Owed {
+  private final class Owed implements TransactionContext.RunsWhereConcluded {
     private final TransactionContext transaction;
     /** what the transaction around this one owes, {@code null} for the outermost one */
     private final Owed               outer;
@@ -752,12 +752,23 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       transaction.addAfterCommitCallback(() -> committed = true);
       transaction.addBeforeCommitCallbackIfAbsent(OWED + ":committed",
           () -> transaction.addAfterCommitCallback(() -> committed = true));
-      transaction.addAfterCompletionCallbackIfAbsent(OWED, (TransactionContext.RunsWhereConcluded) () -> {
-        ended = true;
-        // queued while the database is still locked, so that no statement of another session comes before it
-        if (committed || !replicated)
-          conclude();
-      });
+      transaction.addAfterCompletionCallbackIfAbsent(OWED, this);
+    }
+
+    @Override
+    public void run() {
+      ended = true;
+      // queued while the database is still locked, so that no statement of another session comes before it
+      if (committed || !replicated)
+        conclude();
+    }
+
+    @Override
+    public void abandoned() {
+      // The sweep leaves schema changes in place. No take-back will need these names.
+      for (final Change change : changes)
+        if (change.back() instanceof Release release)
+          release.run();
     }
 
     private void add(final Change change) {
@@ -858,6 +869,11 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       final Deque<Step> left = new ArrayDeque<>();
       for (final Change change : changes) {
         final Runnable work = committed ? change.finish() : change.back() instanceof ToSavepoint ? null : change.back();
+        if (committed && work instanceof Release release && release.name() instanceof PendingIndex) {
+          // A committed index needs no take-back. It must not wait behind unrelated schema work.
+          release.run();
+          continue;
+        }
         if (work != null)
           if (committed)
             left.addLast(new Step(change.table(), work));

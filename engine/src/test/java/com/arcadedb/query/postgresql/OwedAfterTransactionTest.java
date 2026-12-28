@@ -20,6 +20,7 @@ package com.arcadedb.query.postgresql;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.query.postgresql.catalog.Sequences;
 import com.arcadedb.query.postgresql.catalog.TablesSetAside;
@@ -32,6 +33,9 @@ import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -126,12 +130,47 @@ class OwedAfterTransactionTest extends TestHelper {
   @Test
   void aCommitWithNothingToFinishDoesNotWaitForASettle() throws Exception {
     whileASettleIsHeldUp(() -> {
-      final Thread other = new Thread(() -> database.transaction(() -> rows("CREATE TABLE v (id integer)")));
+      final FutureTask<Void> commit = new FutureTask<>(() -> {
+        database.transaction(() -> {
+          rows("CREATE TABLE v (id integer)");
+          rows("CREATE INDEX v_i ON v (id)");
+        });
+        return null;
+      });
+      final Thread other = new Thread(commit);
       other.setDaemon(true);
       other.start();
-      other.join(10_000);
-      assertThat(other.isAlive()).isFalse();
+      commit.get(10, TimeUnit.SECONDS);
     });
+  }
+
+  @Test
+  void aCommittedIndexDoesNotWaitForTheNextAutocommitStatement() throws Exception {
+    rows("CREATE TABLE t (id integer)");
+    rows("CREATE INDEX i ON t (id)");
+    whileASettleIsHeldUp(() -> {
+      database.async().transaction(() -> rows("ALTER INDEX i RENAME TO j"));
+      assertThat(database.async().waitCompletion(10_000)).isTrue();
+    });
+    database.transaction(() -> rows("ALTER INDEX j RENAME TO k"));
+    rows("DROP INDEX k");
+  }
+
+  @Test
+  void aForeignRollbackReleasesTheIndexWithoutRunningTheAbandonedRenameUndo() throws Exception {
+    rows("CREATE TABLE t (id integer)");
+    rows("CREATE INDEX i ON t (id)");
+    // Keep the worker idle so an actual sweep cannot race this foreign rollback.
+    try (final var owner = Executors.newSingleThreadExecutor()) {
+      final TransactionContext transaction = owner.submit(() -> {
+        database.begin();
+        rows("ALTER INDEX i RENAME TO j");
+        return ((DatabaseInternal) database).getTransaction();
+      }).get(10, TimeUnit.SECONDS);
+      transaction.rollback();
+    }
+    rows("ALTER INDEX j RENAME TO k");
+    rows("DROP INDEX k");
   }
 
   @Test
