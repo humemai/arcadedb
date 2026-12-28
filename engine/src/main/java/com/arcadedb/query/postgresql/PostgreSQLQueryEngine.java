@@ -1511,17 +1511,17 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   /** What the name of a dropped type is held under: it is no name of a relation (fork issue #951). No name starts with NUL. */
   private static final String TYPE_HELD = "\u0000";
 
-  // A rollback removes a newly declared index by name. Until then another session must not
-  // move it away or replace it. Keep this separate from dropped names and their 42P07 error.
+  // Rollback finds a created or renamed index by its current name. Reserve that name against
+  // competing drops and renames separately from dropped names and their 42P07 error.
   private static final String PENDING_INDEX = "\u0000\u0000index:";
 
-  public static void holdNewIndex(final Database database, final String name) {
+  public static void holdPendingIndex(final Database database, final String name) {
     holdName(database, PENDING_INDEX + name);
   }
 
   public static void requireSettledIndex(final Database database, final String name) {
     if (isRelationNameHeld(database, PENDING_INDEX + name))
-      throw new PostgreSQLEvaluationException("55P03", "index \"" + name + "\" is being created by another transaction");
+      throw new PostgreSQLEvaluationException("55P03", "index \"" + name + "\" is being changed by another transaction");
   }
 
   /** As {@link #holdName}, for the name of a type, which an index may take. */

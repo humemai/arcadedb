@@ -493,6 +493,8 @@ class CreateTableTest extends TestHelper {
     try (final var other = Executors.newSingleThreadExecutor()) {
       other.submit(() -> {
         assertState("DROP INDEX old_i", "55P03");
+        final String physical = database.getSchema().getType("old").getPolymorphicIndexByProperties("a").getName();
+        assertState("DROP INDEX \"" + physical + "\"", "55P03");
         assertState("ALTER INDEX old_i RENAME TO new_i", "55P03");
       }).get(30, TimeUnit.SECONDS);
     } finally {
@@ -500,6 +502,10 @@ class CreateTableTest extends TestHelper {
     }
     run("SELECT 1");
     run("CREATE INDEX old_i ON old (b)");
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      other.submit(() -> run("ALTER INDEX old_i RENAME TO reused")).get(30, TimeUnit.SECONDS);
+    }
+    run("ALTER INDEX reused RENAME TO old_i");
     final DocumentType old = database.getSchema().getType("old");
     assertThat(DeclaredIndexes.of(old)).containsKey("old_i");
     assertThat(DeclaredIndexes.of(old).get("old_i").columns()).containsExactly("b");

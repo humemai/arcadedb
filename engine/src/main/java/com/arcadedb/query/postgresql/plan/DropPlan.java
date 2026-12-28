@@ -474,9 +474,7 @@ public final class DropPlan {
       if (each.declared() == null)
         index = type.getAllIndexes(false).stream().filter(one -> one.getName().equals(each.name())).findFirst().orElse(null);
       else
-        index = !each.declared().engine() ? null : each.declared().partial()
-            ? DeclaredIndexes.partialIndexOf(type, each.declared().columns(), each.declared().predicate())
-            : CreateIndexPlan.treeIndexOf(type, each.declared().columns().toArray(new String[0]));
+        index = backingIndex(type, each.declared());
       // an index that a supertype passes down stays with it: only the name goes
       if (index == null || !index.getTypeName().equals(type.getName()) || engine.contains(index.getName()))
         continue;
@@ -488,6 +486,12 @@ public final class DropPlan {
           && definition.primaryKey().columns().equals(properties)
           || definition.uniqueKeys().stream().anyMatch(key -> key.columns().equals(properties)));
       if (each.declared() == null) {
+        // A caller can also address the physical index directly, bypassing its PostgreSQL name.
+        for (final var entry : DeclaredIndexes.of(type).entrySet()) {
+          final TypeIndex backing = backingIndex(type, entry.getValue());
+          if (backing != null && backing.getName().equals(index.getName()))
+            PostgreSQLQueryEngine.requireSettledIndex(database, entry.getKey());
+        }
         if (definition == null)
           throw refused("DROP INDEX of an index of a type that CREATE TABLE of this language did not make",
               "Drop it in the sql language: {sql}DROP INDEX `" + index.getName() + "`");
@@ -540,6 +544,13 @@ public final class DropPlan {
         });
     }
     return answer("DROP INDEX " + String.join(", ", found.stream().map(Found::name).toList()));
+  }
+
+  private static TypeIndex backingIndex(final DocumentType type, final DeclaredIndexes.Index declared) {
+    if (!declared.engine())
+      return null;
+    return declared.partial() ? DeclaredIndexes.partialIndexOf(type, declared.columns(), declared.predicate())
+        : CreateIndexPlan.treeIndexOf(type, declared.columns().toArray(new String[0]));
   }
 
   /** The index of the name: one that {@code CREATE INDEX} named, else one of the engine on a table; {@code null} for neither. */
