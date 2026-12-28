@@ -1120,6 +1120,38 @@ class PostgresTypeCatalogTest {
     }
 
     @Test
+    void unnestKeepsWideIntegersInBinaryArrayResultsAcrossBindings() {
+      final PostgresCatalog.Answer answer = resolve("select array[k.x] as xs from pg_type t left join pg_class c on c.oid = t.typrelid, "
+          + "unnest(array[coalesce(c.relnatts, 3000000000)]) k(x) where t.oid = 23 or c.relname = 'Person' order by k.x");
+      assertThat(answer.rows).hasSize(2);
+      final PostgresType type = answer.columns.get("xs");
+      final Binary buffer = new Binary();
+      type.serializeAsBinary(type, buffer, answer.rows.get(1).get("xs"));
+      buffer.flip();
+      assertThat(buffer.getInt()).isEqualTo(5 * Integer.BYTES + Integer.BYTES + Long.BYTES);
+      assertThat(buffer.getInt()).isEqualTo(1); // dimensions
+      assertThat(buffer.getInt()).isZero(); // no nulls
+      assertThat(buffer.getInt()).isEqualTo(PostgresType.LONG.code);
+      assertThat(buffer.getInt()).isEqualTo(1); // elements
+      assertThat(buffer.getInt()).isEqualTo(1); // lower bound
+      assertThat(buffer.getInt()).isEqualTo(Long.BYTES);
+      assertThat(buffer.getLong()).isEqualTo(3000000000L);
+      assertThat(type).isSameAs(PostgresType.ARRAY_LONG);
+    }
+
+    @Test
+    void innerAliasHidesRelationNameWhenUnnestReadsOuterColumn() {
+      assertThat(rowsOf("select 23 = any(array(select k.x from pg_type t2, unnest(array[pg_type.oid]) k(x) "
+          + "where t2.oid = 25)) from pg_type where pg_type.oid = 23")).containsExactly(List.of(true));
+    }
+
+    @Test
+    void innerAliasHidesRelationNameWhenUnnestAlsoReadsInnerColumn() {
+      assertThat(rowsOf("select 23 = any(array(select k.x from pg_type t2, unnest(array[t2.oid, pg_type.oid]) k(x) "
+          + "where t2.oid = 25)) from pg_type where pg_type.oid = 23")).containsExactly(List.of(true));
+    }
+
+    @Test
     void unnestAnnouncesBothIntegerWidthsWithoutTruncatingBinaryRows() {
       final PostgresCatalog.Answer answer = resolve("select k.x from pg_type t, "
           + "unnest(array[t.typlen, 3000000000]) with ordinality k(x, n) where t.oid = 23 order by k.n");

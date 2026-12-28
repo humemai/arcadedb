@@ -5050,8 +5050,9 @@ public class PostgresCatalog {
           PostgresType.getTypeForValue(value);
       final PostgresType next = sampled.isArrayType() || sampled.isNativeScalarType() ? sampled : PostgresType.VARCHAR;
       type = type == null ? next : PostgresType.mergeTypes(type, next, false);
-      // unnest may produce a wider integer later in the same array or from a different input row.
-      if (type != PostgresType.SMALLINT && type != PostgresType.INTEGER)
+      // A later binding can widen an integer or an array of integers. getTypeForValue
+      // samples arrays of short and byte elements as ARRAY_INT too.
+      if (type != PostgresType.SMALLINT && type != PostgresType.INTEGER && type != PostgresType.ARRAY_INT)
         return type;
     }
     return type == null ? PostgresType.VARCHAR : type;
@@ -5364,8 +5365,8 @@ public class PostgresCatalog {
         return i;
     for (int i = 0; i < from.size(); i++) {
       final FromEntry entry = from.get(i);
-      if (qualifier.equals(entry.alias) || qualifier.equals(entry.relation) || endsWithQualified(entry.relation, qualifier)
-          || (entry.alias == null && entry.relation.equals(qualifier)))
+      // An alias hides the original relation name, including its unqualified spelling.
+      if (entry.alias == null && endsWithQualified(entry.relation, qualifier))
         return i;
     }
     return -1;
