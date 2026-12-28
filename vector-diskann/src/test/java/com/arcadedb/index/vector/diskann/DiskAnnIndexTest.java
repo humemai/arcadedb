@@ -251,6 +251,42 @@ class DiskAnnIndexTest {
   }
 
   @Test
+  void cypherRecreatesTheNativeIndexFromShowIndexes() {
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
+        final Database db = factory.create()) {
+      db.command("sql", "CREATE VERTEX TYPE Doc BUCKETS 1");
+      db.command("sql", "CREATE PROPERTY Doc.vector ARRAY_OF_FLOATS");
+      db.command("sql", "CREATE PROPERTY Doc.n INTEGER");
+      final float[][] data = vectors(512, 38);
+      db.transaction(() -> {
+        for (int i = 0; i < data.length; i++)
+          db.newVertex("Doc").set("n", i, "vector", data[i]).save();
+      });
+      cypherDdl(db, "CREATE VECTOR INDEX `Doc[vector]` FOR (n:Doc) ON n.vector OPTIONS {indexConfig: {"
+          + "`vector.dimensions`: 32, `vector.similarity_function`: 'cosine', graphImplementation: 'diskann', graphCodeBits: 4}}");
+      checkCypherNeighbors(db, false, data[9], 9);
+      final String recreate;
+      try (final ResultSet rs = db.query("opencypher", "SHOW INDEXES YIELD name, createStatement WHERE name = $name",
+          Map.of("name", "Doc[vector]"))) {
+        recreate = rs.next().getProperty("createStatement");
+        assertThat(rs.hasNext()).isFalse();
+      }
+      cypherDdl(db, "DROP INDEX `Doc[vector]`");
+      assertThat(db.getSchema().existsIndex("Doc[vector]")).isFalse();
+      cypherDdl(db, recreate);
+      checkCypherNeighbors(db, false, data[9], 9);
+      assertThat(index(db).toJSON().getInt("graphCodeBits")).isEqualTo(4);
+    }
+  }
+
+  private static void cypherDdl(final Database db, final String statement) {
+    try (final ResultSet rs = db.command("opencypher", statement)) {
+      while (rs.hasNext())
+        rs.next();
+    }
+  }
+
+  @Test
   void theDefaultKeepsJVector() {
     final List<RID> rids = new ArrayList<>();
     try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());

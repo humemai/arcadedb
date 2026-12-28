@@ -43,6 +43,25 @@ An index whose metadata says `graphImplementation: diskann` keeps its live write
 
 The start point is a copy of one row, the closest to the mean of 1,000 sampled rows. Deleting that row keeps the copy (never returned), so its code stays in memory until the graph is built anew. The made-up start points tried before failed on one shape of data each (the mean: rows unreachable; the zero vector: recall for queries unlike the data).
 
+## Cypher
+
+For a `Doc` vertex type with a 32-dimensional `vector` property and an integer `n`, select DiskANN3 in the index configuration. This example uses four bits per dimension.
+
+```cypher
+CREATE VECTOR INDEX `Doc[vector]` FOR (n:Doc) ON n.vector
+OPTIONS {indexConfig: {`vector.dimensions`: 32, `vector.similarity_function`: 'cosine',
+                       graphImplementation: 'diskann', graphCodeBits: 4}}
+```
+
+Pass a 32-element query vector as `$v`.
+
+```cypher
+CALL db.index.vector.queryNodes('Doc[vector]', 10, $v)
+YIELD node AS hit, score RETURN hit.n AS n, score
+```
+
+For a relationship index, use `db.index.vector.queryRelationships` and yield `relationship`. The `createStatement` from `SHOW INDEXES` retains the graph implementation and code width.
+
 ## Follower resync
 
 After a full snapshot install, the follower rebuilds its local graph from the replicated pages. `nativeGraphRows` counts live entries in the graph, independently of the size of their codes. The three-node resync test checks every remaining vector, then writes through both the leader and the restored follower. To run it with the native provider, set `JAR` to the absolute path of a module JAR containing the library for this platform. Run from the repository root on JDK 25.
