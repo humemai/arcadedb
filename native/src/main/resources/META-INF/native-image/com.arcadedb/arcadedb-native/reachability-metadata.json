@@ -1013,6 +1013,14 @@
       "allDeclaredFields": true
     },
     {
+      "type": "com.arcadedb.query.sql.parser.CreateDatabaseLinkStatement",
+      "allDeclaredFields": true
+    },
+    {
+      "type": "com.arcadedb.query.sql.parser.DropDatabaseLinkStatement",
+      "allDeclaredFields": true
+    },
+    {
       "type": "com.arcadedb.query.sql.parser.DropTriggerStatement",
       "allDeclaredFields": true
     },
@@ -1897,6 +1905,9 @@
     },
     {
       "type": "io.grpc.internal.SerializingExecutor"
+    },
+    {
+      "type": "com.arcadedb.server.grpc.GrpcUnauthenticatedConnectionLimit$Acceptor"
     },
     {
       "type": "io.grpc.netty.shaded.io.grpc.netty.NettyServer$1"

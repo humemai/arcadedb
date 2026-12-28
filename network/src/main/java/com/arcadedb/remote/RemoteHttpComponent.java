@@ -380,6 +380,14 @@ public class RemoteHttpComponent extends RWLockContext {
     return userPassword;
   }
 
+  /**
+   * Whether the database was opened with an {@code https://} address. For the layers on top of this component that may
+   * open a connection of their own, such as the remote {@code ArcadeGraph}.
+   */
+  public boolean isHttps() {
+    return "https".equals(protocol);
+  }
+
   public CONNECTION_STRATEGY getConnectionStrategy() {
     return connectionStrategy;
   }
@@ -1154,6 +1162,8 @@ public class RemoteHttpComponent extends RWLockContext {
     final HttpRequest.Builder builder = HttpRequest.newBuilder()
         .uri(URI.create(url))
         .header("charset", "utf-8")
+        // This client reads the RIDs of linked databases (issue #15819): without the header the server refuses to send them
+        .header("X-ArcadeDB-Linked-RIDs", "true")
         .header("Authorization", authHeader);
     if (withRequestTimeout)
       builder.timeout(Duration.ofMillis(timeout));

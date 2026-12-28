@@ -896,7 +896,10 @@ public final class JoinSource implements RelationSource {
     if (!(id instanceof String || id instanceof RID))
       return null;
     try {
-      final Object found = walk.database().lookupByRID(id instanceof RID rid ? rid : new RID((String) id), true);
+      final RID rid = id instanceof RID value ? value : new RID((String) id);
+      if (!TableSource.isLocal(rid))
+        return null;
+      final Object found = walk.database().lookupByRID(rid, true);
       return found instanceof Vertex vertex ? vertex : null;
     } catch (final RuntimeException e) {
       // not a record id, or a record that does not exist: no edge starts or ends there
@@ -910,7 +913,10 @@ public final class JoinSource implements RelationSource {
       if (!walk.edges().holds(edge))
         return null;
       if (walk.sourceGuard() != null) {
-        final DocumentType from = walk.database().getSchema().getTypeByBucketId(edge.getOut().getBucketId());
+        final RID source = edge.getOut();
+        if (!TableSource.isLocal(source))
+          return null;
+        final DocumentType from = walk.database().getSchema().getTypeByBucketId(source.getBucketId());
         if (from == null || !from.instanceOf(walk.sourceGuard()))
           return null;
       }

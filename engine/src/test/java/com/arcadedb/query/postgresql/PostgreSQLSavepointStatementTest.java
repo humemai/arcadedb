@@ -20,6 +20,8 @@ package com.arcadedb.query.postgresql;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.MutableDocument;
+import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.sql.executor.Result;
@@ -37,6 +39,42 @@ class PostgreSQLSavepointStatementTest extends TestHelper {
   @Override
   protected void beginTest() {
     run("CREATE TABLE t (id int PRIMARY KEY)");
+  }
+
+  @Test
+  void rollbackRestoresMoreThanEightPreviouslyQueuedRecords() {
+    run("INSERT INTO t VALUES (1),(2),(3),(4),(5),(6),(7),(8),(9)");
+    run("BEGIN");
+    run("UPDATE t SET id = id + 10");
+    run("SAVEPOINT s");
+    run("UPDATE t SET id = id + 10");
+    run("ROLLBACK TO s");
+    run("COMMIT");
+    assertThat(ids()).containsExactly(11, 12, 13, 14, 15, 16, 17, 18, 19);
+  }
+
+  @Test
+  void rollbackKeepsTheIndexWorkForAnAssignmentMadeAfterSave() {
+    run("INSERT INTO t VALUES (1)");
+    run("BEGIN");
+    final RID rid;
+    try (final var cursor = database.lookupByKey("t", "id", 1)) {
+      rid = cursor.next().getIdentity();
+    }
+    final MutableDocument record = rid.asDocument().modify();
+    record.set("id", 2).save();
+    record.set("id", 3);
+    run("SAVEPOINT s");
+    run("UPDATE t SET id = 4");
+    run("ROLLBACK TO s");
+    run("COMMIT");
+    assertThat(ids()).containsExactly(3);
+    try (final var oldKey = database.lookupByKey("t", "id", 2);
+         final var newKey = database.lookupByKey("t", "id", 3)) {
+      assertThat(oldKey.hasNext()).isFalse();
+      assertThat(newKey.next().getIdentity()).isEqualTo(rid);
+      assertThat(newKey.hasNext()).isFalse();
+    }
   }
 
   @Test

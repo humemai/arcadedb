@@ -23,6 +23,8 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.ExistingRecordsCheck;
+import com.arcadedb.database.IndexMaintenanceReads;
+import com.arcadedb.database.LinkedCommit;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
@@ -42,6 +44,7 @@ import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.engine.PageManager;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.ObjectInUseException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.graph.Edge;
@@ -49,6 +52,7 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.columnar.ColumnarIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
@@ -65,6 +69,7 @@ import java.util.*;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -259,6 +264,13 @@ public class LocalDocumentType implements DocumentType {
   // threads pass the guard and call {@code schema.saveConfiguration()} twice. CAS guarantees
   // exactly one transition fires the save.
   private final AtomicBoolean                       needsRepartition                  = new AtomicBoolean(false);
+  // The sequence TransactionManager#partitioningChanged gave the last change of the way this type maps its records to its buckets
+  // (issue #16118), 0 when there was none since the type was loaded. Written under the schema's write lock
+  private volatile long                             partitioningChangeSequence;
+  // The repartitions running on this type, which lower needsRepartition when they end (issue #16118)
+  private final AtomicInteger                       repartitionsRunning               = new AtomicInteger();
+  // The commits in progress that were let through with a misplaced record because needsRepartition is raised (issue #16118)
+  private final AtomicInteger                       misplacedCommits                  = new AtomicInteger();
   // Throttle for the per-type query-time WARNING emitted when a query plan touches a type whose
   // {@code needsRepartition} is {@code true}. Same shape as the saturation throttles on
   // {@link com.arcadedb.query.QueryEngineManager} and
@@ -266,6 +278,8 @@ public class LocalDocumentType implements DocumentType {
   // 60-second window per type, initialised to 0L (not {@code Long.MIN_VALUE}) so the
   // {@code now - last} subtraction does not overflow on the first call.
   private static final long                         REPARTITION_WARN_INTERVAL_MS      = 60_000L;
+  /** How long a repartition waits for the commits it has to scan after, see {@link #beginRepartition()}. */
+  private static final long                         MISPLACED_COMMITS_TIMEOUT_MS      = 60_000L;
   private final AtomicLong                          lastRepartitionWarnMs             = new AtomicLong(0L);
   // Whether this type or a super type declares a property of a type that converts a stored String when read (issue
   // #8572), stamped with the schema's types serial it was computed at and answered only under it (issue #9997)
@@ -985,6 +999,8 @@ public class LocalDocumentType implements DocumentType {
    */
   public void rename(final String newName) {
     checkForSchemaMutation();
+    LinkedCommit.checkNotPendingType(schema.getDatabase(), name);
+    LinkedCommit.checkNotPendingType(schema.getDatabase(), newName);
     // fork issue #228: a foreign key refers to a type by its name
     schema.getForeignKeys().checkRenamable(name);
 
@@ -1674,6 +1690,9 @@ public class LocalDocumentType implements DocumentType {
    */
   public LocalDocumentType setAliases(final Set<String> aliases) {
     checkForSchemaMutation();
+    LinkedCommit.checkNotPendingType(schema.getDatabase(), name);
+    for (final String alias : aliases)
+      LinkedCommit.checkNotPendingType(schema.getDatabase(), alias);
 
     return recordFileChanges(() -> {
       final Set<String> previousAliases = this.aliases;
@@ -2877,6 +2896,7 @@ public class LocalDocumentType implements DocumentType {
   @Override
   public DocumentType addBucket(final Bucket bucket) {
     checkForSchemaMutation();
+    LinkedCommit.checkNotPendingType(schema.getDatabase(), name);
     recordFileChanges(() -> {
       addBucketInternal(bucket);
       return null;
@@ -2887,6 +2907,7 @@ public class LocalDocumentType implements DocumentType {
   @Override
   public DocumentType removeBucket(final Bucket bucket) {
     checkForSchemaMutation();
+    LinkedCommit.checkNotPendingType(schema.getDatabase(), name);
     // A BUCKET OF NO TYPE IS GOVERNED BY NO TYPE'S PERMISSIONS: DETACHING ONE THAT HOLDS RECORDS MUST NOT OPEN THEM. A DROP OF
     // THE TYPE DETACHES ITS BUCKETS TO DROP THEM, RECORDS AND ALL, SO IT OPENS NOTHING
     recordFileChanges(() -> {
@@ -2974,6 +2995,107 @@ public class LocalDocumentType implements DocumentType {
   }
 
   /**
+   * Called where the mapping of the records to the buckets changes, under the schema's write lock. The transactions still open that
+   * created records of this type cannot be seen from here: each of them compares this at its commit (issue #16118).
+   */
+  private void partitioningChanged() {
+    partitioningChangeSequence = ((DatabaseInternal) schema.getDatabase()).getTransactionManager().partitioningChanged();
+  }
+
+  /** The sequence of the last change of the partitioning of this type, see {@code TransactionManager#partitioningChanged()}. */
+  public long getPartitioningChangeSequence() {
+    return partitioningChangeSequence;
+  }
+
+  /**
+   * Whether the record {@code rid}, created by the transaction of the calling thread, is where the partitioning of this type puts it
+   * now: always for a type that is not partitioned.
+   *
+   * @param queued the update of the record the commit is going to write, null when there is none: the record is then read from the pages
+   *               of the transaction, as the commit leaves it, and not from an object that can hold values never saved. No permission is
+   *               asked, because the record is given to nobody: who creates a record may not read it
+   */
+  public boolean isInItsBucket(final RID rid, final Document queued) {
+    if (!(bucketSelectionStrategy instanceof PartitionedBucketSelectionStrategy))
+      return true;
+    if (!bucketIds.contains(rid.getBucketId()))
+      return false;
+
+    final boolean[] inItsBucket = new boolean[1];
+    final DatabaseInternal database = (DatabaseInternal) schema.getDatabase();
+    IndexMaintenanceReads.runWithoutPermissions(database, () -> {
+      final Document record = queued != null ? queued : IndexBuildCallerChanges.readDocument(database, null, rid);
+      // The bucket can have moved here from another type, whose record this strategy knows nothing of
+      inItsBucket[0] = record == null || equals(record.getType()) && getBucketIdByRecord(record, false).getFileId() == rid.getBucketId();
+    });
+    return inItsBucket[0];
+  }
+
+  /**
+   * Asked by a commit that has a misplaced record, under the database read lock: it can go on while {@code needsRepartition} is raised,
+   * because no lookup is pruned, but not while a repartition runs, which lowers the flag at its end and can have passed the bucket
+   * already (issue #16118). One that is let through calls {@link #misplacedCommitEnded()} when its transaction ends.
+   */
+  public boolean admitMisplacedCommit() {
+    if (!needsRepartition.get() || repartitionsRunning.get() > 0)
+      return false;
+    misplacedCommits.incrementAndGet();
+    return true;
+  }
+
+  public void misplacedCommitEnded() {
+    misplacedCommits.decrementAndGet();
+  }
+
+  /**
+   * Starts a repartition of the records of this type. From here to {@link #endRepartition} no transaction commits a misplaced record,
+   * and the commits {@link #admitMisplacedCommit() let through} before are over when this returns: the scan that follows finds their
+   * records (issue #16118). To call outside a transaction.
+   *
+   * @return what {@link #completeRepartition} takes
+   */
+  public long beginRepartition() {
+    // Under the write lock, so a commit is either let through before, and counted, or finds the repartition running
+    final long sequence = ((DatabaseInternal) schema.getDatabase()).executeInWriteLock(() -> {
+      repartitionsRunning.incrementAndGet();
+      return partitioningChangeSequence;
+    });
+    try {
+      // Not under the lock: the commit of an HA leader goes on without it, and takes it again to end
+      final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(MISPLACED_COMMITS_TIMEOUT_MS);
+      while (misplacedCommits.get() > 0) {
+        if (System.nanoTime() - deadline >= 0)
+          throw new NeedRetryException("Cannot repartition type '" + name + "': " + misplacedCommits.get()
+              + " transaction(s) that wrote to it are still being committed. Please retry");
+        Thread.sleep(1);
+      }
+      return sequence;
+    } catch (final InterruptedException e) {
+      repartitionsRunning.decrementAndGet();
+      Thread.currentThread().interrupt();
+      throw new SchemaException("Interrupted while starting the repartition of type '" + name + "'", e);
+    } catch (final RuntimeException | Error e) {
+      repartitionsRunning.decrementAndGet();
+      throw e;
+    }
+  }
+
+  /**
+   * Lowers {@code needsRepartition} once the repartition moved every record it found to its bucket, unless the partitioning changed
+   * again since {@link #beginRepartition()} returned {@code sequence}: the records moved before that change are misplaced again.
+   */
+  public void completeRepartition(final long sequence) {
+    if (needsRepartition.get())
+      schema.<Boolean>recordFileChanges(
+          () -> partitioningChangeSequence == sequence && needsRepartition.compareAndSet(true, false));
+  }
+
+  /** Ends what {@link #beginRepartition()} started, whatever its outcome. */
+  public void endRepartition() {
+    repartitionsRunning.decrementAndGet();
+  }
+
+  /**
    * Throttled because the planner calls this on every prunable query against a stale type;
    * without throttling a single workload can produce thousands of duplicate WARNING lines/sec.
    */
@@ -3058,13 +3180,15 @@ public class LocalDocumentType implements DocumentType {
     // LocalSchema right after this call, and {@code hasAnyRecord()} would walk every bucket
     // and call {@code count()} (per-bucket I/O) producing a value that's about to be
     // overwritten anyway.
-    if (!schema.isReadingFromFile()
-        && selectionStrategy instanceof PartitionedBucketSelectionStrategy newPartitioned
-        && partitionShapeChanged(previous, newPartitioned)
-        && hasAnyRecord())
-      // The typed setter, so the flag moves the same way at every site that mutates it. Nested in the enclosing
-      // recording session, which saves it with the strategy.
-      setNeedsRepartition(true);
+    if (selectionStrategy instanceof PartitionedBucketSelectionStrategy newPartitioned
+        && partitionShapeChanged(previous, newPartitioned)) {
+      // Also on a load: a schema read again replaces the types under the transactions still open
+      partitioningChanged();
+      if (!schema.isReadingFromFile() && hasAnyRecord())
+        // The typed setter, so the flag moves the same way at every site that mutates it. Nested in the enclosing
+        // recording session, which saves it with the strategy.
+        setNeedsRepartition(true);
+    }
 
     return this;
   }
@@ -3487,11 +3611,41 @@ public class LocalDocumentType implements DocumentType {
    */
   private TypeIndex ownIndexOfFamily(final List<String> properties, final Schema.INDEX_TYPE family) {
     final boolean fullText = family == Schema.INDEX_TYPE.FULL_TEXT;
-    final TypeIndex inKeyMap = indexesByProperties.get(properties);
-    if (inKeyMap != null && (inKeyMap.getType() == Schema.INDEX_TYPE.FULL_TEXT) == fullText)
-      return inKeyMap;
-    final TypeIndex inFullTextMap = fullTextIndexesByProperties.get(properties);
-    return inFullTextMap != null && fullText ? inFullTextMap : null;
+    // No lock is held: a drop can take what was just read, and it moves a FULL_TEXT index from its own map back to the key map, so
+    // both are read again when that happened. Bounded, so a wrapper a failed drop left behind cannot hold the caller
+    for (int attempt = 0; attempt < 3; attempt++) {
+      final TypeIndex inKeyMap = indexesByProperties.get(properties);
+      boolean goingAway = false;
+      if (inKeyMap != null)
+        try {
+          // read once: a drop can take the last bucket index away between two reads
+          final Schema.INDEX_TYPE type = inKeyMap.getType();
+          if (type == null && inKeyMap.isDropping())
+            goingAway = true;
+          else if ((type == Schema.INDEX_TYPE.FULL_TEXT) == fullText)
+            return inKeyMap;
+        } catch (final StaleIndexException e) {
+          goingAway = true;
+        }
+      final TypeIndex inFullTextMap = fullText ? fullTextIndexesByProperties.get(properties) : null;
+      if (inFullTextMap != null && !isGoingAway(inFullTextMap))
+        return inFullTextMap;
+      if (!goingAway && indexesByProperties.get(properties) == inKeyMap)
+        break;
+    }
+    return null;
+  }
+
+  /**
+   * Whether {@code index} is dropped, or is being dropped and has no bucket index left, so that it cannot say what it is. A new index
+   * has no bucket index either until the first one is added: it is not dropping, and is there.
+   */
+  private static boolean isGoingAway(final TypeIndex index) {
+    try {
+      return index.getType() == null && index.isDropping();
+    } catch (final StaleIndexException e) {
+      return true;
+    }
   }
 
   @Override
@@ -3526,8 +3680,9 @@ public class LocalDocumentType implements DocumentType {
     if (family == Schema.INDEX_TYPE.FULL_TEXT)
       return fullTextIndexesByProperties;
     // a key index next to a FULL_TEXT index that came first: the key index is the one every reader of the key map expects
-    indexesByProperties.remove(properties, inKeyMap);
+    // in its new map before it leaves the old one: a lookup takes no lock and must find it in one of the two
     fullTextIndexesByProperties.put(properties, inKeyMap);
+    indexesByProperties.remove(properties, inKeyMap);
     refreshOwnIndexes();
     return indexesByProperties;
   }
@@ -3551,9 +3706,17 @@ public class LocalDocumentType implements DocumentType {
   public static String defaultIndexName(final Schema schema, final String typeName, final List<String> propertyNames,
       final Schema.INDEX_TYPE family) {
     final String derived = defaultIndexName(typeName, propertyNames, family);
-    if (family == Schema.INDEX_TYPE.COLUMNAR || !schema.existsIndex(derived))
+    if (family == Schema.INDEX_TYPE.COLUMNAR)
       return derived;
-    final Schema.INDEX_TYPE takenBy = schema.getIndexByName(derived).getType();
+    final Schema.INDEX_TYPE takenBy;
+    try {
+      if (!schema.existsIndex(derived))
+        return derived;
+      takenBy = schema.getIndexByName(derived).getType();
+    } catch (final SchemaException | StaleIndexException e) {
+      // dropped by another session while it was looked up, which no lock prevents: the name is free
+      return derived;
+    }
     if (takenBy == Schema.INDEX_TYPE.COLUMNAR || (takenBy == Schema.INDEX_TYPE.FULL_TEXT) == (family == Schema.INDEX_TYPE.FULL_TEXT))
       return derived;
     return derived + "_" + (family == Schema.INDEX_TYPE.FULL_TEXT ? "fulltext" : family.name().toLowerCase(Locale.ROOT));
@@ -3831,8 +3994,9 @@ public class LocalDocumentType implements DocumentType {
     // Treat a stale entry as if it weren't there: mint a fresh wrapper so the new bucket index
     // can attach.
     // isDropped(), not isValid(): an index this call is completing bucket by bucket lacks the bucket indexes not attached yet,
-    // which isValid() reports, and must not be thrown away for it
-    if (propIndex != null && propIndex.isDropped()) {
+    // which isValid() reports, and must not be thrown away for it. A wrapper a failed drop left with no bucket index is not found by
+    // the lookups, so it must not take the new bucket indexes: its dropping flag would keep them from answering queries
+    if (propIndex != null && (propIndex.isDropped() || propIndex.isDropping() && propIndex.getIndexesOnBuckets().length == 0)) {
       indexes.remove(propertyList);
       refreshOwnIndexes();
       schema.removeIndexDuringLoad(propIndex.getName());
@@ -3889,9 +4053,12 @@ public class LocalDocumentType implements DocumentType {
     final List<String> keyOfRemoved = removeByIdentityFromKeyMap(index);
     if (keyOfRemoved != null) {
       // the FULL_TEXT index that sat next to the dropped key index takes the key map back, where it is found when it is alone
-      final TypeIndex fullText = fullTextIndexesByProperties.remove(keyOfRemoved);
-      if (fullText != null)
+      // in its new map before it leaves the old one: a lookup takes no lock and must find it in one of the two
+      final TypeIndex fullText = fullTextIndexesByProperties.get(keyOfRemoved);
+      if (fullText != null) {
         indexesByProperties.putIfAbsent(keyOfRemoved, fullText);
+        fullTextIndexesByProperties.remove(keyOfRemoved, fullText);
+      }
       refreshOwnIndexes();
     } else if (removeByIdentity(columnarIndexesByProperties, index) || removeByIdentity(fullTextIndexesByProperties, index))
       refreshOwnIndexes();
@@ -3967,9 +4134,8 @@ public class LocalDocumentType implements DocumentType {
     // there's nothing to repartition - flagging would prompt a no-op rebuild).
     // What a refused attach puts back, below: the detach that undoes it flags the type as an attach does
     final boolean needsRepartitionBefore = needsRepartition.get();
-    final boolean partitionedAndPopulated = bucketSelectionStrategy instanceof PartitionedBucketSelectionStrategy
-        && !buckets.isEmpty()
-        && hasAnyRecord();
+    final boolean partitioned = bucketSelectionStrategy instanceof PartitionedBucketSelectionStrategy && !buckets.isEmpty();
+    final boolean partitionedAndPopulated = partitioned && hasAnyRecord();
 
     buckets = CollectionUtils.addToUnmodifiableList(buckets, bucket);
     cachedPolymorphicBuckets = CollectionUtils.addToUnmodifiableList(cachedPolymorphicBuckets, bucket);
@@ -3990,6 +4156,8 @@ public class LocalDocumentType implements DocumentType {
 
     bucketSelectionStrategy.setType(this);
 
+    if (partitioned)
+      partitioningChanged();
     if (partitionedAndPopulated)
       // Use the typed setter so the schema-save-on-transition contract fires consistently with
       // every other site that mutates this flag (see setNeedsRepartition Javadoc).
@@ -4321,8 +4489,11 @@ public class LocalDocumentType implements DocumentType {
     // also invalidates the modulus. Skip on an empty type so a no-op rebuild isn't requested
     // and a needless schema save isn't triggered. Use the typed setter so the
     // schema-save-on-transition contract fires consistently (see setNeedsRepartition Javadoc).
-    if (bucketSelectionStrategy instanceof PartitionedBucketSelectionStrategy && hasAnyRecord())
-      setNeedsRepartition(true);
+    if (bucketSelectionStrategy instanceof PartitionedBucketSelectionStrategy) {
+      partitioningChanged();
+      if (hasAnyRecord())
+        setNeedsRepartition(true);
+    }
 
     buckets = CollectionUtils.removeFromUnmodifiableList(buckets, bucket);
     cachedPolymorphicBuckets = CollectionUtils.removeFromUnmodifiableList(cachedPolymorphicBuckets, bucket);

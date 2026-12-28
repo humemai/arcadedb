@@ -24,7 +24,9 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DatabaseLinkTable;
 import com.arcadedb.database.DocumentValidator;
+import com.arcadedb.database.LinkedCommit;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.ExternalValueRecord;
@@ -71,6 +73,7 @@ import com.arcadedb.exception.ValidationException;
 import com.arcadedb.function.FunctionDefinition;
 import com.arcadedb.function.FunctionLibraryDefinition;
 import com.arcadedb.function.FunctionLibraryFactory;
+import com.arcadedb.function.FunctionMemberWithCreator;
 import com.arcadedb.function.polyglot.PolyglotFunctionDefinition;
 import com.arcadedb.function.polyglot.PolyglotFunctionLibraryDefinition;
 import com.arcadedb.graph.EdgeSegment;
@@ -530,7 +533,10 @@ public class LocalSchema implements Schema {
    * every record write: empty, the common case, it costs one volatile read.
    */
   private volatile    Map<String, BackingTypeOwner>         backingTypeOwners             = Map.of();
-  protected final     Map<String, JSONObject>               extensions                    = new LinkedHashMap<>();
+  /** Replaced by a copy on every change, never changed in place: a reader takes no lock, and always finds a whole generation. */
+  protected volatile  Map<String, JSONObject>               extensions                    = Map.of();
+  // THE EXTENSION OF THE DATABASE LINKS, READ (ISSUE #15819)
+  private volatile    ReadDatabaseLinks                     databaseLinks;
   /** The index names of the truncates running on this node, each with its thread (issue #14339), see {@link #truncateRunning}. */
   private final       Map<String, Thread>                   runningTruncates              = new ConcurrentHashMap<>();
   /**
@@ -545,6 +551,8 @@ public class LocalSchema implements Schema {
   private final       Set<String>                           reportedPendingIndexRebuildProblems = new HashSet<>();
   // Concurrent: its emptiness is read on every record write, to skip the trigger walk on a database without triggers
   private final       Map<String, TriggerListenerAdapter> triggerAdapters = new ConcurrentHashMap<>();
+  // The views, aggregates and SQL triggers with no creator the log has named already, so a schema reload does not repeat them
+  private final       Set<String>                         reportedWithoutCreator = ConcurrentHashMap.newKeySet();
   // INCREMENTAL MATERIALIZED VIEWS LISTENING ON THE POLYMORPHIC (TRIGGER) REGISTRIES OF THEIR SOURCE TYPES (issue #10205)
   private final       AtomicInteger                       polymorphicViewListeners = new AtomicInteger();
   /**
@@ -1770,7 +1778,7 @@ public class LocalSchema implements Schema {
    * ({@code DatabaseFactory.setReplicatedNode}), and the settings are read too, on the rule the HA plugin starts on (the flag, or
    * a server list alone), for a node configured JVM-wide.
    */
-  boolean isReplicatedNode() {
+  public boolean isReplicatedNode() {
     if (database.getEmbedded() instanceof LocalDatabase local && local.isReplicatedNode())
       return true;
     final ContextConfiguration configuration = database.getConfiguration();
@@ -1938,9 +1946,13 @@ public class LocalSchema implements Schema {
             unrestored.put("custom", customKept);
           }
           customKept.put(customKey, definition.getJSONObject("custom", new JSONObject()).opt(customKey));
-        } else
+        } else {
           unrestored.put(attribute, definition.get(attribute));
-      });
+          if ("default".equals(attribute) && definition.has(AbstractProperty.DEFAULT_CREATOR))
+            unrestored.put(AbstractProperty.DEFAULT_CREATOR, definition.get(AbstractProperty.DEFAULT_CREATOR));
+        }
+      }, (created, value) -> ((LocalProperty) created).restoreDefaultValue(value,
+          definition.getString(AbstractProperty.DEFAULT_CREATOR, null)));
     } catch (final RuntimeException e) {
       LogManager.instance().log(this, Level.SEVERE,
           "Cannot restore property '%s.%s' from the schema (%s): the property is not loaded, and the schema keeps its definition "
@@ -1949,8 +1961,13 @@ public class LocalSchema implements Schema {
       return;
     }
 
-    if (!unrestored.isEmpty() && property instanceof LocalProperty local)
-      local.keepUnrestoredAttributes(unrestored);
+    if (property instanceof final LocalProperty local) {
+      if (!unrestored.isEmpty())
+        local.keepUnrestoredAttributes(unrestored);
+      if (local.isDefaultWithoutCreator())
+        warnAboutMissingCreator("The default value of property", type.getName() + "." + propName, null,
+            "it is evaluated as whoever creates the record");
+    }
   }
 
   /**
@@ -2340,6 +2357,37 @@ public class LocalSchema implements Schema {
     return ext != null ? ext.copy() : null;
   }
 
+  /** The links of this database to other ones (issue #15819), null when it never had any. */
+  public DatabaseLinkTable getDatabaseLinks() {
+    // A CHANGE REPLACES THE EXTENSION, SEE setExtension()
+    final JSONObject extension = extensions.get(DatabaseLinkTable.EXTENSION);
+    if (extension == null)
+      return null;
+    final ReadDatabaseLinks read = databaseLinks;
+    if (read != null && read.extension == extension)
+      return read.table;
+    final DatabaseLinkTable table = DatabaseLinkTable.of(extension);
+    databaseLinks = new ReadDatabaseLinks(extension, table);
+    return table;
+  }
+
+  private record ReadDatabaseLinks(JSONObject extension, DatabaseLinkTable table) {
+  }
+
+  /**
+   * Runs {@code change}, which reads the links and then writes them, in one schema frame: with locking off
+   * ({@code arcadedb.backup.enabled=false}) the write lock of the database lets another one in between, the frame does not.
+   */
+  public <T> T changeDatabaseLinks(final Callable<Object> change) {
+    database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+    return recordFileChanges(change);
+  }
+
+  /** Whether the calling thread is inside a schema change of this database, whose write lock it holds then. */
+  public boolean isChangedByCurrentThread() {
+    return frameOwner == Thread.currentThread();
+  }
+
   @Override
   public void setExtension(final String name, final JSONObject value) {
     if (PENDING_INDEX_REBUILD.equals(name))
@@ -2348,12 +2396,17 @@ public class LocalSchema implements Schema {
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     // Inside a schema recording session, not followed by a bare saveConfiguration(): under HA only the session ships the
     // schema, so the extension existed on the leader alone (issue #9747)
-    recordChange(() -> {
-      if (value == null)
-        extensions.remove(name);
-      else
-        extensions.put(name, value);
-    });
+    // THE CALLER GOES ON CHANGING ITS OWN OBJECT
+    recordChange(() -> replaceExtension(name, value != null ? value.copy() : null));
+  }
+
+  private synchronized void replaceExtension(final String name, final JSONObject value) {
+    final Map<String, JSONObject> changed = new LinkedHashMap<>(extensions);
+    if (value == null)
+      changed.remove(name);
+    else
+      changed.put(name, value);
+    extensions = changed;
   }
 
   /**
@@ -2929,11 +2982,7 @@ public class LocalSchema implements Schema {
 
   /** Replaces the extension by {@code pending}, or removes it when it is empty. A new object, so a copy read before stays as it was. */
   private synchronized void storePendingIndexRebuilds(final PendingIndexRebuilds pending) {
-    final JSONObject extension = pending.toExtension();
-    if (extension == null)
-      extensions.remove(PENDING_INDEX_REBUILD);
-    else
-      extensions.put(PENDING_INDEX_REBUILD, extension);
+    replaceExtension(PENDING_INDEX_REBUILD, pending.toExtension());
   }
 
   @Override
@@ -3118,17 +3167,25 @@ public class LocalSchema implements Schema {
 
   /**
    * Refuses a page a bucket of the file format {@code version} could not write a record into ({@link LocalBucket#minimumPageSize}),
-   * naming the setting the size comes from when the caller did not choose one (issue #10876). Asked before anything is created, so
-   * the refusal comes where the size was given, and not at the first insert into a bucket that cannot take one.
+   * or one above {@link LocalBucket#MAXIMUM_PAGE_SIZE}, naming the setting the size comes from when the caller did not choose one
+   * (issue #10876). Asked before anything is created, so the refusal comes where the size was given, and not at the first insert
+   * into a bucket.
    */
   public static void checkBucketPageSize(final String bucketName, final int pageSize, final int version) {
     final int minimum = LocalBucket.minimumPageSize(version);
     if (pageSize < minimum)
-      throw new SchemaException("Cannot create bucket '" + bucketName + "' with a page size of " + pageSize
-          + " bytes: the minimum is " + minimum + " bytes, the room a page needs for its header, its slot table and 4KB of record area. "
-          + "Without an explicit page size it comes from the database setting '" + (version >= LocalBucket.EXTERNAL_BUCKET_VERSION ?
-          GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_DEFAULT_PAGE_SIZE.getKey() :
-          GlobalConfiguration.BUCKET_DEFAULT_PAGE_SIZE.getKey()) + "'");
+      throw invalidBucketPageSize(bucketName, pageSize, version,
+          "the minimum is " + minimum + " bytes, the room a page needs for its header, its slot table and 4KB of record area");
+    if (pageSize > LocalBucket.MAXIMUM_PAGE_SIZE)
+      throw invalidBucketPageSize(bucketName, pageSize, version, "the maximum is " + LocalBucket.MAXIMUM_PAGE_SIZE + " bytes");
+  }
+
+  private static SchemaException invalidBucketPageSize(final String bucketName, final int pageSize, final int version,
+      final String limit) {
+    return new SchemaException("Cannot create bucket '" + bucketName + "' with a page size of " + pageSize + " bytes: " + limit
+        + ". Without an explicit page size it comes from the database setting '" + (version >= LocalBucket.EXTERNAL_BUCKET_VERSION ?
+        GlobalConfiguration.EXTERNAL_PROPERTY_BUCKET_DEFAULT_PAGE_SIZE.getKey() :
+        GlobalConfiguration.BUCKET_DEFAULT_PAGE_SIZE.getKey()) + "'");
   }
 
   /**
@@ -3696,17 +3753,17 @@ public class LocalSchema implements Schema {
    * an unrelated type takes it. A trigger that stored the alias was missed by the cleanup of the drop, which compares the type's
    * own name, and bound itself to that later type at the next open; it was also missing from the listing of its own type, and
    * orphaned by an {@code ALTER TYPE ... ALIASES} that removed the alias. Resolved once, where the trigger enters the schema, so
-   * no comparison downstream can be alias-blind. Answers the trigger unchanged when its type does not exist.
+   * no comparison downstream can be alias-blind. The name is left as it is when the type does not exist.
    */
-  private Trigger bindToTypeName(final Trigger trigger) {
+  private TriggerImpl bindToTypeName(final Trigger trigger) {
     final LocalDocumentType type = getTypeOrNull(trigger.getTypeName());
-    if (type == null || type.getName().equals(trigger.getTypeName()))
-      return trigger;
+    final String typeName = type != null ? type.getName() : trigger.getTypeName();
     if (trigger instanceof TriggerImpl impl) {
-      impl.retargetType(type.getName());
+      if (!typeName.equals(impl.getTypeName()))
+        impl.retargetType(typeName);
       return impl;
     }
-    return new TriggerImpl(trigger.getName(), trigger.getTiming(), trigger.getEvent(), type.getName(), trigger.getActionType(),
+    return new TriggerImpl(trigger.getName(), trigger.getTiming(), trigger.getEvent(), typeName, trigger.getActionType(),
         trigger.getActionCode());
   }
 
@@ -3718,10 +3775,11 @@ public class LocalSchema implements Schema {
     // loads and runs an arbitrary class. Creating one therefore requires security-admin (UPDATE_SECURITY), not
     // merely UPDATE_SCHEMA - mirroring the DEFINE FUNCTION ... LANGUAGE js gate (GHSA-vwjc-v7x7-cm6g) and closing
     // the UPDATE_SCHEMA -> server-admin escalation (GHSA-38pf-6hp2-pxww). A declarative SQL trigger is not host
-    // code and keeps the standard schema-level protection.
+    // code and keeps the standard schema-level protection: its body runs with the permissions of its creator (see CreatorScope).
     // The trigger is a schema object too, so the schema permission is asked of the one that creates host code as well: the security
     // permission is asked on top of it, never instead of it.
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+    LinkedCommit.checkNotPendingType(database, definition.getTypeName());
     if (definition.getActionType() == Trigger.ActionType.JAVASCRIPT || definition.getActionType() == Trigger.ActionType.JAVA)
       database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SECURITY);
 
@@ -3744,7 +3802,9 @@ public class LocalSchema implements Schema {
         throw new SchemaException("Type '" + definition.getTypeName() + "' does not exist");
       }
 
-      final Trigger trigger = bindToTypeName(definition);
+      final TriggerImpl trigger = bindToTypeName(definition);
+      // Whatever the definition says: the body runs with the permissions of the user recorded here
+      trigger.setCreator(CreatorScope.current(database));
 
       // The listener is built BEFORE the trigger is stored (issue #14333): building it is what refuses a JAVA trigger whose class
       // cannot be loaded or initialized, which can be an Error (ExceptionInInitializerError, NoClassDefFoundError) as well as a
@@ -4372,7 +4432,7 @@ public class LocalSchema implements Schema {
     syncPreviousSchemaCopy();
     materializedViews.clear();
     continuousAggregates.clear();
-    extensions.clear();
+    extensions = Map.of();
     files.clear();
     for (final DocumentType type : published.types().values()) {
       if (type instanceof LocalTimeSeriesType tsType)
@@ -4638,6 +4698,7 @@ public class LocalSchema implements Schema {
 
   public void dropType(final String typeName) {
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
+    LinkedCommit.checkNotPendingType(database, typeName);
 
     // A RENAME OF THE TYPE MOVES ITS FILES OUTSIDE THE WRITE LOCK, SO THE ONLY LOCK THAT KEEPS A DROP FROM RUNNING IN THE MIDDLE OF THOSE
     // MOVES IS THE ONE OF THE TYPE: A DROP THAT DID TORE DOWN THE TYPE AND ITS BUCKETS, AND THE RENAME THEN PUBLISHED THE TYPE UNDER THE NEW
@@ -6986,6 +7047,14 @@ public class LocalSchema implements Schema {
     return failures;
   }
 
+  /** Said once for each of them, not at every reload of the schema. */
+  private void warnAboutMissingCreator(final String kind, final String name, final String creator, final String whatRuns) {
+    if (!CreatorScope.isRecorded(creator) && database.getSecurity() != null && reportedWithoutCreator.add(kind + " " + name))
+      LogManager.instance().log(this, Level.WARNING,
+          "%s '%s' of database '%s' has no creator recorded (created by an earlier version, or by the server itself), so %s. "
+              + "Drop it and create it again to record one", null, kind, name, database.getName(), whatRuns);
+  }
+
   private synchronized int restoreSchemaMembersFromJSONLocked(final JSONObject root, final SchemaMemberSource source) {
     // The schema file IS the database's own state: what it names is already installed, so re-reading it replaces
     // rather than merges. An imported file is a second database's state arriving into a live one, which keeps
@@ -7004,7 +7073,7 @@ public class LocalSchema implements Schema {
         stage != null ? stage.continuousAggregates : continuousAggregates;
     final Map<String, FunctionLibraryDefinition> libraryTarget =
         stage != null ? stage.functionLibraries : functionLibraries;
-    final Map<String, JSONObject> extensionTarget = stage != null ? stage.extensions : extensions;
+    final Map<String, JSONObject> extensionTarget = stage != null ? stage.extensions : new LinkedHashMap<>(extensions);
 
     int failures = 0;
 
@@ -7026,7 +7095,10 @@ public class LocalSchema implements Schema {
       for (final String triggerName : triggersJSON.keySet()) {
         final JSONObject triggerJSON = triggersJSON.getJSONObject(triggerName);
         try {
-          Trigger trigger = TriggerImpl.fromJSON(triggerJSON);
+          TriggerImpl trigger = TriggerImpl.fromJSON(triggerJSON);
+          if (!replaceExisting)
+            // As for a view below: whoever imports a file creates what is in it
+            trigger.setCreator(CreatorScope.current(database));
 
           // ARBITRARY HOST CODE ARRIVING IN A FILE EARNS THE PERMISSION IT WOULD HAVE EARNED AT THE KEYBOARD.
           // createTrigger() gates a JAVASCRIPT or JAVA trigger on UPDATE_SECURITY and not UPDATE_SCHEMA for the
@@ -7071,6 +7143,8 @@ public class LocalSchema implements Schema {
           // A schema written before #10750 can name the type by an alias: the trigger registered and saved below is the one bound
           // to the type's own name, so the next save repairs the file
           trigger = bindToTypeName(trigger);
+          if (trigger.getActionType() == Trigger.ActionType.SQL)
+            warnAboutMissingCreator("SQL trigger", triggerName, trigger.getCreator(), "its body runs as whoever fires it");
 
           // A trigger of this name already installed is being REPLACED by this one, not joined by it - the map
           // holds one entry per name either way. The sweep above covers that on the replace path; on the MERGE
@@ -7120,6 +7194,10 @@ public class LocalSchema implements Schema {
         try {
           final JSONObject viewDef = mvJSON.getJSONObject(viewName);
           final MaterializedViewImpl view = MaterializedViewImpl.fromJSON(database, viewDef);
+          if (!replaceExisting)
+            // Whoever imports a file creates what is in it: the name in the file is of a user of another server
+            view.setCreator(CreatorScope.current(database));
+          warnAboutMissingCreator("Materialized view", viewName, view.getCreator(), "its scheduled refreshes may only read records and write its own rows");
           adoptEveryReadType(view);
 
           // Same replacement rule as the trigger above, and the same merge-path hole: a same-named view already
@@ -7198,6 +7276,9 @@ public class LocalSchema implements Schema {
         try {
           final JSONObject caDef = caJSON.getJSONObject(caName);
           final ContinuousAggregateImpl ca = ContinuousAggregateImpl.fromJSON(database, caDef);
+          if (!replaceExisting)
+            ca.setCreator(CreatorScope.current(database));
+          warnAboutMissingCreator("Continuous aggregate", caName, ca.getCreator(), "its scheduled refreshes may only read records and write its own rows");
           aggregateTarget.put(caName, ca);
 
           // Crash recovery: if status is BUILDING, it was interrupted
@@ -7246,7 +7327,18 @@ public class LocalSchema implements Schema {
             }
           }
 
+          if (source == SchemaMemberSource.IMPORTED_FILE) {
+            // The library of the file takes the place of the one installed under its name, with all its functions
+            final FunctionLibraryDefinition<?> installed = libraryTarget.get(libraryName);
+            if (installed != null && installed.getLanguage() != null)
+              checkMayRemoveFunctionLibrary(installed);
+          }
+
           final FunctionLibraryDefinition library = FunctionLibraryFactory.createLibrary(database, libraryName, language);
+          // As for the members above: whoever imports a file creates what is in it, the name in the file is of a user of another server
+          final String importer = replaceExisting ? null : CreatorScope.current(database);
+          setFunctionCreator(library,
+              replaceExisting ? libraryJSON.getString(FunctionMemberWithCreator.CREATOR, null) : importer);
 
           final JSONObject funcsJSON = libraryJSON.getJSONObject("functions");
           for (final String funcName : funcsJSON.keySet()) {
@@ -7262,8 +7354,10 @@ public class LocalSchema implements Schema {
 
             final JSONObject funcJSON = funcsJSON.getJSONObject(funcName);
             final String[] params = funcJSON.getJSONArray("parameters").toListOfStrings().toArray(new String[0]);
-            library.registerFunction(FunctionLibraryFactory.createFunction(database, language, funcName,
-                funcJSON.getString("code"), params));
+            final FunctionDefinition function = FunctionLibraryFactory.createFunction(database, language, funcName,
+                funcJSON.getString("code"), params);
+            setFunctionCreator(function, replaceExisting ? funcJSON.getString(FunctionMemberWithCreator.CREATOR, null) : importer);
+            library.registerFunction(function);
           }
 
           libraryTarget.put(libraryName, library);
@@ -7285,7 +7379,9 @@ public class LocalSchema implements Schema {
       final JSONObject extJSON = root.getJSONObject("extensions");
       for (final String extName : extJSON.keySet()) {
         // INTERNAL TO THE DATABASE THAT WROTE IT (issue #14339): THE INDEXES ONE OF ITS TRUNCATES OWES, WHICH AN IMPORT DOES NOT OWE
-        if (source == SchemaMemberSource.IMPORTED_FILE && PENDING_INDEX_REBUILD.equals(extName))
+        // SO ARE ITS LINKS (issue #15819): THE FILE HOLDS NO RID THAT GOES THROUGH THEM, AND THEY WOULD REPLACE THE ONES THIS DATABASE HAS,
+        // WHOSE RIDS WOULD THEN LEAD TO ANOTHER DATABASE
+        if (source == SchemaMemberSource.IMPORTED_FILE && (PENDING_INDEX_REBUILD.equals(extName) || DatabaseLinkTable.EXTENSION.equals(extName)))
           continue;
         try {
           extensionTarget.put(extName, extJSON.getJSONObject(extName));
@@ -7296,6 +7392,8 @@ public class LocalSchema implements Schema {
         }
       }
     }
+    if (stage == null)
+      extensions = extensionTarget;
 
     return failures;
   }
@@ -7352,8 +7450,7 @@ public class LocalSchema implements Schema {
     functionLibraries.values().removeIf(l -> l.getLanguage() != null);
     functionLibraries.putAll(stage.functionLibraries);
 
-    extensions.clear();
-    extensions.putAll(stage.extensions);
+    extensions = new LinkedHashMap<>(stage.extensions);
     reportedPendingIndexRebuildProblems.clear();
 
     migratedFileIds.clear();
@@ -7484,6 +7581,15 @@ public class LocalSchema implements Schema {
    * shipped to the followers like any other schema change instead of existing in the leader's file alone.
    */
   public void recordIndexStatisticsChange(final Runnable change) {
+    recordChange(change);
+  }
+
+  /**
+   * Runs {@code change}, the several steps of an {@code ALTER TYPE}, inside one schema recording session (issue #16013): the database
+   * write lock is held from the first step to the last, so no record is created while the type is between two of them. Unlike
+   * {@link #bulkChange}, an exception ends the session without publishing it: {@code change} throws only when it changed nothing.
+   */
+  public void recordTypeAlteration(final Runnable change) {
     recordChange(change);
   }
 
@@ -7783,7 +7889,7 @@ public class LocalSchema implements Schema {
     if (!extensionsToWrite.isEmpty()) {
       final JSONObject extJSON = new JSONObject();
       for (final Map.Entry<String, JSONObject> entry : extensionsToWrite.entrySet())
-        extJSON.put(entry.getKey(), entry.getValue());
+        extJSON.put(entry.getKey(), entry.getValue().copy());
       root.put("extensions", extJSON);
     }
 
@@ -7899,9 +8005,14 @@ public class LocalSchema implements Schema {
       FunctionLibraryFactory.checkNotBuiltInName(library.getName(), function.getName());
 
     recordFileChanges(() -> {
-      if (functionLibraries.putIfAbsent(library.getName(), library) != null)
+      if (functionLibraries.containsKey(library.getName()))
         throw new AlreadyExistsException(AlreadyExistsException.Kind.FUNCTION_LIBRARY,
             "Function library '" + library.getName() + "' already registered");
+      final String creator = CreatorScope.current(database);
+      setFunctionCreator(library, creator);
+      for (final FunctionDefinition function : typedLibrary.getFunctions())
+        setFunctionCreator(function, creator);
+      functionLibraries.put(library.getName(), library);
       return null;
     });
     return this;
@@ -7913,6 +8024,9 @@ public class LocalSchema implements Schema {
    * removal was neither saved, so the library came back on reopen, nor replicated, so under HA the followers kept it.
    * A library backed by native Java code is never in the schema file, so its removal stays in memory only and costs no
    * schema save.
+   * <p>
+   * Removing a library written to the schema file removes its functions, so it is for the user who created it and all of them, or for
+   * one who may update the security.
    */
   @Override
   public Schema unregisterFunctionLibrary(final String name) {
@@ -7928,7 +8042,10 @@ public class LocalSchema implements Schema {
 
     // remove(name, library): only the library whose language was checked above, never one swapped in since
     recordFileChanges(() -> {
-      functionLibraries.remove(name, library);
+      if (functionLibraries.get(name) == library) {
+        checkMayRemoveFunctionLibrary(library);
+        functionLibraries.remove(name, library);
+      }
       return null;
     });
     return this;
@@ -7965,6 +8082,7 @@ public class LocalSchema implements Schema {
     // as CREATE TRIGGER refuses its own (issue #12904): accepted, the function failed every call
     FunctionLibraryFactory.checkBodyParses(database, libraryName, function);
     recordFileChanges(() -> {
+      final String creator = CreatorScope.current(database);
       final FunctionLibraryDefinition existing = functionLibraries.get(libraryName);
       if (existing != null) {
         if (newLibrary != null)
@@ -7975,10 +8093,15 @@ public class LocalSchema implements Schema {
         final String functionLanguage = FunctionLibraryFactory.languageOf(function);
         if (functionLanguage != null)
           FunctionLibraryFactory.checkLibraryLanguage(existing, functionLanguage);
+        // One already there is refused by the library, and keeps its creator
+        if (!existing.hasFunction(function.getName()))
+          setFunctionCreator(function, creator);
         existing.registerFunction(function);
       } else {
         if (newLibrary == null)
           throw new UnknownFunctionException(libraryName, "Function library '" + libraryName + "' not defined");
+        setFunctionCreator(newLibrary, creator);
+        setFunctionCreator(function, creator);
         newLibrary.registerFunction(function);
         functionLibraries.put(libraryName, newLibrary);
       }
@@ -7988,16 +8111,68 @@ public class LocalSchema implements Schema {
 
   /**
    * Removes a user-defined function from its library: the schema change behind {@code DELETE FUNCTION}. Runs inside a
-   * schema recording session for the reason {@link #defineFunction} does (issue #8404).
+   * schema recording session for the reason {@link #defineFunction} does (issue #8404). It is for the user who created the function, or
+   * for one who may update the security. A function is replaced by deleting it and defining it again.
    *
+   * @throws SecurityException        if the function has another creator, or none recorded, and the user may not update the security
    * @throws UnknownFunctionException if the library is not defined
    */
   public void deleteFunction(final String libraryName, final String functionName) {
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     recordFileChanges(() -> {
-      getFunctionLibrary(libraryName).unregisterFunction(functionName);
+      final FunctionLibraryDefinition<?> library = getFunctionLibrary(libraryName);
+      if (library.getLanguage() != null && library.hasFunction(functionName))
+        checkIsCreatorOrMayUpdateSecurity(library.getFunction(functionName), "function '" + libraryName + "." + functionName + "'");
+      library.unregisterFunction(functionName);
       return null;
     });
+  }
+
+  private void checkMayRemoveFunctionLibrary(final FunctionLibraryDefinition<?> library) {
+    checkIsCreatorOrMayUpdateSecurity(library, "function library '" + library.getName() + "'");
+    for (final FunctionDefinition function : library.getFunctions())
+      checkIsCreatorOrMayUpdateSecurity(function, "function '" + library.getName() + "." + function.getName() + "'");
+  }
+
+  /** @param member the function or the library to replace or remove */
+  private void checkIsCreatorOrMayUpdateSecurity(final Object member, final String what) {
+    final String creator = member instanceof final FunctionMemberWithCreator withCreator ? withCreator.getCreator() : null;
+    final String caller = CreatorScope.current(database);
+    if (CreatorScope.isRecorded(creator) && creator.equals(caller))
+      return;
+    try {
+      database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SECURITY);
+    } catch (final SecurityException e) {
+      throw new SecurityException("User '" + caller + "' is not allowed to replace or remove the " + what
+          + ": it was not created by this user, so the permission to update the security is needed", e);
+    }
+  }
+
+  private static void setFunctionCreator(final Object member, final String creator) {
+    if (member instanceof final FunctionMemberWithCreator withCreator)
+      withCreator.setCreator(creator);
+  }
+
+  /**
+   * Takes the creators of the function libraries and of their functions out of {@code schema}, a schema document that comes from another
+   * server: a creator is recorded by name, and the name is of a user of that server.
+   *
+   * @return the names of the libraries that had one
+   */
+  public static Set<String> removeFunctionCreators(final JSONObject schema) {
+    final Set<String> changed = new TreeSet<>();
+    if (schema.get("functions", null) instanceof final JSONObject libraries)
+      for (final String libraryName : libraries.keySet())
+        if (libraries.get(libraryName, null) instanceof final JSONObject library) {
+          if (library.remove(FunctionMemberWithCreator.CREATOR) != null)
+            changed.add(libraryName);
+          if (library.get("functions", null) instanceof final JSONObject functions)
+            for (final String functionName : functions.keySet())
+              if (functions.get(functionName, null) instanceof final JSONObject function
+                  && function.remove(FunctionMemberWithCreator.CREATOR) != null)
+                changed.add(libraryName);
+        }
+    return changed;
   }
 
   @Override
@@ -9553,7 +9728,8 @@ public class LocalSchema implements Schema {
 
   /**
    * Refuses detaching a bucket that holds records from {@code typeName} when per-type permissions restrict the type: a bucket
-   * of no type is restricted by none. An empty bucket opens no record, so it is never refused.
+   * of no type is restricted by none. An empty bucket is not refused here; ALTER TYPE asks for the caller's own record grants on
+   * the type whatever the bucket holds.
    */
   void checkBucketDetachKeepsAccess(final Bucket bucket, final String typeName) {
     // THE CACHED COUNTER, NOT count(): THAT ONE ASKS THE CALLER FOR THE READ GRANT THIS CHECK IS ABOUT. AN UNKNOWN COUNT (-1)
