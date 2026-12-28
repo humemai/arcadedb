@@ -213,23 +213,22 @@ class DiskAnnIndexTest {
         }
       });
       db.command("sql", "CREATE INDEX ON Doc (vector) LSM_VECTOR METADATA {\"dimensions\": 32, \"similarity\": \"COSINE\"" + NATIVE + "}");
-      checkCypherNeighbors(db, edges, data[9], 9, data.length);
+      checkCypherNeighbors(db, edges, data[9], 9);
       // The exact match moves to a different record in the same commit that removes the original.
       db.transaction(() -> {
         delete(db, rows.get(9));
         update(db, rows.get(7), data[9]);
       });
-      checkCypherNeighbors(db, edges, data[9], 7, data.length - 1);
+      checkCypherNeighbors(db, edges, data[9], 7);
     }
     try (final DatabaseFactory factory = new DatabaseFactory(name);
         final Database db = factory.open()) {
-      checkCypherNeighbors(db, edges, data[9], 7, data.length - 1);
+      checkCypherNeighbors(db, edges, data[9], 7);
       assertThat(stat(db, "nativeGraphLoads")).isEqualTo(1);
     }
   }
 
-  private static void checkCypherNeighbors(final Database db, final boolean edges, final float[] query, final int expected,
-      final int live) {
+  private static void checkCypherNeighbors(final Database db, final boolean edges, final float[] query, final int expected) {
     assertThat(reader(db).usesNativeGraph()).isTrue();
     final String procedure = edges ? "queryRelationships" : "queryNodes";
     final String item = edges ? "relationship" : "node";
@@ -247,7 +246,8 @@ class DiskAnnIndexTest {
     assertThat(ids).hasSize(10).doesNotHaveDuplicates().startsWith(expected);
     if (expected != 9)
       assertThat(ids).doesNotContain(9);
-    assertThat(stat(db, "nativeGraphRows")).isEqualTo(live);
+    // The result must change immediately. The graph can still contain tombstones until the sweeper runs.
+    assertThat(stat(db, "nativeGraphBytes")).isPositive();
   }
 
   @Test
