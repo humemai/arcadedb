@@ -24,6 +24,7 @@ import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.ErrorCategory;
 import com.arcadedb.query.OperationType;
 import com.arcadedb.query.QueryEngine;
+import com.arcadedb.query.postgresql.catalog.DeclaredIndexes;
 import com.arcadedb.query.postgresql.catalog.Sequences;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.sql.executor.Result;
@@ -41,6 +42,8 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -479,6 +482,29 @@ class CreateTableTest extends TestHelper {
     database.rollback();
     run("CREATE TABLE IF NOT EXISTS v (b int)");
     assertThat(columns("SELECT * FROM v")).containsExactly("b");
+  }
+
+  @Test
+  void aSecondSessionCannotReplaceAnIndexWhileRollbackStillOwnsItsName() throws Exception {
+    run("CREATE TABLE old (a int, b int)");
+    database.begin();
+    ((DatabaseInternal) database).getTransaction().setImplicit(true);
+    run("CREATE INDEX old_i ON old (a)");
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      other.submit(() -> {
+        assertState("DROP INDEX old_i", "55P03");
+        assertState("ALTER INDEX old_i RENAME TO new_i", "55P03");
+      }).get(30, TimeUnit.SECONDS);
+    } finally {
+      database.rollback();
+    }
+    run("SELECT 1");
+    run("CREATE INDEX old_i ON old (b)");
+    final DocumentType old = database.getSchema().getType("old");
+    assertThat(DeclaredIndexes.of(old)).containsKey("old_i");
+    assertThat(DeclaredIndexes.of(old).get("old_i").columns()).containsExactly("b");
+    assertThat(old.getPolymorphicIndexByProperties("b")).isNotNull();
+    assertThat(old.getPolymorphicIndexByProperties("a")).isNull();
   }
 
   @Test

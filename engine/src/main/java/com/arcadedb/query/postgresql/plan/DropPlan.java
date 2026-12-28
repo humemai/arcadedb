@@ -454,6 +454,7 @@ public final class DropPlan {
           continue;
         throw missing("42704", "index", name);
       }
+      PostgreSQLQueryEngine.requireSettledIndex(database, name);
       found.add(index);
     }
     if (dependedOn != null)
