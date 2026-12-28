@@ -18,6 +18,7 @@
  */
 package com.arcadedb.postgres;
 
+import com.arcadedb.database.Binary;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.schema.Type;
@@ -1096,6 +1097,228 @@ class PostgresTypeCatalogTest {
           List.of("pg_catalog"), List.of(database.getName()));
       // without an alias the column is named after the function, as PostgreSQL names it
       assertThat(rowsOf("select generate_series from pg_database d, generate_series(1, 2)")).containsExactly(List.of(1L), List.of(2L));
+    }
+
+    @Test
+    void constantSeriesOnTheRightUsesTheJoinIndex() {
+      assertThat(rowsOf("select t.typname, g.n from pg_type t join generate_series(1, 100000) g(n) on g.n = t.oid"))
+          .contains(List.of("int4", 23L));
+    }
+
+    @Test
+    void uncorrelatedSubqueryKeepsTheSeriesIndex() {
+      assertThat(rowsOf("select t.typname, g.n from pg_type t join generate_series(1, "
+          + "(select 100000 from pg_database)) g(n) on g.n = t.oid")).contains(List.of("int4", 23L));
+    }
+
+    @Test
+    void refusesInvalidArgumentsBeforeFilteringTheLeftInput() {
+      for (final String function : List.of("unnest(array(select no_such_column from pg_class))",
+          "generate_series(1, no_such_function(t.oid))", "unnest(t.oid + 1)", "unnest(array[t.oid], 42)"))
+        assertThat(resolve("select k.x from pg_type t, " + function + " k(x) where t.oid = 0"))
+            .as(function).isSameAs(PostgresCatalog.DECLINED);
+    }
+
+    @Test
+    void emptyArraysDoNotChangeTheElementTypeOfOtherRows() {
+      for (final String order : List.of("asc", "desc")) {
+        final PostgresCatalog.Answer answer = resolve("select array(select z.oid from pg_type z "
+            + "where z.oid = 23 and t.oid = 23) as ids from pg_type t where t.oid in (23, 25) order by t.oid " + order);
+        assertThat(answer.rows).extracting(row -> row.get("ids")).containsExactlyInAnyOrder(List.of(23), List.of());
+        assertThat(answer.columns.get("ids")).isSameAs(PostgresType.ARRAY_INT);
+      }
+    }
+
+    @Test
+    void allNullArrayDoesNotTurnIntegersIntoText() {
+      final PostgresCatalog.Answer answer = resolve("select array[case when t.oid = 23 then t.oid else null end] as ids "
+          + "from pg_type t where t.oid in (23, 25) order by t.oid");
+      assertThat(answer.rows).extracting(row -> row.get("ids")).containsExactly(List.of(23), Collections.singletonList(null));
+      assertThat(answer.columns.get("ids")).isSameAs(PostgresType.ARRAY_INT);
+      assertThat(resolve("select array[null] as ids from pg_database").columns.get("ids")).isSameAs(PostgresType.ARRAY_TEXT);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "\"pg_class\" c", "generate_series(1, 1) g, pg_class c" })
+    void hiddenNameInSessionProbeIsDeclined(final String from) {
+      final String query = "select pg_catalog.version(), (select count(*) from " + from + " where pg_class.relname = 'x')";
+      assertThat(PostgresCatalog.resolveProbe(query, database, USER, null)).isSameAs(PostgresCatalog.DECLINED);
+    }
+
+    @Test
+    void unmodelledColumnStillBelongsToTheOuterRelation() {
+      final List<List<Object>> expected = rowsOf("select relname from pg_class order by relname");
+      assertThat(expected).isNotEmpty();
+      assertThat(rowsOf("select relname from pg_class where exists (select 1 from pg_class c "
+          + "where c.oid = pg_class.oid and pg_class.tableoid = 1259) order by relname")).isEqualTo(expected);
+      assertThat(rowsOf("select relname from pg_class where exists (select 1 from pg_database d "
+          + "where exists (select 1 from pg_class c where c.oid = pg_class.oid and pg_class.tableoid = 1259)) "
+          + "order by relname")).isEqualTo(expected);
+    }
+
+    @Test
+    void hiddenNameCannotSilentlyDisableAFilter() {
+      assertThat(resolve("select c.relname from pg_class c where pg_class.relname = 'Missing'"))
+          .isSameAs(PostgresCatalog.DECLINED);
+    }
+
+    @Test
+    void hiddenNameCannotSilentlyDisableASubqueryFilter() {
+      assertThat(resolve("select c.relname from pg_class c where exists "
+          + "(select 1 from pg_attribute a where pg_attribute.attrelid = c.oid)")).isSameAs(PostgresCatalog.DECLINED);
+    }
+
+    @Test
+    void unnestKeepsWideIntegersInBinaryArrayResultsAcrossBindings() {
+      final PostgresCatalog.Answer answer = resolve("select array[k.x] as xs from pg_type t left join pg_class c on c.oid = t.typrelid, "
+          + "unnest(array[coalesce(c.relnatts, 3000000000)]) k(x) where t.oid = 23 or c.relname = 'Person' order by k.x");
+      assertThat(answer.rows).hasSize(2);
+      final PostgresType type = answer.columns.get("xs");
+      final Binary buffer = new Binary();
+      type.serializeAsBinary(type, buffer, answer.rows.get(1).get("xs"));
+      buffer.flip();
+      assertThat(buffer.getInt()).isEqualTo(5 * Integer.BYTES + Integer.BYTES + Long.BYTES);
+      assertThat(buffer.getInt()).isEqualTo(1); // dimensions
+      assertThat(buffer.getInt()).isZero(); // no nulls
+      assertThat(buffer.getInt()).isEqualTo(PostgresType.LONG.code);
+      assertThat(buffer.getInt()).isEqualTo(1); // elements
+      assertThat(buffer.getInt()).isEqualTo(1); // lower bound
+      assertThat(buffer.getInt()).isEqualTo(Long.BYTES);
+      assertThat(buffer.getLong()).isEqualTo(3000000000L);
+      assertThat(type).isSameAs(PostgresType.ARRAY_LONG);
+    }
+
+    @Test
+    void innerAliasHidesRelationNameWhenUnnestReadsOuterColumn() {
+      assertThat(rowsOf("select 23 = any(array(select k.x from pg_type t2, unnest(array[pg_type.oid]) k(x) "
+          + "where t2.oid = 25)) from pg_type where pg_type.oid = 23")).containsExactly(List.of(true));
+    }
+
+    @Test
+    void innerAliasHidesRelationNameWhenUnnestAlsoReadsInnerColumn() {
+      assertThat(rowsOf("select 23 = any(array(select k.x from pg_type t2, unnest(array[t2.oid, pg_type.oid]) k(x) "
+          + "where t2.oid = 25)) from pg_type where pg_type.oid = 23")).containsExactly(List.of(true));
+    }
+
+    @Test
+    void unnestAnnouncesBothIntegerWidthsWithoutTruncatingBinaryRows() {
+      final PostgresCatalog.Answer answer = resolve("select k.x from pg_type t, "
+          + "unnest(array[t.typlen, 3000000000]) with ordinality k(x, n) where t.oid = 23 order by k.n");
+      assertThat(answer.rows).hasSize(2);
+      final PostgresType type = answer.columns.get("x");
+      final Binary buffer = new Binary();
+      for (final Map<String, Object> row : answer.rows)
+        type.serializeAsBinary(type, buffer, row.get("x"));
+      buffer.flip();
+      assertThat(buffer.getInt()).isEqualTo(Long.BYTES);
+      assertThat(buffer.getLong()).isEqualTo(4L);
+      assertThat(buffer.getInt()).isEqualTo(Long.BYTES);
+      assertThat(buffer.getLong()).isEqualTo(3000000000L);
+      assertThat(type).isSameAs(PostgresType.LONG);
+    }
+
+    @Test
+    void unnestAnnouncesTheWiderTypeAcrossBindings() {
+      final PostgresCatalog.Answer answer = resolve("select k.x from pg_type t left join pg_class c on c.oid = t.typrelid, "
+          + "unnest(array[coalesce(c.relnatts, 3000000000)]) k(x) where t.oid = 23 or c.relname = 'Person' order by k.x");
+      assertThat(answer.rows).extracting(row -> row.get("x")).containsExactly(1, 3000000000L);
+      assertThat(answer.columns.get("x")).isSameAs(PostgresType.LONG);
+    }
+
+    @Test
+    void unnestDeclinesNestedConstantsWithOrdinality() {
+      assertThat(resolve("select k.x, k.n from pg_database d, "
+          + "unnest(array[array[1,2], array[3,4]]) with ordinality k(x, n)")).isSameAs(PostgresCatalog.DECLINED);
+    }
+
+    @Test
+    void unnestDeclinesNestedConstantsBeforePadding() {
+      assertThat(resolve("select k.x, k.y from pg_database d, unnest(array[array[1,2]], array[7,8]) k(x, y)"))
+          .isSameAs(PostgresCatalog.DECLINED);
+    }
+
+    @Test
+    void unnestDeclinesNestedArraysFromOuterRows() {
+      assertThat(resolve("select array(select k.n from unnest(array[a.keys]) with ordinality k(x, n)) "
+          + "from (select array[1,2] as keys from pg_database) a")).isSameAs(PostgresCatalog.DECLINED);
+    }
+
+    @Test
+    void unnestDeclinesArrayValuedElementsRatherThanReturningNestedRows() {
+      assertThat(resolve("select c.conname, k.x from pg_constraint c, unnest(array[c.conkey]) k(x)"))
+          .isSameAs(PostgresCatalog.DECLINED);
+    }
+
+    @Test
+    void unnestDeclinesIncompatibleColumnTypesInAnArray() {
+      assertThat(resolve("select k.x from pg_type t, unnest(array[t.oid, t.typname]) k(x)"))
+          .isSameAs(PostgresCatalog.DECLINED);
+    }
+
+    @Test
+    void negatedNullBoundProducesNoSeriesRowsForAnUnmatchedType() {
+      assertThat(rowsOf("select g.n from pg_type t left join pg_class c on c.oid = t.typrelid, "
+          + "generate_series(-c.relnatts, -1) g(n) where t.oid = 23")).isEmpty();
+    }
+
+    @Test
+    void nullArrayAndEmptyCatalogStillHaveAnElementType() {
+      assertThat(rowsOf("select c.relname, o.opt from pg_class c left join unnest(c.reloptions) o(opt) on true"))
+          .isNotEmpty().allMatch(row -> row.get(1) == null);
+      assertThat(rowsOf("select p.proname, a.t from pg_proc p, unnest(p.proargtypes) with ordinality a(t, n)")).isEmpty();
+      assertThat(rowsOf("select g.n from pg_sequence s, generate_series(1, s.seqcache) g(n)")).isEmpty();
+    }
+
+    @Test
+    void seriesBoundsAreEvaluatedOnlyForRealRows() {
+      assertThat(rowsOf("select g.n from pg_type t, generate_series(-t.oid, -22) g(n) where t.oid = 23"))
+          .containsExactly(List.of(-23L), List.of(-22L));
+      assertThat(rowsOf("select g.n from pg_type t, generate_series(1, coalesce(t.oid, 10000000)) g(n) where t.oid = 23"))
+          .hasSize(23);
+    }
+
+    @Test
+    void laterAliasDoesNotHideOuterColumnFromTableFunction() {
+      assertThat(rowsOf("select 23 = any(array(select k.x from pg_database d, unnest(array[d.oid, t.oid]) k(x), "
+          + "pg_type t where t.oid = 25)) from pg_type t where t.oid = 23")).containsExactly(List.of(true));
+    }
+
+    @Test
+    void nonArrayColumnIsRefusedEvenWhenLeftInputIsEmpty() {
+      assertThat(resolve("select k.x from pg_type t, unnest(t.typname) k(x) where t.oid = 0"))
+          .isSameAs(PostgresCatalog.DECLINED);
+    }
+
+    @Test
+    void nonIntegerColumnIsRefusedEvenWhenLeftInputIsEmpty() {
+      assertThat(resolve("select g.n from pg_type t, generate_series(1, t.typname) g(n) where t.oid = 0"))
+          .isSameAs(PostgresCatalog.DECLINED);
+    }
+
+    @Test
+    void invalidTableFunctionIsDeclinedEvenWhenNoLeftRowSurvives() {
+      assertThat(resolve("select s.r from pg_type t, generate_series(1, nope) s(r) where t.oid = 0"))
+          .isSameAs(PostgresCatalog.DECLINED);
+      assertThat(resolve("select k.x from pg_type t, unnest(t.no_such_column) k(x) where t.oid = 0"))
+          .isSameAs(PostgresCatalog.DECLINED);
+      assertThat(resolve("select s.r from pg_type t, generate_series(1) s(r) where t.oid = 0"))
+          .isSameAs(PostgresCatalog.DECLINED);
+    }
+
+    @Test
+    void tableFunctionAliasesMustBeDistinctInTheCatalogRow() {
+      assertThat(resolve("select u.x, u.\"X\" from pg_database d, unnest(array[1], array[2]) u(x, \"X\")"))
+          .isSameAs(PostgresCatalog.DECLINED);
+      assertThat(resolve("select u.ordinality from pg_database d, unnest(array[7]) with ordinality u(\"Ordinality\")"))
+          .isSameAs(PostgresCatalog.DECLINED);
+    }
+
+    @Test
+    void unnestPadsShorterArraysAndRestartsOrdinalityForEachBinding() {
+      assertThat(rowsOf("select s.r, u.x, u.y, u.n from pg_database d, generate_series(1, 2) s(r), "
+          + "unnest(array[s.r], array[7, 8]) with ordinality u(x, y, n) order by s.r, u.n"))
+          .containsExactly(List.of(1L, 1L, 7L, 1L), Arrays.asList(1L, null, 8L, 2L),
+              List.of(2L, 2L, 7L, 1L), Arrays.asList(2L, null, 8L, 2L));
     }
 
     // Regression: #10495

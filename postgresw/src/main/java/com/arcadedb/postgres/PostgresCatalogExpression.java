@@ -30,6 +30,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BiPredicate;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -322,6 +323,40 @@ abstract class PostgresCatalogExpression {
   /** The two sides of {@code expression} when it is a plain {@code =}, null for anything else. */
   static Equality equalityOf(final PostgresCatalogExpression expression) {
     return expression instanceof Binary binary && "=".equals(binary.operator) ? new Equality(binary.left, binary.right) : null;
+  }
+
+  /** The shapes a table function can check before there is a row to evaluate its arguments against. */
+  enum ArgumentKind {
+    ARRAY, INTEGER;
+
+    boolean accepts(final Object value) {
+      if (value == UNKNOWN)
+        return false;
+      if (value == null)
+        return true;
+      // PostgreSQL flattens every dimension. This evaluator only expands one, so reject
+      // nested values whether they came from a literal, a subquery, or a bound row.
+      if (this == ARRAY)
+        return value instanceof List<?> elements && elements.stream().noneMatch(List.class::isInstance);
+      return value instanceof Long || value instanceof Integer || value instanceof Short || value instanceof Byte;
+    }
+  }
+
+  /** For arguments reading a preceding FROM entry only. Independent expressions use the ordinary evaluator once. */
+  final boolean canBind(final ArgumentKind kind, final BiPredicate<ColumnReference, ArgumentKind> column) {
+    if (this instanceof ColumnReference reference)
+      return column.test(reference, kind);
+    if (this instanceof Literal literal)
+      return kind.accepts(literal.value);
+    if (this instanceof ArrayConstructor array)
+      // Only bind one-dimensional integer constructors. An array-valued element would require
+      // multidimensional flattening and mixed element types would require SQL coercion.
+      return kind == ArgumentKind.ARRAY && array.elements.stream().allMatch(e -> e.canBind(ArgumentKind.INTEGER, column));
+    if (this instanceof Negate negate)
+      return kind != ArgumentKind.ARRAY && negate.operand.canBind(ArgumentKind.INTEGER, column);
+    if (this instanceof FunctionCall call && "coalesce".equals(call.name))
+      return !call.arguments.isEmpty() && call.arguments.stream().allMatch(e -> e.canBind(kind, column));
+    return false;
   }
 
   /** The column {@code expression} is, when it is nothing but a column reference, null otherwise. */
@@ -1058,8 +1093,8 @@ abstract class PostgresCatalogExpression {
     @Override
     Object evaluate(final Resolver resolver) {
       final Object value = operand.evaluate(resolver);
-      if (value == UNKNOWN)
-        return UNKNOWN;
+      if (value == null || value == UNKNOWN)
+        return value;
       if (value instanceof Number n)
         return n instanceof Double || n instanceof Float ? (Object) (-n.doubleValue()) : (Object) (-n.longValue());
       return UNKNOWN;

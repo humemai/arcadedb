@@ -21,6 +21,7 @@ package com.arcadedb.postgres;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.postgres.PostgresCatalogExpression.ArgumentKind;
 import com.arcadedb.postgres.PostgresCatalogSyntax.FromEntry;
 import com.arcadedb.postgres.PostgresCatalogSyntax.Join;
 import com.arcadedb.postgres.PostgresCatalogSyntax.SetOperation;
@@ -1319,6 +1320,8 @@ public class PostgresCatalog {
     final Answer answer;
     try {
       answer = project(statement, List.of(), List.of(new Row()), context(database, userName, settings, false), Map.of(), true, null);
+    } catch (final HiddenRelation e) {
+      return DECLINED;
     } catch (final PostgresCatalogExpression.BudgetExceeded e) {
       throw new WorkLimitExceeded();
     }
@@ -1385,6 +1388,8 @@ public class PostgresCatalog {
       final boolean nested) {
     try {
       return resolveStatement(tokens, context, null, nested);
+    } catch (final HiddenRelation e) {
+      return DECLINED;
     } catch (final PostgresCatalogExpression.BudgetExceeded e) {
       if (nested)
         return null;
@@ -1828,10 +1833,12 @@ public class PostgresCatalog {
     if (size > PostgresCatalogJoin.MAX_ENTRIES)
       throw new PostgresCatalogExpression.BudgetExceeded();
 
-    // What each entry reads, built once: the rows of a relation, or of a derived table or a table function
+    // Build static inputs once. A table function may also depend on earlier inputs.
     final JoinedEntry[] entries = new JoinedEntry[size];
     for (int i = 0; i < size; i++) {
-      entries[i] = joinedEntry(from.get(i), from, context, outer);
+      final FromEntry entry = from.get(i);
+      entries[i] = entry.function == null ? joinedEntry(entry, context, outer)
+          : tableFunction(entry, from.subList(0, i), entries, context, outer);
       if (entries[i] == null)
         return DECLINED;
     }
@@ -1902,7 +1909,8 @@ public class PostgresCatalog {
       final List<PostgresCatalogJoin.Access> accesses = new ArrayList<>();
       for (final PostgresCatalogExpression condition : candidates)
         accessesOf(condition, i, from, owners, accesses);
-      sources[i] = new PostgresCatalogJoin.Source(entries[i].rows(), entries[i].nullRow(), outerJoin, matching.get(i), accesses);
+      sources[i] = new PostgresCatalogJoin.Source(entries[i].rows(), entries[i].nullRow(), outerJoin, matching.get(i), accesses,
+          entries[i].perBinding());
     }
 
     final PostgresCatalogJoin.Evaluator evaluator = (expression, bound, nulled) -> {
@@ -1942,14 +1950,15 @@ public class PostgresCatalog {
    * @param rows    the rows it can be bound to, one map of its columns each
    * @param nullRow what it reads when an outer join matched nothing: the same columns, all NULL
    */
-  private record JoinedEntry(Collection<String> columns, List<Map<String, Object>> rows, Map<String, Object> nullRow) {
+  private record JoinedEntry(Collection<String> columns, List<Map<String, Object>> rows, Map<String, Object> nullRow,
+                             PostgresCatalogJoin.PerBinding perBinding) {
+    JoinedEntry(final Collection<String> columns, final List<Map<String, Object>> rows, final Map<String, Object> nullRow) {
+      this(columns, rows, nullRow, null);
+    }
   }
 
-  /** The rows of a FROM entry: those of the relation, the answer of the derived table, or the rows the table function produces. */
-  private static JoinedEntry joinedEntry(final FromEntry entry, final List<FromEntry> from, final Context context,
-      final RowResolver outer) {
-    if (entry.function != null)
-      return tableFunction(entry, from, context, outer);
+  /** Rows of a relation or the answer of a derived table. */
+  private static JoinedEntry joinedEntry(final FromEntry entry, final Context context, final RowResolver outer) {
     if (entry.derived != null)
       return derivedTable(entry, context, outer);
     if (context.relational && LANGUAGE_RELATIONS.containsKey(entry.relation)) {
@@ -2030,52 +2039,177 @@ public class PostgresCatalog {
     return new JoinedEntry(names, rows, nullColumns(names));
   }
 
-  /**
-   * A table function in FROM: {@code generate_series(start, stop [, step])} over integers and {@code unnest(array)}, each a relation
-   * of one column, named by the alias list ({@code AS s(r)}), else after the alias, else after the function, as PostgreSQL names it.
-   * The arguments are evaluated once, with no earlier entry of the FROM clause in sight (an implicit LATERAL join is not read); an
-   * argument this catalog cannot evaluate, a function it does not know, and a series PostgreSQL itself refuses (a step of zero)
-   * decline the statement. A series is charged to the work budget before it is built, so that a statement cannot ask for a billion
-   * rows.
-   *
-   * @return null when the statement cannot be answered
-   */
-  private static JoinedEntry tableFunction(final FromEntry entry, final List<FromEntry> from, final Context context,
-      final RowResolver outer) {
-    final List<List<PostgresCatalogToken>> argumentTokens = splitTopLevel(entry.functionArguments);
-    if (argumentTokens == null)
+  // The wire type alone does not distinguish an always-NULL array from a varchar. Index vectors are
+  // also rendered as text on the wire, while expressions see their elements.
+  private static boolean acceptsColumn(final FromEntry source, final String name, final ArgumentKind kind) {
+    if (source.function != null || source.derived != null)
+      return kind == ArgumentKind.INTEGER && "generate_series".equals(source.function);
+    final PostgresType type = declaredType(source.relation, name);
+    if (kind == ArgumentKind.INTEGER)
+      return type == PostgresType.INTEGER || type == PostgresType.SMALLINT || type == PostgresType.LONG
+          || "pg_sequence".equals(source.relation) && !"seqcycle".equals(name);
+    return type.isArrayType() || switch (source.relation) {
+      case "pg_index" -> Set.of("indkey", "indoption", "indclass", "indcollation").contains(name);
+      case "pg_class" -> Set.of("reloptions", "relacl").contains(name);
+      case "pg_attribute" -> Set.of("attacl", "attoptions", "attfdwoptions").contains(name);
+      case "pg_proc" -> Set.of("proargtypes", "proallargtypes", "proargmodes", "proargnames", "protrftypes", "proconfig",
+          "proacl").contains(name);
+      case "pg_constraint" -> Set.of("conpfeqop", "conppeqop", "conffeqop", "confdelsetcols", "conexclop").contains(name);
+      case "pg_trigger" -> "tgattr".equals(name);
+      case "pg_policy" -> "polroles".equals(name);
+      default -> false;
+    };
+  }
+
+  /** Table functions in FROM see the rows bound on their left, including the outer query in a correlated subquery. */
+  private static JoinedEntry tableFunction(final FromEntry entry, final List<FromEntry> left, final JoinedEntry[] entries,
+      final Context context, final RowResolver outer) {
+    final List<List<PostgresCatalogToken>> tokens = splitTopLevel(entry.functionArguments);
+    if (tokens == null || tokens.isEmpty())
+      return null;
+    final boolean unnest = "unnest".equals(entry.function);
+    if (!unnest && (!"generate_series".equals(entry.function) || tokens.size() < 2 || tokens.size() > 3))
       return null;
 
-    final RowResolver resolver = new RowResolver(new Row(), null, from, context, outer);
-    final List<Object> arguments = new ArrayList<>(argumentTokens.size());
-    for (final List<PostgresCatalogToken> tokens : argumentTokens) {
-      final PostgresCatalogExpression expression = tokens.isEmpty() ? null : PostgresCatalogExpression.parse(tokens);
+    final List<PostgresCatalogExpression> arguments = new ArrayList<>(tokens.size());
+    for (final List<PostgresCatalogToken> argument : tokens) {
+      final PostgresCatalogExpression expression = argument.isEmpty() ? null : PostgresCatalogExpression.parse(argument);
       if (expression == null)
         return null;
-      final Object value = expression.evaluateCharged(resolver);
-      if (value == PostgresCatalogExpression.UNKNOWN)
+      arguments.add(expression);
+    }
+
+    final int width = unnest ? arguments.size() : 1;
+    final List<String> columns = new ArrayList<>(width + 1);
+    for (int i = 0; i < width; i++)
+      columns.add(width == 1 ? entry.alias : entry.function);
+    if (entry.withOrdinality)
+      columns.add("ordinality");
+    if (entry.columnAliases != null) {
+      if (entry.columnAliases.size() > columns.size())
         return null;
-      arguments.add(value);
+      for (int i = 0; i < entry.columnAliases.size(); i++)
+        columns.set(i, entry.columnAliases.get(i));
+    }
+    final Map<String, Object> nullRow = nullColumns(columns);
+    if (nullRow.size() != columns.size())
+      return null;
+
+    // Evaluate constants and uncorrelated subqueries once, so the join can index them. A subquery
+    // referring back to this same FROM clause is outside the supported slice. Never infer a series
+    // bound from a synthetic row of NULLs.
+    final class NeedsBinding extends RuntimeException {
+      NeedsBinding() {
+        super(null, null, false, false);
+      }
+    }
+    final NeedsBinding needsBinding = new NeedsBinding();
+    final class Inputs extends RowResolver {
+
+      Inputs() {
+        super(new Row(), null, left, context, outer);
+      }
+
+      int owner(final String qualifier, final String name) {
+        if (qualifier != null)
+          return entryIndex(left, qualifier);
+        for (int i = 0; i < left.size(); i++)
+          if (entries[i].nullRow().containsKey(name))
+            return i;
+        return -1;
+      }
+
+      boolean accepts(final PostgresCatalogExpression.ColumnReference ref, final ArgumentKind kind) {
+        final int index = owner(ref.qualifier, ref.name);
+        if (index < 0)
+          return outer != null && kind.accepts(outer.column(ref.qualifier, ref.name));
+        return entries[index].nullRow().containsKey(ref.name) && acceptsColumn(left.get(index), ref.name, kind);
+      }
+
+      @Override
+      public Object column(final String qualifier, final String name) {
+        if (owner(qualifier, name) >= 0)
+          throw needsBinding;
+        return outerColumn(left, outer, qualifier, name);
+      }
+    }
+    final Inputs inputs = new Inputs();
+    final ArgumentKind kind = unnest ? ArgumentKind.ARRAY : ArgumentKind.INTEGER;
+    final Object[] constants = new Object[arguments.size()];
+    final List<Integer> dependent = new ArrayList<>();
+    for (int i = 0; i < arguments.size(); i++) {
+      final PostgresCatalogExpression argument = arguments.get(i);
+      try {
+        constants[i] = argument.evaluateCharged(inputs);
+        if (!kind.accepts(constants[i]))
+          return null;
+      } catch (final NeedsBinding lookup) {
+        // A nested query can bind its own table functions as well.
+        if (lookup != needsBinding)
+          throw lookup;
+        if (!argument.canBind(kind, inputs::accepts))
+          return null;
+        dependent.add(i);
+      }
     }
 
-    final List<Object> elements = switch (entry.function) {
-      case "generate_series" -> generateSeries(arguments, context);
-      case "unnest" -> arguments.size() == 1 ? unnest(arguments.get(0)) : null;
-      default -> null;
+    final String[] keys = new String[left.size()];
+    for (int i = 0; i < keys.length; i++)
+      keys[i] = Integer.toString(i);
+    final PostgresCatalogJoin.PerBinding expand = (bound, nulled) -> {
+      final Row rowIn = new Row();
+      rowIn.keys = keys;
+      if (bound != null) {
+        context.evaluated(JOIN_ROW_NODES + left.size());
+        for (int i = 0; i < left.size(); i++)
+          rowIn.relations.put(keys[i], bound[i]);
+      }
+      // A later alias in this FROM clause cannot shadow a column from the outer query here.
+      final RowResolver resolver = new RowResolver(rowIn, nulled, left, context, outer);
+      final List<Object> values = Arrays.asList(constants.clone());
+      for (final int i : dependent) {
+        final Object value = arguments.get(i).evaluateCharged(resolver);
+        if (!kind.accepts(value))
+          throw new PostgresCatalogJoin.Declined();
+        values.set(i, value);
+      }
+      final List<List<?>> arrays = new ArrayList<>(width);
+      if (unnest) {
+        for (final Object value : values) {
+          arrays.add(value == null ? List.of() : (List<?>) value);
+        }
+      } else {
+        final List<Object> series = generateSeries(values, context);
+        if (series == null)
+          throw new PostgresCatalogJoin.Declined();
+        arrays.add(series);
+      }
+      // Multi-argument unnest pads shorter inputs with NULL. Ordinality starts at one for every binding.
+      int count = 0;
+      for (final List<?> array : arrays)
+        count = Math.max(count, array.size());
+      // generateSeries has already charged for the series itself before allocating it.
+      context.charge(unitsOf((long) count * (columns.size() - (unnest ? 0 : 1))));
+      final List<Map<String, Object>> rows = new ArrayList<>(count);
+      for (int i = 0; i < count; i++) {
+        final Map<String, Object> row = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        for (int j = 0; j < width; j++) {
+          final List<?> array = arrays.get(j);
+          row.put(columns.get(j), i < array.size() ? array.get(i) : null);
+        }
+        if (entry.withOrdinality)
+          row.put(columns.get(width), i + 1L);
+        rows.add(row);
+      }
+      return rows;
     };
-    if (elements == null)
+    if (!dependent.isEmpty())
+      return new JoinedEntry(columns, List.of(), nullRow, expand);
+    try {
+      return new JoinedEntry(columns, expand.rows(null, null), nullRow);
+    } catch (final PostgresCatalogJoin.Declined e) {
       return null;
-
-    if (entry.columnAliases != null && entry.columnAliases.size() != 1)
-      return null;
-    final String column = entry.columnAliases != null ? entry.columnAliases.get(0) : entry.alias;
-    final List<Map<String, Object>> rows = new ArrayList<>(elements.size());
-    for (final Object element : elements) {
-      final Map<String, Object> row = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
-      row.put(column, element);
-      rows.add(row);
     }
-    return new JoinedEntry(List.of(column), rows, nullColumns(List.of(column)));
   }
 
   /**
@@ -2119,13 +2253,6 @@ public class PostgresCatalog {
       value += step;
     }
     return values;
-  }
-
-  /** {@code unnest(array)}: the elements of an array, none for a NULL one; null when the argument is no array this catalog reads. */
-  private static List<Object> unnest(final Object array) {
-    if (array == null)
-      return new ArrayList<>();
-    return array instanceof List<?> list ? new ArrayList<>(list) : null;
   }
 
   private static Map<String, Object> nullColumns(final Collection<String> names) {
@@ -4871,8 +4998,7 @@ public class PostgresCatalog {
   /**
    * The columns to announce. A projected column of a modelled relation is announced with the type its relation declares for it
    * (issue #10869), so the answer is described the same way whether the filter matched a row or none. Any other projected
-   * expression - a function call, a literal, a column of a derived table - is typed from its first value that is not null, exactly
-   * as the executor types a column from a sample row.
+   * expression is typed from its values. Integer expressions must accommodate the widest value across all bindings.
    */
   private static LinkedHashMap<String, PostgresType> columnsOf(final Projection projection, final List<FromEntry> from,
       final Map<String, Collection<String>> columnsByRelation, final List<Map<String, Object>> rows) {
@@ -4916,18 +5042,31 @@ public class PostgresCatalog {
         && declared.contains(reference.name) ? owner.relation : null;
   }
 
-  /** The type of a column from its first value that is not null; a varchar when every row is NULL in it, or there is no row. */
+  /** Sample the first non-null value, widening integral columns before the binary writer commits to a width. */
   private static PostgresType sampledType(final String key, final List<Map<String, Object>> rows) {
+    PostgresType type = null;
+    PostgresType fallback = PostgresType.VARCHAR;
     for (final Map<String, Object> row : rows) {
       final Object value = row.get(key);
-      if (value != null) {
-        // an int2vector or oidvector travels as text, see textOfVectors
-        final PostgresType sampled = value instanceof PostgresCatalogIndexes.Vector ? PostgresType.VARCHAR :
-            PostgresType.getTypeForValue(value);
-        return sampled.isArrayType() || sampled.isNativeScalarType() ? sampled : PostgresType.VARCHAR;
+      if (value == null)
+        continue;
+      // An int2vector or oidvector travels as text, see textOfVectors.
+      final PostgresType sampled = value instanceof PostgresCatalogIndexes.Vector ? PostgresType.VARCHAR :
+          PostgresType.getTypeForValue(value);
+      // An empty array or one containing only NULLs gives no evidence about the element type.
+      if (sampled == PostgresType.ARRAY_TEXT && value instanceof Collection<?> elements
+          && elements.stream().allMatch(java.util.Objects::isNull)) {
+        fallback = PostgresType.ARRAY_TEXT;
+        continue;
       }
+      final PostgresType next = sampled.isArrayType() || sampled.isNativeScalarType() ? sampled : PostgresType.VARCHAR;
+      type = type == null ? next : PostgresType.mergeTypes(type, next, false);
+      // A later binding can widen an integer or an array of integers. getTypeForValue
+      // samples arrays of short and byte elements as ARRAY_INT too.
+      if (type != PostgresType.SMALLINT && type != PostgresType.INTEGER && type != PostgresType.ARRAY_INT)
+        return type;
     }
-    return PostgresType.VARCHAR;
+    return type == null ? fallback : type;
   }
 
   /**
@@ -5226,6 +5365,25 @@ public class PostgresCatalog {
     return index < 0 ? null : from.get(index);
   }
 
+  private static final class HiddenRelation extends RuntimeException {
+  }
+
+  /** An alias hides the original relation name in this scope. An outer query may still own it.
+   * If no scope does, decline the entire statement: a tolerant filter would otherwise keep every row. */
+  private static Object outerColumn(final List<FromEntry> from, final RowResolver outer, final String qualifier, final String name) {
+    if (qualifier != null)
+      for (final FromEntry entry : from)
+        if (entry.alias != null && (qualifier.equals(entry.relation) || endsWithQualified(entry.relation, qualifier))) {
+          // A visible outer relation can own an unmodelled column, such as pg_class.tableoid.
+          // UNKNOWN describes the value, so determine ownership from the FROM clauses instead.
+          for (RowResolver scope = outer; scope != null; scope = scope.outer)
+            if (entryIndex(scope.from, qualifier) >= 0)
+              return scope.column(qualifier, name);
+          throw new HiddenRelation();
+        }
+    return outer == null ? PostgresCatalogExpression.UNKNOWN : outer.column(qualifier, name);
+  }
+
   private static int entryIndex(final List<FromEntry> from, final String qualifier) {
     // An entry goes by its alias, and one without an alias by the name of its relation: in "pg_namespace AS n_ref ... JOIN
     // pg_namespace ON pg_namespace.oid = ..." the qualified name is the second entry, whose alias does not hide it
@@ -5237,8 +5395,8 @@ public class PostgresCatalog {
         return i;
     for (int i = 0; i < from.size(); i++) {
       final FromEntry entry = from.get(i);
-      if (qualifier.equals(entry.alias) || qualifier.equals(entry.relation) || endsWithQualified(entry.relation, qualifier)
-          || (entry.alias == null && entry.relation.equals(qualifier)))
+      // An alias hides the original relation name, including its unqualified spelling.
+      if (entry.alias == null && endsWithQualified(entry.relation, qualifier))
         return i;
     }
     return -1;
@@ -5340,7 +5498,7 @@ public class PostgresCatalog {
       if (qualifier != null) {
         final int index = entryIndex(from, qualifier);
         if (index < 0)
-          return outer != null ? outer.column(qualifier, name) : PostgresCatalogExpression.UNKNOWN;
+          return outerColumn(from, outer, qualifier, name);
         final Map<String, Object> columns = row.columnsOf(from, index);
         if (columns == null || !columns.containsKey(name) || row.isAmbiguous(columns, name))
           return PostgresCatalogExpression.UNKNOWN;
