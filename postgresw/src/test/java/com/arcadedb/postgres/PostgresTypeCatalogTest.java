@@ -1105,6 +1105,32 @@ class PostgresTypeCatalogTest {
     }
 
     @Test
+    void seriesBoundsAreEvaluatedOnlyForRealRows() {
+      assertThat(rowsOf("select g.n from pg_type t, generate_series(-t.oid, -22) g(n) where t.oid = 23"))
+          .containsExactly(List.of(-23L), List.of(-22L));
+      assertThat(rowsOf("select g.n from pg_type t, generate_series(1, coalesce(t.oid, 10000000)) g(n) where t.oid = 23"))
+          .hasSize(23);
+    }
+
+    @Test
+    void laterAliasDoesNotHideOuterColumnFromTableFunction() {
+      assertThat(rowsOf("select 23 = any(array(select k.x from pg_database d, unnest(array[d.oid, t.oid]) k(x), "
+          + "pg_type t where t.oid = 25)) from pg_type t where t.oid = 23")).containsExactly(List.of(true));
+    }
+
+    @Test
+    void nonArrayColumnIsRefusedEvenWhenLeftInputIsEmpty() {
+      assertThat(resolve("select k.x from pg_type t, unnest(t.typname) k(x) where t.oid = 0"))
+          .isSameAs(PostgresCatalog.DECLINED);
+    }
+
+    @Test
+    void nonIntegerColumnIsRefusedEvenWhenLeftInputIsEmpty() {
+      assertThat(resolve("select g.n from pg_type t, generate_series(1, t.typname) g(n) where t.oid = 0"))
+          .isSameAs(PostgresCatalog.DECLINED);
+    }
+
+    @Test
     void invalidTableFunctionIsDeclinedEvenWhenNoLeftRowSurvives() {
       assertThat(resolve("select s.r from pg_type t, generate_series(1, nope) s(r) where t.oid = 0"))
           .isSameAs(PostgresCatalog.DECLINED);

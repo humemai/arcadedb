@@ -101,7 +101,7 @@ final class PostgresCatalogJoin {
 
   /** A table function may read the entries already bound on its left. */
   interface PerBinding {
-    List<Map<String, Object>> rows(Evaluator evaluator, Map<String, Object>[] bound, boolean[] nulled);
+    List<Map<String, Object>> rows(Map<String, Object>[] bound, boolean[] nulled);
   }
 
   /**
@@ -209,7 +209,7 @@ final class PostgresCatalogJoin {
   private List<Map<String, Object>> candidates(final int level, final Source source) {
     // An index built for one binding would read the wrong array for the next.
     if (source.perBinding() != null)
-      return source.perBinding().rows(evaluator, bound, nulled);
+      return source.perBinding().rows(bound, nulled);
     for (final Access access : source.accesses()) {
       final Object key = evaluator.evaluate(access.key(), bound, nulled);
       if (key == PostgresCatalogExpression.UNKNOWN)

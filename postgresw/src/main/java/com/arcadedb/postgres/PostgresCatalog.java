@@ -2068,10 +2068,70 @@ public class PostgresCatalog {
     if (nullRow.size() != columns.size())
       return null;
 
-    final PostgresCatalogJoin.PerBinding expand = (evaluator, bound, nulled) -> {
+    // Resolve names before the join, even if its left input is empty. Do not execute a
+    // dependent expression on a synthetic NULL row: its bounds can differ from every real row.
+    final class Inputs implements PostgresCatalogExpression.Columns {
+      boolean dependent;
+      boolean valid = true;
+      boolean direct;
+
+      @Override
+      public void column(final String qualifier, final String name) {
+        int index = -1;
+        if (qualifier != null)
+          index = entryIndex(left, qualifier);
+        else
+          for (int i = 0; i < left.size(); i++)
+            if (entries[i].nullRow().containsKey(name)) {
+              index = i;
+              break;
+            }
+        if (index < 0) {
+          valid &= outer != null && outer.column(qualifier, name) != PostgresCatalogExpression.UNKNOWN;
+          return;
+        }
+        dependent = true;
+        valid &= entries[index].nullRow().containsKey(name);
+        final FromEntry source = left.get(index);
+        if (direct && source.derived == null && source.function == null) {
+          final PostgresType type = declaredType(source.relation, name);
+          // pg_index vectors are arrays inside the evaluator and text only on the wire.
+          final boolean vector = "pg_index".equals(source.relation)
+              && Set.of("indkey", "indoption", "indclass", "indcollation").contains(name);
+          valid &= unnest ? vector || type.isArrayType()
+              : type == PostgresType.INTEGER || type == PostgresType.LONG || type == PostgresType.SMALLINT;
+        }
+      }
+
+      @Override
+      public void anyColumn() {
+        dependent |= !left.isEmpty();
+      }
+    }
+    final Inputs inputs = new Inputs();
+    for (final PostgresCatalogExpression argument : arguments) {
+      inputs.direct = argument instanceof PostgresCatalogExpression.ColumnReference;
+      argument.collectColumns(inputs);
+      if (!inputs.valid)
+        return null;
+    }
+
+    final String[] keys = new String[left.size()];
+    for (int i = 0; i < keys.length; i++)
+      keys[i] = Integer.toString(i);
+    final PostgresCatalogJoin.PerBinding expand = (bound, nulled) -> {
+      final Row rowIn = new Row();
+      rowIn.keys = keys;
+      if (bound != null) {
+        context.evaluated(JOIN_ROW_NODES + left.size());
+        for (int i = 0; i < left.size(); i++)
+          rowIn.relations.put(keys[i], bound[i]);
+      }
+      // A later alias in this FROM clause cannot shadow a column from the outer query here.
+      final RowResolver resolver = new RowResolver(rowIn, nulled, left, context, outer);
       final List<Object> values = new ArrayList<>(arguments.size());
       for (final PostgresCatalogExpression argument : arguments)
-        values.add(evaluator.evaluate(argument, bound, nulled));
+        values.add(argument.evaluateCharged(resolver));
       final List<List<?>> arrays = new ArrayList<>(width);
       if (unnest) {
         for (final Object value : values) {
@@ -2089,7 +2149,8 @@ public class PostgresCatalog {
       int count = 0;
       for (final List<?> array : arrays)
         count = Math.max(count, array.size());
-      context.charge(unitsOf((long) count * columns.size()));
+      // generateSeries has already charged for the series itself before allocating it.
+      context.charge(unitsOf((long) count * (columns.size() - (unnest ? 0 : 1))));
       final List<Map<String, Object>> rows = new ArrayList<>(count);
       for (int i = 0; i < count; i++) {
         final Map<String, Object> row = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
@@ -2103,32 +2164,10 @@ public class PostgresCatalog {
       }
       return rows;
     };
-    // Resolve the arguments before the join, even if its left input will be empty. A lookup
-    // of a left column sees a known NULL here. Lookups in an enclosing query are constant for
-    // this join. Subqueries use the same resolver for their correlated references.
-    final Row probe = new Row();
-    probe.keys = new String[left.size()];
-    for (int i = 0; i < left.size(); i++) {
-      probe.keys[i] = Integer.toString(i);
-      probe.relations.put(probe.keys[i], entries[i].nullRow());
-    }
-    final boolean[] dependent = { false };
-    final RowResolver resolver = new RowResolver(probe, null, left, context, null) {
-      @Override
-      public Object column(final String qualifier, final String name) {
-        final Object value = super.column(qualifier, name);
-        if (value != PostgresCatalogExpression.UNKNOWN) {
-          dependent[0] = true;
-          return value;
-        }
-        if (outer != null && (qualifier == null || entryIndex(left, qualifier) < 0))
-          return outer.column(qualifier, name);
-        return PostgresCatalogExpression.UNKNOWN;
-      }
-    };
+    if (inputs.dependent)
+      return new JoinedEntry(columns, List.of(), nullRow, expand);
     try {
-      final List<Map<String, Object>> rows = expand.rows((argument, bound, nulled) -> argument.evaluateCharged(resolver), null, null);
-      return dependent[0] ? new JoinedEntry(columns, List.of(), nullRow, expand) : new JoinedEntry(columns, rows, nullRow);
+      return new JoinedEntry(columns, expand.rows(null, null), nullRow);
     } catch (final PostgresCatalogJoin.Declined e) {
       return null;
     }
