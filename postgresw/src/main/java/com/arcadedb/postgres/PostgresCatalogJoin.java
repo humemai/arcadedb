@@ -108,8 +108,13 @@ final class PostgresCatalogJoin {
    * @param accesses the equalities that find the rows of the entry by one of its columns: those of {@code matching} for an outer
    *                 join, any condition of the statement otherwise
    */
+  /** A table function may read the entries already bound on its left. */
+  interface PerBinding {
+    List<Map<String, Object>> rows(Evaluator evaluator, Map<String, Object>[] bound, boolean[] nulled);
+  }
+
   record Source(List<Map<String, Object>> rows, Map<String, Object> nullRow, boolean outer,
-                List<PostgresCatalogExpression> matching, List<Access> accesses) {
+                List<PostgresCatalogExpression> matching, List<Access> accesses, PerBinding perBinding) {
   }
 
   /** One way of binding every entry: the row of each, and which entries an outer join left without one. */
@@ -202,6 +207,9 @@ final class PostgresCatalogJoin {
 
   /** The rows of an entry worth trying: those an equality finds by the value the bound entries decide, else every row. */
   private List<Map<String, Object>> candidates(final int level, final Source source) {
+    // An index built for one binding would read the wrong array for the next.
+    if (source.perBinding() != null)
+      return source.perBinding().rows(evaluator, bound, nulled);
     for (final Access access : source.accesses()) {
       final Object key = evaluator.evaluate(access.key(), bound, nulled);
       if (key == PostgresCatalogExpression.UNKNOWN)

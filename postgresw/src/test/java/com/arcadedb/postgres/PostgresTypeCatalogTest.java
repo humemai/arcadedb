@@ -1098,6 +1098,14 @@ class PostgresTypeCatalogTest {
       assertThat(rowsOf("select generate_series from pg_database d, generate_series(1, 2)")).containsExactly(List.of(1L), List.of(2L));
     }
 
+    @Test
+    void unnestPadsShorterArraysAndRestartsOrdinalityForEachBinding() {
+      assertThat(rowsOf("select s.r, u.x, u.y, u.n from pg_database d, generate_series(1, 2) s(r), "
+          + "unnest(array[s.r], array[7, 8]) with ordinality u(x, y, n) order by s.r, u.n"))
+          .containsExactly(List.of(1L, 1L, 7L, 1L), Arrays.asList(1L, null, 8L, 2L),
+              List.of(2L, 2L, 7L, 1L), Arrays.asList(2L, null, 8L, 2L));
+    }
+
     // Regression: #10495
     @Test
     void aTableFunctionWithAnArgumentItCannotReadIsDeclinedAndNeverAnsweredEmpty() {

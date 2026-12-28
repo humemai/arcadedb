@@ -1902,7 +1902,8 @@ public class PostgresCatalog {
       final List<PostgresCatalogJoin.Access> accesses = new ArrayList<>();
       for (final PostgresCatalogExpression condition : candidates)
         accessesOf(condition, i, from, owners, accesses);
-      sources[i] = new PostgresCatalogJoin.Source(entries[i].rows(), entries[i].nullRow(), outerJoin, matching.get(i), accesses);
+      sources[i] = new PostgresCatalogJoin.Source(entries[i].rows(), entries[i].nullRow(), outerJoin, matching.get(i), accesses,
+          entries[i].perBinding());
     }
 
     final PostgresCatalogJoin.Evaluator evaluator = (expression, bound, nulled) -> {
@@ -1942,7 +1943,11 @@ public class PostgresCatalog {
    * @param rows    the rows it can be bound to, one map of its columns each
    * @param nullRow what it reads when an outer join matched nothing: the same columns, all NULL
    */
-  private record JoinedEntry(Collection<String> columns, List<Map<String, Object>> rows, Map<String, Object> nullRow) {
+  private record JoinedEntry(Collection<String> columns, List<Map<String, Object>> rows, Map<String, Object> nullRow,
+                             PostgresCatalogJoin.PerBinding perBinding) {
+    JoinedEntry(final Collection<String> columns, final List<Map<String, Object>> rows, final Map<String, Object> nullRow) {
+      this(columns, rows, nullRow, null);
+    }
   }
 
   /** The rows of a FROM entry: those of the relation, the answer of the derived table, or the rows the table function produces. */
@@ -2030,52 +2035,75 @@ public class PostgresCatalog {
     return new JoinedEntry(names, rows, nullColumns(names));
   }
 
-  /**
-   * A table function in FROM: {@code generate_series(start, stop [, step])} over integers and {@code unnest(array)}, each a relation
-   * of one column, named by the alias list ({@code AS s(r)}), else after the alias, else after the function, as PostgreSQL names it.
-   * The arguments are evaluated once, with no earlier entry of the FROM clause in sight (an implicit LATERAL join is not read); an
-   * argument this catalog cannot evaluate, a function it does not know, and a series PostgreSQL itself refuses (a step of zero)
-   * decline the statement. A series is charged to the work budget before it is built, so that a statement cannot ask for a billion
-   * rows.
-   *
-   * @return null when the statement cannot be answered
-   */
+  /** Table functions in FROM see the rows bound on their left, including the outer query in a correlated subquery. */
   private static JoinedEntry tableFunction(final FromEntry entry, final List<FromEntry> from, final Context context,
       final RowResolver outer) {
-    final List<List<PostgresCatalogToken>> argumentTokens = splitTopLevel(entry.functionArguments);
-    if (argumentTokens == null)
+    final List<List<PostgresCatalogToken>> tokens = splitTopLevel(entry.functionArguments);
+    if (tokens == null || tokens.isEmpty())
+      return null;
+    final boolean unnest = "unnest".equals(entry.function);
+    if (!unnest && !"generate_series".equals(entry.function))
       return null;
 
-    final RowResolver resolver = new RowResolver(new Row(), null, from, context, outer);
-    final List<Object> arguments = new ArrayList<>(argumentTokens.size());
-    for (final List<PostgresCatalogToken> tokens : argumentTokens) {
-      final PostgresCatalogExpression expression = tokens.isEmpty() ? null : PostgresCatalogExpression.parse(tokens);
+    final List<PostgresCatalogExpression> arguments = new ArrayList<>(tokens.size());
+    for (final List<PostgresCatalogToken> argument : tokens) {
+      final PostgresCatalogExpression expression = argument.isEmpty() ? null : PostgresCatalogExpression.parse(argument);
       if (expression == null)
         return null;
-      final Object value = expression.evaluateCharged(resolver);
-      if (value == PostgresCatalogExpression.UNKNOWN)
+      arguments.add(expression);
+    }
+
+    final int width = unnest ? arguments.size() : 1;
+    final List<String> columns = new ArrayList<>(width + 1);
+    for (int i = 0; i < width; i++)
+      columns.add(width == 1 ? entry.alias : entry.function);
+    if (entry.withOrdinality)
+      columns.add("ordinality");
+    if (entry.columnAliases != null) {
+      if (entry.columnAliases.size() > columns.size())
         return null;
-      arguments.add(value);
+      for (int i = 0; i < entry.columnAliases.size(); i++)
+        columns.set(i, entry.columnAliases.get(i));
     }
+    if (new HashSet<>(columns).size() != columns.size())
+      return null;
 
-    final List<Object> elements = switch (entry.function) {
-      case "generate_series" -> generateSeries(arguments, context);
-      case "unnest" -> arguments.size() == 1 ? unnest(arguments.get(0)) : null;
-      default -> null;
+    final PostgresCatalogJoin.PerBinding expand = (evaluator, bound, nulled) -> {
+      final List<Object> values = new ArrayList<>(arguments.size());
+      for (final PostgresCatalogExpression argument : arguments)
+        values.add(evaluator.evaluate(argument, bound, nulled));
+      final List<List<?>> arrays = new ArrayList<>(width);
+      if (unnest) {
+        for (final Object value : values) {
+          if (value != null && !(value instanceof List<?>))
+            throw new PostgresCatalogJoin.Declined();
+          arrays.add(value == null ? List.of() : (List<?>) value);
+        }
+      } else {
+        final List<Object> series = generateSeries(values, context);
+        if (series == null)
+          throw new PostgresCatalogJoin.Declined();
+        arrays.add(series);
+      }
+      // Multi-argument unnest pads shorter inputs with NULL. Ordinality starts at one for every binding.
+      int count = 0;
+      for (final List<?> array : arrays)
+        count = Math.max(count, array.size());
+      context.charge(unitsOf((long) count * columns.size()));
+      final List<Map<String, Object>> rows = new ArrayList<>(count);
+      for (int i = 0; i < count; i++) {
+        final Map<String, Object> row = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        for (int j = 0; j < width; j++) {
+          final List<?> array = arrays.get(j);
+          row.put(columns.get(j), i < array.size() ? array.get(i) : null);
+        }
+        if (entry.withOrdinality)
+          row.put(columns.get(width), i + 1L);
+        rows.add(row);
+      }
+      return rows;
     };
-    if (elements == null)
-      return null;
-
-    if (entry.columnAliases != null && entry.columnAliases.size() != 1)
-      return null;
-    final String column = entry.columnAliases != null ? entry.columnAliases.get(0) : entry.alias;
-    final List<Map<String, Object>> rows = new ArrayList<>(elements.size());
-    for (final Object element : elements) {
-      final Map<String, Object> row = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
-      row.put(column, element);
-      rows.add(row);
-    }
-    return new JoinedEntry(List.of(column), rows, nullColumns(List.of(column)));
+    return new JoinedEntry(columns, List.of(), nullColumns(columns), expand);
   }
 
   /**
@@ -2121,12 +2149,6 @@ public class PostgresCatalog {
     return values;
   }
 
-  /** {@code unnest(array)}: the elements of an array, none for a NULL one; null when the argument is no array this catalog reads. */
-  private static List<Object> unnest(final Object array) {
-    if (array == null)
-      return new ArrayList<>();
-    return array instanceof List<?> list ? new ArrayList<>(list) : null;
-  }
 
   private static Map<String, Object> nullColumns(final Collection<String> names) {
     final Map<String, Object> columns = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
