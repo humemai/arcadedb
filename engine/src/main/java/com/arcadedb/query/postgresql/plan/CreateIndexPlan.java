@@ -226,7 +226,7 @@ public final class CreateIndexPlan {
     final boolean engine = vector ? vectorIndex(table, columns.get(0)) : gin ? ginIndex(columns) : treeIndex(table, columns);
     final String name = given != null ? given : freeName(table.name(), names);
     final DocumentType type = database.getSchema().getType(table.name());
-    PostgreSQLQueryEngine.holdPendingIndex(database, name);
+    PostgreSQLQueryEngine.holdPendingIndex(database, type, name);
     commentBefore = Comments.ofIndex(type, name);
     Comments.setIndex(type, name, null);
     DeclaredIndexes.add(type, name,

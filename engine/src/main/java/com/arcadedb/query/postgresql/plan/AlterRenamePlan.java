@@ -120,7 +120,7 @@ public final class AlterRenamePlan {
       throw new PostgreSQLEvaluationException("42809", "\"" + name + "\" is not a view");
     final String from = indexed == null ? null : indexName(indexed, name);
     if (indexed != null)
-      PostgreSQLQueryEngine.requireSettledIndex(database, from);
+      PostgreSQLQueryEngine.requireSettledIndex(database, indexed, from);
     PostgreSQLQueryEngine.requireNameNotHeld(database, to);
     if (AlterTablePlan.relationNamed(database, to))
       throw PostgreSQLEvaluationException.duplicateRelation(AlterTablePlan.holderOf(database, to), to);
@@ -169,7 +169,7 @@ public final class AlterRenamePlan {
     final String table = type.getName();
     // Rollback needs both the old name free and the new name still attached to this index.
     PostgreSQLQueryEngine.holdName(database, from);
-    PostgreSQLQueryEngine.holdPendingIndex(database, to);
+    PostgreSQLQueryEngine.holdPendingIndex(database, type, to);
     move(type, from, to);
     takeBack = () -> {
       if (database.getSchema().existsType(table)) {

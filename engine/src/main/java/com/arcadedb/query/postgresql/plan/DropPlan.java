@@ -454,7 +454,7 @@ public final class DropPlan {
           continue;
         throw missing("42704", "index", name);
       }
-      PostgreSQLQueryEngine.requireSettledIndex(database, name);
+      PostgreSQLQueryEngine.requireSettledIndex(database, index.type(), name);
       found.add(index);
     }
     if (dependedOn != null)
@@ -490,7 +490,7 @@ public final class DropPlan {
         for (final var entry : DeclaredIndexes.of(type).entrySet()) {
           final TypeIndex backing = backingIndex(type, entry.getValue());
           if (backing != null && backing.getName().equals(index.getName()))
-            PostgreSQLQueryEngine.requireSettledIndex(database, entry.getKey());
+            PostgreSQLQueryEngine.requireSettledIndex(database, type, entry.getKey());
         }
         if (definition == null)
           throw refused("DROP INDEX of an index of a type that CREATE TABLE of this language did not make",

@@ -1055,13 +1055,12 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   /**
    * The names of the sequences, views, and enum types that open transactions have dropped, each with what those outermost
    * transactions owe: a rollback brings it back, so no other session may take the name before (fork issues #918 and #936). A
-   * name may have more than one holder: a
-   * transaction may make a sequence of the name it dropped, and another session may drop that one.
+   * name may have more than one holder. A pending index is held under its table and name instead of a bare name.
    */
-  private final Map<String, Set<Owed>> heldNames = new ConcurrentHashMap<>();
+  private final Map<Object, Set<Owed>> heldNames = new ConcurrentHashMap<>();
 
-  /** Gives up the hold of an outermost transaction on a name that it dropped. */
-  private record Release(Map<String, Set<Owed>> heldNames, String name, Owed holder) implements Runnable {
+  /** Gives up the hold of an outermost transaction on a name. */
+  private record Release(Map<Object, Set<Owed>> heldNames, Object name, Owed holder) implements Runnable {
     @Override
     public void run() {
       heldNames.computeIfPresent(name, (key, holders) -> {
@@ -1489,6 +1488,10 @@ public class PostgreSQLQueryEngine implements QueryEngine {
    * transaction, the name stays taken for every other one until it has ended and what it owes the schema is done.
    */
   public static void holdName(final Database database, final String name) {
+    hold(database, name);
+  }
+
+  private static void hold(final Database database, final Object name) {
     if (database.isTransactionActive() && database instanceof DatabaseInternal internal
         && internal.getQueryEngine(ENGINE_NAME) instanceof PostgreSQLQueryEngine engine) {
       final Owed owed = engine.owed();
@@ -1511,17 +1514,28 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   /** What the name of a dropped type is held under: it is no name of a relation (fork issue #951). No name starts with NUL. */
   private static final String TYPE_HELD = "\u0000";
 
-  // Rollback finds a created or renamed index by its current name. Reserve that name against
-  // competing drops and renames separately from dropped names and their 42P07 error.
-  private static final String PENDING_INDEX = "\u0000\u0000index:";
+  // DROP TABLE can set the table aside and free its index names. The type's own hash depends on
+  // its mutable name, so identify it by instance through renames and release of the hold.
+  private record PendingIndex(DocumentType table, String name) {
+    @Override
+    public boolean equals(final Object other) {
+      return other instanceof PendingIndex index && table == index.table && name.equals(index.name);
+    }
 
-  public static void holdPendingIndex(final Database database, final String name) {
-    holdName(database, PENDING_INDEX + name);
+    @Override
+    public int hashCode() {
+      return 31 * System.identityHashCode(table) + name.hashCode();
+    }
   }
 
-  public static void requireSettledIndex(final Database database, final String name) {
-    if (isRelationNameHeld(database, PENDING_INDEX + name))
-      throw new PostgreSQLEvaluationException("55P03", "index \"" + name + "\" is being changed by another transaction");
+  public static void holdPendingIndex(final Database database, final DocumentType table, final String name) {
+    hold(database, new PendingIndex(table, name));
+  }
+
+  public static void requireSettledIndex(final Database database, final DocumentType table, final String name) {
+    if (heldByAnother(database, new PendingIndex(table, name)))
+      // A caller who supplied a physical name need not have permission to read the declaration.
+      throw new PostgreSQLEvaluationException("55P03", "index is being changed by another transaction");
   }
 
   /** As {@link #holdName}, for the name of a type, which an index may take. */
@@ -1536,6 +1550,10 @@ public class PostgreSQLQueryEngine implements QueryEngine {
 
   /** As {@link #isNameHeld}, without the types: for the name of an index. */
   public static boolean isRelationNameHeld(final Database database, final String name) {
+    return heldByAnother(database, name);
+  }
+
+  private static boolean heldByAnother(final Database database, final Object name) {
     if (!(database instanceof DatabaseInternal internal
         && internal.getQueryEngine(ENGINE_NAME) instanceof PostgreSQLQueryEngine engine))
       return false;

@@ -494,7 +494,8 @@ class CreateTableTest extends TestHelper {
       other.submit(() -> {
         assertState("DROP INDEX old_i", "55P03");
         final String physical = database.getSchema().getType("old").getPolymorphicIndexByProperties("a").getName();
-        assertState("DROP INDEX \"" + physical + "\"", "55P03");
+        assertThatThrownBy(() -> run("DROP INDEX \"" + physical + "\"")).hasMessageNotContaining("old_i")
+            .satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).isEqualTo("55P03"));
         assertState("ALTER INDEX old_i RENAME TO new_i", "55P03");
       }).get(30, TimeUnit.SECONDS);
     } finally {
@@ -511,6 +512,26 @@ class CreateTableTest extends TestHelper {
     assertThat(DeclaredIndexes.of(old).get("old_i").columns()).containsExactly("b");
     assertThat(old.getPolymorphicIndexByProperties("b")).isNotNull();
     assertThat(old.getPolymorphicIndexByProperties("a")).isNull();
+  }
+
+  @Test
+  void settingATableAsideDoesNotBlockAnotherTablesIndexOfTheSameName() throws Exception {
+    run("CREATE TABLE b (x int)");
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      run("BEGIN");
+      run("CREATE TABLE a (x int)");
+      run("CREATE INDEX i ON a (x)");
+      run("DROP TABLE a");
+      other.submit(() -> {
+        run("CREATE INDEX i ON b (x)");
+        run("ALTER INDEX i RENAME TO j");
+        run("ALTER INDEX j RENAME TO i");
+        run("DROP INDEX i");
+      }).get(30, TimeUnit.SECONDS);
+      run("ROLLBACK");
+    }
+    assertThat(database.getSchema().existsType("a")).isFalse();
+    assertThat(database.getSchema().getType("b").getPolymorphicIndexByProperties("x")).isNull();
   }
 
   @Test

@@ -157,7 +157,7 @@ class AlterRenameTest extends TestHelper {
       sql("ROLLBACK TO s");
       assertThat(indexes()).containsExactly("retained");
       other.submit(() -> {
-        PostgreSQLQueryEngine.requireSettledIndex(database, "transient_name");
+        PostgreSQLQueryEngine.requireSettledIndex(database, database.getSchema().getType("t"), "transient_name");
         assertThat(state("DROP INDEX retained")).isEqualTo("55P03");
       }).get(30, TimeUnit.SECONDS);
       sql("ROLLBACK");
