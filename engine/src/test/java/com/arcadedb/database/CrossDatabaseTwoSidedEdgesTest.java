@@ -420,11 +420,20 @@ class CrossDatabaseTwoSidedEdgesTest {
   }
 
   @ParameterizedTest
-  @ValueSource(booleans = { false, true })
-  void aListenerCanDeleteAnotherEdgeAlreadyScheduledForDeletion(final boolean interrupt) {
+  @CsvSource({ "false,false", "true,false", "true,true" })
+  void aListenerCanDeleteAnotherEdgeAlreadyScheduledForDeletion(final boolean interrupt, final boolean differentVertex) {
     registerPropertyNames();
     final RID first = connect("quantity", 1);
-    final RID second = connect("quantity", 2);
+    final RID second;
+    final AtomicReference<RID> other = new AtomicReference<>();
+    if (differentVertex) {
+      products.transaction(() -> other.set(products.newVertex("Product").save().getIdentity()));
+      final RID destination = DatabaseLinks.newRID(orders, "products", other.get());
+      final AtomicReference<RID> linked = new AtomicReference<>();
+      orders.transaction(() -> linked.set(order.asVertex().newEdge("Contains", destination, "quantity", 2).getIdentity()));
+      second = linked.get();
+    } else
+      second = connect("quantity", 2);
     final AtomicInteger calls = new AtomicInteger();
     final BeforeRecordDeleteListener deleteOther = record -> {
       if (calls.getAndIncrement() == 0)
@@ -435,7 +444,11 @@ class CrossDatabaseTwoSidedEdgesTest {
     try {
       if (interrupt)
         failAt(FailPoints.COMMIT_BEFORE_WAL, 2);
-      products.transaction(() -> bike.asVertex().delete());
+      products.transaction(() -> {
+        bike.asVertex().delete();
+        if (differentVertex)
+          other.get().asVertex().delete();
+      });
       if (interrupt) {
         FailPoints.disarmAll();
         assertThat(pendingNotes(products)).isPositive();

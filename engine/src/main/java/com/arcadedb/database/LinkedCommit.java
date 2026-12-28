@@ -208,7 +208,13 @@ public final class LinkedCommit {
   private record ScheduledDelete(RID edge, RID destination) {
   }
 
-  private record MissingDestination(RID vertex) {
+  private record RecoveringLink(DatabaseInternal holder, DatabaseInternal other, int link) {
+    boolean pointerAbsent(final RID edge, final RID vertex) {
+      if (link <= 0 || RID.linkOf(vertex.getBucketId()) != link)
+        return false;
+      final CrossEdge sibling = new CrossEdge(holder, other, edge, local(other, vertex), true);
+      return Boolean.FALSE.equals(pointedBack(sibling));
+    }
   }
 
   private static final class UnplannedDeleteException extends TransactionException {
@@ -223,8 +229,9 @@ public final class LinkedCommit {
       if (tx.getAttachment(ScheduledDelete.class.getName()) instanceof Set<?> scheduled
           && scheduled.contains(new ScheduledDelete(edge, vertex)))
         return;
-      // Recovery handles one edge at a time. Other edges ending in the same absent vertex have no pointer to remove either.
-      if (tx.getAttachment(MissingDestination.class.getName()) instanceof MissingDestination missing && missing.vertex().equals(vertex))
+      // Recovery handles one edge at a time under the linked commit lock. A listener can reach a sibling whose pointer
+      // was removed by the same commit, even if its destination was a different vertex or the vertex id was reused.
+      if (tx.getAttachment(RecoveringLink.class.getName()) instanceof RecoveringLink recovery && recovery.pointerAbsent(edge, vertex))
         return;
       throw new UnplannedDeleteException(edge);
     }
@@ -990,15 +997,14 @@ public final class LinkedCommit {
       // THE VERTEX WAS DELETED: BY THE COMMIT THAT WAS INTERRUPTED, OR BY ANOTHER ONE BEFORE THE POINTER GOT TO IT
       if (!fromHolder || present == null || !inTransaction(noted.other(),
           () -> addPointer(noted.other(), noted.vertex(), pointer, linked(noted.other(), linkToHolder, source))))
-        recoverDeletion(noted, destination, present == null);
+        recoverDeletion(noted, destination);
     }
   }
 
-  private static void recoverDeletion(final CrossEdge edge, final RID destination, final boolean missing) {
+  private static void recoverDeletion(final CrossEdge edge, final RID destination) {
     inTransaction(edge.holder(), () -> {
-      if (missing)
-        edge.holder().getTransaction().setAttachmentOutsideStatements(MissingDestination.class.getName(),
-            new MissingDestination(destination));
+      edge.holder().getTransaction().setAttachmentOutsideStatements(RecoveringLink.class.getName(),
+          new RecoveringLink(edge.holder(), edge.other(), RID.linkOf(destination.getBucketId())));
       deleteEdge(edge.holder(), edge.edge(), destination);
       return null;
     });
@@ -1071,13 +1077,17 @@ public final class LinkedCommit {
     });
   }
 
-  /** What is missing of the edge as the two databases are now, null when nothing is. */
-  public static BrokenSide brokenSideOf(final CrossEdge edge) {
-    final boolean exists = existsEdge(edge);
-    final Boolean pointedBack = isPointedBack(edge, (vertex, pointer) -> {
+  private static Boolean pointedBack(final CrossEdge edge) {
+    return isPointedBack(edge, (vertex, pointer) -> {
       final EdgeLinkedList list = edge.other.getGraphEngine().getEdgeHeadChunk(vertex, Vertex.DIRECTION.IN);
       return list != null && list.containsEdge(pointer);
     });
+  }
+
+  /** What is missing of the edge as the two databases are now, null when nothing is. */
+  public static BrokenSide brokenSideOf(final CrossEdge edge) {
+    final boolean exists = existsEdge(edge);
+    final Boolean pointedBack = pointedBack(edge);
     if (!exists)
       return edge.bidirectional && Boolean.TRUE.equals(pointedBack) ? BrokenSide.EDGE : null;
     if (!existsVertex(edge.other, edge.vertex))
@@ -1106,7 +1116,7 @@ public final class LinkedCommit {
     try {
       final BrokenSide broken = brokenSideOf(edge);
       if (broken == BrokenSide.DESTINATION)
-        recoverDeletion(edge, destinationOf(edge), true);
+        recoverDeletion(edge, destinationOf(edge));
       else if (broken != null)
         settleEdge(edge, true);
       return brokenSideOf(edge) == null;
