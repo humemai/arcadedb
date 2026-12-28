@@ -1146,6 +1146,17 @@ class PostgresTypeCatalogTest {
     }
 
     @Test
+    void unmodelledColumnStillBelongsToTheOuterRelation() {
+      final List<List<Object>> expected = rowsOf("select relname from pg_class order by relname");
+      assertThat(expected).isNotEmpty();
+      assertThat(rowsOf("select relname from pg_class where exists (select 1 from pg_class c "
+          + "where c.oid = pg_class.oid and pg_class.tableoid = 1259) order by relname")).isEqualTo(expected);
+      assertThat(rowsOf("select relname from pg_class where exists (select 1 from pg_database d "
+          + "where exists (select 1 from pg_class c where c.oid = pg_class.oid and pg_class.tableoid = 1259)) "
+          + "order by relname")).isEqualTo(expected);
+    }
+
+    @Test
     void hiddenNameCannotSilentlyDisableAFilter() {
       assertThat(resolve("select c.relname from pg_class c where pg_class.relname = 'Missing'"))
           .isSameAs(PostgresCatalog.DECLINED);

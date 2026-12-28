@@ -5371,12 +5371,17 @@ public class PostgresCatalog {
   /** An alias hides the original relation name in this scope. An outer query may still own it.
    * If no scope does, decline the entire statement: a tolerant filter would otherwise keep every row. */
   private static Object outerColumn(final List<FromEntry> from, final RowResolver outer, final String qualifier, final String name) {
-    final Object value = outer == null ? PostgresCatalogExpression.UNKNOWN : outer.column(qualifier, name);
-    if (value == PostgresCatalogExpression.UNKNOWN && qualifier != null)
+    if (qualifier != null)
       for (final FromEntry entry : from)
-        if (entry.alias != null && (qualifier.equals(entry.relation) || endsWithQualified(entry.relation, qualifier)))
+        if (entry.alias != null && (qualifier.equals(entry.relation) || endsWithQualified(entry.relation, qualifier))) {
+          // A visible outer relation can own an unmodelled column, such as pg_class.tableoid.
+          // UNKNOWN describes the value, so determine ownership from the FROM clauses instead.
+          for (RowResolver scope = outer; scope != null; scope = scope.outer)
+            if (entryIndex(scope.from, qualifier) >= 0)
+              return scope.column(qualifier, name);
           throw new HiddenRelation();
-    return value;
+        }
+    return outer == null ? PostgresCatalogExpression.UNKNOWN : outer.column(qualifier, name);
   }
 
   private static int entryIndex(final List<FromEntry> from, final String qualifier) {
