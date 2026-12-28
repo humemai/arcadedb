@@ -161,6 +161,8 @@ projects with Docker Compose, SQL schemas, and runnable demos covering:
 
 ### Getting started in 5 minutes
 
+For the PostgreSQL prototype in this fork, see [Choosing indexes for PostgreSQL queries](docs/postgresql-indexes.md).
+
 Start ArcadeDB Server with Docker:
 
 ```
