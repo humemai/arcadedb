@@ -205,9 +205,23 @@ public final class LinkedCommit {
     register(database, new Change(Operation.ADD, edge, vertex, source, checkedDestination(database, vertex).getEmbedded()));
   }
 
+  private record ScheduledDelete(RID edge, RID destination) {
+  }
+
+  private static final class UnplannedDeleteException extends TransactionException {
+    private UnplannedDeleteException(final RID edge) {
+      super("Cannot delete another linked edge " + edge + " while applying a linked commit");
+    }
+  }
+
   public static void edgeDeleted(final DatabaseInternal database, final RID edge, final RID vertex) {
-    if (database.getTransactionIfExists() instanceof TransactionContext tx && tx.isApplyingLinkedChanges())
-      throw new TransactionException("Cannot delete another linked edge " + edge + " while applying a linked commit");
+    if (database.getTransactionIfExists() instanceof TransactionContext tx && tx.isApplyingLinkedChanges()) {
+      // A listener can get to another edge of the vertex before the loop in apply does.
+      if (tx.getAttachment(ScheduledDelete.class.getName()) instanceof Set<?> scheduled
+          && scheduled.contains(new ScheduledDelete(edge, vertex)))
+        return;
+      throw new UnplannedDeleteException(edge);
+    }
     final DatabaseInternal target = DatabaseLinks.targetOfDelete(database, RID.linkOf(vertex.getBucketId()));
     if (target == null)
       return;
@@ -600,6 +614,14 @@ public final class LinkedCommit {
         // A DELETE GOES THROUGH A DROPPED LINK TOO. WITH NONE EVER, NOTHING OF THIS DATABASE IS THERE
         final int linkBack = DatabaseLinks.linkEverTo(target, database.getName());
         final boolean canAdd = DatabaseLinks.linkTo(target, database.getName()) > 0;
+        if (linkBack != 0) {
+          final Set<ScheduledDelete> scheduled = new LinkedHashSet<>();
+          for (final Change change : changes)
+            if (change.operation() == Operation.DELETE_EDGE)
+              scheduled.add(new ScheduledDelete(local(target, change.edge()), linked(target, linkBack, change.vertex())));
+          if (!scheduled.isEmpty())
+            tx.setAttachmentOutsideStatements(ScheduledDelete.class.getName(), scheduled);
+        }
         for (final Change change : changes) {
           if (change.operation() == Operation.ADD && !canAdd)
             throw DatabaseLinks.noLinkBack(database, target);
@@ -914,17 +936,17 @@ public final class LinkedCommit {
     final Map<CrossEdge, Boolean> edges = new LinkedHashMap<>();
     for (final Noted note : noted)
       edges.put(note.edge(), note.fromHolder());
-    HiddenRecordException hidden = null;
+    RuntimeException pending = null;
     for (final Map.Entry<CrossEdge, Boolean> entry : edges.entrySet())
       try {
         settleEdge(entry.getKey(), entry.getValue());
-      } catch (final HiddenRecordException e) {
-        // IT KEEPS NONE OF THE OTHERS FROM BEING SETTLED
-        hidden = e;
+      } catch (final HiddenRecordException | UnplannedDeleteException e) {
+        // A hidden record or a cascade into a third database does not block unrelated edges.
+        pending = e;
       }
-    if (hidden != null)
-      // THE NOTES STAY, FOR WHEN IT CAN BE READ
-      throw hidden;
+    if (pending != null)
+      // Keep the notes for a retry.
+      throw pending;
 
     // LAST: INTERRUPTED HERE, THE NEXT TIME STARTS OVER
     deleteNotes(database, notesHere);

@@ -419,6 +419,27 @@ class CrossDatabaseTwoSidedEdgesTest {
     assertThat(products.countType("Product", true)).isZero();
   }
 
+  @Test
+  void aListenerCanDeleteAnotherEdgeAlreadyScheduledForDeletion() {
+    final RID first = connect("quantity", 1);
+    final RID second = connect("quantity", 2);
+    final AtomicInteger calls = new AtomicInteger();
+    final BeforeRecordDeleteListener deleteOther = record -> {
+      if (calls.getAndIncrement() == 0)
+        (first.equals(record.getIdentity()) ? second : first).asEdge(true).delete();
+      return true;
+    };
+    orders.getSchema().getType("Contains").getEvents().registerListener(deleteOther);
+    try {
+      products.transaction(() -> bike.asVertex().delete());
+    } finally {
+      orders.getSchema().getType("Contains").getEvents().unregisterListener(deleteOther);
+    }
+    assertThat(calls.get()).isEqualTo(2);
+    assertThat(orders.countType("Contains", true)).isZero();
+    assertThat(products.countType("Product", true)).isZero();
+  }
+
   /** Deleting the bike removes its edge in orders, which would cascade to another edge in a third database. */
   @Test
   void aCascadeWhileApplyingALinkedDeleteRollsBackBothEdges() {
