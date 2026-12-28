@@ -344,6 +344,7 @@ pub fn load(path: &Path, dim: usize, similarity: Metric) -> Result<Loaded, LoadE
     // a row that was deleted and inserted again while a save went on beside is in the file at both places; which one stays is all the same, as the
     // caller compares the rows with its records
     let mut second = Vec::new();
+    let mut list = Vec::new();
     for slot in 0..slots as u32 {
         let state = i.u8()?;
         // slot by slot: a wrong count ends at the end of the file, before it takes memory
@@ -372,13 +373,17 @@ pub fn load(path: &Path, dim: usize, similarity: Metric) -> Result<Loaded, LoadE
         if n > settings.max_degree {
             return Err(bad("an adjacency list longer than the degree").into());
         }
-        let list = (0..n).map(|_| i.u32()).collect::<io::Result<Vec<_>>>()?;
+        list.clear();
+        for _ in 0..n {
+            list.push(i.u32()?);
+        }
         let twice = (1..list.len()).any(|j| list[..j].contains(&list[j]));
         if twice || list.iter().any(|&x| x as usize >= slots) {
             return Err(bad("a link out of range or twice").into());
         }
-        store.write_links(slot, &list, true);
+        store.restore_links(slot, &list);
     }
+    let has_free_slots = !free_slots.is_empty() || !second.is_empty();
     {
         let mut free = store.free.lock();
         free.minted = slots;
@@ -396,13 +401,14 @@ pub fn load(path: &Path, dim: usize, similarity: Metric) -> Result<Loaded, LoadE
         free.queue.extend(second);
     }
     // links to free slots, which a save beside writes and deletes in general leave: the rows that take these slots are others
-    let mut list = Vec::new();
-    for slot in 0..slots as u32 {
-        store.links(slot, &mut list);
-        let n = list.len();
-        list.retain(|&x| store.state(x) != FREE);
-        if list.len() < n {
-            store.write_links(slot, &list, true);
+    if has_free_slots {
+        for slot in 0..slots as u32 {
+            store.links(slot, &mut list);
+            let n = list.len();
+            list.retain(|&x| store.state(x) != FREE);
+            if list.len() < n {
+                store.restore_links(slot, &list);
+            }
         }
     }
     let payload_len = i.u64()?;

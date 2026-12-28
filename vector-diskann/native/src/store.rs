@@ -640,6 +640,17 @@ impl Store {
         (&c.links[i * w..][..w], &c.lists[i / LOCK_GROUP])
     }
 
+    /// Restore a list already checked for length, range and uniqueness by the snapshot reader.
+    pub(crate) fn restore_links(&self, slot: u32, neighbors: &[u32]) {
+        let (row, lists) = self.row(slot);
+        lists.write(|| {
+            for (word, &neighbor) in row[1..=neighbors.len()].iter().zip(neighbors) {
+                word.store(neighbor, Ordering::Relaxed);
+            }
+            row[0].store(neighbors.len() as u32, Ordering::Relaxed);
+        });
+    }
+
     /// Read, change and write one adjacency list under its write lock: `new` is appended to the stored list, or takes its place (`replace`).
     pub fn write_links(&self, slot: u32, new: &[u32], replace: bool) {
         let (row, lists) = self.row(slot);

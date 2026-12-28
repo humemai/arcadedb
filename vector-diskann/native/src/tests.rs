@@ -409,6 +409,31 @@ fn save_beside(g: &G, path: &Path, highest: u64, stop: u32) -> c_int {
 }
 
 #[test]
+fn a_full_snapshot_preserves_neighbor_order_before_catching_up() {
+    let data = rows(600, 29);
+    let (g, _) = built(&data[..400]);
+    let path = scratch("full-snapshot");
+    assert_eq!(save_beside(&g, &path, 399, 0), DG_OK);
+    let loaded = load(&path, b"t").unwrap();
+    std::fs::remove_file(path).unwrap();
+    // SAFETY: both handles are live and only this thread uses them.
+    let (before, after) = unsafe { (&(*g.0).graph.store, &(*loaded.0).graph.store) };
+    let mut original = Vec::new();
+    let mut restored = Vec::new();
+    for slot in 0..=400 {
+        before.links(slot, &mut original);
+        after.links(slot, &mut restored);
+        assert_eq!(original, restored, "slot {slot}");
+    }
+    for id in 400..600 {
+        assert_eq!(loaded.insert(id, &data[id as usize]), DG_OK);
+    }
+    relink(&loaded);
+    assert_eq!(loaded.walk(), (600, 0));
+    assert!(loaded.search(&data[599], 10, 500).contains(&599));
+}
+
+#[test]
 fn a_save_beside_writes_leaves_out_later_rows_and_stops_when_told() {
     let data = rows(600, 29);
     let (g, _) = built(&data);
@@ -448,11 +473,21 @@ fn a_file_with_a_row_twice_loads_with_the_row_once() {
     let graph = unsafe { &(*g.0).graph };
     let slot = graph.ids.lock()[&7];
     graph.store.set_id(slot, 3);
+    // The later copy is the only free slot. Keep an edge to both copies in the file
+    // so the test cannot pass just because the graph happened to omit the later copy.
+    let other = graph.ids.lock()[&3];
+    let source = graph.ids.lock()[&8];
+    graph.store.write_links(source, &[slot, other], true);
     let path = scratch("twice");
     assert_eq!(g.save(&path, b"t"), DG_OK);
     let loaded = load(&path, b"t").unwrap();
     std::fs::remove_file(&path).unwrap();
     assert_eq!((loaded.walk().0, loaded.live_slots()), (299, 299));
+    // SAFETY: the loaded handle lives through the read and is private to this test.
+    let restored = unsafe { &(*loaded.0).graph.store };
+    let mut list = Vec::new();
+    restored.links(source, &mut list);
+    assert_eq!(list, [slot.min(other)]);
     assert_eq!(loaded.insert(7, &data[7]), DG_OK);
     assert_eq!(loaded.delete(3), DG_OK);
     assert_eq!(loaded.insert(3, &data[3]), DG_OK);
