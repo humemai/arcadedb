@@ -4994,8 +4994,7 @@ public class PostgresCatalog {
   /**
    * The columns to announce. A projected column of a modelled relation is announced with the type its relation declares for it
    * (issue #10869), so the answer is described the same way whether the filter matched a row or none. Any other projected
-   * expression - a function call, a literal, a column of a derived table - is typed from its first value that is not null, exactly
-   * as the executor types a column from a sample row.
+   * expression is typed from its values. Integer expressions must accommodate the widest value across all bindings.
    */
   private static LinkedHashMap<String, PostgresType> columnsOf(final Projection projection, final List<FromEntry> from,
       final Map<String, Collection<String>> columnsByRelation, final List<Map<String, Object>> rows) {
@@ -5039,18 +5038,23 @@ public class PostgresCatalog {
         && declared.contains(reference.name) ? owner.relation : null;
   }
 
-  /** The type of a column from its first value that is not null; a varchar when every row is NULL in it, or there is no row. */
+  /** Sample the first non-null value, widening integral columns before the binary writer commits to a width. */
   private static PostgresType sampledType(final String key, final List<Map<String, Object>> rows) {
+    PostgresType type = null;
     for (final Map<String, Object> row : rows) {
       final Object value = row.get(key);
-      if (value != null) {
-        // an int2vector or oidvector travels as text, see textOfVectors
-        final PostgresType sampled = value instanceof PostgresCatalogIndexes.Vector ? PostgresType.VARCHAR :
-            PostgresType.getTypeForValue(value);
-        return sampled.isArrayType() || sampled.isNativeScalarType() ? sampled : PostgresType.VARCHAR;
-      }
+      if (value == null)
+        continue;
+      // An int2vector or oidvector travels as text, see textOfVectors.
+      final PostgresType sampled = value instanceof PostgresCatalogIndexes.Vector ? PostgresType.VARCHAR :
+          PostgresType.getTypeForValue(value);
+      final PostgresType next = sampled.isArrayType() || sampled.isNativeScalarType() ? sampled : PostgresType.VARCHAR;
+      type = type == null ? next : PostgresType.mergeTypes(type, next, false);
+      // unnest may produce a wider integer later in the same array or from a different input row.
+      if (type != PostgresType.SMALLINT && type != PostgresType.INTEGER)
+        return type;
     }
-    return PostgresType.VARCHAR;
+    return type == null ? PostgresType.VARCHAR : type;
   }
 
   /**

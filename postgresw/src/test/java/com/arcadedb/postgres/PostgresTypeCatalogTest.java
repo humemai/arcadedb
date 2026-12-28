@@ -18,6 +18,7 @@
  */
 package com.arcadedb.postgres;
 
+import com.arcadedb.database.Binary;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.schema.Type;
@@ -1116,6 +1117,31 @@ class PostgresTypeCatalogTest {
           "generate_series(1, no_such_function(t.oid))", "unnest(t.oid + 1)", "unnest(array[t.oid], 42)"))
         assertThat(resolve("select k.x from pg_type t, " + function + " k(x) where t.oid = 0"))
             .as(function).isSameAs(PostgresCatalog.DECLINED);
+    }
+
+    @Test
+    void unnestAnnouncesBothIntegerWidthsWithoutTruncatingBinaryRows() {
+      final PostgresCatalog.Answer answer = resolve("select k.x from pg_type t, "
+          + "unnest(array[t.typlen, 3000000000]) with ordinality k(x, n) where t.oid = 23 order by k.n");
+      assertThat(answer.rows).hasSize(2);
+      final PostgresType type = answer.columns.get("x");
+      final Binary buffer = new Binary();
+      for (final Map<String, Object> row : answer.rows)
+        type.serializeAsBinary(type, buffer, row.get("x"));
+      buffer.flip();
+      assertThat(buffer.getInt()).isEqualTo(Long.BYTES);
+      assertThat(buffer.getLong()).isEqualTo(4L);
+      assertThat(buffer.getInt()).isEqualTo(Long.BYTES);
+      assertThat(buffer.getLong()).isEqualTo(3000000000L);
+      assertThat(type).isSameAs(PostgresType.LONG);
+    }
+
+    @Test
+    void unnestAnnouncesTheWiderTypeAcrossBindings() {
+      final PostgresCatalog.Answer answer = resolve("select k.x from pg_type t left join pg_class c on c.oid = t.typrelid, "
+          + "unnest(array[coalesce(c.relnatts, 3000000000)]) k(x) where t.oid = 23 or c.relname = 'Person' order by k.x");
+      assertThat(answer.rows).extracting(row -> row.get("x")).containsExactly(1, 3000000000L);
+      assertThat(answer.columns.get("x")).isSameAs(PostgresType.LONG);
     }
 
     @Test
