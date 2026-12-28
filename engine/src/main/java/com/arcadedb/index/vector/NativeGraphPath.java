@@ -2101,7 +2101,7 @@ final class NativeGraphPath {
       if (stored == null)
         return;
       final var similarity = index.getMetadata().similarityFunction;
-      final float distance = LSMVectorIndex.scoreToDistance(similarity, similarity.compare(query, vts.createFloatVector(stored)));
+      final float distance = FlatVectorCache.distance(similarity, query, vts.createFloatVector(stored));
       results.add(index.scoredNeighbor(rid, id, locations, distance));
     }
   }

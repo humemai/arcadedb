@@ -299,6 +299,39 @@ class DiskAnnIndexTest {
   }
 
   @Test
+  void euclideanDistancesAndSqlBoundsUseSquaredDistance() {
+    final float[][] data = vectors(ROWS, 1);
+    // Keep enough distinct training rows away from the three nearest neighbors.
+    for (int i = 3; i < data.length; i++)
+      data[i][0] += 60;
+    for (int i = 0; i < 3; i++) {
+      data[i] = new float[DIMENSIONS];
+      data[i][0] = 50;
+    }
+    data[1][1] = 0x1p-14f;
+    data[2][1] = 3;
+    data[2][2] = 4;
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
+        final Database db = create(factory, data, rids, "EUCLIDEAN", NATIVE)) {
+      assertThat(reader(db).usesNativeGraph()).isTrue();
+      final float near = 0x1p-28f;
+      final var neighbors = index(db).findNeighborsFromVector(data[0], 3);
+      assertThat(reader(db).nativeWalk().live()).isEqualTo(data.length);
+      assertThat(neighbors).extracting(Pair::getFirst).containsExactly(rids.get(0), rids.get(1), rids.get(2));
+      assertThat(neighbors).extracting(Pair::getSecond).containsExactly(0f, near, 25f);
+
+      try (final ResultSet results = db.query("sql",
+          "SELECT @rid AS r, distance FROM (SELECT expand(vectorNeighbors('Doc[vector]', ?, 3, { maxDistance: ? })))",
+          data[0], near)) {
+        final var rows = results.stream().toList();
+        assertThat(rows).extracting(row -> (RID) row.getProperty("r")).containsExactly(rids.get(0), rids.get(1));
+        assertThat(rows).extracting(row -> (Float) row.getProperty("distance")).containsExactly(0f, near);
+      }
+    }
+  }
+
+  @Test
   void dotProductsFindTheLargestAlsoOfRowsOfDifferentLengths() {
     for (final boolean unit : new boolean[] { true, false })
       for (final int bits : new int[] { 8, 4, 2, 1 }) {
