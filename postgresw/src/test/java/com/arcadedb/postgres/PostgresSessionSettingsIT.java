@@ -1242,7 +1242,7 @@ class PostgresSessionSettingsIT extends PostgresWireProtocolTestBase {
 
         // What still works: a parameter PostgreSQL knows, and a custom placeholder
         assertThat(messageTypesOf(simple(out, in, "SET statement_timeout = 5000"))).doesNotContain('E');
-        assertThat(showValue(out, in, "statement_timeout")).isEqualTo("5000");
+        assertThat(showValue(out, in, "statement_timeout")).isEqualTo("5s");
         assertThat(messageTypesOf(simple(out, in, "SET myapp.tenant = 'acme'"))).doesNotContain('E');
         assertThat(showValue(out, in, "myapp.tenant")).isEqualTo("acme");
         assertThat(messageTypesOf(simple(out, in, "RESET myapp.never_set"))).doesNotContain('E');

@@ -423,7 +423,7 @@ public class OrderByStep extends AbstractExecutionStep {
           heapLimit.check(Math.min(k, kept.size()));
           final List<Result> results = sortedRows(kept, k, comparator);
           heapLimit.rechargeAll(results);
-          parallelWorkers = scan.getWorkerCount();
+          parallelWorkers = scan.getLastRunWorkerCount();
           return results;
         } finally {
           // A NO-OP ON SUCCESS; ON A FAILURE IT GIVES BACK WHAT THE WORKERS CHARGED, THE ONES STILL STOPPING INCLUDED

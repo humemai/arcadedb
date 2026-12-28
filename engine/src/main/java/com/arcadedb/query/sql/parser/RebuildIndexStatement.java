@@ -123,7 +123,8 @@ public class RebuildIndexStatement extends DDLStatement {
           .withMaxAttempts(pendingMaxAttempts).withCallback((document, totalIndexed) -> pendingIndexed.incrementAndGet()))) {
         // the index created, found by its family on its properties: its name is not the definition's when another index took it
         final LocalDocumentType createdOn = localSchema.getTypeOrNull(pending.typeName());
-        final TypeIndex created = createdOn != null ? createdOn.getIndexByProperties(pending.propertyNames(), pending.indexType()) : null;
+        final TypeIndex created = createdOn != null && !pending.isPartial()
+            ? createdOn.getIndexByProperties(pending.propertyNames(), pending.indexType()) : null;
         result.setProperty("indexes", List.of(created != null ? created.getName() : name.getValue()));
         result.setProperty("totalIndexed", pendingIndexed.get());
         final InternalResultSet rs = new InternalResultSet();
@@ -424,8 +425,10 @@ public class RebuildIndexStatement extends DDLStatement {
       created = true;
       // by properties, not by name: a rebuilt bucket index gets a new unique name. And by family: a key index and a COLUMNAR
       // one can sit on the same properties
-      final TypeIndex restored = ((LocalDocumentType) database.getSchema().getType(typeName)).getIndexByProperties(propertyNames,
-          indexType);
+      // a rebuild keeps the name, which is all that tells a partial index from the others on the properties
+      final TypeIndex restored = database.getSchema().existsIndex(indexName)
+          && database.getSchema().getIndexByName(indexName) instanceof TypeIndex named ? named
+          : ((LocalDocumentType) database.getSchema().getType(typeName)).getIndexByProperties(propertyNames, indexType);
       for (final IndexInternal onBucket : restored.getIndexesOnBuckets())
         onBucket.setNullStrategy(nullStrategy);
     } catch (final RuntimeException restoreError) {

@@ -95,6 +95,9 @@ class MissingObjectRefusalCensusTest {
       + "language, a database setting, a JSON element), refused in that protocol's terms";
   private static final String DATA       = "a row of the imported data referencing a vertex the import did not create: a data error";
 
+  private static final String SQLSTATE   = "a name or operator a postgresql statement does not resolve: the statement's own error, "
+      + "which the PostgreSQL wire answers with the SQLSTATE PostgreSQL gives it";
+
   /** The reviewed constructions, as {@code class#method} relative to {@code com/arcadedb}, each with why it stays. */
   private static final Map<String, String> REVIEWED = new TreeMap<>(Map.ofEntries(//
       Map.entry("bench/data/DatasetGenerator#loadWords",
@@ -114,6 +117,7 @@ class MissingObjectRefusalCensusTest {
           "the page a restore targets is past the end of its bucket: the precondition of the restore protocol, not a name looked up"),
       Map.entry("query/sql/parser/RebuildIndexStatement#buildIndex",
           "the bucket of an index that exists is gone: an orphaned index, a database inconsistency the message says how to repair"),
+      Map.entry("query/opencypher/parser/VariableScopeValidator#checkPatternPredicateVariable", VARIABLE),
       Map.entry("query/opencypher/parser/FunctionValidator#unknownFunction",
           "a CommandParsingException carrying the UnknownFunctionException as its cause, which every protocol reads (issue #11115)"),
       Map.entry("function/sql/graph/SQLFunctionHeuristicPathFinderAbstract#bindCustomHeuristicFunction",
@@ -174,6 +178,9 @@ class MissingObjectRefusalCensusTest {
       Map.entry("server/http/HttpSessionEndedException#<init>", SESSION),
       Map.entry("server/http/ws/insert/WebSocketInsertSessionManager#resolve", SESSION),
       Map.entry("server/http/ws/insert/WebSocketInsertSessionManager#resolveExternalTransaction", SESSION),
+      Map.entry("postgres/PostgresCatalog$RowResolver#regNamespace", SQLSTATE),
+      Map.entry("postgres/PostgresCatalog$RowResolver#regType", SQLSTATE),
+      Map.entry("postgres/PostgresNetworkExecutor#copyIn", SQLSTATE),
       Map.entry("postgres/PostgresNetworkExecutor#applySessionCommand", SESSION),
       Map.entry("postgres/PostgresNetworkExecutor#parseKeywordSetCommand", SESSION),
       Map.entry("schema/CreatorScope#open", "the user who created a view or a trigger is gone: a permission refusal of its run, not an object "
@@ -212,7 +219,6 @@ class MissingObjectRefusalCensusTest {
               + "as Neo4j words it (Unknown procedure output), not a missing procedure (issue #11975)"),
       Map.entry("query/opencypher/parser/CypherCommandBuilder#requireVariable", VARIABLE),
       Map.entry("query/opencypher/parser/VariableScopeValidator#checkExpressionScope", VARIABLE),
-      Map.entry("query/opencypher/parser/VariableScopeValidator#checkPatternPredicateVariable", VARIABLE),
       Map.entry("query/opencypher/parser/VariableScopeValidator#checkVarNotShadowed", VARIABLE),
       Map.entry("query/opencypher/parser/VariableScopeValidator#validateDeleteClauseScope", VARIABLE),
       Map.entry("query/opencypher/parser/VariableScopeValidator#validateRemoveClauseScope", VARIABLE),
@@ -222,7 +228,48 @@ class MissingObjectRefusalCensusTest {
       Map.entry("query/sql/parser/CreateIndexStatement#executeDDL", VARIABLE),
       Map.entry("query/sql/parser/CreatePropertyStatement#resolveTypeName", VARIABLE),
       Map.entry("query/sql/parser/CreateTypeAbstractStatement#executeDDL", VARIABLE),
-      Map.entry("integration/importer/format/JsonlImporterFormat#loadEdge", DATA)));
+      Map.entry("integration/importer/format/JsonlImporterFormat#loadEdge", DATA),
+      Map.entry("query/postgresql/PostgreSQLReferenceException#undefinedColumn", SQLSTATE),
+      Map.entry("query/postgresql/PostgreSQLUndefinedColumnException#<init>", SQLSTATE),
+      Map.entry("query/postgresql/PostgreSQLUndefinedDatabaseException#<init>", SQLSTATE),
+      Map.entry("query/postgresql/PostgreSQLUndefinedSchemaException#<init>", SQLSTATE),
+      Map.entry("query/postgresql/PostgreSQLUndefinedTableException#<init>", SQLSTATE),
+      Map.entry("query/postgresql/plan/WritePlanner$Upsert#<init>", SQLSTATE),
+      Map.entry("query/postgresql/PostgreSQLQueryEngine#close", SQLSTATE),
+      Map.entry("query/postgresql/UnqualifiedNames#noObject", SQLSTATE),
+      Map.entry("query/postgresql/UnqualifiedNames#walk", SQLSTATE),
+      Map.entry("query/postgresql/parser/AstBuilder#primary", "a window name that no WINDOW clause of the statement defines: the "
+          + "statement's own error (42704), not a stored object"),
+      Map.entry("query/postgresql/parser/AstBuilder#sequenceOptions", SQLSTATE),
+      Map.entry("query/postgresql/parser/AstBuilder#windowSpec", "a window name that no WINDOW clause of the statement defines: the "
+          + "statement's own error (42704), not a stored object"),
+      Map.entry("query/postgresql/PostgreSQLQueryEngine#fetch", SQLSTATE),
+      Map.entry("query/postgresql/Savepoints#existing", SQLSTATE),
+      Map.entry("query/postgresql/eval/ExpressionCompiler#noObjectOperator", SQLSTATE),
+      Map.entry("query/postgresql/eval/ExpressionCompiler#regtypeName", SQLSTATE),
+      Map.entry("query/postgresql/eval/ExpressionCompiler#unary", SQLSTATE),
+      Map.entry("query/postgresql/eval/ObjectNumbers#namespaceName", SQLSTATE),
+      Map.entry("query/postgresql/eval/PostgreSQLEvaluationException#doesNotExist", SQLSTATE),
+      Map.entry("query/postgresql/eval/PostgreSQLEvaluationException#noNamedParameter", SQLSTATE),
+      Map.entry("query/postgresql/eval/PostgreSQLEvaluationException#noOperator", SQLSTATE),
+      Map.entry("query/postgresql/plan/AlterOwnerPlan#execute", SQLSTATE),
+      Map.entry("query/postgresql/plan/AlterTablePlan#alterConstraint", SQLSTATE),
+      Map.entry("query/postgresql/plan/AlterTablePlan#changeTypes", SQLSTATE),
+      Map.entry("query/postgresql/plan/AlterTablePlan#column", SQLSTATE),
+      Map.entry("query/postgresql/plan/AlterTablePlan#dropConstraint", SQLSTATE),
+      Map.entry("query/postgresql/plan/AlterTablePlan#renameConstraint", SQLSTATE),
+      Map.entry("query/postgresql/plan/AlterTablePlan#validate", SQLSTATE),
+      Map.entry("query/postgresql/plan/CommentPlan#noConstraint", SQLSTATE),
+      Map.entry("query/postgresql/plan/CreateIndexPlan#create", SQLSTATE),
+      Map.entry("query/postgresql/plan/CreateIndexPlan#ginIndex", SQLSTATE),
+      Map.entry("query/postgresql/plan/CreateTablePlan#readTableConstraint", SQLSTATE),
+      Map.entry("query/postgresql/plan/CreateTablePlan#referencedColumn", SQLSTATE),
+      Map.entry("query/postgresql/plan/DropPlan#missing", SQLSTATE),
+      Map.entry("query/postgresql/plan/EnumTypePlan#alter", SQLSTATE),
+      Map.entry("query/postgresql/plan/SelectPlanner#lockedBy", SQLSTATE),
+      Map.entry("query/postgresql/plan/SequencePlan#own", SQLSTATE),
+      Map.entry("query/postgresql/plan/SetConstraintsPlan#deferrable", SQLSTATE),
+      Map.entry("query/postgresql/plan/join/JoinPlanner#usingOutput", SQLSTATE)));
 
   @Test
   void noRefusalOfAMissingObjectIsAnUnclassifiedException() throws Exception {

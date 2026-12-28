@@ -18,6 +18,7 @@
  */
 package com.arcadedb.schema;
 
+import com.arcadedb.query.postgresql.plan.CheckExpression;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
@@ -65,7 +66,6 @@ import com.arcadedb.utility.FileUtils;
 
 import java.io.IOException;
 import java.util.*;
-import java.util.function.Predicate;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -76,6 +76,8 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.IntPredicate;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 
 public class LocalDocumentType implements DocumentType {
@@ -147,6 +149,11 @@ public class LocalDocumentType implements DocumentType {
    * every reader that finds it there still does; the second family is the latecomer of the two, see {@link #indexMapOf}.
    */
   private final   Map<List<String>, TypeIndex>      fullTextIndexesByProperties  = new ConcurrentHashMap<>();
+  /**
+   * The partial indexes (fork issue #978), by name: several may sit on the same properties, next to an index of every record.
+   * A map of their own, so that no reader takes one for an index of all records.
+   */
+  private final   Map<String, TypeIndex>             partialIndexes               = new ConcurrentHashMap<>();
   /**
    * Final review C-M3: {@link #getAllIndexes(boolean) getAllIndexes(false)} once the type has a COLUMNAR index (or a FULL_TEXT one
    * next to a key index), every map in one unmodifiable list, so the per-commit and per-query callers allocate nothing; rebuilt by
@@ -235,6 +242,8 @@ public class LocalDocumentType implements DocumentType {
   // Map: primary bucket id -> external bucket id. Populated lazily when the first EXTERNAL property is
   // set on the type, and persisted in schema.json under the per-type "externalBuckets" key.
   protected final Map<Integer, Integer>             externalBucketIdByPrimaryBucketId = new ConcurrentHashMap<>();
+  // set while putBack() runs, under the database write lock
+  private boolean puttingBack;
   // Cached count of OWN properties (not inherited) currently flagged EXTERNAL. Avoids O(N) scans of
   // getPolymorphicProperties() on hot paths (cascadeDeleteExternalValues, addBucketInternal, addSuperType).
   // Maintained by LocalProperty.setExternal, dropProperty, and the schema-load path.
@@ -838,8 +847,8 @@ public class LocalDocumentType implements DocumentType {
         continue;
       toVisit.addAll(type.subTypes);
 
-      for (final TypeIndex index : type.getAllIndexes(false))
-        for (final String indexProperty : index.getPropertyNames()) {
+      for (final TypeIndex index : type.getMaintainedIndexes(false))
+        for (final String indexProperty : namesReadBy(type, index)) {
           final String property = Index.basePropertyName(indexProperty);
           final Property before = type.getPolymorphicPropertyIfExists(property);
           if (before == null)
@@ -962,7 +971,7 @@ public class LocalDocumentType implements DocumentType {
       return;
 
     final Set<Integer> stillCovered = new HashSet<>(type.getBucketIds(true));
-    for (final TypeIndex typeIndex : type.getAllIndexes(false))
+    for (final TypeIndex typeIndex : type.getMaintainedIndexes(false))
       for (final IndexInternal subIndex : typeIndex.getIndexesOnBuckets())
         if (!stillCovered.contains(subIndex.getAssociatedBucketId())) {
           orphans.add(subIndex.getName());
@@ -992,6 +1001,8 @@ public class LocalDocumentType implements DocumentType {
     checkForSchemaMutation();
     LinkedCommit.checkNotPendingType(schema.getDatabase(), name);
     LinkedCommit.checkNotPendingType(schema.getDatabase(), newName);
+    // fork issue #228: a foreign key refers to a type by its name
+    schema.getForeignKeys().checkRenamable(name);
 
     // BEFORE A FILE MOVES: THE FILES ARE RENAMED FIRST AND THE FRAME THAT REFUSES A READ-ONLY DATABASE IS OPENED AFTER THEM, WHICH WOULD
     // HAVE MOVED THEM UNDER THE NEW NAME AND BACK IN A DIRECTORY THE HANDLE DOES NOT OWN (issue #14360)
@@ -1284,7 +1295,7 @@ public class LocalDocumentType implements DocumentType {
     final List<Integer> ownBucketIds = getBucketIds(false);
     // The sub-indexes on this type's own buckets, of the indexes it declares and of the ones it inherits: those are the ones a
     // rename moves, and the ones on the buckets of a sub type are that sub type's files (issue #10317)
-    for (final TypeIndex index : getAllIndexes(true))
+    for (final TypeIndex index : getMaintainedIndexes(true))
       for (final IndexInternal subIndex : index.getIndexesOnBuckets())
         if (ownBucketIds.contains(subIndex.getAssociatedBucketId()))
           for (final Integer fileId : subIndex.getFileIds())
@@ -1318,7 +1329,7 @@ public class LocalDocumentType implements DocumentType {
     // A default-named index takes the name derived from the new type name, which a manually named index of another type may hold
     // already: refused here, before anything changes, rather than taking the name over and leaving that index unreachable by it
     // (issue #10751)
-    for (final TypeIndex idx : getAllIndexes(false)) {
+    for (final TypeIndex idx : getMaintainedIndexes(false)) {
       final String indexName = idx.nameUnderType(newName);
       final IndexInternal holder = schema.lookupIndex(indexName);
       if (holder != null && holder != idx)
@@ -1368,7 +1379,7 @@ public class LocalDocumentType implements DocumentType {
 
       // Registered before the call, not after: updateTypeName() walks the index's own per-bucket sub-indexes, so a
       // failure part way through leaves that index half renamed and it has to be rolled back too.
-      final Collection<TypeIndex> ownIndexes = getAllIndexes(false);
+      final Collection<TypeIndex> ownIndexes = getMaintainedIndexes(false);
       for (TypeIndex idx : ownIndexes) {
         renamedIndexes.add(idx);
         idx.updateTypeName(newName);
@@ -1377,7 +1388,7 @@ public class LocalDocumentType implements DocumentType {
       // THE INDEXES A SUPER TYPE DECLARES HAVE A SUB-INDEX ON EACH BUCKET OF THIS TYPE TOO, NAMING THIS TYPE AND NAMED AFTER IT. They
       // belong to the index of the super type, not to one of this type's own, so the loop above never reached them: a DROP TYPE of
       // the super type then could not find the type they named (issue #10317). Registered before the call, as above
-      for (final TypeIndex idx : getAllIndexes(true))
+      for (final TypeIndex idx : getMaintainedIndexes(true))
         if (!ownIndexes.contains(idx)) {
           renamedInheritedIndexes.add(idx);
           idx.updateTypeNameOfSubIndexesOn(this, newName);
@@ -2112,8 +2123,9 @@ public class LocalDocumentType implements DocumentType {
         throw new AlreadyExistsException(AlreadyExistsException.Kind.PROPERTY,
             "Cannot create the property '" + propertyName + "' in type '" + name + "' because it already exists");
 
-      // a name a super type holds is the same conflict as one this type holds (issue #10153)
-      if (getPolymorphicPropertyNames().contains(propertyName))
+      // a name a super type holds is the same conflict as one this type holds (issue #10153). Not while putBack() runs: a type linked
+      // to a super type after both declared the name holds the two, and gets its own declaration back (fork issue #835)
+      if (!puttingBack && getPolymorphicPropertyNames().contains(propertyName))
         throw new AlreadyExistsException(AlreadyExistsException.Kind.PROPERTY,
             "Cannot create the property '" + propertyName + "' in type '" + name + "' because it was already defined in a super type");
 
@@ -2128,6 +2140,10 @@ public class LocalDocumentType implements DocumentType {
         throw new AlreadyExistsException(AlreadyExistsException.Kind.PROPERTY,
             "Cannot create the property '" + propertyName + "' in type '" + name + "' as " + describeKind(propertyType, resolvedOfType)
                 + otherKindReason(otherKind));
+
+      // not while the schema loads: what it holds was checked when it was made
+      if (propertyType == Type.JSON && !schema.isReadingFromFile())
+        JsonValues.checkNotIndexed(this, propertyName);
 
       // The construction stays HERE, after the checks and inside the callback, although the constructor reaches
       // Dictionary.getIdByName(name, true) - which, for a name the dictionary has not seen, opens and commits a
@@ -2239,6 +2255,23 @@ public class LocalDocumentType implements DocumentType {
     return createProperty(propertyName, propertyType, ofType);
   }
 
+  /** The names that an index of {@code type} reads: those of its key, and those that the condition of a partial one names. */
+  public static Collection<String> namesReadBy(final DocumentType type, final TypeIndex index) {
+    final String condition = index.getCondition();
+    if (condition == null)
+      return index.getPropertyNames();
+    final Set<String> names = new LinkedHashSet<>(index.getPropertyNames());
+    for (final String property : type.getPolymorphicPropertyNames())
+      if (CheckExpression.reads(condition, property))
+        names.add(property);
+    return names;
+  }
+
+  private static boolean readsProperty(final TypeIndex index, final String propertyName) {
+    final String condition = index.getCondition();
+    return index.getPropertyNames().contains(propertyName) || condition != null && CheckExpression.reads(condition, propertyName);
+  }
+
   /**
    * The index, if any, anywhere in the type hierarchy that names {@code propertyName} - this type's own indexes,
    * a super type's (both via {@link #getAllIndexes(boolean)}, which only ever walks up), and a SUBTYPE's own index
@@ -2252,8 +2285,8 @@ public class LocalDocumentType implements DocumentType {
 
   /** As {@link #findIndexOnProperty(String)}, passing over the indexes in {@code ignored}. */
   private TypeIndex findIndexOnProperty(final String propertyName, final Collection<TypeIndex> ignored) {
-    for (final TypeIndex index : getAllIndexes(true))
-      if (index.getPropertyNames().contains(propertyName) && !ignored.contains(index))
+    for (final TypeIndex index : getMaintainedIndexes(true))
+      if (readsProperty(index, propertyName) && !ignored.contains(index))
         return index;
     for (final TypeIndex index : getSubTypeIndexesOnProperty(propertyName))
       if (!ignored.contains(index))
@@ -2296,8 +2329,8 @@ public class LocalDocumentType implements DocumentType {
       if (!visited.add(subType))
         continue;
 
-      for (final TypeIndex index : subType.getAllIndexes(false))
-        if (index.getPropertyNames().contains(propertyName) && !result.contains(index))
+      for (final TypeIndex index : subType.getMaintainedIndexes(false))
+        if (readsProperty(index, propertyName) && !result.contains(index))
           result.add(index);
 
       subType.collectSubTypeIndexesOnProperty(changed, changedDeclaration, propertyName, result, visited);
@@ -2349,37 +2382,97 @@ public class LocalDocumentType implements DocumentType {
    * visited once per direction, so a lattice of diamonds costs its size and not its number of paths.
    */
   Property findDeclarationOfAnotherKind(final String propertyName, final Type type, final String ofType, final Property self) {
-    return findDeclarationOfAnotherKindBelow(propertyName, type, ofType, self, new HashSet<>(), new HashSet<>());
+    return findDeclarationBelow(propertyName, declared -> declared != self && !isOfKind(declared, type, ofType), new HashSet<>(),
+        new HashSet<>());
   }
 
-  private Property findDeclarationOfAnotherKindBelow(final String propertyName, final Type type, final String ofType,
-      final Property self, final Set<LocalDocumentType> visitedBelow, final Set<LocalDocumentType> visitedAbove) {
+  /**
+   * Refuses a declaration of {@code propertyName} with {@code modifier} (the length of a {@code varchar(n)}, or the precision and
+   * scale of a {@code numeric(p,s)}) when a type of this hierarchy would see another declaration of the name with a different one
+   * (fork issue #642). A record is held to every one of them in turn: the scale of one rounds {@code 9.99} to {@code 10}, past the
+   * precision of another that accepted {@code 9.99}, so the saved record could not be saved again. A declaration without a
+   * modifier asks nothing of a record and agrees with every other one. Nothing is asked while the schema loads, so a database that
+   * holds two different ones opens; while {@link #putBack} runs they are logged and accepted.
+   *
+   * @param modifier {@code null} for none
+   * @param self     the declaration that is changing, which is not compared with itself; {@code null} for none
+   * @param refusing the start of the refusal
+   */
+  void checkDeclarationsKeepTheirModifier(final String propertyName, final TypeModifier modifier, final Property self,
+      final String refusing) {
+    if (modifier == null || schema.isReadingFromFile())
+      return;
+    final Property other = findDeclarationBelow(propertyName, declared -> {
+      final TypeModifier declaredModifier = declared == self ? null : TypeModifier.of(declared);
+      return declaredModifier != null && !declaredModifier.equals(modifier);
+    }, new HashSet<>(), new HashSet<>());
+    if (other == null)
+      return;
+    if (puttingBack)
+      LogManager.instance().log(this, Level.WARNING,
+          "The declarations of the property '%s' carry different type modifiers in the hierarchy of type '%s': remove the modifiers"
+              + " that disagree, or a record saved once may not be saved again", null, propertyName, name);
+    else
+      throw new SchemaException(refusing + " because type '" + ((AbstractProperty) other).owner.getName() + "' declares it with "
+          + describeModifier(TypeModifier.of(other)) + " in the same type hierarchy, and one name cannot have two type modifiers"
+          + " there");
+  }
+
+  /**
+   * Runs {@code change}, which gives this type a property or a super type that it, or the database it is imported from, already
+   * had (fork issue #642). Different modifiers are logged and not refused: a refusal here would leave the type without what it
+   * had. A {@code change} that links a super type is called with the async executor quiesced
+   * ({@link com.arcadedb.database.DatabaseInternal#quiesceAsync()}). Internal, as
+   * {@link #checkSuperTypeFitsTheSchema(DocumentType)}.
+   */
+  public void putBack(final Runnable change) {
+    checkForSchemaMutation();
+    recordFileChanges(() -> {
+      // read and written under the database write lock the schema frame holds
+      final boolean before = puttingBack;
+      puttingBack = true;
+      try {
+        change.run();
+      } finally {
+        puttingBack = before;
+      }
+      return null;
+    });
+  }
+
+  static String describeModifier(final TypeModifier modifier) {
+    return "the type modifier (" + modifier.declaration() + ")";
+  }
+
+  /** The first declaration of {@code propertyName} that {@code differs}, seen by this type or by a type below it. */
+  private Property findDeclarationBelow(final String propertyName, final Predicate<Property> differs,
+      final Set<LocalDocumentType> visitedBelow, final Set<LocalDocumentType> visitedAbove) {
     if (!visitedBelow.add(this))
       return null;
 
-    Property found = findDeclarationOfAnotherKindAbove(propertyName, type, ofType, self, visitedAbove);
+    Property found = findDeclarationAbove(propertyName, differs, visitedAbove);
     if (found != null)
       return found;
 
     for (final LocalDocumentType subType : subTypes) {
-      found = subType.findDeclarationOfAnotherKindBelow(propertyName, type, ofType, self, visitedBelow, visitedAbove);
+      found = subType.findDeclarationBelow(propertyName, differs, visitedBelow, visitedAbove);
       if (found != null)
         return found;
     }
     return null;
   }
 
-  private Property findDeclarationOfAnotherKindAbove(final String propertyName, final Type type, final String ofType,
-      final Property self, final Set<LocalDocumentType> visitedAbove) {
+  private Property findDeclarationAbove(final String propertyName, final Predicate<Property> differs,
+      final Set<LocalDocumentType> visitedAbove) {
     if (!visitedAbove.add(this))
       return null;
 
     final Property declared = properties.get(propertyName);
-    if (declared != null && declared != self && !isOfKind(declared, type, ofType))
+    if (declared != null && differs.test(declared))
       return declared;
 
     for (final LocalDocumentType superType : superTypes) {
-      final Property found = superType.findDeclarationOfAnotherKindAbove(propertyName, type, ofType, self, visitedAbove);
+      final Property found = superType.findDeclarationAbove(propertyName, differs, visitedAbove);
       if (found != null)
         return found;
     }
@@ -2500,6 +2593,10 @@ public class LocalDocumentType implements DocumentType {
       final List<TypeIndex> indexes = new ArrayList<>(getIndexesByProperties(propertyName));
       for (final TypeIndex index : getSubTypeIndexesOnProperty(propertyName))
         if (!indexes.contains(index))
+          indexes.add(index);
+      // the partial ones are not among those of a property that a reader asks for, and their condition reads it too (fork issue #978)
+      for (final TypeIndex index : partialIndexes.values())
+        if (readsProperty(index, propertyName) && !indexes.contains(index))
           indexes.add(index);
 
       final List<String> indexNames = new ArrayList<>(indexes.size());
@@ -2640,6 +2737,8 @@ public class LocalDocumentType implements DocumentType {
         throw new AlreadyExistsException(AlreadyExistsException.Kind.PROPERTY,
             "Cannot rename the property '" + propertyName + "' in type '" + name + "' to '" + newPropertyName + "'" + otherKindReason(
                 otherKind));
+      checkDeclarationsKeepTheirModifier(newPropertyName, TypeModifier.of(property), property,
+          "Cannot rename the property '" + propertyName + "' in type '" + name + "' to '" + newPropertyName + "'");
 
       final TypeIndex indexOnProperty = findIndexOnProperty(propertyName);
       if (indexOnProperty != null)
@@ -3366,6 +3465,20 @@ public class LocalDocumentType implements DocumentType {
     return Collections.unmodifiableSet(set);
   }
 
+  @Override
+  public Collection<TypeIndex> getMaintainedIndexes(final boolean polymorphic) {
+    final Collection<TypeIndex> all = getAllIndexes(polymorphic);
+    final LocalDocumentType[] lineage = polymorphic && !superTypes.isEmpty() ? getLineage() : new LocalDocumentType[] { this };
+    List<TypeIndex> result = null;
+    for (final LocalDocumentType type : lineage)
+      if (!type.partialIndexes.isEmpty()) {
+        if (result == null)
+          result = new ArrayList<>(all);
+        result.addAll(type.partialIndexes.values());
+      }
+    return result == null ? all : Collections.unmodifiableList(result);
+  }
+
   private Collection<TypeIndex> combinedOwnIndexes() {
     final List<TypeIndex> own = new ArrayList<>(
         indexesByProperties.size() + columnarIndexesByProperties.size() + fullTextIndexesByProperties.size());
@@ -3868,6 +3981,8 @@ public class LocalDocumentType implements DocumentType {
    * the type that declares the index, which may not have minted it yet).
    */
   TypeIndex typeIndexFor(final IndexInternal index, final String[] propertyNames) {
+    if (index.getCondition() != null)
+      return partialTypeIndexFor(index.getMetadata().typeIndexName);
     final List<String> propertyList = Arrays.asList(propertyNames);
     // Routed by the type of the BUCKET index: the TypeIndex has none until its first sub-index is added
     final Map<List<String>, TypeIndex> indexes = indexMapOf(index.getType(), propertyList);
@@ -3911,6 +4026,22 @@ public class LocalDocumentType implements DocumentType {
     return propIndex;
   }
 
+  /** As {@link #typeIndexFor} for a partial index, which has a name of its own and is found by it. */
+  private TypeIndex partialTypeIndexFor(final String indexName) {
+    TypeIndex index = partialIndexes.get(indexName);
+    if (index != null && index.isDropped()) {
+      partialIndexes.remove(indexName);
+      schema.removeIndexDuringLoad(indexName);
+      index = null;
+    }
+    if (index == null) {
+      index = new TypeIndex(indexName, this, true);
+      schema.publishIndexDuringLoad(indexName, index);
+      partialIndexes.put(indexName, index);
+    }
+    return index;
+  }
+
   public void removeTypeIndexInternal(final TypeIndex index) {
     // This type and every type above it, once each, from the links as they are now
     for (final LocalDocumentType type : collectLineage(this, false))
@@ -3931,6 +4062,9 @@ public class LocalDocumentType implements DocumentType {
       refreshOwnIndexes();
     } else if (removeByIdentity(columnarIndexesByProperties, index) || removeByIdentity(fullTextIndexesByProperties, index))
       refreshOwnIndexes();
+
+    // by identity, as above
+    partialIndexes.values().removeIf(each -> each == index);
 
     for (final IndexInternal idx : index.getIndexesOnBuckets())
       removeBucketIndexInternal(idx);
@@ -4030,7 +4164,7 @@ public class LocalDocumentType implements DocumentType {
       setNeedsRepartition(true);
 
     // AUTOMATICALLY CREATES THE INDEX ON THE NEW BUCKET (INCLUDING INHERITED INDEXES FROM PARENT TYPES)
-    final Collection<TypeIndex> existentIndexes = getAllIndexes(true);
+    final Collection<TypeIndex> existentIndexes = getMaintainedIndexes(true);
 
     if (!existentIndexes.isEmpty()) {
       // ONE TRANSACTION OF ITS OWN, and unlike the sibling propagation in addSuperType() this one does NOT have to
@@ -4337,7 +4471,7 @@ public class LocalDocumentType implements DocumentType {
     // Their files are probed, and their locks taken once, before anything changes; the drops below re-acquire what is held
     final List<Integer> subIndexFiles = new ArrayList<>();
     final List<IndexInternal> subIndexes = new ArrayList<>();
-    for (final TypeIndex idx : getAllIndexes(true))
+    for (final TypeIndex idx : getMaintainedIndexes(true))
       for (final IndexInternal subIndex : idx.getIndexesOnBuckets())
         if (subIndex.getAssociatedBucketId() == bucket.getFileId()) {
           subIndexFiles.addAll(subIndex.getFileIds());
@@ -4381,7 +4515,7 @@ public class LocalDocumentType implements DocumentType {
     bucketSelectionStrategy.setType(this);
 
     // AUTOMATICALLY DROP THE INDEX ON THE REMOVED BUCKET (INCLUDING INHERITED INDEXES FROM PARENT TYPES)
-    final Collection<TypeIndex> existentIndexes = getAllIndexes(true);
+    final Collection<TypeIndex> existentIndexes = getMaintainedIndexes(true);
 
     if (!existentIndexes.isEmpty()) {
       schema.getDatabase().transaction(() -> {
@@ -4487,12 +4621,13 @@ public class LocalDocumentType implements DocumentType {
     checkForSchemaMutation();
     if (SchemaValueNesting.isTooDeep(value))
       throw SchemaValueNesting.refusal("the custom value '" + key + "' of type '" + name + "'");
-    return recordFileChanges(() -> {
+    final Supplier<Object> change = () -> {
       final Map<String, Object> copy = new HashMap<>(custom);
       final Object previous = value == null ? copy.remove(key) : copy.put(key, value);
       custom = Collections.unmodifiableMap(copy);
       return previous;
-    });
+    };
+    return recordFileChanges(() -> ForeignKey.CUSTOM_KEY.equals(key) ? schema.changingForeignKeys(change) : change.get());
   }
 
   /**
@@ -4509,10 +4644,11 @@ public class LocalDocumentType implements DocumentType {
         throw SchemaValueNesting.refusal("the custom value '" + entry.getKey() + "' of type '" + name + "'");
     if (values.isEmpty())
       return;
-    recordFileChanges(() -> {
+    final Supplier<Object> change = () -> {
       custom = AbstractProperty.withCustomValues(custom, values);
       return null;
-    });
+    };
+    recordFileChanges(() -> values.containsKey(ForeignKey.CUSTOM_KEY) ? schema.changingForeignKeys(change) : change.get());
   }
 
   @Override
@@ -4606,7 +4742,7 @@ public class LocalDocumentType implements DocumentType {
       type.put("needsRepartition", true);
 
     final Map<String, JSONObject> indexesByFileName = new TreeMap<>();
-    for (final TypeIndex i : getAllIndexes(false)) {
+    for (final TypeIndex i : getMaintainedIndexes(false)) {
       // Persist a user-supplied TypeIndex name once per bucket entry (issue #4139). Stored on the
       // bucket-level JSON because that is what {@link LocalSchema#load} iterates and feeds back to
       // {@link #addIndexInternal} via setMetadata. Kept on the TypeIndex itself so any non-LSM
@@ -4932,8 +5068,8 @@ public class LocalDocumentType implements DocumentType {
     // A declaration already seen adds nothing, unless the link brings an index on its name this type does not reach yet: that index
     // is about to be propagated over the buckets of this type and of the types below it, which have to hold its kind
     final Set<String> newlyIndexedNames = new HashSet<>();
-    final Collection<TypeIndex> reachedAlready = getAllIndexes(true);
-    for (final TypeIndex index : superType.getAllIndexes(true))
+    final Collection<TypeIndex> reachedAlready = getMaintainedIndexes(true);
+    for (final TypeIndex index : superType.getMaintainedIndexes(true))
       if (!reachedAlready.contains(index))
         for (final String indexedName : index.getPropertyNames())
           newlyIndexedNames.add(Index.basePropertyName(indexedName));
@@ -4945,6 +5081,14 @@ public class LocalDocumentType implements DocumentType {
       if (otherKind != null)
         throw new SchemaException("Cannot make type '" + name + "' a sub type of '" + superType.getName() + "', which declares the property '"
             + inherited.getName() + "' as " + describeKind(inherited.getType(), inherited.getOfType()) + otherKindReason(otherKind));
+      // held against this type's side only, on purpose: two that differ above the super type are in a database from before the
+      // check (#642), and a type made under them adds no conflict that its super type does not have already
+      final TypeModifier modifier = TypeModifier.of(inherited);
+      if (modifier != null)
+        checkDeclarationsKeepTheirModifier(inherited.getName(), modifier, null,
+            "Cannot make type '" + name + "' a sub type of '" + superType.getName() + "', where type '"
+                + ((AbstractProperty) inherited).owner.getName() + "' declares the property '" + inherited.getName() + "' with "
+                + describeModifier(modifier));
     }
   }
 
@@ -5352,8 +5496,8 @@ public class LocalDocumentType implements DocumentType {
     // 2. CREATE INDEXES AUTOMATICALLY ON PROPERTIES DEFINED IN SUPER TYPES. The schema-load path passes
     // createIndexes=false: the sub-indexes are already on disk and are read back with the schema.
     if (createIndexes) {
-      final Collection<TypeIndex> indexes = new ArrayList<>(getAllIndexes(true));
-      indexes.removeAll(getAllIndexes(false));
+      final Collection<TypeIndex> indexes = new ArrayList<>(getMaintainedIndexes(true));
+      indexes.removeAll(getMaintainedIndexes(false));
       propagateSuperTypeIndexes(superType, indexes, created);
     }
 

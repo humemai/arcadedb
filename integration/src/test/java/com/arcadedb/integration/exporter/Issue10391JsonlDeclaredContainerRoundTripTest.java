@@ -25,6 +25,7 @@ import com.arcadedb.integration.TestHelper;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Type;
+import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -70,7 +71,7 @@ class Issue10391JsonlDeclaredContainerRoundTripTest {
   private static final String FILE        = "issue10391.jsonl.tgz";
 
   /** The types a container cannot be declared OF, or that have a round trip of their own. */
-  private static final Set<Type> NOT_AN_ELEMENT_TYPE = EnumSet.of(Type.LIST, Type.MAP, Type.EMBEDDED, Type.LINK);
+  private static final Set<Type> NOT_AN_ELEMENT_TYPE = EnumSet.of(Type.LIST, Type.MAP, Type.EMBEDDED, Type.LINK, Type.JSON);
 
   private static final Set<Type> NOT_A_CONTAINER_ELEMENT = EnumSet.of(Type.ARRAY_OF_SHORTS, Type.ARRAY_OF_INTEGERS,
       Type.ARRAY_OF_LONGS, Type.ARRAY_OF_FLOATS, Type.ARRAY_OF_DOUBLES);
@@ -94,6 +95,46 @@ class Issue10391JsonlDeclaredContainerRoundTripTest {
     missing.removeAll(covered);
     missing.removeAll(NOT_AN_ELEMENT_TYPE);
     assertThat(missing).as("types with no sample in this test").isEmpty();
+  }
+
+  /**
+   * A JSON property (fork issue #288) is no element type and holds any JSON value: each keeps its class, and the JSON null is
+   * not read back as a missing value.
+   */
+  @Test
+  void aJsonPropertyRoundTripsEveryKindOfValue() {
+    final List<Object> values = List.of(JSONObject.NULL, "text", true, 7, 5_000_000_000L, 2.5d, new BigDecimal("3.70"),
+        new ArrayList<>(List.of("a", 1, new BigDecimal("1.50"))), new LinkedHashMap<>(Map.of("t", "x", "n", List.of(2L))));
+
+    final List<String> before;
+    try (final Database source = new DatabaseFactory(SOURCE_PATH).create()) {
+      source.command("sql", "CREATE DOCUMENT TYPE D");
+      source.command("sql", "CREATE PROPERTY D.k INTEGER");
+      source.command("sql", "CREATE PROPERTY D.v JSON");
+      source.transaction(() -> {
+        for (int i = 0; i < values.size(); i++)
+          source.newDocument("D").set("k", i).set("v", values.get(i)).save();
+        // and a record with no value at all
+        source.newDocument("D").set("k", values.size()).save();
+      });
+      before = jsonValues(source);
+      source.command("sql", "EXPORT DATABASE file://" + FILE + " WITH overwrite = true");
+    }
+
+    try (final Database target = new DatabaseFactory(TARGET_PATH).create()) {
+      target.command("sql", "IMPORT DATABASE file://" + new File("exports/" + FILE).getAbsolutePath());
+      assertThat(jsonValues(target)).isEqualTo(before);
+    }
+    assertThat(before.getFirst()).isEqualTo(describe(JSONObject.NULL)).isNotEqualTo(before.getLast());
+  }
+
+  private static List<String> jsonValues(final Database database) {
+    final List<String> out = new ArrayList<>();
+    try (final ResultSet rs = database.query("sql", "SELECT FROM D ORDER BY k")) {
+      while (rs.hasNext())
+        out.add(describe(rs.next().getElement().get().get("v")));
+    }
+    return out;
   }
 
   @ParameterizedTest(name = "{0} {1} {2}")

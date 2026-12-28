@@ -32,6 +32,7 @@ import com.arcadedb.index.lsm.LSMTreeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.ForeignKeys;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.serializer.BinaryComparator;
@@ -153,6 +154,8 @@ public class TransactionIndexContext {
   private       RecordUndoEntry[]                                            recordUndo       = new RecordUndoEntry[0];
   /** How many holders {@link #recordUndo} has been given, the first of its slots: the others are null. */
   private       int                                                          recordUndoHolders;
+  /** What the foreign keys have to check, see {@link #noteForeignKeys}. */
+  private       ForeignKeyChecks                                             foreignKeyChecks;
   /** How many entries {@link #recordUndo} holds right now; -1 when nothing is journalled. */
   private       int                                                          recordUndoSize   = -1;
   /** Where the entries of the record being indexed right now begin: the ones before it belong to the statement (issue #10346). */
@@ -164,7 +167,7 @@ public class TransactionIndexContext {
    */
   private       boolean                                                      statementJournal;
   /** A lane the journal points at was dropped or replaced, so taking the statement back would leave the lanes wrong. */
-  private       boolean                                                      statementJournalBroken;
+  private       int                                                          statementJournalBreaks;
   /** The journal is dropped, and the statement can no longer be taken back, past this many entries: a bulk statement must not hold one holder per key. */
   private       int                                                          statementJournalLimit;
   /** Whether a write of a UNIQUE key asks the committed index for the key at once: see {@link #armEarlyUniqueCheck()}. */
@@ -602,7 +605,8 @@ public class TransactionIndexContext {
 
   public void removeIndex(final String indexName) {
     // The lane goes with the entries a statement journal may point at (issue #10346)
-    statementJournalBroken = statementJournal;
+    if (statementJournal)
+      ++statementJournalBreaks;
     final TreeMap<ComparableKey, Map<IndexKey, IndexKey>> ordered = indexEntries.remove(indexName);
     unorderedEntries.remove(indexName);
     final IndexInternal owner = indexPerLane.remove(indexName);
@@ -994,7 +998,7 @@ public class TransactionIndexContext {
         final String typeName = index.getTypeName();
         if (typeName != null) {
           final DocumentType type = schema.getType(typeName);
-          for (final TypeIndex typeIndex : type.getAllIndexes(true))
+          for (final TypeIndex typeIndex : type.getMaintainedIndexes(true))
             if (typeIndex.isUniqueIfPresent())
               for (final IndexInternal idx : typeIndex.getIndexesOnBuckets())
                 modifiedFiles.add(idx.getFileId());
@@ -1009,7 +1013,8 @@ public class TransactionIndexContext {
   }
 
   public void setKeys(final Map<String, TreeMap<ComparableKey, Map<IndexKey, IndexKey>>> keysTx) {
-    statementJournalBroken = statementJournal;
+    if (statementJournal)
+      ++statementJournalBreaks;
     indexEntries = keysTx;
     // These lanes carry no index reference, so they cannot be resolved by identity: getIndexKeyLanes falls back to
     // the by-name walk while any of them is present (issue #7967).
@@ -1038,6 +1043,12 @@ public class TransactionIndexContext {
       // NULL VALUES AND SKIP NUL VALUES
       return;
 
+    // fork issue #228: the index of a type holds a foreign key, so a change of an index that belongs to none asks the schema nothing,
+    // and this method keeps working on a transaction context that has no database behind it
+    final TypeIndex keyHolder = index.getTypeIndex();
+    if (keyHolder != null)
+      noteForeignKeys(keyHolder, operation, keysValues, rid);
+
     final String indexName = index.getName();
 
     if (!index.isTransactionKeyOrderRequired()) {
@@ -1064,7 +1075,8 @@ public class TransactionIndexContext {
     TreeMap<ComparableKey, Map<IndexKey, IndexKey>> keys = indexEntries.get(indexName);
 
     final ComparableKey k = new ComparableKey(keysValues);
-    IndexKey v = new IndexKey(index.isUnique(), operation, keysValues, rid, sequence++);
+    final boolean exempt = index.isExemptFromUniqueness(keysValues);
+    IndexKey v = new IndexKey(index.isUnique() && !exempt, operation, keysValues, rid, sequence++);
     boolean addKeptByRemove = false;
 
     Map<IndexKey, IndexKey> values;
@@ -1087,7 +1099,7 @@ public class TransactionIndexContext {
       if (keys.size() == keysBefore) {
         // EXISTING KEY: RECONCILE WITH THE ENTRY ALREADY QUEUED FOR IT
         if (v.operation == IndexKey.IndexKeyOperation.ADD) {
-          if (index.isUnique() && !LSMTreeIndexAbstract.isKeyNull(keysValues)) {
+          if (index.isUnique() && !exempt) {
             // CHECK IMMEDIATELY (INSTEAD OF AT COMMIT TIME) FOR DUPLICATED KEY IN CASE 2 ENTRIES WITH THE SAME KEY ARE SAVED IN TX.
             // Skip duplicate check for NULL keys - SQL standard: NULL != NULL (multiple NULLs allowed in unique index)
             // A pending REPLACE is a claim on the key exactly like an ADD: it is the ADD of a record that took the key over from
@@ -1128,7 +1140,7 @@ public class TransactionIndexContext {
             }
           }
         } else if (v.operation == IndexKey.IndexKeyOperation.REMOVE) {
-          if (index.isUnique() && !LSMTreeIndexAbstract.isKeyNull(keysValues)) {
+          if (index.isUnique() && !exempt) {
             // THE REMOVE DISPLACES A REPLACE: KEEP THE COMMITTED RID THE REPLACE WAS GOING TO REMOVE, OR NOTHING LEFT IN THE
             // TRANSACTION REMOVES IT FROM THE PERSISTED INDEX (issue #8961)
             final IndexKey entry = values.get(v);
@@ -1160,7 +1172,7 @@ public class TransactionIndexContext {
       }
     }
 
-    if (!addKeptByRemove && index.isUnique() && !LSMTreeIndexAbstract.isKeyNull(keysValues) &&
+    if (!addKeptByRemove && index.isUnique() && !exempt &&
         (v.operation == IndexKey.IndexKeyOperation.ADD || v.operation == IndexKey.IndexKeyOperation.REPLACE)) {
       // CHECK FOR UNIQUE ON OTHER SUB-INDEXES
       // Skip duplicate check for NULL keys - SQL standard: NULL != NULL (multiple NULLs allowed in unique index)
@@ -1184,7 +1196,7 @@ public class TransactionIndexContext {
     }
 
     // A REPLACE kept by a REMOVE is the ADD that was asked when it was queued
-    if (earlyUniqueCheck && !addKeptByRemove && index.isUnique() && !LSMTreeIndexAbstract.isKeyNull(keysValues)
+    if (earlyUniqueCheck && !addKeptByRemove && index.isUnique() && !exempt
         && (v.operation == IndexKey.IndexKeyOperation.ADD || v.operation == IndexKey.IndexKeyOperation.REPLACE))
       checkKeyIsFreeInCommittedIndex(index, k, v);
 
@@ -1213,6 +1225,51 @@ public class TransactionIndexContext {
       ++laneVersion;
       journalPut(indexName, keys, k, values, removal, pending);
     }
+  }
+
+  /**
+   * Notes what a change of an index leaves to check for the foreign keys it holds (fork issue #228): a referring record that
+   * takes a key, or a referenced one that loses it.
+   */
+  private void noteForeignKeys(final TypeIndex typeIndex, final IndexKey.IndexKeyOperation operation, final Object[] keysValues,
+      final RID rid) {
+    // a context built without a database (the key bookkeeping tests) has no schema, so no foreign keys
+    if (database == null)
+      return;
+    final ForeignKeys keys = database.getSchema().getEmbedded().getForeignKeys();
+    if (keys.isEmpty())
+      return;
+    for (final ForeignKeys.Role role : keys.rolesOf(typeIndex.getName()))
+      if (role.referencedSide() == (operation == IndexKey.IndexKeyOperation.REMOVE)) {
+        if (foreignKeyChecks == null)
+          foreignKeyChecks = new ForeignKeyChecks(database, this);
+        foreignKeyChecks.note(role.key(), role.referencedSide(), keysValues, rid);
+      }
+  }
+
+  /** What the foreign keys have to check for this transaction, {@code null} when no change touched one. */
+  ForeignKeyChecks getForeignKeyChecks() {
+    return foreignKeyChecks;
+  }
+
+  /**
+   * Whether what this transaction has queued changes the key {@code value} of {@code index} for {@code rid}: it gives the record
+   * the key, or takes it away. Then what the record holds under that key is the work of this transaction, which writes the record,
+   * and not of another one. Asked by a {@link CommitCheck}, before the index changes reach the pages (fork issue #292).
+   */
+  public boolean isKeyChanged(final TypeIndex index, final Object[] value, final RID rid) {
+    for (final IndexInternal bucketIndex : index.getIndexesOnBuckets()) {
+      final var keys = getIndexKeys(bucketIndex.getName());
+      if (keys == null)
+        continue;
+      final var entries = keys.get(new ComparableKey(bucketIndex.convertLookupKeys(value)));
+      if (entries == null)
+        continue;
+      for (final IndexKey entry : entries.values())
+        if (rid.equals(entry.rid) || rid.equals(entry.oldRid))
+          return true;
+    }
+    return false;
   }
 
   /**
@@ -1249,14 +1306,14 @@ public class TransactionIndexContext {
    * Starts journalling what the statement that begins now queues, so {@link #undoStatementChanges(int)} can take it back (issue
    * #10346). One statement at a time, like the transaction's savepoint it belongs to.
    *
-   * @param limit how many entries the journal may hold: past it the journal is dropped and {@link #isStatementJournalIntact()} turns
+   * @param limit how many entries the journal may hold: past it the journal is dropped and {@link #isStatementJournalIntact} turns
    *              false, so a bulk statement does not hold an entry per key
    * @return the position of the journal to hand back to {@link #undoStatementChanges(int)}
    */
   public int beginStatementJournal(final int limit) {
     statementJournalLimit = limit;
     statementJournal = true;
-    statementJournalBroken = false;
+    // a journal below this one keeps what it recorded
     if (recordUndoSize < 0)
       recordUndoSize = 0;
     recordUndoMark = recordUndoSize;
@@ -1268,9 +1325,14 @@ public class TransactionIndexContext {
     return recordUndoSize - mark;
   }
 
+  /** How often a journal lost entries so far: one that began before the latest time cannot be used. */
+  public int getStatementJournalBreaks() {
+    return statementJournalBreaks;
+  }
+
   /** Whether the statement journal still describes the lanes: false once a lane it points at was dropped or replaced. */
-  public boolean isStatementJournalIntact() {
-    return !statementJournalBroken;
+  public boolean isStatementJournalIntact(final int breaksAtBegin) {
+    return statementJournalBreaks == breaksAtBegin;
   }
 
   /**
@@ -1284,7 +1346,8 @@ public class TransactionIndexContext {
   /** The statement is over, taken back or not: its journal is dropped, and with it the references to the lanes it held. */
   public void endStatementJournal() {
     statementJournal = false;
-    statementJournalBroken = false;
+    if (foreignKeyChecks != null)
+      foreignKeyChecks.endMarks();
     if (recordUndoSize > 0)
       for (int i = 0; i < recordUndoSize; i++)
         recordUndo[i].clear();
@@ -1394,11 +1457,12 @@ public class TransactionIndexContext {
       recordUndoMark = 0;
     }
     statementJournal = false;
-    statementJournalBroken = true;
+    ++statementJournalBreaks;
   }
 
   public void reset() {
     earlyUniqueCheck = false;
+    foreignKeyChecks = null;
     indexEntries.clear();
     unorderedEntries.clear();
     indexPerLane.clear();
@@ -1415,7 +1479,6 @@ public class TransactionIndexContext {
     recordUndoSize = -1;
     trimRecordUndo();
     statementJournal = false;
-    statementJournalBroken = false;
   }
 
   /** Looks a lane up by its KEY, with the same caveat as {@link #getTotalEntriesByIndex}. */
@@ -1726,7 +1789,7 @@ public class TransactionIndexContext {
           for (final IndexKey entry : valuesPerKey.values()) {
             if (entry.operation == IndexKey.IndexKeyOperation.ADD || entry.operation == IndexKey.IndexKeyOperation.REPLACE) {
               // Skip uniqueness check for NULL keys - SQL standard: NULL != NULL (multiple NULLs allowed in unique index)
-              if (LSMTreeIndexAbstract.isKeyNull(entry.keyValues))
+              if (index.isExemptFromUniqueness(entry.keyValues))
                 continue;
               if (checkUniqueIndexKeys(uniqueCheckIndex, probe, entry, deletedKeys) && probing) {
                 probing = false;

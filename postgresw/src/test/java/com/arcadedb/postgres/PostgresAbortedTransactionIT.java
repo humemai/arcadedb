@@ -1242,6 +1242,45 @@ class PostgresAbortedTransactionIT extends PostgresWireProtocolTestBase {
     }
   }
 
+  /** A named Parse in a failed block is refused, its name stays free, and one that is live keeps its text (fork issue #970). */
+  @Test
+  void aNamedParseInAnAbortedBlockIsRefused() throws Exception {
+    try (final Socket socket = connect()) {
+      final DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+      final DataInputStream in = new DataInputStream(socket.getInputStream());
+      authenticate(out, in);
+      assertTimeoutPreemptively(Duration.ofSeconds(30), () -> {
+        createType(out, in, ONLY_PREPARED_TYPE);
+        sendParse(out, "live", "SELECT 7 AS x");
+        sendSync(out);
+        assertThat(messageTypesOf(readUntilReadyForQuery(in))).containsExactly('1', 'Z');
+        abortAnExplicitTransactionWithAWrite(out, in, ONLY_PREPARED_TYPE, 1);
+        for (final String name : new String[] { "fresh", "live", "" }) {
+          sendParse(out, name, "SELECT 1 AS x");
+          sendSync(out);
+          final List<WireMessage> refused = readUntilReadyForQuery(in);
+          assertThat(messageTypesOf(refused)).as(name).containsExactly('E', 'Z');
+          assertThat(sqlStateOf(refused)).as(name).isEqualTo("25P02");
+          assertThat(readyForQueryStatusOf(refused)).isEqualTo('E');
+        }
+        // a named COMMIT parsed in the failed block, a refused Parse, then the COMMIT, each with its own Sync
+        sendParse(out, "end", "COMMIT");
+        sendSync(out);
+        assertThat(messageTypesOf(readUntilReadyForQuery(in))).containsExactly('1', 'Z');
+        sendParse(out, "end", "SELECT 1");
+        sendSync(out);
+        assertThat(messageTypesOf(readUntilReadyForQuery(in))).containsExactly('E', 'Z');
+        assertThat(readyForQueryStatusOf(bindExecuteSync(out, in, "end"))).isEqualTo('I');
+        // healthy again: the refused name is free, and the live one answers as before
+        sendParse(out, "fresh", "SELECT 1 AS x");
+        sendSync(out);
+        assertThat(messageTypesOf(readUntilReadyForQuery(in))).containsExactly('1', 'Z');
+        assertThat(messageTypesOf(bindExecuteSync(out, in, "live"))).contains('D', 'C');
+        assertThat(messageTypesOf(bindExecuteSync(out, in, "fresh"))).contains('D', 'C');
+      });
+    }
+  }
+
   /** pgjdbc prepares its COMMIT once, on the first commit() of the connection, and that may be the one of a failed block. */
   @ParameterizedTest
   @ValueSource(strings = { "", "&prepareThreshold=1", "&prepareThreshold=0", "&preferQueryMode=simple" })

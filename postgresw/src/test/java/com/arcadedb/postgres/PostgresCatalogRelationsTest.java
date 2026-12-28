@@ -1530,11 +1530,11 @@ class PostgresCatalogRelationsTest {
      */
     static final Map<String, String> HOLDS_NO_ROWS_IN_STOCK_POSTGRES = Map.ofEntries(//
         Map.entry("pg_policy", "no table of a fresh database has a row-level security policy"),
+        Map.entry("pg_policies", "the view of pg_policy: no policy exists"),
         Map.entry("pg_statistic_ext", "no CREATE STATISTICS has run"),
         Map.entry("pg_publication", "no publication is created by initdb"),
         Map.entry("pg_publication_rel", "there is no publication"),
         Map.entry("pg_publication_namespace", "there is no publication"),
-        Map.entry("pg_enum", "no enum type is built in"),
         Map.entry("pg_trigger", "no system catalog has a trigger"),
         Map.entry("pg_sequence", "no system object is a sequence"),
         Map.entry("pg_default_acl", "no ALTER DEFAULT PRIVILEGES has run"),
@@ -1803,8 +1803,8 @@ class PostgresCatalogRelationsTest {
     /**
      * psql's own read of pg_depend (describe.c, the column that owns a sequence), which names the catalogs with a {@code regclass}
      * cast: its FROM and WHERE verbatim, answered now that pg_depend has rows to filter. Asked of an index, it names the column the
-     * index is on. The projection is psql's without its {@code quote_ident}, which this catalog does not evaluate (and which
-     * PostgresCatalogTest uses as its example of a function it cannot read); psql only asks this of a sequence, which ArcadeDB has none of.
+     * index is on. The projection is psql's without its {@code quote_ident}, which this catalog did not evaluate when this test was
+     * written; psql only asks this of a sequence, which ArcadeDB has none of.
      */
     @Test
     void psqlsDependencyQueryWithRegclassCastsIsAnswered() {
@@ -2270,8 +2270,8 @@ class PostgresCatalogRelationsTest {
 
       final PostgresCatalog.Answer types = resolve(
           "SELECT t.typname, t.typowner, r.oid, r.rolname FROM pg_type t JOIN pg_roles r ON r.oid = t.typowner");
-      // the built-in types and the row type of the one relation (issue #10873)
-      assertThat(types.rows).hasSize(PostgresTypeCatalog.types().size() + 1);
+      // the built-in types and the row type of the one relation (issue #10873) and its array type (fork issue #952)
+      assertThat(types.rows).hasSize(PostgresTypeCatalog.types().size() + 2);
       assertThat(types.rows).allSatisfy(row -> {
         assertThat(row.get("rolname")).isEqualTo(USER);
         assertThat(row.get("oid")).isEqualTo(row.get("typowner"));
@@ -2374,7 +2374,7 @@ class PostgresCatalogRelationsTest {
       assertThat(names(resolve("SELECT a.attname, r.rolname FROM pg_attribute a, pg_roles r").rows, "attname"))
           .contains("id");
       assertThat(resolve("SELECT t.typname, r.rolname FROM pg_roles r, pg_type t").rows)
-          .hasSize(PostgresTypeCatalog.types().size() + 1);
+          .hasSize(PostgresTypeCatalog.types().size() + 2);
     }
 
     // Regression: #7868
@@ -2390,14 +2390,15 @@ class PostgresCatalogRelationsTest {
           "SELECT t.typname, n.nspname, s.schema_name, s.catalog_name, p.object_schema, p.object_name, p.object_catalog "
               + "FROM pg_type t, pg_namespace n, information_schema.schemata s, information_schema.usage_privileges p");
 
-      // the built-in types, in pg_catalog, and the row type of the one relation (issue #10873), which is in the relation's schema
-      assertThat(answer.rows).hasSize(PostgresTypeCatalog.types().size() + 1);
-      assertThat(answer.rows).filteredOn(row -> "Article".equals(row.get("typname"))).singleElement().satisfies(row -> {
+      // the built-in types, in pg_catalog, and the row type of the one relation (issue #10873) with its array type (fork issue #952), both in the relation's
+      // schema
+      assertThat(answer.rows).hasSize(PostgresTypeCatalog.types().size() + 2);
+      assertThat(answer.rows).filteredOn(row -> String.valueOf(row.get("typname")).endsWith("Article")).hasSize(2).allSatisfy(row -> {
         assertThat(row.get("nspname")).isEqualTo(database.getName());
         assertThat(row.get("schema_name")).isEqualTo(database.getName());
         assertThat(row.get("object_schema")).isEqualTo(database.getName());
       });
-      assertThat(answer.rows).filteredOn(row -> !"Article".equals(row.get("typname"))).allSatisfy(row -> {
+      assertThat(answer.rows).filteredOn(row -> !String.valueOf(row.get("typname")).endsWith("Article")).allSatisfy(row -> {
         assertThat(row.get("nspname")).isEqualTo("pg_catalog");
         assertThat(row.get("schema_name")).as("schemata is the information_schema spelling of pg_namespace")
             .isEqualTo("pg_catalog");

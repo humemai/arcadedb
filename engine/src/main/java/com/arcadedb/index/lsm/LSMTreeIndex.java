@@ -446,6 +446,8 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
     final JSONArray collationsJSON = indexJSON.getJSONArray("collations", null);
     if (collationsJSON != null)
       metadata.collations = collationsJSON.toListOfStrings();
+    metadata.nullsDistinct = indexJSON.getBoolean("nullsDistinct", false);
+    metadata.where = indexJSON.getString("where", null);
 
     // #12160, #12233: the entry of a plain LSM_TREE index an older build wrote has no marker, and its entries may still spell a key
     // as that build did. The kinds stored in an LSM tree of their own (full-text, geospatial...) key it by tokens, which no build
@@ -621,6 +623,10 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
     json.put("unique", isUnique());
     if (metadata.hasAnyCaseInsensitive())
       json.put("collations", metadata.collations);
+    if (metadata.nullsDistinct)
+      json.put("nullsDistinct", true);
+    if (metadata.where != null)
+      json.put("where", metadata.where);
     if (!mayHoldLegacyKeys)
       json.put(CANONICAL_KEYS, true);
     return json;
@@ -867,6 +873,22 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
   }
 
   /**
+   * What a cursor that is opened now reads: the files, how many pages they have, and the version of the last page of the mutable file,
+   * where every change is added. Cursors opened between two calls that answer the same read the same entries, as one cursor would.
+   */
+  public long[] getReadState() {
+    checkIsValid();
+    return readLive(() -> {
+      final LSMTreeIndexCompacted compacted = mutable.getSubIndex();
+      final int pages = mutable.getTotalPages();
+      final long version = pages < 1 ? -1 : getDatabase().getTransaction()
+          .getPageForAbsoluteReads(new PageId(getDatabase(), mutable.getFileId(), pages - 1), mutable.getPageSize()).getVersion();
+      return new long[] { mutable.getFileId(), pages, version, compacted == null ? -1 : compacted.getFileId(),
+          compacted == null ? 0 : compacted.getTotalPages() };
+    });
+  }
+
+  /**
    * Whether every component of a lookup key or a range bound can be read as a key of the index (issue #10541). A {@code null} key or
    * component is the lookup of the null key, which is not asked about.
    */
@@ -1067,7 +1089,7 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
       PendingIndexRemovals removals = null;
       int pendingEntries = 0;
       // the entries of an all-null key belong to different records, so a pending removal of one never removes the key (issue #9237)
-      final boolean unique = isUnique() && !LSMTreeIndexAbstract.isKeyNull(convertedKeys);
+      final boolean unique = isUnique() && !isExemptFromUniqueness(convertedKeys);
 
       final Map<TransactionIndexContext.ComparableKey, Map<TransactionIndexContext.IndexKey,
           TransactionIndexContext.IndexKey>> indexChanges = getDatabase().getTransaction()
@@ -1352,6 +1374,11 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
   @Override
   public int getFileId() {
     return mutable.getFileId();
+  }
+
+  @Override
+  public boolean isExemptFromUniqueness(final Object[] keys) {
+    return metadata.nullsDistinct ? LSMTreeIndexAbstract.hasNull(keys) : LSMTreeIndexAbstract.isKeyNull(keys);
   }
 
   @Override

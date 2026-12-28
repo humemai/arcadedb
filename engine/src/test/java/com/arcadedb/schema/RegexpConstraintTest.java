@@ -402,7 +402,7 @@ class RegexpConstraintTest {
       // the types a pattern is not checked against a text form on: anything goes on a STRING, a BOOLEAN has two texts, and the
       // rest have no text form at all and are refused outright
       final Set<Type> notSearched = EnumSet.of(Type.STRING, Type.BOOLEAN, Type.BINARY, Type.LIST, Type.MAP, Type.EMBEDDED,
-          Type.ARRAY_OF_SHORTS, Type.ARRAY_OF_INTEGERS, Type.ARRAY_OF_LONGS, Type.ARRAY_OF_FLOATS, Type.ARRAY_OF_DOUBLES);
+          Type.ARRAY_OF_SHORTS, Type.ARRAY_OF_INTEGERS, Type.ARRAY_OF_LONGS, Type.ARRAY_OF_FLOATS, Type.ARRAY_OF_DOUBLES, Type.JSON);
       for (final Type type : Type.values())
         assertThat(TABLE.containsKey(type) || notSearched.contains(type)).as(
             "%s has no row: add the patterns no value of it can match, and some that one does", type).isTrue();

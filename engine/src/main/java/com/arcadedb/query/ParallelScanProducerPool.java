@@ -21,6 +21,8 @@ package com.arcadedb.query;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.utility.DedicatedThreadPool;
 
+import java.util.concurrent.atomic.AtomicInteger;
+
 /**
  * JVM-wide dedicated executor for the BLOCKING producer tasks of parallel bucket scans
  * ({@code FetchFromTypeExecutionStep.syncPullParallel}). Lazy singleton; daemon threads, so the
@@ -57,9 +59,25 @@ import com.arcadedb.utility.DedicatedThreadPool;
  * iterators so it cannot happen, and {@code FetchFromTypeExecutionStep} additionally degrades to a
  * sequential scan when planned on a {@link ProducerThread}, keeping the assumption structural.
  * <p>
+ * <b>Why one scan takes only a part of the pool.</b> A statement can start a scan while another one of its own is open: a
+ * subquery that is run when the first row asks for it, or the build side of a join above a scan. The producers of the outer
+ * scan are parked by then, on queues that nobody reads until the inner scan is over. When they held every thread of the
+ * pool, the inner scan ran on the thread of its consumer alone. So a scan has at most {@link #getScanWidth()} producers, one
+ * for each core, and the pool has twice as many threads by default. A parked thread costs no CPU. This is enough for one scan
+ * inside another: when two are open, or when a setting under twice the number of cores leaves no thread, the next one still ends,
+ * on the thread of its consumer.
+ * <p>
+ * <b>Why callers that run at the same time share the width (fork issue #962).</b> A caller that waits for its parallel work to end,
+ * such as an aggregation, is one of the workers of it. With several of them, a full width each gives more runnable threads than cores:
+ * each statement then needs more CPU time, and fewer of them finish. So each takes {@link #getScanWidth()} divided by the number of
+ * such callers, at least itself, decided when the work starts (see {@link #share()}). The width does not change while the work runs: work that
+ * starts alone keeps it all after others come, and work that starts beside others keeps its part after they end, so a long one can
+ * then leave cores idle. A scan that hands out its rows is not counted and keeps the full width: its consumer can leave it open for any
+ * time, with its producers parked, which costs no CPU.
+ * <p>
  * <b>Operator note: concurrency ceiling.</b> Each producer occupies its thread for the whole
  * bucket scan whenever its consumer is slower (the common case), so the number of concurrently
- * PROGRESSING parallel scans is roughly (pool threads / buckets per query); further queries'
+ * PROGRESSING parallel scans is roughly (pool threads / producers of one scan); further queries'
  * producers wait in the queue until threads free up - they are delayed, never deadlocked, since
  * every consumer drains independently of this pool. Producers of an abandoned (never drained nor
  * closed) ResultSet release their thread after an inactivity timeout. Size the pool with
@@ -90,21 +108,77 @@ public final class ParallelScanProducerPool extends DedicatedThreadPool {
     }
   }
 
+  /** The threads that are in a {@link Share} now. */
+  private final AtomicInteger        sharingCallers = new AtomicInteger();
+  private final ThreadLocal<Boolean> sharing        = new ThreadLocal<>();
+
+  /** The part of the width that one caller of blocking parallel work has, from {@link #share()} until it is closed. */
+  public final class Share implements AutoCloseable {
+    private final int     width;
+    private final boolean counted;
+
+    private Share() {
+      // A SHARE WITHIN A SHARE OF THE SAME THREAD IS NOT ANOTHER CALLER: THE OUTER ONE WAITS FOR IT
+      counted = sharing.get() == null;
+      final int callers;
+      if (counted) {
+        sharing.set(Boolean.TRUE);
+        callers = sharingCallers.incrementAndGet();
+      } else
+        callers = sharingCallers.get();
+      width = Math.max(1, getScanWidth() / Math.max(1, callers));
+    }
+
+    /** The most threads to use, the caller included. */
+    public int width() {
+      return width;
+    }
+
+    @Override
+    public void close() {
+      if (counted) {
+        sharing.remove();
+        sharingCallers.decrementAndGet();
+      }
+    }
+  }
+
   private ParallelScanProducerPool() {
-    // 0 = auto-size to available cores (with a floor of DEFAULT_THREADS_FLOOR). An explicit positive value
-    // wins, so an operator can cap the pool on very high core-count machines where (cores) blocking
+    // 0 = auto-size to twice the available cores (with a floor of DEFAULT_THREADS_FLOOR cores). An explicit positive value
+    // wins, so an operator can cap the pool on very high core-count machines where that many blocking
     // producers would be excessive. Negative values are coerced to auto for safety.
     //
     // The one pool here with an UNBOUNDED queue and NO caller-runs policy, which the base class treats as a pair
     // because a queue that never rejects has nothing to hand back: the deviation, and the #4948 self-deadlock that
     // forces it, are argued in the class javadoc above. Its PoolStats therefore report queueCapacityRemaining=-1 and
     // a caller-runs count that stays at zero for ever; queueDepth is this pool's saturation signal.
-    super("ArcadeDB-ParallelScanProducer-", autoSizeThreads(
-            GlobalConfiguration.PARALLEL_SCAN_PRODUCER_POOL_THREADS.getValueAsInteger()),
+    super("ArcadeDB-ParallelScanProducer-", threads(GlobalConfiguration.PARALLEL_SCAN_PRODUCER_POOL_THREADS.getValueAsInteger()),
         UNBOUNDED_QUEUE, SaturationPolicy.NONE, ProducerThread::new, "Parallel-scan producer pool", null);
   }
 
   public static ParallelScanProducerPool getInstance() {
     return Holder.INSTANCE;
+  }
+
+  private static int threads(final int configured) {
+    return configured > 0 ? configured : 2 * autoSizeThreads(0);
+  }
+
+  /** Counts the current thread as a caller of blocking parallel work until the result is closed, on the same thread. */
+  public Share share() {
+    return new Share();
+  }
+
+  /** How many threads are in a {@link #share()} now. */
+  public int getSharingCallers() {
+    return sharingCallers.get();
+  }
+
+  /**
+   * The most producers of one scan: one for each core, so that a pool of the default size has threads left while it is open. A pool
+   * that was set larger, for scans that wait for a disk, gives one scan half of its threads.
+   */
+  public int getScanWidth() {
+    return Math.max(Math.min(getMaxParallelism(), autoSizeThreads(0)), getMaxParallelism() / 2);
   }
 }

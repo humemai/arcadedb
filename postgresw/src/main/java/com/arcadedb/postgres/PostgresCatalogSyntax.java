@@ -505,6 +505,7 @@ final class PostgresCatalogSyntax {
     String                           function;
     /** The tokens between the parentheses of the table function's call. */
     List<PostgresCatalogToken>       functionArguments;
+    boolean                          withOrdinality;
     /** The names an alias list gave the columns, as in {@code AS s(r)}, null without one. */
     List<String>                     columnAliases;
 
@@ -626,6 +627,10 @@ final class PostgresCatalogSyntax {
         final List<PostgresCatalogToken> arguments = called ? new ArrayList<>(tokens.subList(i + 1, close)) : null;
         if (called)
           i = close + 1;
+        final boolean withOrdinality = called && i + 1 < tokens.size() && tokens.get(i).isKeyword("WITH")
+            && tokens.get(i + 1).isKeyword("ORDINALITY");
+        if (withOrdinality)
+          i += 2;
 
         String alias = null;
         if (i < tokens.size() && tokens.get(i).isKeyword("AS")) {
@@ -645,6 +650,7 @@ final class PostgresCatalogSyntax {
               join);
           entry.function = function;
           entry.functionArguments = arguments;
+          entry.withOrdinality = withOrdinality;
           if (alias != null && i < tokens.size() && tokens.get(i).isSymbol("(")) {
             final int[] end = new int[1];
             entry.columnAliases = readNames(tokens, i, end);

@@ -270,7 +270,7 @@ class PostgresSetCommandParsingTest {
 
   // Regression: #8392
   @Test
-  void isolationIsAcceptedOnlyForTheLevelTransactionsRunAt() {
+  void isolationIsAcceptedForTheLevelsTransactionsCanRunAt() {
     final PostgresSessionSettings settings = settings();
     settings.apply(PostgresNetworkExecutor.resolveSetCommand("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"));
     // POSTGRESQL'S READ UNCOMMITTED BEHAVES AS READ COMMITTED
@@ -280,9 +280,13 @@ class PostgresSetCommandParsingTest {
     assertRefused(() -> settings.apply(PostgresNetworkExecutor.resolveSetCommand("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")),
         "0A000", "serializable");
     assertRefused(() -> settings.apply(
-        PostgresNetworkExecutor.resolveSetCommand("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ")), "0A000",
-        "repeatable read");
+        PostgresNetworkExecutor.resolveSetCommand("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE")), "0A000",
+        "serializable");
+    // THE LEVEL OF A BLOCK, AND NONE IS OPEN
+    assertRefused(() -> settings.apply(PostgresNetworkExecutor.resolveSetCommand("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")),
+        "0A000", "BEGIN");
     assertRefused(() -> settings.set("transaction_isolation", "chaos"), "22023", "chaos");
+    assertRefused(() -> settings.set("default_transaction_isolation", "chaos"), "22023", "chaos");
 
     assertThat(settings.show("transaction_isolation")).isEqualTo("read committed");
     assertThat(settings.show("default_transaction_isolation")).isEqualTo("read committed");
@@ -297,11 +301,12 @@ class PostgresSetCommandParsingTest {
         () -> Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
 
     settings.apply(PostgresNetworkExecutor.resolveSetCommand("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"));
-    assertRefused(() -> settings.apply(
-        PostgresNetworkExecutor.resolveSetCommand("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ")), "0A000",
-        "read committed");
     assertThat(settings.show("transaction_isolation")).isEqualTo("repeatable read");
     assertThat(settings.show("default_transaction_isolation")).isEqualTo("read committed");
+
+    settings.apply(PostgresNetworkExecutor.resolveSetCommand("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ"));
+    assertThat(settings.show("default_transaction_isolation")).isEqualTo("repeatable read");
+    assertThat(settings.defaultIsolationLevel()).isEqualTo(Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ);
   }
 
   // Regression: #8392

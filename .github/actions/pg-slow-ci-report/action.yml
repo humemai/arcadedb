@@ -1,0 +1,58 @@
+#
+# Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+# SPDX-License-Identifier: Apache-2.0
+#
+
+# Fork only (humemai/arcadedb, PostgreSQL-style SQL prototype): the report of the slow tier of CI (fork issue #473). A slow workflow
+# (over 15 minutes, not on the pull request check list) calls it as the last step of its job, with `if: failure()`, for the runs that are
+# not a pull request. It opens one issue "slow CI: <workflow> failed" and comments on that issue while it is open, so a workflow that stays
+# red is one issue, not one for each run. The calling job needs `issues: write`. Drop it when anything goes upstream.
+name: PostgreSQL prototype - slow CI report
+description: 'Open or comment on the one issue "slow CI: <workflow> failed" for a failed run of the slow tier'
+
+inputs:
+  workflow:
+    description: Name of the workflow, as in the title of the issue
+    required: true
+  token:
+    description: Token with issues write permission
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Open or update the issue of the workflow
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        WORKFLOW: ${{ inputs.workflow }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        EVENT: ${{ github.event_name }}
+        REF: ${{ github.ref_name }}
+        SHA: ${{ github.sha }}
+      run: |
+        set -euo pipefail
+        title="slow CI: ${WORKFLOW} failed"
+        existing="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number,title \
+          | jq -r --arg t "$title" '[.[] | select(.title == $t)][0].number // empty')"
+        body="The slow workflow \"${WORKFLOW}\" failed on \`${REF}\` (event \`${EVENT}\`, commit \`${SHA:0:10}\`): ${RUN_URL}"
+        if [ -n "$existing" ]; then
+          gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
+        else
+          gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --label bug --label area:tests \
+            --body "$body"$'\n\n'"This issue is opened by the slow tier of CI (.github/actions/pg-slow-ci-report): one issue for each workflow, commented on while it is open. Close it when the workflow is green again."
+        fi

@@ -100,15 +100,16 @@ class PostgresStartupRequestTest {
 
   @Test
   void anEscapedSpaceKeepsTheValueOfASwitchWhole() {
-    // Whole, "repeatable read" is a level the database does not run at: refused. Cut at the space it would be "repeatable",
-    // which is no level at all and would be ignored
+    // Whole, "repeatable read" is the level of the session. Cut at the space it is "repeatable", which is no level and is ignored
     final PostgresSessionSettings escaped = settingsOf(LOGIN_USER, Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
     escaped.setFromStartupOptions("-c default_transaction_isolation=repeatable\\ read");
-    assertRefused(escaped);
+    escaped.checkStartupRequests();
+    assertThat(escaped.show("default_transaction_isolation")).isEqualTo("repeatable read");
 
     final PostgresSessionSettings cut = settingsOf(LOGIN_USER, Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
     cut.setFromStartupOptions("-c default_transaction_isolation=repeatable read");
-    assertThatCode(cut::checkStartupRequests).doesNotThrowAnyException();
+    cut.checkStartupRequests();
+    assertThat(cut.show("default_transaction_isolation")).isEqualTo("read committed");
   }
 
   @ParameterizedTest
@@ -138,10 +139,25 @@ class PostgresStartupRequestTest {
     final PostgresSessionSettings settings = settingsOf(LOGIN_USER, Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
     settings.setFromStartup(name, "serializable");
     assertRefused(settings);
+  }
 
-    final PostgresSessionSettings repeatable = settingsOf(LOGIN_USER, Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
-    repeatable.setFromStartup(name, "Repeatable  Read");
-    assertRefused(repeatable);
+  @Test
+  void theDefaultLevelOfThePacketIsTheOneOfTheSession() {
+    final PostgresSessionSettings settings = settingsOf(LOGIN_USER, Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
+    settings.setFromStartup("default_transaction_isolation", "Repeatable Read");
+    settings.checkStartupRequests();
+    assertThat(settings.defaultIsolationLevel()).isEqualTo(Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ);
+
+    // and what RESET goes back to
+    settings.set("default_transaction_isolation", "read committed");
+    assertThat(settings.show("default_transaction_isolation")).isEqualTo("read committed");
+    settings.resetAll();
+    assertThat(settings.show("default_transaction_isolation")).isEqualTo("repeatable read");
+
+    // the level of a transaction, and none is open
+    final PostgresSessionSettings block = settingsOf(LOGIN_USER, Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
+    block.setFromStartup("transaction_isolation", "repeatable read");
+    assertRefused(block);
   }
 
   @ParameterizedTest
@@ -159,17 +175,18 @@ class PostgresStartupRequestTest {
   @Test
   void theIsolationLevelIsComparedWithTheOneOfTheDatabaseNotWithTheDefaultOfAConnectionWithNoDatabaseYet() {
     // The packet is read before the database is open, when the level the settings know is the default one: a request that
-    // is true for the database must not be refused by that, and one that is not true for it must not pass by it
+    // is true for the database must not be refused by that, and one that is not true for it must not pass by it. The level
+    // of the current transaction is the one that is compared: the default level is the session's to choose
     final PostgresSessionSettings trueForTheDatabase = new PostgresSessionSettings();
     trueForTheDatabase.setSessionUser(LOGIN_USER);
-    trueForTheDatabase.setFromStartup("default_transaction_isolation", "repeatable read");
+    trueForTheDatabase.setFromStartup("transaction_isolation", "repeatable read");
     trueForTheDatabase.setIsolationLevels(() -> Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ,
         () -> Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ);
     assertThatCode(trueForTheDatabase::checkStartupRequests).doesNotThrowAnyException();
 
     final PostgresSessionSettings falseForTheDatabase = new PostgresSessionSettings();
     falseForTheDatabase.setSessionUser(LOGIN_USER);
-    falseForTheDatabase.setFromStartup("default_transaction_isolation", "read committed");
+    falseForTheDatabase.setFromStartup("transaction_isolation", "read committed");
     falseForTheDatabase.setIsolationLevels(() -> Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ,
         () -> Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ);
     assertRefused(falseForTheDatabase);

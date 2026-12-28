@@ -152,6 +152,9 @@ class HaMixedVersionThreeNodeIT extends BaseRaftHATest {
 
     controlPlaneOn(leaderIndex).saveGroup("*", "reader", readerGroup());
 
+    // the change returns once a majority has it: the last node may still have to apply it
+    for (int i = 0; i < getServerCount(); i++)
+      waitForReplicationIsCompleted(i);
     for (int i = 0; i < getServerCount(); i++)
       assertThat(groupsOn(i).has("reader"))
           .as("once the cluster is uniform the change goes through and reaches node %d", i)
@@ -191,6 +194,9 @@ class HaMixedVersionThreeNodeIT extends BaseRaftHATest {
         "the leader must be told peer '" + laggingPeerId + "' now knows the permission");
 
     controlPlaneOn(leaderIndex).saveGroup("*", "operators", operators);
+    // the change returns once a majority has it: the last node may still have to apply it
+    for (int i = 0; i < getServerCount(); i++)
+      waitForReplicationIsCompleted(i);
     for (int i = 0; i < getServerCount(); i++)
       assertThat(groupsOn(i).getJSONObject("operators").getJSONArray("access").getString(0)).as("node %d", i)
           .isEqualTo("backupDatabase");

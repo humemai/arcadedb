@@ -21,6 +21,7 @@ package com.arcadedb.postgres;
 import com.arcadedb.database.Database;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import static com.arcadedb.postgres.PostgresPortal.TransactionControl.BEGIN;
@@ -125,13 +126,44 @@ class PostgresTransactionStatementTest {
    */
   @ParameterizedTest
   @ValueSource(strings = { "", "BEGIN ISOLATION READ_COMMITTED", "BEGIN ISOLATION REPEATABLE_READ", "COMMIT RETRY 3", "BEGIN -- GO",
-      "/* HI */ BEGIN", "ROLLBACK TO SAVEPOINT S1", "ROLLBACK TRANSACTION TO S1", "START", "START WORK", "BEGINS", "ABORTED",
+      "/* HI */ BEGIN", "ROLLBACK TO SAVEPOINT S1", "ROLLBACK TRANSACTION TO S1", "SAVEPOINT S1", "RELEASE S1", "START", "START WORK", "BEGINS", "ABORTED",
       "COMMIT AND", "COMMIT AND NO", "COMMIT AND CHAIN NOW", "COMMIT, AND CHAIN", "BEGIN, READ WRITE", "BEGIN ISOLATION LEVEL",
       "SELECT 1", "ENDPOINT", "CREATE VERTEX TYPE BEGIN", "BEGIN READ", "BEGIN,", "COMMIT,", "ABORT;", "STARTTRANSACTION",
       "BEGIN TRANSACTION TRANSACTION", "BEGIN WORK WORK", "START TRANSACTION TRANSACTION", "END AND CHAIN NOW", "ROLLBACK AND NO CHAIN X",
       "COMMIT WORK TRANSACTION", "ROLLBACK TO S1", "BEGIN TRANSACTION,READ WRITE" })
   void otherTextIsNotRecognized(final String text) {
     assertThat(PostgresTransactionStatement.parse(text)).as(text).isNull();
+  }
+
+  @ParameterizedTest
+  @CsvSource(delimiter = '|', textBlock = """
+      SAVEPOINT a                                 | SAVEPOINT   | a
+      savepoint Sa_Savepoint_1                    | SAVEPOINT   | sa_savepoint_1
+      SAVEPOINT "_pg3_1"                          | SAVEPOINT   | _pg3_1
+      SAVEPOINT "s1""X"                           | SAVEPOINT   | s1"X
+      SAVEPOINT"a"                                | SAVEPOINT   | a
+      RELEASE a                                   | RELEASE     | a
+      RELEASE SAVEPOINT "A b"                     | RELEASE     | A b
+      RELEASE savepoint                           | RELEASE     | savepoint
+      SAVEPOINT `JDBC name`                       | SAVEPOINT   | JDBC name
+      ROLLBACK TO a                               | ROLLBACK_TO | a
+      rollback work to savepoint a                | ROLLBACK_TO | a
+      ROLLBACK TRANSACTION TO a                   | ROLLBACK_TO | a
+      /* c */ SAVEPOINT a -- d                    | SAVEPOINT   | a
+      SAVEPOINT "a--b" /* c */                    | SAVEPOINT   | a--b
+      """)
+  void savepointStatements(final String text, final PostgresPortal.TransactionControl control, final String name) {
+    final PostgresTransactionStatement statement = PostgresTransactionStatement.parseSavepoint(text);
+    assertThat(statement.control).isEqualTo(control);
+    assertThat(statement.savepoint).isEqualTo(name);
+    assertThat(statement.endsBlock()).isFalse();
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = { "", "SAVEPOINT", "SAVEPOINTa", "SAVEPOINT a b", "ROLLBACK", "ROLLBACK TO", "ABORT TO a", "RELEASE",
+      "SELECT 1", "SET x = 'savepoint a'", "SAVEPOINT 'a'" })
+  void otherTextIsNoSavepointStatement(final String text) {
+    assertThat(PostgresTransactionStatement.parseSavepoint(text)).as(text).isNull();
   }
 
   @Test

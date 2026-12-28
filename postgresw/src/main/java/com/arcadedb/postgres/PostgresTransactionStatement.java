@@ -20,6 +20,8 @@ package com.arcadedb.postgres;
 
 import com.arcadedb.database.Database;
 
+import java.util.Locale;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
@@ -36,10 +38,13 @@ import java.util.regex.Pattern;
  * {@code [ NOT ] DEFERRABLE}, the same modes {@code SET TRANSACTION} takes, parsed by the same
  * {@link #isolationOfModes} so both refuse the same things the same way.
  * <p>
+ * {@code SAVEPOINT name}, {@code RELEASE [ SAVEPOINT ] name} and {@code ROLLBACK [ WORK | TRANSACTION ] TO [ SAVEPOINT ] name}
+ * are read by {@link #parseSavepoint}.
+ * <p>
  * A statement PostgreSQL would accept but this server cannot honor - {@code READ ONLY}, {@code SERIALIZABLE},
  * {@code AND CHAIN} - is recognized with a {@link #refusal()} (SQLSTATE {@code 0A000}) rather than left to the SQL
  * grammar to refuse as a syntax error. Text that is none of these shapes - a comment, {@code BEGIN ISOLATION
- * READ_COMMITTED}, {@code COMMIT RETRY 3}, {@code ROLLBACK TO SAVEPOINT} - is not recognized at all, so the caller's
+ * READ_COMMITTED}, {@code COMMIT RETRY 3} - is not recognized at all, so the caller's
  * grammar fallback (issue #8273) still sees ArcadeDB's own spellings.
  */
 final class PostgresTransactionStatement {
@@ -48,20 +53,43 @@ final class PostgresTransactionStatement {
   private static final Pattern WHITESPACE     = Pattern.compile("\\s+");
   private static final Pattern MODE_SEPARATOR = Pattern.compile("[\\s,]+");
   private static final Pattern EMPTY_MODE     = Pattern.compile(",\\s*,");
+  private static final Pattern SAVEPOINT      = Pattern.compile(
+      "(?:(SAVEPOINT)|(RELEASE)(?:\\s+SAVEPOINT)?|ROLLBACK(?:\\s+(?:WORK|TRANSACTION))?\\s+TO(?:\\s+SAVEPOINT)?)"
+          // a quoted name reaches a session of sql between backticks
+          + "(?:\\s+|(?=[\"`]))(\"(?:[^\"]++|\"\")++\"|`[^`]+`|[\\p{L}_][\\p{L}\\p{M}\\p{N}_$]*)", Pattern.CASE_INSENSITIVE);
 
   final PostgresPortal.TransactionControl    control;
   /** The level a BEGIN / START TRANSACTION asked for, or null for the database default. */
   final Database.TRANSACTION_ISOLATION_LEVEL isolation;
   /** The command tag PostgreSQL answers this statement with. */
   final String                               tag;
+  /** True for a BEGIN / START TRANSACTION that asked for {@code READ ONLY} and was accepted with it. */
+  final boolean                              readOnly;
   private final PostgresSessionSettings.SettingException refusal;
+  /** The name a savepoint statement gives, folded as PostgreSQL folds an identifier; null for every other statement. */
+  String                                             savepoint;
 
   private PostgresTransactionStatement(final PostgresPortal.TransactionControl control,
       final Database.TRANSACTION_ISOLATION_LEVEL isolation, final String tag, final PostgresSessionSettings.SettingException refusal) {
+    this(control, isolation, tag, refusal, false);
+  }
+
+  private PostgresTransactionStatement(final PostgresPortal.TransactionControl control,
+      final Database.TRANSACTION_ISOLATION_LEVEL isolation, final String tag, final PostgresSessionSettings.SettingException refusal,
+      final boolean readOnly) {
     this.control = control;
     this.isolation = isolation;
     this.tag = tag;
     this.refusal = refusal;
+    this.readOnly = readOnly;
+  }
+
+  /**
+   * A savepoint statement as {@link PostgresCommandTag} reads its tag: the verb of {@code SAVEPOINT} and {@code RELEASE} is
+   * followed by the name.
+   */
+  String commandText() {
+    return control == PostgresPortal.TransactionControl.ROLLBACK_TO ? tag : tag + " " + savepoint;
   }
 
   /**
@@ -85,7 +113,8 @@ final class PostgresTransactionStatement {
    * accepts while the block is aborted.
    */
   boolean endsBlock() {
-    return refusal == null && control != PostgresPortal.TransactionControl.BEGIN;
+    return refusal == null
+        && (control == PostgresPortal.TransactionControl.COMMIT || control == PostgresPortal.TransactionControl.ROLLBACK);
   }
 
   /**
@@ -96,6 +125,85 @@ final class PostgresTransactionStatement {
    * @return the statement, or null when the text is not one of the shapes above
    */
   static PostgresTransactionStatement parse(final String upperCaseText) {
+    return parse(upperCaseText, false);
+  }
+
+  /**
+   * A transaction-control statement of the {@code postgresql} language (fork issue #236): read as PostgreSQL reads it, so a
+   * comment is white space, and with {@code BEGIN READ ONLY}, whose block the protocol keeps from writing.
+   *
+   * @param upperCaseText the statement upper-cased, trimmed and without its trailing {@code ;}
+   */
+  static PostgresTransactionStatement parseOfLanguage(final String upperCaseText) {
+    return parse(mayBeOne(upperCaseText) ? PostgresStatementText.withoutComments(upperCaseText) : upperCaseText, true);
+  }
+
+  /**
+   * {@code SAVEPOINT}, {@code RELEASE} or {@code ROLLBACK TO}, with comments read as white space.
+   *
+   * @param statement the statement as sent, trimmed and without its trailing {@code ;}: the case of a quoted name matters
+   *
+   * @return the statement, or null when the text is none of them
+   */
+  static PostgresTransactionStatement parseSavepoint(final String statement) {
+    if (statement.isEmpty())
+      return null;
+    // Cheap rejection first: this runs on every statement the wire dispatches, comments and all, so nothing is copied before the
+    // first word is one of these
+    final int word = firstWord(statement);
+    if (!statement.regionMatches(true, word, "SAVEPOINT", 0, 9) && !statement.regionMatches(true, word, "RELEASE", 0, 7)
+        && !statement.regionMatches(true, word, "ROLLBACK", 0, 8))
+      return null;
+    final Matcher matcher = SAVEPOINT.matcher(PostgresStatementText.withoutComments(statement));
+    if (!matcher.matches())
+      return null;
+    final PostgresPortal.TransactionControl control = matcher.group(1) != null ? PostgresPortal.TransactionControl.SAVEPOINT
+        : matcher.group(2) != null ? PostgresPortal.TransactionControl.RELEASE : PostgresPortal.TransactionControl.ROLLBACK_TO;
+    final String tag = control == PostgresPortal.TransactionControl.ROLLBACK_TO ? "ROLLBACK" : control.name();
+    final PostgresTransactionStatement parsed = new PostgresTransactionStatement(control, null, tag, null);
+    final String name = matcher.group(3);
+    parsed.savepoint = switch (name.charAt(0)) {
+      case '"' -> name.substring(1, name.length() - 1).replace("\"\"", "\"");
+      case '`' -> name.substring(1, name.length() - 1);
+      default -> name.toLowerCase(Locale.ROOT);
+    };
+    return parsed;
+  }
+
+  /** Where the first word of the text begins, behind white space and comments. */
+  static int firstWord(final String text) {
+    int depth = 0;
+    int i = 0;
+    while (i < text.length()) {
+      final char c = text.charAt(i);
+      final char next = i + 1 < text.length() ? text.charAt(i + 1) : 0;
+      if (c == '/' && next == '*') {
+        ++depth;
+        i += 2;
+      } else if (depth > 0) {
+        if (c == '*' && next == '/') {
+          --depth;
+          ++i;
+        }
+        ++i;
+      } else if (c == '-' && next == '-') {
+        while (i < text.length() && text.charAt(i) != '\n' && text.charAt(i) != '\r')
+          ++i;
+      } else if (Character.isWhitespace(c))
+        ++i;
+      else
+        break;
+    }
+    return i;
+  }
+
+  /** Whether the first word starts as a transaction statement does: a statement that does not is not copied to look further. */
+  private static boolean mayBeOne(final String upperCaseText) {
+    final int at = firstWord(upperCaseText);
+    return at < upperCaseText.length() && "ABCERS".indexOf(upperCaseText.charAt(at)) >= 0;
+  }
+
+  private static PostgresTransactionStatement parse(final String upperCaseText, final boolean readOnlySupported) {
     if (upperCaseText.isEmpty())
       return null;
     // Cheap rejection first: this runs on every statement the wire dispatches
@@ -114,9 +222,9 @@ final class PostgresTransactionStatement {
     // Matched in place, so a statement that only shares a first letter with a keyword (SELECT, CREATE, SET...)
     // allocates nothing
     if (isKeyword(upperCaseText, keywordEnd, "BEGIN"))
-      return begin(upperCaseText, "BEGIN", restOf(upperCaseText, keywordEnd), true);
+      return begin(upperCaseText, "BEGIN", restOf(upperCaseText, keywordEnd), true, readOnlySupported);
     if (isKeyword(upperCaseText, keywordEnd, "START"))
-      return begin(upperCaseText, TAG_START_TRANSACTION, restOf(upperCaseText, keywordEnd), false);
+      return begin(upperCaseText, TAG_START_TRANSACTION, restOf(upperCaseText, keywordEnd), false, readOnlySupported);
     if (isKeyword(upperCaseText, keywordEnd, "COMMIT"))
       return end(PostgresPortal.TransactionControl.COMMIT, "COMMIT", restOf(upperCaseText, keywordEnd));
     if (isKeyword(upperCaseText, keywordEnd, "END"))
@@ -137,7 +245,7 @@ final class PostgresTransactionStatement {
   }
 
   private static PostgresTransactionStatement begin(final String query, final String tag, final String rest,
-      final boolean transactionKeywordOptional) {
+      final boolean transactionKeywordOptional, final boolean readOnlySupported) {
     // PostgreSQL separates the modes with a comma OR with whitespace (transaction_mode_list : item | list ',' item |
     // list item), so both are separators here. A comma that separates nothing - leading, trailing or doubled - is a
     // syntax error in PostgreSQL, and is left to the grammar here, which refuses it the same way
@@ -157,8 +265,10 @@ final class PostgresTransactionStatement {
       return null;
 
     final String isolationName;
+    // Set by the last READ ONLY or READ WRITE of the list; null when a read-only block cannot be opened here
+    final boolean[] readOnly = readOnlySupported ? new boolean[1] : null;
     try {
-      isolationName = isolationOfModes(query, tokens, i);
+      isolationName = isolationOfModes(query, tokens, i, readOnly);
     } catch (final PostgresSessionSettings.SettingException e) {
       if (PostgresCopyStatement.SQLSTATE_SYNTAX_ERROR.equals(e.sqlState))
         // Not PostgreSQL's spelling: left to the SQL grammar, which accepts ArcadeDB's own (BEGIN ISOLATION <level>)
@@ -166,12 +276,13 @@ final class PostgresTransactionStatement {
       return new PostgresTransactionStatement(PostgresPortal.TransactionControl.BEGIN, null, tag, e);
     }
 
+    final boolean refusesWrites = readOnly != null && readOnly[0];
     if (isolationName == null)
-      return new PostgresTransactionStatement(PostgresPortal.TransactionControl.BEGIN, null, tag, null);
+      return new PostgresTransactionStatement(PostgresPortal.TransactionControl.BEGIN, null, tag, null, refusesWrites);
     return switch (isolationName) {
       case "repeatable read" ->
           new PostgresTransactionStatement(PostgresPortal.TransactionControl.BEGIN, Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ, tag,
-              null);
+              null, refusesWrites);
       case "serializable" -> new PostgresTransactionStatement(PostgresPortal.TransactionControl.BEGIN, null, tag,
           new PostgresSessionSettings.SettingException(
               "transaction isolation level \"serializable\" is not supported by this server: transactions run at \"read committed\" or \"repeatable read\"",
@@ -179,7 +290,7 @@ final class PostgresTransactionStatement {
       // READ UNCOMMITTED behaves as READ COMMITTED, as in PostgreSQL
       case "read committed", "read uncommitted" ->
           new PostgresTransactionStatement(PostgresPortal.TransactionControl.BEGIN, Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED, tag,
-              null);
+              null, refusesWrites);
       default -> throw new IllegalStateException("Unmapped transaction isolation level '" + isolationName + "'");
     };
   }
@@ -217,7 +328,8 @@ final class PostgresTransactionStatement {
   /**
    * The isolation level a list of transaction modes asks for, spelled as PostgreSQL reports it (e.g.
    * {@code read committed}), or null when it names none. {@code READ WRITE} and {@code [NOT] DEFERRABLE} change nothing
-   * here ({@code DEFERRABLE} only matters to a SERIALIZABLE READ ONLY transaction), and {@code READ ONLY} is refused.
+   * here ({@code DEFERRABLE} only matters to a SERIALIZABLE READ ONLY transaction), and {@code READ ONLY} is refused unless
+   * the caller can keep a block from writing.
    *
    * @param query  the whole statement, for the syntax-error message
    * @param tokens the statement split on whitespace and commas
@@ -227,6 +339,10 @@ final class PostgresTransactionStatement {
    *                                                  {@code READ ONLY}
    */
   static String isolationOfModes(final String query, final String[] tokens, final int from) {
+    return isolationOfModes(query, tokens, from, null);
+  }
+
+  private static String isolationOfModes(final String query, final String[] tokens, final int from, final boolean[] readOnly) {
     String isolation = null;
     int i = from;
     while (i < tokens.length) {
@@ -254,11 +370,13 @@ final class PostgresTransactionStatement {
         if (i >= tokens.length)
           throw syntaxError(query);
         final String access = tokens[i++];
-        if ("ONLY".equals(access))
+        if (!"ONLY".equals(access) && !"WRITE".equals(access))
+          throw syntaxError(query);
+        if (readOnly != null)
+          readOnly[0] = "ONLY".equals(access);
+        else if ("ONLY".equals(access))
           throw new PostgresSessionSettings.SettingException(PostgresSessionSettings.READ_ONLY_NOT_SUPPORTED,
               PostgresSessionSettings.SQLSTATE_FEATURE_NOT_SUPPORTED);
-        if (!"WRITE".equals(access))
-          throw syntaxError(query);
       }
       case "NOT" -> {
         if (i >= tokens.length || !"DEFERRABLE".equals(tokens[i++]))

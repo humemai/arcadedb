@@ -51,6 +51,8 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.QueryEngine;
+import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
+import com.arcadedb.query.postgresql.SessionState;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.RetryBackoff;
 import com.arcadedb.utility.StringUtils;
@@ -923,7 +925,13 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
           taskBatchTxForwardedWrites = taskBatchTx != null ? taskBatchTx.getWritesCommittedByAnotherNode() : 0;
         }
 
-        executeAsSubmitter(message);
+        // A task, and its own callbacks, begin with no session of the postgresql language (fork issue #752)
+        final SessionState previousSession = SessionState.suspend();
+        try {
+          executeAsSubmitter(message);
+        } finally {
+          SessionState.resume(previousSession);
+        }
 
         if (!nested) {
           // #7615: only a message that is still sitting on the (still active) shared batch transaction
@@ -1159,8 +1167,10 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
           // replay. The rollback took back only the rest, so one more replay would apply the durable part a second time.
           // Checked first, whatever the failure: a retryable conflict is turned into one nobody retries as is, anything else
           // is kept as it is (notReplayable() returns it unchanged)
-          if (TransactionContext.isPartiallyCommitted(replayTx, replayTxCommitCount)) {
-            if (e instanceof final ArcadeDBException conflict)
+          final boolean partiallyCommitted = TransactionContext.isPartiallyCommitted(replayTx, replayTxCommitCount);
+          takeBackSchemaChanges();
+          if (partiallyCommitted) {
+            if (TransactionRetryPolicy.conflictOf(e) instanceof final ArcadeDBException conflict)
               lastFailure = TransactionContext.notReplayable(conflict, "Replay of the async batch", replayTx, replayTxCommitCount);
             // That commit moved the count the running task's snapshot compares against (#7667), which would read it as the
             // task committing the batch and drop the notification below. Part of the batch is not durable: its tasks are told
@@ -1190,6 +1200,18 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
       if (lastFailure instanceof final Error err)
         throw err;
       throw new RuntimeException(lastFailure);
+    }
+
+    /**
+     * Takes back what the postgresql statements of the rolled-back batch changed beside it, such as the counters that a
+     * {@code TRUNCATE ... RESTART IDENTITY} restarted, before the batch is replayed (fork issue #824).
+     */
+    private void takeBackSchemaChanges() {
+      final long commits = taskBatchTx != null ? taskBatchTx.getLocalCommitCount() : 0;
+      PostgreSQLQueryEngine.afterRollback(database);
+      // these commits are not of the running task, which sharedBatchCommittedDuringTask() would take them for
+      if (taskBatchTx != null)
+        taskBatchTxCommitCount += taskBatchTx.getLocalCommitCount() - commits;
     }
 
     private void delayBeforeReplay(final int retry, final ContextConfiguration configuration) {

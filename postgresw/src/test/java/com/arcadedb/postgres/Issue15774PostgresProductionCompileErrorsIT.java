@@ -175,6 +175,21 @@ class Issue15774PostgresProductionCompileErrorsIT extends PostgresWireProtocolTe
     assertThat(inProduction(protocol, "{cypher}COPY (MATCH (n) RETURN m) TO STDOUT").get('M')).contains("Variable 'm' not defined");
   }
 
+  /**
+   * Fork issue #913: an error of the postgresql language is worded as PostgreSQL words it in production mode too, with the same
+   * SQLSTATE and position, also now that the engine marks what it refused to parse.
+   */
+  @ParameterizedTest
+  @EnumSource(Protocol.class)
+  void postgresqlSyntaxErrorIsTheSameInBothModes(final Protocol protocol) throws Exception {
+    final Map<Character, String> development = withMode("development", protocol, "{postgresql}SELEC 1");
+    final Map<Character, String> production = inProduction(protocol, "{postgresql}SELEC 1");
+
+    assertThat(production.get('C')).isEqualTo("42601");
+    assertThat(production.get('M')).contains("SELEC").isEqualTo(development.get('M'));
+    assertThat(production.get('P')).isNotNull().isEqualTo(development.get('P'));
+  }
+
   /** The SQLSTATE is what a driver branches on: revealing the text changes nothing of it. */
   @ParameterizedTest
   @EnumSource(Protocol.class)

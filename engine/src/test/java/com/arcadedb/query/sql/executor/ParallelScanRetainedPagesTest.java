@@ -62,7 +62,7 @@ class ParallelScanRetainedPagesTest extends TestHelper {
   // THE POOL, PLUS FOR EVERY WORKER THE BATCH IT MAY QUEUE PAST THE LIMIT (THE ROOM IS CHECKED BEFORE A BATCH IS LOADED) AND THE PAGE
   // THAT CLOSES IT, PLUS THE SAME FOR THE UNIT THE CONSUMER WAITS ON, ALWAYS ADMITTED, AND FOR THE BATCH THE CONSUMER HAS
   private final long        bound       =
-      POOL_MB * 1024L * 1024 + (ParallelScanProducerPool.getInstance().getMaxParallelism() + 2L) * (BATCH_BYTES + PAGE_BYTES);
+      POOL_MB * 1024L * 1024 + (ParallelScanProducerPool.getInstance().getScanWidth() + 2L) * (BATCH_BYTES + PAGE_BYTES);
   // THE KEPT ROWS SIT ON FAR MORE PAGES THAN THE BOUND ALLOWS, HOWEVER MANY WORKERS THE MACHINE HAS
   private final int         rows        = KEEP_EVERY * Math.max(960, (int) (3 * bound / PAGE_BYTES));
 

@@ -1,0 +1,16 @@
+CREATE TABLE Person(id BIGINT PRIMARY KEY, first_name VARCHAR, last_name VARCHAR, gender VARCHAR, birth_year INTEGER, creation_year INTEGER, city_id BIGINT);
+CREATE TABLE City(id BIGINT PRIMARY KEY, name VARCHAR, country_id BIGINT);
+CREATE TABLE Country(id BIGINT PRIMARY KEY, name VARCHAR);
+CREATE TABLE Forum(id BIGINT PRIMARY KEY, title VARCHAR, moderator_id BIGINT);
+CREATE TABLE Tag(id BIGINT PRIMARY KEY, name VARCHAR, tagclass_id BIGINT);
+CREATE TABLE TagClass(id BIGINT PRIMARY KEY, name VARCHAR);
+CREATE TABLE Knows(person1_id BIGINT, person2_id BIGINT, since_year INTEGER);
+CREATE TABLE HasInterest(person_id BIGINT, tag_id BIGINT);
+INSERT INTO Country VALUES (1, 'India'), (2, 'China'), (3, 'Germany'), (4, 'Brazil');
+INSERT INTO City VALUES (10, 'Mumbai', 1), (11, 'Delhi', 1), (12, 'Beijing', 2), (13, 'Berlin', 3), (14, 'Sao Paulo', 4);
+INSERT INTO TagClass VALUES (1, 'Person'), (2, 'OfficeHolder'), (3, 'MusicalArtist'), (4, 'Place');
+INSERT INTO Tag VALUES (100, 'Mahatma_Gandhi', 2), (101, 'Angela_Merkel', 2), (102, 'The_Beatles', 3), (103, 'Madonna', 3), (104, 'Paris', 4), (105, 'Lula', 2);
+INSERT INTO Person VALUES (933, 'Ana', 'Rao', 'male', 1985, 2010, 10), (934, 'Bo', 'Li', 'female', 1987, 2012, 11), (935, 'Chen', 'Silva', 'male', 1976, 2010, 12), (936, 'Dev', 'Kumar', 'female', 2001, 2012, 13), (1004, 'Eli', 'Muller', 'male', 1978, 2011, 14), (1005, 'Fay', 'Wang', 'female', 1993, 2010, 10), (1006, 'Gita', 'Singh', 'male', 2004, 2012, 11), (1007, 'Hans', 'Costa', 'female', 1981, 2010, 12), (1008, 'Ivo', 'Zhang', 'male', 1977, 2011, 13), (1009, 'Jun', 'Patel', 'female', 1988, 2010, 14), (1010, 'Kim', 'Ng', 'male', 1982, 2010, 10), (1011, 'Lena', 'Roy', 'female', 1992, 2011, 11);
+INSERT INTO Knows VALUES (933, 936, 2011), (933, 1006, 2011), (933, 1009, 2012), (934, 936, 2011), (934, 1008, 2011), (934, 1009, 2011), (934, 1011, 2010), (935, 1008, 2010), (935, 1010, 2012), (936, 1005, 2010), (936, 1009, 2010), (1004, 1006, 2012), (1004, 1008, 2011), (1006, 1008, 2012), (1007, 1010, 2011), (1009, 1010, 2011), (1009, 1011, 2012), (1010, 1011, 2011);
+INSERT INTO HasInterest VALUES (934, 100), (935, 102), (935, 103), (1004, 103), (1004, 104), (1004, 105), (1005, 102), (1006, 100), (1007, 102), (1008, 103), (1008, 104), (1009, 103), (1009, 105), (1010, 100), (1011, 102), (1011, 105);
+INSERT INTO Forum VALUES (1, 'Wall of Ana', 933), (2, 'Group about Madonna', 934), (3, 'Album 3 of Lula', 1005);

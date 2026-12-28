@@ -624,6 +624,36 @@ class PeerCapabilityRegistryTest {
     }
   }
 
+  /** A follower sends a regclass or regtype parameter as one only to a cluster whose every peer reads it. */
+  @Nested
+  class PostgresqlObjectParametersCapability {
+    @Test
+    void thisBuildAdvertisesTheForm() {
+      assertThat(PeerCapabilities.LOCAL).contains(PeerCapabilities.POSTGRESQL_OBJECT_PARAMETERS,
+          PeerCapabilities.POSTGRESQL_ENUM_ARRAY_PARAMETERS);
+    }
+
+    @Test
+    void theFormIsSentOnlyOnceEveryPeerAdvertisesItAndAMembershipChangeAsksAgain() {
+      final FakeRaftHAServer raft = FakeRaftHAServer.detached();
+      raft.returns("peersMissingCapability", List.of("old-peer"));
+      assertThat(raft.canForwardPostgresqlObjectParameters()).isFalse();
+      assertThat(raft.calls("peersMissingCapability")).extracting(call -> call.getFirst())
+          .contains(PeerCapabilities.POSTGRESQL_OBJECT_PARAMETERS);
+
+      raft.returns("peersMissingCapability", List.of());
+      raft.invalidatePostgresqlObjectParametersCapability();
+      assertThat(raft.canForwardPostgresqlObjectParameters()).isTrue();
+      // the same form carries the array of an enum type, so every peer has to read that too
+      assertThat(raft.calls("peersMissingCapability")).extracting(call -> call.getFirst())
+          .contains(PeerCapabilities.POSTGRESQL_ENUM_ARRAY_PARAMETERS);
+
+      raft.returns("peersMissingCapability", List.of("joined-peer"));
+      raft.invalidatePostgresqlObjectParametersCapability();
+      assertThat(raft.canForwardPostgresqlObjectParameters()).isFalse();
+    }
+  }
+
   /**
    * Issue #10856: a float or double array is written in its fixed-width form, which a build that predates it cannot read. On
    * a replicated database the record bytes reach every peer in the pages a transaction ships, so no node writes the form

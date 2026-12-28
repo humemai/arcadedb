@@ -30,6 +30,8 @@ import com.arcadedb.exception.ArcadeDBException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
+import com.arcadedb.query.postgresql.eval.PostgreSQLSerializationException;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.RetryBackoff;
 
@@ -142,7 +144,9 @@ public class DatabaseAsyncTransaction extends DatabaseAsyncAbstractTask {
         // OK
         break;
 
-      } catch (final NeedRetryException | DuplicatedKeyException e) {
+      } catch (final NeedRetryException | DuplicatedKeyException | PostgreSQLSerializationException e) {
+        final ArcadeDBException conflict = (ArcadeDBException) TransactionRetryPolicy.conflictOf(e);
+
         // RETRY: THE WHOLE FAMILY THE JAVADOC PROMISES, NOT ONLY A ConcurrentModificationException. A LockTimeoutException
         // FROM THE COMMIT'S OWN FILE LOCKS IS WHAT N WORKERS COMMITTING INTO THE SAME BUCKETS PRODUCE (#10759)
         lastException = e;
@@ -155,14 +159,19 @@ public class DatabaseAsyncTransaction extends DatabaseAsyncAbstractTask {
         // re-begins, so the rollback above took back only the remainder and a replay would apply the durable half
         // twice. Breaking out here hands the conflict to onErrorCallback and the caller through the tail below,
         // exactly as an exhausted retry budget does.
-        if (TransactionContext.isPartiallyCommitted(txAtStart, commitCountAtStart)) {
+        final boolean partiallyCommitted = TransactionContext.isPartiallyCommitted(txAtStart, commitCountAtStart);
+        // Now, as database.transaction() does: the next attempt or task must not meet them. The commits of this count on the
+        // transaction context, so it follows the check above
+        PostgreSQLQueryEngine.afterRollback(database);
+
+        if (partiallyCommitted) {
           LogManager.instance().log(this, Level.WARNING,
               "Async transaction on database '%s' committed part of its work before failing (a statement with a BATCH "
                   + "boundary, or a write forwarded to the leader): NOT retrying, because replaying it would apply the "
                   + "already durable half a second time. Propagating the conflict to the caller",
               null, database.getName());
           // Not as the retryable conflict it is, which the caller would retry anyway (#13251)
-          lastException = TransactionContext.notReplayable(e, "Async transaction", txAtStart, commitCountAtStart);
+          lastException = TransactionContext.notReplayable(conflict, "Async transaction", txAtStart, commitCountAtStart);
           break;
         }
 
@@ -184,6 +193,7 @@ public class DatabaseAsyncTransaction extends DatabaseAsyncAbstractTask {
         // otherwise takes a task that never committed for one that did
         if (database.getTransaction().isActive())
           database.rollback();
+        PostgreSQLQueryEngine.afterRollback(database);
 
         // NOT reported to the executor-wide onError() here: the exception is rethrown below and the worker loop reports it
         // there (AsyncThread#runTask), so calling it here too told that callback about the one failure twice

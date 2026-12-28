@@ -1029,6 +1029,15 @@ public class Console {
         if (resultSet == null)
             return;
 
+        // THE OUTPUT STOPS AT ITS LIMIT, AND A RESULT CAN HOLD A TEMPORARY FILE UNTIL ITS LAST ROW IS READ
+        try {
+            printResult(resultSet, beginTime);
+        } finally {
+            resultSet.close();
+        }
+    }
+
+    private void printResult(final ResultSet resultSet, final long beginTime) {
         final long elapsed;
 
         Boolean expandOnThisQuery = expandResultSet;

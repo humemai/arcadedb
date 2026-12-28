@@ -124,7 +124,7 @@ public class LocalTransactionExplicitLock implements TransactionExplicitLock {
     addExternalBucketOf(associatedType, bucket.getFileId());
     addVertexCompanionsOf(bucket);
     if (associatedType != null)
-      for (final var typeIndex : associatedType.getAllIndexes(true))
+      for (final var typeIndex : associatedType.getMaintainedIndexes(true))
         for (final IndexInternal idx : typeIndex.getIndexesOnBuckets())
           addIndexFileIds(idx);
   }
@@ -138,7 +138,7 @@ public class LocalTransactionExplicitLock implements TransactionExplicitLock {
       checkWriteGrantsPolymorphic(user, type, new HashSet<>());
 
     // Lock all indexes for this type
-    for (final var typeIndex : type.getAllIndexes(true))
+    for (final var typeIndex : type.getMaintainedIndexes(true))
       for (final IndexInternal idx : typeIndex.getIndexesOnBuckets())
         addIndexFileIds(idx);
 
