@@ -1120,6 +1120,37 @@ class PostgresTypeCatalogTest {
     }
 
     @Test
+    void emptyArraysDoNotChangeTheElementTypeOfOtherRows() {
+      for (final String order : List.of("asc", "desc")) {
+        final PostgresCatalog.Answer answer = resolve("select array(select z.oid from pg_type z "
+            + "where z.oid = 23 and t.oid = 23) as ids from pg_type t where t.oid in (23, 25) order by t.oid " + order);
+        assertThat(answer.rows).extracting(row -> row.get("ids")).containsExactlyInAnyOrder(List.of(23), List.of());
+        assertThat(answer.columns.get("ids")).isSameAs(PostgresType.ARRAY_INT);
+      }
+    }
+
+    @Test
+    void allNullArrayDoesNotTurnIntegersIntoText() {
+      final PostgresCatalog.Answer answer = resolve("select array[case when t.oid = 23 then t.oid else null end] as ids "
+          + "from pg_type t where t.oid in (23, 25) order by t.oid");
+      assertThat(answer.rows).extracting(row -> row.get("ids")).containsExactly(List.of(23), Collections.singletonList(null));
+      assertThat(answer.columns.get("ids")).isSameAs(PostgresType.ARRAY_INT);
+      assertThat(resolve("select array[null] as ids from pg_database").columns.get("ids")).isSameAs(PostgresType.ARRAY_TEXT);
+    }
+
+    @Test
+    void hiddenNameCannotSilentlyDisableAFilter() {
+      assertThat(resolve("select c.relname from pg_class c where pg_class.relname = 'Missing'"))
+          .isSameAs(PostgresCatalog.DECLINED);
+    }
+
+    @Test
+    void hiddenNameCannotSilentlyDisableASubqueryFilter() {
+      assertThat(resolve("select c.relname from pg_class c where exists "
+          + "(select 1 from pg_attribute a where pg_attribute.attrelid = c.oid)")).isSameAs(PostgresCatalog.DECLINED);
+    }
+
+    @Test
     void unnestKeepsWideIntegersInBinaryArrayResultsAcrossBindings() {
       final PostgresCatalog.Answer answer = resolve("select array[k.x] as xs from pg_type t left join pg_class c on c.oid = t.typrelid, "
           + "unnest(array[coalesce(c.relnatts, 3000000000)]) k(x) where t.oid = 23 or c.relname = 'Person' order by k.x");

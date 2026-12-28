@@ -1386,6 +1386,8 @@ public class PostgresCatalog {
       final boolean nested) {
     try {
       return resolveStatement(tokens, context, null, nested);
+    } catch (final HiddenRelation e) {
+      return DECLINED;
     } catch (final PostgresCatalogExpression.BudgetExceeded e) {
       if (nested)
         return null;
@@ -2126,7 +2128,7 @@ public class PostgresCatalog {
       public Object column(final String qualifier, final String name) {
         if (owner(qualifier, name) >= 0)
           throw needsBinding;
-        return outer == null ? PostgresCatalogExpression.UNKNOWN : outer.column(qualifier, name);
+        return outerColumn(left, outer, qualifier, name);
       }
     }
     final Inputs inputs = new Inputs();
@@ -5041,6 +5043,7 @@ public class PostgresCatalog {
   /** Sample the first non-null value, widening integral columns before the binary writer commits to a width. */
   private static PostgresType sampledType(final String key, final List<Map<String, Object>> rows) {
     PostgresType type = null;
+    PostgresType fallback = PostgresType.VARCHAR;
     for (final Map<String, Object> row : rows) {
       final Object value = row.get(key);
       if (value == null)
@@ -5048,6 +5051,12 @@ public class PostgresCatalog {
       // An int2vector or oidvector travels as text, see textOfVectors.
       final PostgresType sampled = value instanceof PostgresCatalogIndexes.Vector ? PostgresType.VARCHAR :
           PostgresType.getTypeForValue(value);
+      // An empty array or one containing only NULLs gives no evidence about the element type.
+      if (sampled == PostgresType.ARRAY_TEXT && value instanceof Collection<?> elements
+          && elements.stream().allMatch(java.util.Objects::isNull)) {
+        fallback = PostgresType.ARRAY_TEXT;
+        continue;
+      }
       final PostgresType next = sampled.isArrayType() || sampled.isNativeScalarType() ? sampled : PostgresType.VARCHAR;
       type = type == null ? next : PostgresType.mergeTypes(type, next, false);
       // A later binding can widen an integer or an array of integers. getTypeForValue
@@ -5055,7 +5064,7 @@ public class PostgresCatalog {
       if (type != PostgresType.SMALLINT && type != PostgresType.INTEGER && type != PostgresType.ARRAY_INT)
         return type;
     }
-    return type == null ? PostgresType.VARCHAR : type;
+    return type == null ? fallback : type;
   }
 
   /**
@@ -5354,6 +5363,20 @@ public class PostgresCatalog {
     return index < 0 ? null : from.get(index);
   }
 
+  private static final class HiddenRelation extends RuntimeException {
+  }
+
+  /** An alias hides the original relation name in this scope. An outer query may still own it.
+   * If no scope does, decline the entire statement: a tolerant filter would otherwise keep every row. */
+  private static Object outerColumn(final List<FromEntry> from, final RowResolver outer, final String qualifier, final String name) {
+    final Object value = outer == null ? PostgresCatalogExpression.UNKNOWN : outer.column(qualifier, name);
+    if (value == PostgresCatalogExpression.UNKNOWN && qualifier != null)
+      for (final FromEntry entry : from)
+        if (entry.alias != null && (qualifier.equals(entry.relation) || endsWithQualified(entry.relation, qualifier)))
+          throw new HiddenRelation();
+    return value;
+  }
+
   private static int entryIndex(final List<FromEntry> from, final String qualifier) {
     // An entry goes by its alias, and one without an alias by the name of its relation: in "pg_namespace AS n_ref ... JOIN
     // pg_namespace ON pg_namespace.oid = ..." the qualified name is the second entry, whose alias does not hide it
@@ -5468,7 +5491,7 @@ public class PostgresCatalog {
       if (qualifier != null) {
         final int index = entryIndex(from, qualifier);
         if (index < 0)
-          return outer != null ? outer.column(qualifier, name) : PostgresCatalogExpression.UNKNOWN;
+          return outerColumn(from, outer, qualifier, name);
         final Map<String, Object> columns = row.columnsOf(from, index);
         if (columns == null || !columns.containsKey(name) || row.isAmbiguous(columns, name))
           return PostgresCatalogExpression.UNKNOWN;
