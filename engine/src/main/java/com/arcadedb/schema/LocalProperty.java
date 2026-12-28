@@ -31,6 +31,7 @@ import com.arcadedb.serializer.json.JSONObject;
 
 import java.util.*;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
@@ -101,6 +102,18 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
    */
   public Property setDefaultValueOf(final Property declared, final Object defaultValue) {
     return setDefaultValue(defaultValue, declared.toJSON().getString(DEFAULT_CREATOR, null), false);
+  }
+
+  /** Captures the declaration before ALTER changes it in place. Undo can find a recreated property under the old name. */
+  public Consumer<Property> snapshotDefault() {
+    final DefaultValue captured = defaultValue;
+    final Object value = captured.value() == DEFAULT_NOT_SET ? null : captured.value();
+    return target -> {
+      if (target instanceof LocalProperty local)
+        local.setDefaultValue(value, captured.creator(), false);
+      else
+        target.setDefaultValue(value);
+    };
   }
 
   /** Sets the default the schema file holds, with the creator it holds. */

@@ -20,12 +20,14 @@ package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalDocumentType;
+import com.arcadedb.schema.LocalProperty;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
@@ -33,7 +35,15 @@ import java.util.function.Supplier;
  * and {@code RENAME COLUMN} (fork issue #230).
  */
 record PropertySnapshot(Type type, String ofType, boolean mandatory, boolean notNull, boolean readOnly, boolean hidden,
-    boolean external, String compression, Object defaultDefinition, String min, String max, String regexp, Map<String, Object> custom) {
+    boolean external, String compression, Object defaultDefinition, Consumer<Property> restoreDefault,
+    String min, String max, String regexp, Map<String, Object> custom) {
+
+  static Consumer<Property> captureDefault(final Property property) {
+    if (property instanceof LocalProperty local)
+      return local.snapshotDefault();
+    final Object value = property.getDefaultValueDefinition();
+    return target -> target.setDefaultValue(value);
+  }
 
   static PropertySnapshot of(final Property property) {
     final Map<String, Object> custom = new LinkedHashMap<>();
@@ -41,13 +51,13 @@ record PropertySnapshot(Type type, String ofType, boolean mandatory, boolean not
       custom.put(key, property.getCustomValue(key));
     return new PropertySnapshot(property.getType(), property.getOfType(), property.isMandatory(), property.isNotNull(),
         property.isReadonly(), property.isHidden(), property.isExternal(), property.getCompression(),
-        property.getDefaultValueDefinition(), property.getMin(), property.getMax(), property.getRegexp(), custom);
+        property.getDefaultValueDefinition(), captureDefault(property), property.getMin(), property.getMax(), property.getRegexp(), custom);
   }
 
   /** The same property that a record may lack, which is how it is while the records get their values. */
   PropertySnapshot withoutNotNull() {
-    return new PropertySnapshot(type, ofType, false, false, readOnly, hidden, external, compression, defaultDefinition, min, max,
-        regexp, custom);
+    return new PropertySnapshot(type, ofType, false, false, readOnly, hidden, external, compression, defaultDefinition,
+        restoreDefault, min, max, regexp, custom);
   }
 
   /**
@@ -100,7 +110,7 @@ record PropertySnapshot(Type type, String ofType, boolean mandatory, boolean not
     if (regexp != null)
       property.setRegexp(regexp);
     if (defaultDefinition != null)
-      property.setDefaultValue(defaultDefinition);
+      restoreDefault.accept(property);
     if (mandatory)
       property.setMandatory(true);
     if (notNull)

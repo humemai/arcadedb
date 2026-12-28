@@ -73,6 +73,21 @@ class PropertyDefaultCreatorFieldTest extends TestHelper {
   }
 
   @Test
+  void postgresqlRenameAndRollbackKeepTheOriginalDefaultDeclaration() {
+    database.command("postgresql", "CREATE TABLE items (code text)").close();
+    restore(database.getSchema().getType("items").getProperty("code"), "uuid()", "bob");
+    database.command("postgresql", "ALTER TABLE items RENAME COLUMN code TO label").close();
+    assertThat(database.getSchema().getType("items").getProperty("label").toJSON().getString(FIELD)).isEqualTo("bob");
+
+    database.command("postgresql", "BEGIN").close();
+    database.command("postgresql", "ALTER TABLE items ALTER COLUMN label SET DEFAULT 'fixed'").close();
+    database.command("postgresql", "ROLLBACK").close();
+    final JSONObject restored = database.getSchema().getType("items").getProperty("label").toJSON();
+    assertThat(restored.getString("default")).isEqualTo("uuid()");
+    assertThat(restored.getString(FIELD)).isEqualTo("bob");
+  }
+
+  @Test
   void aChangeOfTheTypeOfThePropertyKeepsTheCreator() {
     database.command("sql", "CREATE VERTEX TYPE S").close();
     restore(database.getSchema().getType("S").createProperty("n", Type.INTEGER), "abs(-1)", "bob");
