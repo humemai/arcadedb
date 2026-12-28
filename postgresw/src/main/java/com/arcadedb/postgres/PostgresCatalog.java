@@ -21,6 +21,7 @@ package com.arcadedb.postgres;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.postgres.PostgresCatalogExpression.ArgumentKind;
 import com.arcadedb.postgres.PostgresCatalogSyntax.FromEntry;
 import com.arcadedb.postgres.PostgresCatalogSyntax.Join;
 import com.arcadedb.postgres.PostgresCatalogSyntax.SetOperation;
@@ -2034,6 +2035,30 @@ public class PostgresCatalog {
     return new JoinedEntry(names, rows, nullColumns(names));
   }
 
+  // The wire type alone does not distinguish an always-NULL array from a varchar. Index vectors are
+  // also rendered as text on the wire, while expressions see their elements.
+  private static boolean acceptsColumn(final FromEntry source, final String name, final ArgumentKind kind) {
+    if (kind == ArgumentKind.ELEMENT)
+      return true;
+    if (source.function != null || source.derived != null)
+      return kind == ArgumentKind.INTEGER && "generate_series".equals(source.function);
+    final PostgresType type = declaredType(source.relation, name);
+    if (kind == ArgumentKind.INTEGER)
+      return type == PostgresType.INTEGER || type == PostgresType.SMALLINT || type == PostgresType.LONG
+          || "pg_sequence".equals(source.relation) && !"seqcycle".equals(name);
+    return type.isArrayType() || switch (source.relation) {
+      case "pg_index" -> Set.of("indkey", "indoption", "indclass", "indcollation").contains(name);
+      case "pg_class" -> Set.of("reloptions", "relacl").contains(name);
+      case "pg_attribute" -> Set.of("attacl", "attoptions", "attfdwoptions").contains(name);
+      case "pg_proc" -> Set.of("proargtypes", "proallargtypes", "proargmodes", "proargnames", "protrftypes", "proconfig",
+          "proacl").contains(name);
+      case "pg_constraint" -> Set.of("conpfeqop", "conppeqop", "conffeqop", "confdelsetcols", "conexclop").contains(name);
+      case "pg_trigger" -> "tgattr".equals(name);
+      case "pg_policy" -> "polroles".equals(name);
+      default -> false;
+    };
+  }
+
   /** Table functions in FROM see the rows bound on their left, including the outer query in a correlated subquery. */
   private static JoinedEntry tableFunction(final FromEntry entry, final List<FromEntry> left, final JoinedEntry[] entries,
       final Context context, final RowResolver outer) {
@@ -2068,52 +2093,62 @@ public class PostgresCatalog {
     if (nullRow.size() != columns.size())
       return null;
 
-    // Resolve names before the join, even if its left input is empty. Do not execute a
-    // dependent expression on a synthetic NULL row: its bounds can differ from every real row.
-    final class Inputs implements PostgresCatalogExpression.Columns {
-      boolean dependent;
-      boolean valid = true;
-      boolean direct;
+    // Evaluate constants and uncorrelated subqueries once, so the join can index them. A subquery
+    // referring back to this same FROM clause is outside the supported slice. Never infer a series
+    // bound from a synthetic row of NULLs.
+    final class NeedsBinding extends RuntimeException {
+      NeedsBinding() {
+        super(null, null, false, false);
+      }
+    }
+    final NeedsBinding needsBinding = new NeedsBinding();
+    final class Inputs extends RowResolver {
 
-      @Override
-      public void column(final String qualifier, final String name) {
-        int index = -1;
+      Inputs() {
+        super(new Row(), null, left, context, outer);
+      }
+
+      int owner(final String qualifier, final String name) {
         if (qualifier != null)
-          index = entryIndex(left, qualifier);
-        else
-          for (int i = 0; i < left.size(); i++)
-            if (entries[i].nullRow().containsKey(name)) {
-              index = i;
-              break;
-            }
-        if (index < 0) {
-          valid &= outer != null && outer.column(qualifier, name) != PostgresCatalogExpression.UNKNOWN;
-          return;
-        }
-        dependent = true;
-        valid &= entries[index].nullRow().containsKey(name);
-        final FromEntry source = left.get(index);
-        if (direct && source.derived == null && source.function == null) {
-          final PostgresType type = declaredType(source.relation, name);
-          // pg_index vectors are arrays inside the evaluator and text only on the wire.
-          final boolean vector = "pg_index".equals(source.relation)
-              && Set.of("indkey", "indoption", "indclass", "indcollation").contains(name);
-          valid &= unnest ? vector || type.isArrayType()
-              : type == PostgresType.INTEGER || type == PostgresType.LONG || type == PostgresType.SMALLINT;
-        }
+          return entryIndex(left, qualifier);
+        for (int i = 0; i < left.size(); i++)
+          if (entries[i].nullRow().containsKey(name))
+            return i;
+        return -1;
+      }
+
+      boolean accepts(final PostgresCatalogExpression.ColumnReference ref, final ArgumentKind kind) {
+        final int index = owner(ref.qualifier, ref.name);
+        if (index < 0)
+          return outer != null && kind.accepts(outer.column(ref.qualifier, ref.name));
+        return entries[index].nullRow().containsKey(ref.name) && acceptsColumn(left.get(index), ref.name, kind);
       }
 
       @Override
-      public void anyColumn() {
-        dependent |= !left.isEmpty();
+      public Object column(final String qualifier, final String name) {
+        if (owner(qualifier, name) >= 0)
+          throw needsBinding;
+        return outer == null ? PostgresCatalogExpression.UNKNOWN : outer.column(qualifier, name);
       }
     }
     final Inputs inputs = new Inputs();
-    for (final PostgresCatalogExpression argument : arguments) {
-      inputs.direct = argument instanceof PostgresCatalogExpression.ColumnReference;
-      argument.collectColumns(inputs);
-      if (!inputs.valid)
-        return null;
+    final ArgumentKind kind = unnest ? ArgumentKind.ARRAY : ArgumentKind.INTEGER;
+    final Object[] constants = new Object[arguments.size()];
+    final List<Integer> dependent = new ArrayList<>();
+    for (int i = 0; i < arguments.size(); i++) {
+      final PostgresCatalogExpression argument = arguments.get(i);
+      try {
+        constants[i] = argument.evaluateCharged(inputs);
+        if (!kind.accepts(constants[i]))
+          return null;
+      } catch (final NeedsBinding lookup) {
+        // A nested query can bind its own table functions as well.
+        if (lookup != needsBinding)
+          throw lookup;
+        if (!argument.canBind(kind, inputs::accepts))
+          return null;
+        dependent.add(i);
+      }
     }
 
     final String[] keys = new String[left.size()];
@@ -2129,9 +2164,9 @@ public class PostgresCatalog {
       }
       // A later alias in this FROM clause cannot shadow a column from the outer query here.
       final RowResolver resolver = new RowResolver(rowIn, nulled, left, context, outer);
-      final List<Object> values = new ArrayList<>(arguments.size());
-      for (final PostgresCatalogExpression argument : arguments)
-        values.add(argument.evaluateCharged(resolver));
+      final List<Object> values = Arrays.asList(constants.clone());
+      for (final int i : dependent)
+        values.set(i, arguments.get(i).evaluateCharged(resolver));
       final List<List<?>> arrays = new ArrayList<>(width);
       if (unnest) {
         for (final Object value : values) {
@@ -2164,7 +2199,7 @@ public class PostgresCatalog {
       }
       return rows;
     };
-    if (inputs.dependent)
+    if (!dependent.isEmpty())
       return new JoinedEntry(columns, List.of(), nullRow, expand);
     try {
       return new JoinedEntry(columns, expand.rows(null, null), nullRow);

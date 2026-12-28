@@ -1105,6 +1105,28 @@ class PostgresTypeCatalogTest {
     }
 
     @Test
+    void uncorrelatedSubqueryKeepsTheSeriesIndex() {
+      assertThat(rowsOf("select t.typname, g.n from pg_type t join generate_series(1, "
+          + "(select 100000 from pg_database)) g(n) on g.n = t.oid")).contains(List.of("int4", 23L));
+    }
+
+    @Test
+    void refusesInvalidArgumentsBeforeFilteringTheLeftInput() {
+      for (final String function : List.of("unnest(array(select no_such_column from pg_class))",
+          "generate_series(1, no_such_function(t.oid))", "unnest(t.oid + 1)", "unnest(array[t.oid], 42)"))
+        assertThat(resolve("select k.x from pg_type t, " + function + " k(x) where t.oid = 0"))
+            .as(function).isSameAs(PostgresCatalog.DECLINED);
+    }
+
+    @Test
+    void nullArrayAndEmptyCatalogStillHaveAnElementType() {
+      assertThat(rowsOf("select c.relname, o.opt from pg_class c left join unnest(c.reloptions) o(opt) on true"))
+          .isNotEmpty().allMatch(row -> row.get(1) == null);
+      assertThat(rowsOf("select p.proname, a.t from pg_proc p, unnest(p.proargtypes) with ordinality a(t, n)")).isEmpty();
+      assertThat(rowsOf("select g.n from pg_sequence s, generate_series(1, s.seqcache) g(n)")).isEmpty();
+    }
+
+    @Test
     void seriesBoundsAreEvaluatedOnlyForRealRows() {
       assertThat(rowsOf("select g.n from pg_type t, generate_series(-t.oid, -22) g(n) where t.oid = 23"))
           .containsExactly(List.of(-23L), List.of(-22L));
