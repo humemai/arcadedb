@@ -389,6 +389,13 @@ public class PostgresNetworkExecutor extends Thread {
    */
   private final PreAuthConnectionGate.Ticket preAuthTicket;
 
+  /**
+   * {@code standard_conforming_strings} for the statement being served: the setting when its text was received, which may differ
+   * from the one of the session when a portal is run later (see {@link PostgresPortal#standardConformingStrings}). Set
+   * again by every message that reads a statement, and used only by the thread of the connection.
+   */
+  private boolean  statementConformingStrings = true;
+
   private Database database;
   private int      nextByte                   = 0;
   private boolean  reuseLastByte              = false;
@@ -942,6 +949,7 @@ public class PostgresNetworkExecutor extends Thread {
         refuseMissingPortal(portalName);
       return;
     }
+    statementConformingStrings = portal.standardConformingStrings;
 
     if (portal.copyStatement != null) {
       // A COPY returns no result set (issue #7188): a statement Describe still owes the parameter description, and
@@ -1504,6 +1512,7 @@ public class PostgresNetworkExecutor extends Thread {
         refuseMissingPortal(portalName);
         return;
       }
+      statementConformingStrings = portal.standardConformingStrings;
       if (refuseChangedColumns(portal))
         return;
 
@@ -1842,6 +1851,8 @@ public class PostgresNetworkExecutor extends Thread {
             failSimpleQuery("invalid message format: the query text is not terminated at the end of the message", "08P01");
           return;
         }
+        // Once for the whole message, as PostgreSQL reads it: a SET in it changes how the next message is read
+        statementConformingStrings = sessionSettings.standardConformingStrings();
         message = text;
         statements = splitSimpleQuery(text);
       } catch (final Exception e) {
@@ -1909,7 +1920,7 @@ public class PostgresNetworkExecutor extends Thread {
       // Refused again, and answered, by the statement itself
       return List.of(text);
     }
-    return PostgresQuotedIdentifierRewriter.splitStatements(text, sessionSettings.standardConformingStrings(), QUOTED_IDENTIFIERS);
+    return PostgresQuotedIdentifierRewriter.splitStatements(text, statementConformingStrings, QUOTED_IDENTIFIERS);
   }
 
   /**
@@ -5429,18 +5440,27 @@ public class PostgresNetworkExecutor extends Thread {
         declaredTypes[i] = channel.readUnsignedInt();
       final String statementText = normalizeStatementText(statementTextAsSent);
 
+      statementConformingStrings = sessionSettings.standardConformingStrings();
+      // Counted on the text the engine lexes, where a $N is resolved: the wire text still carries PostgreSQL's literals, whose
+      // backslashes mean something else under standard_conforming_strings (issue #11018 review). Reused for the parse below
+      final String engineText;
       try {
         statementBase = leadingBlanks(statementTextAsSent);
         query = getLanguageAndQuery(statementText);
-      } catch (final PostgresQueryLanguages.Refusal refusal) {
+        engineText = toEngineText(query.language, query.query);
+      } catch (final PostgresQueryLanguages.Refusal | CommandParsingException refusal) {
         // A pipeline that already failed discards this Parse unanswered, and an aborted block refuses it, as they do every
-        // other statement below: a refused marker is no transaction-end statement, the one thing still accepted there
+        // other statement below: a refused marker, or a text whose literals cannot be read, is no transaction-end statement, the
+        // one thing still accepted there
         if (skipUntilSync)
           return;
         if (errorInTransaction) {
           refuseParseInAbortedTransaction(portalName);
           return;
         }
+        // Not left for a Bind to find, as below for a statement refused later
+        if (portalName.isEmpty())
+          dropPreparedStatement(portalName);
         throw refusal;
       }
 
@@ -5449,11 +5469,9 @@ public class PostgresNetworkExecutor extends Thread {
       final Map<Integer, PostgresPortal.EnumArrayParameter> enumArrayParameters = forgetSchemaArrayTypes(declaredTypes);
 
       final PostgresPortal portal = new PostgresPortal(query.query, query.language);
+      portal.standardConformingStrings = statementConformingStrings;
       portal.queryOffset = errorQueryOffset;
       portal.enumArrayParameters = enumArrayParameters;
-      // Counted on the text the engine lexes, where a $N is resolved: the wire text still carries PostgreSQL's literals, whose
-      // backslashes mean something else under standard_conforming_strings (issue #11018 review). Reused for the parse below
-      final String engineText = toEngineText(query.language, query.query);
       // The type PostgreSQL infers for a placeholder the client left untyped: the count of a LIMIT, SKIP, OFFSET or FETCH FIRST is a
       // bigint, so a driver that sends it as text (node-postgres, libpq, pgjdbc with stringtype=unspecified) or reads the type out of
       // ParameterDescription (asyncpg, pgx, tokio-postgres) is understood, where a text value was refused by the engine as not a number.
@@ -5576,7 +5594,7 @@ public class PostgresNetworkExecutor extends Thread {
       }
 
       if (PostgresQueryLanguages.isWireLanguage(query.language)
-          && PostgresQuotedIdentifierRewriter.splitStatements(statementText, sessionSettings.standardConformingStrings(), QUOTED_IDENTIFIERS)
+          && PostgresQuotedIdentifierRewriter.splitStatements(statementText, statementConformingStrings, QUOTED_IDENTIFIERS)
           .size() > 1) {
         // Only a simple query may hold several statements (issue #11483): PostgreSQL's exec_parse_message() refuses them
         // with this message, where the engine answered a syntax error pointing at the second statement
@@ -6251,6 +6269,14 @@ public class PostgresNetworkExecutor extends Thread {
     } catch (final ServerSecurityException e) {
       shutdown = true;
       writeError(ERROR_SEVERITY.FATAL, "Credentials not valid", "28P01");
+      return false;
+    } catch (final RuntimeException e) {
+      // The context may still hold the rights read before the change: the connection ends rather than serving on them
+      shutdown = true;
+      LogManager.instance().log(this, Level.WARNING,
+          "PSQL: cannot compute the permissions of user '%s' on database '%s', closing the connection (error: %s)",
+          authenticatedUser.getName(), databaseName, e.toString());
+      writeError(ERROR_SEVERITY.FATAL, "Cannot compute the permissions of the user on the database", "42501");
       return false;
     }
   }
@@ -7553,7 +7579,7 @@ public class PostgresNetworkExecutor extends Thread {
     // Only SQL is rewritten: the postgresql language reads double quotes and string literals as PostgreSQL does, as written
     if (QUOTED_IDENTIFIERS && ("sql".equals(language) || "sqlscript".equals(language)) && !isSessionCommand(queryText))
       // POSTGRES CLIENTS QUOTE IDENTIFIERS WITH DOUBLE QUOTES, WHILE ARCADEDB SQL USES BACK-TICKS (ISSUE #5369)
-      queryText = PostgresQuotedIdentifierRewriter.rewrite(queryText, sessionSettings.standardConformingStrings());
+      queryText = PostgresQuotedIdentifierRewriter.rewrite(queryText, statementConformingStrings);
 
     return new Query(language, queryText, selection.offset());
   }
@@ -7690,10 +7716,10 @@ public class PostgresNetworkExecutor extends Thread {
    *
    * @throws PostgresCopyStatement.CopyException for a COPY that is not run
    */
-  private static PostgresCopyStatement parseCopy(final String language, final String text) {
+  private PostgresCopyStatement parseCopy(final String language, final String text) {
     if (!PostgresQueryLanguages.POSTGRESQL.equalsIgnoreCase(language))
-      return PostgresCopyStatement.parse(text);
-    final PostgresCopyStatement copy = PostgresCopyStatement.parseForLanguage(text);
+      return PostgresCopyStatement.parse(text, language, statementConformingStrings);
+    final PostgresCopyStatement copy = PostgresCopyStatement.parseForLanguage(text, statementConformingStrings);
     if (copy.getFormat() == PostgresCopyStatement.Format.BINARY)
       throw new PostgresCopyStatement.CopyException("COPY in the binary format is not supported by the postgresql language: use FORMAT text or csv",
           PostgresCopyStatement.SQLSTATE_FEATURE_NOT_SUPPORTED);
@@ -7733,15 +7759,16 @@ public class PostgresNetworkExecutor extends Thread {
   }
 
   /**
-   * The text the engine of {@code language} is handed for {@code text}: for SQL, every string literal written in the form
-   * the ArcadeDB lexer decodes to the value PostgreSQL reads, under this connection's {@code standard_conforming_strings}
-   * (issue #10871). Applied where the engine is called and not in {@link #getLanguageAndQuery}: the catalog, {@code COPY}
-   * and transaction-control parsers of this module read the statement with PostgreSQL's own literal rules.
+   * The text the engine of {@code language} is handed for {@code text}: for SQL, Cypher, Gremlin and the MongoDB language, every
+   * string literal written in the form the lexer of that language decodes to the value PostgreSQL reads, under the
+   * {@code standard_conforming_strings} the text was received with (issue #10871). Applied where the engine is called and
+   * not in {@link #getLanguageAndQuery}: the catalog, {@code COPY} and transaction-control parsers of this module read the statement
+   * with PostgreSQL's own literal rules.
    */
   private String toEngineText(final String language, final String text) {
     return "sql".equalsIgnoreCase(language) || "sqlscript".equalsIgnoreCase(language) ?
-        PostgresQuotedIdentifierRewriter.toEngineLiterals(text, sessionSettings.standardConformingStrings()) :
-        text;
+        PostgresQuotedIdentifierRewriter.toEngineLiterals(text, statementConformingStrings) :
+        PostgresLanguageLiterals.toEngineLiterals(language, text, statementConformingStrings);
   }
 
   /**

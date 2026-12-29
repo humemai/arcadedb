@@ -332,7 +332,7 @@ class CypherMatchPlanningRegressionTest {
 
       final String plan = profile(query);
       assertThat(plan).as(plan).doesNotContain("MATCH NODE (friend").contains("OPTIONAL MATCH");
-      assertThat(optionalSection(plan)).as(plan).contains("MATCH NODE (forum");
+      assertThat(optionalSection(plan)).as(plan).contains("InputRows(forum)");
 
       final List<String> rows = rows(query, "id", "postCount");
       assertThat(rows).isEqualTo(expectedPostCounts());
@@ -390,7 +390,7 @@ class CypherMatchPlanningRegressionTest {
           MATCH p = (friend)<-[:HAS_CREATOR]-(post)<-[:CONTAINER_OF]-(forum)
           RETURN post.id AS id, head(nodes(p)) = friend AND last(nodes(p)) = forum AND nodes(p)[1] = post AS ordered
           ORDER BY id""";
-      assertThat(profile(query)).contains("MATCH NODE (friend");
+      assertThat(profile(query)).contains("BindPath(p)").doesNotContain("MATCH NODE (friend");
       final List<String> rows = rows(query, "id", "ordered");
       assertThat(rows).hasSize(POSTS / (FORUMS - 1)).allMatch(row -> row.endsWith(":true"));
     }

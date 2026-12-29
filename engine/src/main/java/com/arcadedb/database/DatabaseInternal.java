@@ -605,6 +605,21 @@ public interface DatabaseInternal extends Database {
   }
 
   /**
+   * How this database takes part in a commit over linked databases (issue #15819) when its commits go through a replication layer, or null
+   * when they do not.
+   */
+  default LinkedCommit.Replication getLinkedCommitReplication() {
+    return null;
+  }
+
+  /**
+   * Refuses a link to another database (issue #15819) while a node of the cluster runs a version that would misread the records that use it.
+   */
+  default void checkDatabaseLinksCanBeCreated() {
+    // NOT REPLICATED: ONLY THIS NODE READS THEM
+  }
+
+  /**
    * Whether an index may be made with a rule about its keys that an older build does not read: {@code nullsDistinct} (fork issue
    * #982). Such a build ignores the rule and answers lookups of the key wrong, so a replicated database answers {@code true}
    * only once every peer reads it, and the index is made without the rule until then.

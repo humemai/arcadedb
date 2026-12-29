@@ -61,6 +61,7 @@ class TransactionContextStatementStateTest {
     CLASSIFICATION.put("modifiedRecordsCache", JOURNALED);
     CLASSIFICATION.put("updatedRecords", JOURNALED);
     CLASSIFICATION.put("updatedRecordsIndexSnapshot", JOURNALED);
+    CLASSIFICATION.put("updatesOfTriggerBodies", JOURNALED);
     CLASSIFICATION.put("offPageFingerprints", JOURNALED);
     CLASSIFICATION.put("deletedRecordsInTx", JOURNALED);
     CLASSIFICATION.put("modifiedPages", JOURNALED);
@@ -77,6 +78,8 @@ class TransactionContextStatementStateTest {
     CLASSIFICATION.put("constraintModes", CAPTURED);
     CLASSIFICATION.put("newRecords", MARKED);
     CLASSIFICATION.put("afterCommitCallbacks", MARKED);
+    // Issue #15819: what the commit owes to the linked databases, in the order the statements asked for it
+    CLASSIFICATION.put("linkedChanges", MARKED);
     // the match-or-create relationships of issue #11482: arrays grown in place, put back by their counts
     CLASSIFICATION.put("mergedEdgeChecked", MARKED);
     CLASSIFICATION.put("mergedEdgeMarked", MARKED);
@@ -125,10 +128,6 @@ class TransactionContextStatementStateTest {
     // Issue #12483: the type of the last new relationship asked whether it has an exact-key index, a cache of that answer. The commit
     // reads the relationships it marks from newRecords, which a statement taken back truncates
     CLASSIFICATION.put("lastNewEdgeType", NOT_STATEMENT_STATE);
-    // Issue #13490: where the removal walks of long edge lists found the entries, a cache of candidate chunks. Nothing in it is trusted:
-    // the caller reads the chunk it names and checks it holds the entry before taking it out, and walks as before otherwise, so what a
-    // statement taken back did to a list cannot make an answer wrong
-    CLASSIFICATION.put("edgeEntryLocator", NOT_STATEMENT_STATE);
     // Issue #12612: the values the second write of a record a restore creates gave its READONLY properties, filled only inside a
     // readonly deferral, which the restore opens around its own saves and no statement opens. A value a write taken back left could only
     // allow the value that write completed the record with, never a value nobody was allowed to write
@@ -179,6 +178,8 @@ class TransactionContextStatementStateTest {
     // statement taken back does not undo, and a build that fails drops its index, so a stale name matches no index
     CLASSIFICATION.put("bucketFirstWriteSequences", NOT_STATEMENT_STATE);
     CLASSIFICATION.put("indexesReconciled", NOT_STATEMENT_STATE);
+    // Issue #16118: filled only by the commit, once no statement can be taken back, and emptied when the transaction ends
+    CLASSIFICATION.put("misplacedIn", NOT_STATEMENT_STATE);
     // Fork issue #1017: the sequences of the foreign keys this transaction added itself. Taking an ALTER TABLE back declares the keys
     // of before again through the same door, which notes their sequence too, and the sequence of a key that is gone matches no key
     CLASSIFICATION.put("foreignKeysAdded", NOT_STATEMENT_STATE);

@@ -114,6 +114,9 @@ class MatchSegmentTest extends TestHelper {
             List.of(segment(1, 1, 1, Set.of(), LegacyRoute.RANGE_FROM_THE_INPUT_ROW))),//
         Arguments.of("UNWIND [1] AS x MATCH (n:A) WHERE n.id > 3 RETURN n", List.of(segment(1, 1, 1, Set.of(), null))),//
         Arguments.of("UNWIND [1] AS x MATCH (n:B) WHERE n.id > x RETURN n", List.of(segment(1, 1, 1, Set.of(), null))),//
+        // nor one on a node a relationship of the input row binds
+        Arguments.of("MATCH (a:A)-[r:R]->(b) WITH r, a.id AS x MATCH (c:A)-[r]->(d) WHERE c.id > x RETURN d",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of(), null))),//
         Arguments.of("MATCH (a:A) WITH a MATCH (a)-[:R]->(b:A) WHERE b.id > a.id RETURN b",
             List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), null))),//
         // a statement that writes
@@ -121,16 +124,63 @@ class MatchSegmentTest extends TestHelper {
             List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), null))),//
         // a relationship an earlier clause bound
         Arguments.of("MATCH (a:A)-[r:R]->(b) WITH r MATCH ()-[r]->(c) RETURN c",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of(), null))),//
+        Arguments.of("MATCH (a:A)-[r:R*1..2]->(b) WITH r MATCH ()-[r*1..2]->(c) RETURN c",
             List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of(), LegacyRoute.RELATIONSHIP_BOUND_BEFORE))),//
+        // a relationship named again ends the run before the clause that does (#15593), a name of another clause does not
+        Arguments.of("MATCH (a:A)-[r:R]->(b) MATCH (b)-[s:S]->(c) MATCH (c)-[r]-(d) RETURN d",
+            List.of(segment(0, 1, 2, Set.of(), null), segment(2, 2, 1, Set.of("c"), null))),//
+        // so does a pattern of several nodes that nothing in the run or after it joins to the clauses before it
+        Arguments.of("MATCH (a:A)-[:R]->(b) MATCH (c:C)-[:S]->(d) MATCH (b)-[:S]->(e) RETURN d",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(1, 1, 1, Set.of(), null),
+                segment(2, 2, 1, Set.of("b"), null))),//
+        Arguments.of("MATCH (a:A)-[:R]->(b) MATCH (b)-[:S]->(e), (c:C)-[:S]->(d) RETURN d",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(1, 1, 1, Set.of("b"), null))),//
+        Arguments.of("MATCH (a:A)-[:R]->(b) MATCH (c:C)-[:S]->(d) MATCH (b)-[:S]->(c) RETURN d",
+            List.of(segment(0, 2, 3, Set.of(), null))),//
+        // the clause that joins the second pattern comes after the one that joins the first to it
+        Arguments.of("MATCH (a:A)-[:R]->(b) MATCH (c:C)-[:S]->(d) MATCH (b)-[:R]->(e) MATCH (e)-[:R]->(d) RETURN a",
+            List.of(segment(0, 3, 4, Set.of(), null))),//
+        // patterns of one clause, the first of its run, that a later clause goes on from
+        Arguments.of("MATCH (a:A)-[:R]->(b), (c:C)-[:S]->(d) MATCH (b)-[:S]->(e) RETURN d",
+            List.of(segment(0, 1, 2, Set.of(), LegacyRoute.DISCONNECTED_MULTI_HOP))),//
+        Arguments.of("UNWIND [1] AS x MATCH (a:A)-[:R]->(b), (c:C)-[:S]->(d) MATCH (b)-[:S]->(e) RETURN d",
+            List.of(segment(1, 2, 2, Set.of(), null))),//
+        Arguments.of("MATCH (a:A)-[:R]->(b) MATCH (c:C) RETURN c", List.of(segment(0, 1, 2, Set.of(), null))),//
         // the shape of the pattern itself
         Arguments.of("MATCH (a:A) WITH a MATCH p = (a)-[:R]->(b) RETURN p",
-            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), LegacyRoute.PATH_VARIABLE))),//
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), null))),//
         Arguments.of("MATCH (a:A) WITH a MATCH (a)-[r:R {w: 1}]->(b) RETURN b",
-            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), LegacyRoute.FIXED_LENGTH_RELATIONSHIP_FILTER))),//
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), null))),//
+        // the filter of a relationship reads the input row, or a name another hop binds
+        Arguments.of("MATCH (a:A) WITH a, a.x AS x MATCH (a)-[r:R {w: x}]->(b) RETURN b",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), null))),//
+        Arguments.of("MATCH (a:A) WITH a MATCH (b)-[r:R WHERE r.w = a.x]->(c)-[:R]->(a) RETURN b",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), null))),//
+        Arguments.of("MATCH (a:A) WITH a MATCH (a)-[r:R]->(b)-[s:R WHERE s.w = r.w]->(c) RETURN b",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), LegacyRoute.RELATIONSHIP_FILTER_READS_THE_PATTERN))),//
         Arguments.of("MATCH (a:A) WITH a MATCH (a:A:B)-[:R]->(b) RETURN b",
-            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), LegacyRoute.LABEL_CONJUNCTION))),//
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), null))),//
         Arguments.of("MATCH (a:A) WITH a OPTIONAL MATCH (a)-[:R]->(b) RETURN b",
-            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), LegacyRoute.OPTIONAL_MATCH))),//
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), null))),//
+        // an OPTIONAL MATCH is a segment of its own, and so are the MATCH clauses on each side of it
+        Arguments.of("MATCH (a:A) MATCH (a)-[:R]->(b) OPTIONAL MATCH (b)-[:R]->(c) OPTIONAL MATCH (c)-[:S]->(d) MATCH (a)-[:S]->(e) MATCH (e) RETURN e",
+            List.of(segment(0, 1, 2, Set.of(), null), segment(2, 2, 1, Set.of("b"), null), segment(3, 3, 1, Set.of("c"), null),
+                segment(4, 5, 2, Set.of("a"), null))),//
+        Arguments.of("OPTIONAL MATCH (a:A) RETURN a", List.of(segment(0, 0, 1, Set.of(), null))),//
+        // a path read by the WHERE of its clause, or by the pattern of a later one, ends the run before the next clause that has to wait
+        Arguments.of("MATCH p = (a:A)-[:R]->(b) WHERE length(p) = 1 MATCH (b)-[:S]->(c) MATCH (c)-[:S]->(d) RETURN d",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(1, 2, 2, Set.of("b"), null))),//
+        Arguments.of("MATCH p = (a:A)-[:R]->(b) MATCH (b)-[:S]->(c) MATCH (d:B {x: length(p)}) RETURN d",
+            List.of(segment(0, 1, 2, Set.of(), null), segment(2, 2, 1, Set.of(), null))),//
+        Arguments.of("MATCH p = (a:A)-[:R]->(b) MATCH (b)-[:S]->(c) WHERE length(p) = 1 MATCH (c)-[:S]->(d) RETURN d",
+            List.of(segment(0, 1, 2, Set.of(), null), segment(2, 2, 1, Set.of("c"), null))),//
+        Arguments.of("MATCH ACYCLIC (a:A)-[:R]->(b)-[:R]->(c) MATCH (c)-[:S]->(d) RETURN d",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(1, 1, 1, Set.of("c"), null))),//
+        // a path only a later clause of another kind reads does not, nor does one its only hop binds
+        Arguments.of("MATCH p = (a:A)-[:R]->(b) MATCH (b)-[:S]->(c) RETURN p", List.of(segment(0, 1, 2, Set.of(), null))),//
+        Arguments.of("MATCH p = (a:A)-[:R*1..2]->(b) WHERE length(p) = 1 MATCH (b)-[:S]->(c) RETURN p",
+            List.of(segment(0, 1, 2, Set.of(), null))),//
         // a clause before the segment whose bindings are not modelled
         Arguments.of("CALL { MATCH (a:A) RETURN a } MATCH (a)-[:R]->(b) RETURN b",
             List.of(segment(1, 1, 1, Set.of("a"), LegacyRoute.CALL_OR_FOREACH))));
@@ -203,7 +253,7 @@ class MatchSegmentTest extends TestHelper {
         Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) MERGE (:B {id: k}) MERGE (:C {id: k})", null),//
         // what keeps a segment of a statement that only reads on the steps keeps these too
         Arguments.of("UNWIND [1] AS k MATCH (n:A) WHERE n.id > k SET n.x = k", LegacyRoute.RANGE_FROM_THE_INPUT_ROW),//
-        Arguments.of("UNWIND [1] AS k MATCH p = (n:A {id: k})-[:R]->(b) SET n.x = k", LegacyRoute.PATH_VARIABLE),//
+        Arguments.of("UNWIND [1] AS k MATCH p = (n:A {id: k})-[:R]->(b) SET n.x = k", null),//
         Arguments.of("UNWIND [1] AS k CALL (k) { CREATE (:B {id: k}) } MATCH (n:A {id: k}) SET n.x = k", LegacyRoute.CALL_OR_FOREACH));
   }
 
@@ -297,10 +347,10 @@ class MatchSegmentTest extends TestHelper {
 
   @Test
   void aSegmentOnTheStepsHasNoPlan() {
-    final String query = "MATCH (a:A) WITH a MATCH p = (a)-[:R]->(b) RETURN p";
+    final String query = "MATCH (a:A) WITH a MATCH (a)-[:R]->(b:$('B')) RETURN b";
     final CypherStatement statement = parse(query);
     final CypherExecutionPlanner planner = planner(statement, query);
-    assertThat(planner.segmentRoute(MatchSegment.of(statement).get(1))).isEqualTo(LegacyRoute.PATH_VARIABLE);
+    assertThat(planner.segmentRoute(MatchSegment.of(statement).get(1))).isEqualTo(LegacyRoute.NODE_WHERE_OR_DYNAMIC_LABELS);
     // and the statement, refused for the shape of that clause, keeps the steps of its every run
     assertThat(planner.createExecutionPlan(database.getConfiguration()).getPhysicalPlan()).isNull();
   }

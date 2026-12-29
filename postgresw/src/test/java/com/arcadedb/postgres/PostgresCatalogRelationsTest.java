@@ -986,7 +986,7 @@ class PostgresCatalogRelationsTest {
       assertThat(PostgresCatalog.resolve("select t.oid from pg_type t where t.typname = lookup_something(t.oid)", database, USER))
           .isSameAs(PostgresCatalog.DECLINED);
       // a lookup of a table function the evaluator does not know
-      assertThat(PostgresCatalog.resolve("select t.oid from pg_type t, generate_subscripts(current_schemas(true), 1) s", database,
+      assertThat(PostgresCatalog.resolve("select t.oid from pg_type t, unknown_function(current_schemas(true), 1) s", database,
           USER)).isSameAs(PostgresCatalog.DECLINED);
     }
 

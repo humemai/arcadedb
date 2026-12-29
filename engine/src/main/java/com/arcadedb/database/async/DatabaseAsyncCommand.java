@@ -21,6 +21,8 @@ package com.arcadedb.database.async;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.ProtocolContext;
+import com.arcadedb.database.QueryTracer;
 import com.arcadedb.database.UserCodeNesting;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.postgresql.SessionState;
@@ -44,6 +46,12 @@ public class DatabaseAsyncCommand extends DatabaseAsyncAbstractTask {
   public final SecurityDatabaseUser   requestUser;
   // How deep inside functions and triggers the command was submitted, continued on the thread that runs it
   private final int                   nesting = UserCodeNesting.current();
+  // The wire protocol and the tracing context of the thread that submitted the command (the HTTP worker of a POST /command with
+  // awaitResponse=false, for one), captured with the principal above. Both live in thread-locals the worker does not have: without
+  // them the command was timed under protocol "internal" instead of the one it came in on, and its span started a trace of its own
+  // instead of continuing the request's (and was sampled on its own, whatever the request's trace had decided)
+  private final String                requestProtocol;
+  private final QueryTracer.Handoff   requestTracing;
 
   public DatabaseAsyncCommand(final ContextConfiguration configuration, final boolean idempotent, final String language,
       final String command, final Object[] parameters,
@@ -80,6 +88,8 @@ public class DatabaseAsyncCommand extends DatabaseAsyncAbstractTask {
     this.parametersMap = parametersMap;
     this.userCallback = userCallback;
     this.requestUser = requestUser;
+    this.requestProtocol = ProtocolContext.get();
+    this.requestTracing = QueryTracer.Holder.capture();
   }
 
   /**
@@ -115,6 +125,12 @@ public class DatabaseAsyncCommand extends DatabaseAsyncAbstractTask {
     // A command begins with no session of the postgresql language, whichever thread runs it. That thread may be the caller's own
     // (caller-runs), so its session is put aside and given back, not dropped (fork issue #752)
     final SessionState previousSession = SessionState.suspend();
+
+    // The protocol and the trace of the request that submitted the command are bound the same way, and put back afterwards: the
+    // worker thread runs the commands of every protocol
+    final String previousProtocol = ProtocolContext.get();
+    ProtocolContext.set(requestProtocol);
+    final QueryTracer.Scope tracingScope = QueryTracer.Holder.attach(requestTracing);
 
     // A query takes no configuration: Database has no query(..., ContextConfiguration, ...) twin of command(), so
     // passing it here bound the configuration as the first query parameter (issue #9941).
@@ -166,10 +182,21 @@ public class DatabaseAsyncCommand extends DatabaseAsyncAbstractTask {
 
       notifyError(e);
     } finally {
-      SessionState.resume(previousSession);
-      UserCodeNesting.exit(previousNesting);
-      if (dbContext != null)
-        dbContext.setCurrentUser(previousUser);
+      // The session, the nesting, the principal and the protocol first, and the tracing scope last and on its own: nothing that fails while the
+      // optional tracing context is detached may leave the submitter's principal or protocol on a thread the next task reuses
+      // (GHSA-5j4x-3jfw-8xv3)
+      try {
+        SessionState.resume(previousSession);
+      } finally {
+        try {
+          UserCodeNesting.exit(previousNesting);
+          if (dbContext != null)
+            dbContext.setCurrentUser(previousUser);
+          ProtocolContext.set(previousProtocol);
+        } finally {
+          tracingScope.close();
+        }
+      }
     }
   }
 

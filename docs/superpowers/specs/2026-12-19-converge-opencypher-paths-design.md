@@ -138,7 +138,7 @@ Each item is one issue and one PR, opened as a sub-issue of #15593. The order fo
    - a segment whose rows reach a write in a body, that is a `FOREACH`, a `CALL { }` that writes, or a function that may run a body (`WRITES_IN_A_BODY`): what the steps answer there depends on their pull batches of 100 rows;
    - a statement with several `MERGE`, or a `MERGE` and a `DELETE`, behind its leading `MATCH` clauses, `MATCH (a:A) MERGE (:B {id: a.id}) MERGE (:C {id: a.id})` (`SEVERAL_MERGES_OR_MERGE_WITH_DELETE`): the gate refuses it whole, so it is not planned by its segments;
    - a statement in which a `CALL` or `FOREACH` follows the leading `MATCH` clauses, `MATCH (a:A) CALL db.labels() YIELD label SET a.x = label` (`CALL_OR_FOREACH`), refused whole in the same way;
-   - what step 3b leaves there: a segment after a `CALL` or `FOREACH` (`CALL_OR_FOREACH` too), `RELATIONSHIP_BOUND_BEFORE`, `RANGE_FROM_THE_INPUT_ROW`, `OPTIONAL MATCH`, the bodies of subqueries, and whatever `legacyRoute()` refuses for the pattern itself.
+   - what step 3b leaves there: a segment after a `CALL` or `FOREACH` (`CALL_OR_FOREACH` too), `RELATIONSHIP_BOUND_BEFORE`, `RANGE_FROM_THE_INPUT_ROW`, `OPTIONAL MATCH` (until step 4a), the bodies of subqueries, and whatever `legacyRoute()` refuses for the pattern itself.
 
    **Done in #15960:** a segment whose nodes or relationships a `DELETE` behind a later `WITH` removes (`UNWIND $rows AS r MATCH (n:T {id: r.id}) WITH n DELETE n`) runs on the optimizer too. #15799 kept it on the steps under a route of its own, `DELETE_BEHIND_A_WITH`, out of caution: since #15817 such a `DELETE` waits for the rows after it, and where it waits is decided from the clauses, not from the path that reads the segment. The route is gone. The comparison of the two paths found one difference, which the forms without a `WITH` had since they moved: a relationship between two nodes bound before it was handed over unread (`ExpandInto`), so `DETACH DELETE endNode(r)` failed on the second row that held it. In a statement that writes the hop loads the relationship it binds to a name, as `ExpandAll` does.
 
@@ -149,18 +149,72 @@ Each item is one issue and one PR, opened as a sub-issue of #15593. The order fo
    - a run that streams tests the key on the scanned node before it makes a row of it, and a `WHERE` on a node with a label that only the hash join relates to the row is evaluated after the key, as the steps do;
    - the statement may stop reading a body at any row, so its hops over a view are fused only when the body itself reads every row (an aggregation, an `ORDER BY`).
 
-   Still on the steps: every body in a statement that writes (an `EXISTS`, `COUNT` or `COLLECT` body is planned again for each outer row there), a body a parallel worker evaluates, and in a body what steps 3a and 3b leave there: `OPTIONAL MATCH`, a segment after a `CALL`, `RELATIONSHIP_BOUND_BEFORE` and `RANGE_FROM_THE_INPUT_ROW`. `GatelessPlan` counts the bodies planned without the gate. The parts of a count over disconnected patterns, which run with a seed row too, keep the steps.
+   Still on the steps: every body in a statement that writes (until step 3e), a body a parallel worker evaluates, and in a body what steps 3a and 3b leave there: `OPTIONAL MATCH` (until step 4a), a segment after a `CALL`, `RELATIONSHIP_BOUND_BEFORE` and `RANGE_FROM_THE_INPUT_ROW`. `GatelessPlan` counts the bodies planned without the gate. The parts of a count over disconnected patterns, which run with a seed row too, keep the steps.
 
    Not changed: the step chain of a body that reads a scalar of the outer row, not a node (`UNWIND $rows AS x CALL (x) { MATCH (n:N {code: x}) ... }`), is built again for each row, so a lookup with no index reads its label for each row, as before.
+
+   **Done in step 3e:** those bodies run on the optimizer in a statement that writes too, whether the body only reads (`MATCH (a:A) WHERE EXISTS { MATCH (a)-[:R]->(b) } SET a.x = 1`) or writes itself (`UNWIND $rows AS r CALL (r) { MATCH (n:T {id: r.id}) SET n.x = r.x }`), also in `CALL { } IN TRANSACTIONS`. The physical plan of a body holds no rows, so it is kept for the statement and in the plan cache, and is the same plan as in a statement that only reads. The step chain and its context are new for every outer row, so a run reads what the runs before it wrote, and no join table or scanned rows are kept from one run to the next. An `EXISTS`, `COUNT` or `COLLECT` body is no longer planned for every outer row. What it needed:
+   - what the statement writes can end a kept plan. It is made again when the schema changed, when the transaction came to hold changes (no view shows them), or when a view it reads can no longer be used;
+   - the batches of `IN TRANSACTIONS` commit, but the whole statement read each view as it was at its first read. A body that starts after a commit of the statement, in a batch or in a clause after the batches, now reads the views as that commit left them. That was wrong on the steps as well, for a `COLLECT` nested in a batch;
+   - a body in a branch of a `UNION` next to one that writes is planned with no view (#15961);
+   - a hop between two bound nodes in a body that only reads loads the relationship it hands out, as the statement around it may delete one of its nodes on an earlier row.
+
+   Still on the steps: a body a parallel worker evaluates, a `MATCH` after a write in the same body (`MATCH_AFTER_WRITE`), the `MATCH` of the outer statement whose rows reach a body that writes (`WRITES_IN_A_BODY`), and in a body what steps 3a to 3d leave there.
+
+   Not changed: a node a `CALL` body returned is a copy, so a property a later run of the body writes on it may read as it was before (`null` where the statement leaves 1), unless the node came from a view, which looks its record up when it is asked.
 
    They all need one capability: the optimizer plans a `MATCH` whose variables can be bound by rows from outside, not only the first `MATCH` of a statement. This item is expected to split into several PRs, one per kind of input.
 3. Properties and `WHERE` on a fixed-length relationship (line 307). `VarLengthExpand` already handles them, so the fixed-length expand gets the same filter.
 
+   **Done in step 3f:** `ExpandAll` and `ExpandInto` test the property map and the `WHERE` of their relationship, before the far node is loaded unless the `WHERE` reads it. The route `FIXED_LENGTH_RELATIONSHIP_FILTER` is gone. What it needed:
+   - a filter reads the names of the input row, its own relationship and, in a `WHERE`, both ends of its hop. A filter that reads another name of the same pattern stays on the steps (`RELATIONSHIP_FILTER_READS_THE_PATTERN`), as the order of the hops is the optimizer's to choose. The gate judges each run of `MATCH` clauses by itself;
+   - `EdgeIndexSeek` and `EdgeTypeScan` start from a property map too, also for an anonymous relationship, which gets a name no query can write when a later hop of its clause must not use it again;
+   - a seek of an index prefix was left out in a statement that writes. It reads its entries first when the statement writes a column of the index (#15858), so it is allowed now, for a `WHERE` after the pattern too. An untyped hop next to the seek rules it out only when the schema has a unidirectional type;
+   - a hop with a filter is never served by a graph view, which holds no relationship properties;
+   - the estimates count a tenth of the relationships per entry of a map and half for a `WHERE`;
+   - what a range keeps of a node is a guess, so a map in a longer pattern does not start the plan from its relationship when a condition narrows the node the plan would start from, or a `LIMIT` stops the walk early. The steps did not either. A seek of a unique key may always start it.
+
+   One answer changes: the steps read the far node as null in the `WHERE` of a relationship, so `MATCH (a)-[r:R WHERE r.w = b.id]->(b)` found nothing. It now finds the rows, on the steps as well, so that an unrelated clause of the statement does not change the answer.
+
+   A filter that fails (`6 / r.w` on a 0) fails the statement when the plan reads that relationship, and which relationships it reads depends on where it starts. That was already so for the same condition in the `WHERE` clause.
+
 **Tier 2: whole legacy steps.**
 
-4. `OPTIONAL MATCH` (line 265). Deletes `OptionalMatchStep`.
-5. Path variables (line 287). Deletes `ExpandPathStep` and `ZeroLengthPathStep`.
+4. `OPTIONAL MATCH` (line 265). Deletes `OptionalMatchStep` once the shapes below leave the steps too.
+
+   **Done in step 4a:** an `OPTIONAL MATCH` is a run of its own, planned like any other run and answered by `OptimizedOptionalStep`. The route `OPTIONAL_MATCH` is gone. What it needed:
+   - the step feeds the plan its input rows in parts of 16 to 4,096. Each row carries its place in the part under a name no query can write, so a row the plan returns nothing for is found and handed on with nulls, in the order of the input;
+   - the matches of a row are reused for the rows after it that hold the same values, up to 10,000 matches, as on the steps;
+   - a chain of hops over a graph view is not fused when the `OPTIONAL MATCH` has input rows, as the place of the row is a name from outside the chain;
+   - the `WHERE` of the clause is tested once per input row when it reads only that row;
+   - the names the planner makes up for anonymous nodes and relationships hold the position of the run in the statement. They used to start again at 0 in each run, so a variable-length hop to an anonymous node took the node of an earlier clause for its own and lost rows. This was wrong before for `MATCH (a)-[:R]->() WITH * MATCH (a)-[:R*1..2]->()`;
+   - a filter above a product of two sides is tested on each pair before a row is made of it, as the steps did.
+
+   Still on the steps, with or without `OPTIONAL`: path variables (until step 4b), `RELATIONSHIP_BOUND_BEFORE`, `RANGE_FROM_THE_INPUT_ROW`, `MATCH_AFTER_WRITE`, and whatever else `legacyRoute()` refuses for the pattern. `OptionalMatchStep` answers those.
+5. Path variables (line 287). Deletes `ExpandPathStep` and `ZeroLengthPathStep` once the shapes below leave the steps too.
+
+   **Done in step 4b:** the optimizer plans a named path of any number of hops, fixed, of variable length or none. The route `PATH_VARIABLE` is gone. What it needed:
+   - the hops run in the order the plan picks, from either end or from the middle. Each binds its relationship, or the part it walked, and the operator `BindPath` puts the path together above them in the order the query wrote;
+   - a hop with no name binds what the path is made of under a name no query can write, which `BindPath` takes off the row;
+   - the conjuncts of the `WHERE` that read a path are taken out of the filters of the logical plan and tested above `BindPath`, so that no scan, hop or join tries one;
+   - the hops of a path are not walked through a graph view, which holds no relationship. A chain of hops over a view beside a path is not fused either, as its rows would lose the path's relationships;
+   - a path nothing reads is planned as if it had no name, in a statement that only reads. A single hop of variable length gains from it too: it finds the distinct ends without walking every path;
+   - `BindPath` also makes the check of an `ACYCLIC` pattern of several parts, which the parser names for that purpose.
+   - a run of `MATCH` clauses ends before the next clause when the `WHERE` of a clause reads a path of the run, when its pattern is `ACYCLIC`, or when the pattern of the next clause reads a path. A path is whole only above every hop of its run, so the next clause would multiply the rows first, and could not seek by the path. The first version did, and took seconds where the steps took 50 ms;
+   - the `WHERE` of a variable-length hop that reads anything but its own relationship and the input row keeps the statement on the steps (`RELATIONSHIP_FILTER_READS_THE_PATTERN`). The walk may start from either end and tests it at every hop, when the other end, or a path, is not bound yet. This was wrong before for patterns with no name, which lost rows.
+   - a filter that joins a path to a pattern of its clause that shares no node with it keeps the run on the steps (`FILTER_JOINS_ON_A_PATH`), as in `MATCH p = (a)-->(b), (d:B {id: length(p)})`. A plan tests it on every pair of the two, 100 times slower than the steps, which look `d` up for each path. When the next clause makes such a join, the run ends before it, and that clause looks its nodes up by the path.
+
+   Still on the steps, named or not: `shortestPath`, quantified paths, a path or relationship an earlier clause bound (`RELATIONSHIP_BOUND_BEFORE`), and whatever else `legacyRoute()` refuses for the pattern. `ExpandPathStep` and `ZeroLengthPathStep` answer those.
 6. Disconnected multi-hop patterns (line 211), repeated relationship variables (lines 243 and 259), multi-label conjunctions (line 339).
+
+   **Done in step 4c:** the optimizer plans the three shapes. The routes `UNSATISFIABLE_REPEATED_RELATIONSHIP`, `REPEATED_RELATIONSHIP_VARIABLE` and `LABEL_CONJUNCTION`, and the "no plan" exit `UNREPRESENTABLE_LABEL_SET`, are gone. What it needed:
+   - a run of `MATCH` clauses ends before a clause with a pattern of several nodes that nothing in the run, or in the clauses after it, joins to the run. That clause is planned from the rows of the run and joined onto them, by an index where the filter allows it, as step 3b does for a `MATCH` after another clause;
+   - a run ends too before a clause that names one of its relationships again. The new operator `BoundRelationship` matches the hop by the relationship the row holds: it tests the type, the direction, the ends and the filter, and reads no edge list. It answers a relationship bound by an earlier clause of any kind as well;
+   - a clause that names one relationship in two of its patterns cannot match, and is planned to no row;
+   - a node with several labels is found by the types that carry all of them, `(n:A:B)` by `A~B` and by `A~B~C` beside it, or by one label with the others as a filter, whichever an index answers or has the fewest nodes. When no type carries them all the pattern is planned to no row. A new type drops the cached plans. Where the schema does not tell the types, it is found by one label: a node a relationship can reach in a linked database, and a branch of a `UNION` next to one that writes, which is planned before the write creates a type.
+   - an `ORDER BY` with a `LIMIT` on such a node is answered from the order of an index only when the index holds at most three times as many nodes. The index is the one of `A` or of `B`, and where the few nodes that carry both come last in it, the walk passed over all the others first.
+
+   Still on the steps: a path or a variable-length relationship an earlier clause bound (`RELATIONSHIP_BOUND_BEFORE`), and patterns of several hops of the first clause of a run that share no node, when a later clause goes on from them (`DISCONNECTED_MULTI_HOP`), as in `MATCH (a)-->(b), (c)-->(d) MATCH (b)-->(e)`. The first version planned those from an anchor each and joined them last, which took five times as long as the steps.
 
 **Tier 3: the rare and the large.**
 

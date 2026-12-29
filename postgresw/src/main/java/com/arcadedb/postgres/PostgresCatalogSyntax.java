@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 /**
  * The structure of a catalog query, read off its tokens alone (issue #10228): the clauses of a SELECT, the
@@ -508,6 +509,9 @@ final class PostgresCatalogSyntax {
     boolean                          withOrdinality;
     /** The names an alias list gave the columns, as in {@code AS s(r)}, null without one. */
     List<String>                     columnAliases;
+    /** Array-valued outputs of a resolved derived table, including renamed columns. */
+    Set<String>                      derivedArrays;
+    boolean                          derivedFiltersExactly;
 
     FromEntry(final String relation, final String writtenAs, final String alias,
         final List<PostgresCatalogToken> derived, final Join join) {
@@ -646,7 +650,7 @@ final class PostgresCatalogSyntax {
 
         if (called) {
           final String function = written.toString().toLowerCase(Locale.ENGLISH);
-          final FromEntry entry = new FromEntry(alias != null ? alias : function, null, alias != null ? alias : function, null,
+          final FromEntry entry = new FromEntry(alias != null ? alias : function, name, alias != null ? alias : function, null,
               join);
           entry.function = function;
           entry.functionArguments = arguments;

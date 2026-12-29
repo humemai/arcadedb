@@ -168,7 +168,7 @@ final class LinkKeys {
       while (cursor.hasNext()) {
         final Identifiable found = cursor.next();
         // the index of a supertype holds the rows of other tables too, and an index that ignores case holds other keys
-        if (found.getRecord() instanceof Vertex vertex && vertex.getType().instanceOf(key.table())
+        if (TableSource.isLocal(found.getIdentity()) && found.getRecord() instanceof Vertex vertex && vertex.getType().instanceOf(key.table())
             && same(column, vertex.get(key.property()), stored)) {
           atCommit(db).found(new Found(vertex.getIdentity(), column, key.property(), stored, index));
           return vertex;
@@ -504,13 +504,17 @@ final class LinkKeys {
       for (final Vertex vertex : rows.values())
         for (final Edge link : vertex.getEdges(direction, types)) {
           guard.tick();
-          action.accept(vertex, link);
+          // A local vertex can have incoming edges stored in a linked database, even of the same type name.
+          if (TableSource.isLocal(link.getIdentity()))
+            action.accept(vertex, link);
         }
       return;
     }
     // the target end of a one-way type: read the links of the table, those without a record from the records they start at
     final BiConsumer<Edge, Map<RID, Vertex>> match = (link, targets) -> {
       guard.tick();
+      if (!TableSource.isLocal(link.getIdentity()))
+        return;
       final Vertex target = targets.get(link.getIn());
       if (target != null)
         action.accept(target, link);

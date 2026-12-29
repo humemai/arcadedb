@@ -85,14 +85,15 @@ class CypherPlanningObserverTest extends TestHelper {
 
   @Test
   void hearsTheGateRoute() {
-    rows("OPTIONAL MATCH (n) RETURN n");
-    assertThat(events).containsExactly("routed:OPTIONAL_MATCH:null:false");
+    rows("MATCH (n:$('A'))-[:R]->() RETURN n");
+    assertThat(events).containsExactly("routed:NODE_WHERE_OR_DYNAMIC_LABELS:null:false");
   }
 
   @Test
   void hearsTheOptimizerDecline() {
-    rows("MATCH (a:A)-[:R]->(b), (a:B) RETURN b");
-    assertThat(events).containsExactly("routed:null:UNREPRESENTABLE_LABEL_SET:false");
+    rows("MATCH (a:A) OPTIONAL MATCH (b:B) WHERE b.x > rand() RETURN b");
+    assertThat(events).containsExactly("segment 0:null:null", "segment 1:null:NON_DETERMINISTIC_PREDICATE_ON_A_FREE_PART",
+        "routed:null:null:true");
   }
 
   /** A statement planned by its runs of MATCH clauses (#15769): the route of each run, then the plan of the runs, with no route. */
@@ -105,8 +106,8 @@ class CypherPlanningObserverTest extends TestHelper {
   /** None of its runs planned, the statement keeps the gate's route. */
   @Test
   void aStatementWithNoRunPlannedKeepsTheGateRoute() {
-    rows("UNWIND [1] AS x MATCH (c:A)-[:R]->(d), (c:B) RETURN d");
-    assertThat(events).containsExactly("segment 1:null:UNREPRESENTABLE_LABEL_SET", "routed:MATCH_AFTER_NON_MATCH:null:false");
+    rows("UNWIND [1] AS x MATCH (c:A) WHERE c.x > rand() RETURN c");
+    assertThat(events).containsExactly("segment 1:null:NON_DETERMINISTIC_PREDICATE_ON_A_FREE_PART", "routed:MATCH_AFTER_NON_MATCH:null:false");
   }
 
   /** The runs of a statement that writes are planned too (#15799), up to its first write. */
@@ -168,10 +169,10 @@ class CypherPlanningObserverTest extends TestHelper {
     rows("MATCH (a:A) CALL { WITH a MATCH (a)-->(b) RETURN b } RETURN b");
     assertThat(events).contains("segment 1:null:null").noneMatch(event -> event.startsWith("gateless"));
 
-    // One that writes keeps the steps
+    // One that writes too
     events.clear();
     write("MATCH (a:A) CALL { WITH a MATCH (a)-->(b) SET b.seen = true RETURN b } RETURN b");
-    assertThat(events).contains("gateless:CALL_SUBQUERY_BODY").doesNotContain("segment 1:null:null");
+    assertThat(events).contains("segment 1:null:null").noneMatch(event -> event.startsWith("gateless"));
   }
 
   @Test
@@ -179,10 +180,10 @@ class CypherPlanningObserverTest extends TestHelper {
     rows("MATCH (a:A) WHERE COUNT { MATCH (a)-->(b) WITH b WHERE b.id >= 0 RETURN b } > 0 RETURN a");
     assertThat(events).contains("segment 0:null:null").noneMatch(event -> event.startsWith("gateless"));
 
-    // In a statement that writes the body is planned for each row, on the steps
+    // In a statement that writes too
     events.clear();
     write("MATCH (a:A) WHERE COUNT { MATCH (a)-->(b) WITH b WHERE b.id >= 0 RETURN b } > 0 SET a.seen = true");
-    assertThat(events).contains("gateless:EXISTS_COUNT_COLLECT_BODY");
+    assertThat(events).contains("segment 0:null:null").noneMatch(event -> event.startsWith("gateless"));
   }
 
   @Test

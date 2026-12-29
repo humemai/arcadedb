@@ -792,8 +792,11 @@ public final class AlterTablePlan {
       made.setCustomValue(Sequences.IDENTITY_NAME_KEY, each.before().custom().get(Sequences.IDENTITY_NAME_KEY));
       Comments.setColumn(made, Comments.ofProperty(each.before().custom()));
       final String counter = Sequences.keyOf(each.before().defaultDefinition());
+      // Reusing the same expression on the new property does not make the user changing its type the author.
+      if (counter != null || each.before().defaultDefinition() != null
+          && Objects.equals(each.before().defaultDefinition(), made.getDefaultValueDefinition()))
+        each.before().restoreDefault().accept(made);
       if (counter != null) {
-        made.setDefaultValue(each.before().defaultDefinition());
         final long largest = spec.mapped.type() == ColumnType.INT2 ? Short.MAX_VALUE
             : spec.mapped.type() == ColumnType.INT4 ? Integer.MAX_VALUE : Long.MAX_VALUE;
         // as in PostgreSQL, the sequence of an identity column takes the type of the column, and that of a serial keeps its own
@@ -1220,8 +1223,9 @@ public final class AlterTablePlan {
         property.setCustomValue(Sequences.OWNED_KEY, null);
         undo.push(() -> now.get().getPropertyIfExists(spec.name).setCustomValue(Sequences.OWNED_KEY, was.key()));
       }
+      final var restoreDefault = PropertySnapshot.captureDefault(property);
       property.setDefaultValue(null);
-      undo.push(() -> now.get().getPolymorphicPropertyIfExists(spec.name).setDefaultValue(before));
+      undo.push(() -> restoreDefault.accept(now.get().getPolymorphicPropertyIfExists(spec.name)));
       CreateTablePlan.setDefault(property, spec);
       final Sequences.Named own = counter == null ? null
           : Sequences.converted(database, counter, RegClass.sequenceOf(definition.defaults().getOrDefault(spec.name, "")));

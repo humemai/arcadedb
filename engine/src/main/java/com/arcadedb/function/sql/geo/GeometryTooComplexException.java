@@ -16,23 +16,16 @@
  * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
  * SPDX-License-Identifier: Apache-2.0
  */
-package com.arcadedb.server.gremlin;
-
-import com.arcadedb.ContextConfiguration;
-import com.arcadedb.GlobalConfiguration;
-import org.apache.tinkerpop.gremlin.server.channel.WsAndHttpChannelizer;
+package com.arcadedb.function.sql.geo;
 
 /**
- * {@link GremlinSessionRequestsIT} on a Gremlin Server configured with TinkerPop's {@code WsAndHttpChannelizer} (legal
- * outside production mode): the sessions are served to the server administrator only on this channelizer too.
+ * A geometry, or a pair of geometries, whose segments meet more often than the geo functions work on. It is an
+ * {@link IllegalArgumentException} like any other value that is not a usable geometry.
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
-class GremlinSessionRequestsWsAndHttpIT extends GremlinSessionRequestsIT {
-  @Override
-  protected void onServerConfiguration(final ContextConfiguration config) {
-    super.onServerConfiguration(config);
-    config.setValue(GlobalConfiguration.SERVER_MODE, "development");
-    config.setValue("gremlin.channelizer", WsAndHttpChannelizer.class.getName());
+public class GeometryTooComplexException extends IllegalArgumentException {
+  GeometryTooComplexException(final String message) {
+    super(message);
   }
 }
