@@ -24,6 +24,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.database.async.DatabaseAsyncExecutorImpl;
@@ -2062,8 +2063,9 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   // Unique builds inspect committed rows before applying the caller's changes. On a populated table that can
   // both reject a key that the migration just removed and miss a conflict until commit.
   private void checkIndexBuild(final DocumentType table, final CreateIndexStatement create) {
-    // Physical builds wait for all async workers to finish. A worker cannot wait for itself.
-    if (Thread.currentThread() instanceof DatabaseAsyncExecutorImpl.AsyncThread)
+    // Only the target database's own workers would wait for themselves. Do not start a pool to check.
+    final DatabaseAsyncExecutorImpl executor = database.getEmbedded() instanceof LocalDatabase local ? local.getAsyncIfExists() : null;
+    if (executor != null && executor.isCurrentThreadOneOfMyWorkers())
       throw new PostgreSQLFeatureNotSupportedException("CREATE INDEX in an asynchronous transaction is not supported by the"
           + " postgresql language (" + create.position() + ")", "Build the index synchronously outside the asynchronous transaction");
     if (!database.isTransactionActive())

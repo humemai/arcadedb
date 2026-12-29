@@ -19,6 +19,7 @@
 package com.arcadedb.query.postgresql;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.ErrorCategory;
 import com.arcadedb.query.postgresql.ast.CreateIndexStatement;
@@ -70,6 +71,19 @@ class CreateIndexTest extends TestHelper {
     }
     assertThat(database.getSchema().getType("t").getAllIndexes(false)).isEmpty();
     run("INSERT INTO t VALUES (1), (1)");
+  }
+
+  @Test
+  void aWorkerOfAnotherDatabaseCanBuildAnIndex(@org.junit.jupiter.api.io.TempDir final java.nio.file.Path dir) {
+    run("CREATE TABLE t (a int)");
+    try (var factory = new DatabaseFactory(dir.resolve("other").toString()); var other = factory.create()) {
+      final var failures = new java.util.concurrent.CopyOnWriteArrayList<Throwable>();
+      other.async().transaction(() -> run("CREATE UNIQUE INDEX i ON t (a)"), 0, null, failures::add);
+      assertThat(other.async().waitCompletion(30_000)).isTrue();
+      assertThat(failures).isEmpty();
+    }
+    run("INSERT INTO t VALUES (1)");
+    assertState("INSERT INTO t VALUES (1)", "23505");
   }
 
   @Test
