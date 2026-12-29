@@ -155,6 +155,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 import java.util.function.Consumer;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.logging.Level;
@@ -1074,6 +1075,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
    * name may have more than one holder. A pending index is held under its table and name instead of a bare name.
    */
   private final Map<Object, Set<Owed>> heldNames = new ConcurrentHashMap<>();
+  private final Map<DocumentType, Thread> building = new IdentityHashMap<>();
 
   /** Gives up the hold of an outermost transaction on a name. */
   private record Release(Map<Object, Set<Owed>> heldNames, Object name, Owed holder) implements Runnable {
@@ -1548,13 +1550,43 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     hold(database, new PendingIndex(table, name));
   }
 
+  private static boolean sharesIndexes(final DocumentType a, final DocumentType b) {
+    return a == b || a.isSubTypeOf(b.getName()) || b.isSubTypeOf(a.getName());
+  }
+
+  // Register before looking up an existing index. In particular, two builders must not both see it absent
+  // and have the losing builder drop the winner's index during error cleanup.
+  public static PostgreSQLResultSet buildingIndex(final Database database, final DocumentType table,
+      final Supplier<PostgreSQLResultSet> build) {
+    final PostgreSQLQueryEngine engine = (PostgreSQLQueryEngine) ((DatabaseInternal) database).getQueryEngine(ENGINE_NAME);
+    synchronized (engine.building) {
+      for (final DocumentType busy : engine.building.keySet())
+        if (sharesIndexes(busy, table))
+          throw new PostgreSQLEvaluationException("55P03", "an index is being built on the table");
+      engine.building.put(table, Thread.currentThread());
+    }
+    try {
+      return build.get();
+    } finally {
+      synchronized (engine.building) {
+        engine.building.remove(table);
+      }
+    }
+  }
+
   /** A constraint, column change, or second index name can also reuse or replace the same physical index. */
   public static void requireSettledIndexes(final Database database, final DocumentType table) {
     if (database instanceof DatabaseInternal internal
-        && internal.getQueryEngine(ENGINE_NAME) instanceof PostgreSQLQueryEngine engine)
+        && internal.getQueryEngine(ENGINE_NAME) instanceof PostgreSQLQueryEngine engine) {
+      synchronized (engine.building) {
+        for (final var entry : engine.building.entrySet())
+          if (entry.getValue() != Thread.currentThread() && sharesIndexes(entry.getKey(), table))
+            throw new PostgreSQLEvaluationException("55P03", "an index is being built on the table");
+      }
       for (final Object key : engine.heldNames.keySet())
-        if (key instanceof PendingIndex pending && pending.table() == table)
-          requireSettledIndex(database, table, pending.name());
+        if (key instanceof PendingIndex pending && sharesIndexes(pending.table(), table))
+          requireSettledIndex(database, pending.table(), pending.name());
+    }
   }
 
   public static void requireSettledIndex(final Database database, final DocumentType table, final String name) {
@@ -1901,10 +1933,21 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       return;
     final IntHashSet buckets = new IntHashSet();
     table.getBucketIds(true).forEach(buckets::add);
-    if (database.getTransaction().hasChangesInFiles(buckets))
-      throw new PostgreSQLFeatureNotSupportedException("CREATE UNIQUE INDEX after changing rows of an existing table in the"
-          + " same transaction is not supported by the postgresql language (" + create.position() + ")",
-          "Commit the row changes before creating the unique index");
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContext(database.getDatabasePath());
+    for (int level = 0; level < context.getTransactionDepth(); level++) {
+      final TransactionContext transaction = context.getTransactionAt(level);
+      if (!transaction.isActive())
+        continue;
+      if (transaction.hasChangesInFiles(buckets))
+        throw new PostgreSQLFeatureNotSupportedException("CREATE UNIQUE INDEX after changing rows of an existing table in the"
+            + " same transaction is not supported by the postgresql language (" + create.position() + ")",
+            "Commit the row changes before creating the unique index");
+      // Removing files after a failed build invalidates the statement journal if any index entries are queued.
+      if (transaction.hasSavepoints() && !transaction.getIndexChanges().isEmpty())
+        throw new PostgreSQLFeatureNotSupportedException("CREATE UNIQUE INDEX with pending index entries under a savepoint"
+            + " is not supported by the postgresql language (" + create.position() + ")",
+            "Commit the row changes before creating the unique index");
+    }
   }
 
   /** Whether {@code CREATE TABLE} made the table in the current transaction. */

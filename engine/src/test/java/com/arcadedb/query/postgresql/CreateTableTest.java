@@ -486,6 +486,39 @@ class CreateTableTest extends TestHelper {
   }
 
   @Test
+  void aForeignKeyOfASurvivingTableKeepsItsUniqueIndex() throws Exception {
+    run("CREATE TABLE t (a int)");
+    run("INSERT INTO t VALUES (1)");
+    run("BEGIN");
+    run("CREATE UNIQUE INDEX i ON t (a)");
+    run("CREATE TABLE c (a int REFERENCES t (a))");
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      other.submit(() -> run("INSERT INTO c VALUES (1)")).get(30, TimeUnit.SECONDS);
+    } finally {
+      run("ROLLBACK");
+    }
+    run("INSERT INTO t VALUES (2)");
+    run("INSERT INTO c VALUES (2)");
+    assertState("INSERT INTO t VALUES (1)", "23505");
+    assertState("INSERT INTO c VALUES (3)", "23503");
+  }
+
+  @Test
+  void anInheritedIndexCannotBeClaimedBeforeItsOwnerCommits() throws Exception {
+    database.command("sql", "CREATE VERTEX TYPE parent").close();
+    database.command("sql", "CREATE PROPERTY parent.a INTEGER").close();
+    database.command("sql", "CREATE VERTEX TYPE child EXTENDS parent").close();
+    run("BEGIN");
+    run("CREATE UNIQUE INDEX parent_i ON parent (a)");
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      other.submit(() -> assertState("CREATE UNIQUE INDEX child_i ON child (a)", "55P03")).get(30, TimeUnit.SECONDS);
+    } finally {
+      run("ROLLBACK");
+    }
+    run("CREATE UNIQUE INDEX child_i ON child (a)");
+  }
+
+  @Test
   void anUncommittedIndexCannotSupplyAnotherSessionsKeyOrIndex() throws Exception {
     run("CREATE TABLE t (a int)");
     run("CREATE TABLE u (a int)");

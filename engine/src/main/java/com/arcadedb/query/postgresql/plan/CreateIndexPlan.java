@@ -136,6 +136,14 @@ public final class CreateIndexPlan {
       final Schema schema = database.getSchema();
       if (!schema.existsType(table) || schema.getType(table) != changed)
         return null;
+      // A child table can survive rollback when another session has written to it. Its foreign key must
+      // retain the supporting unique index and a visible declaration for as long as it remains in use.
+      if (built != null && statement.unique())
+        for (final DocumentType type : schema.getTypes())
+          for (final var key : DropPlan.declaredKeys(type))
+            if (key.referencedType().equals(table) && key.referencedColumns().size() == built.length
+                && key.referencedColumns().containsAll(List.of(built)))
+              return null;
       DeclaredIndexes.remove(changed, List.of(recorded));
       Comments.setIndex(changed, recorded, commentBefore);
       // a partial index stays while another name stands for its key and condition
@@ -155,9 +163,7 @@ public final class CreateIndexPlan {
   /**
    * Makes the index; the answer has no column and no row.
    *
-   * @param permitted asked about the table once its name, the name of the index and the columns hold, and before anything is
-   *                  changed: it throws when the schema of that table may not be changed now. A statement that changes nothing
-   *                  ({@code IF NOT EXISTS} of a taken name) does not ask.
+   * @param permitted checks the table before building a physical tree index. A second name for an existing index skips it.
    */
   public PostgreSQLResultSet execute(final Consumer<DocumentType> permitted) {
     // asked before anything is looked up, as by AlterTablePlan: the answers below say which tables, columns, and indexes there
@@ -166,7 +172,8 @@ public final class CreateIndexPlan {
     final Table table = table();
     // a user who may not read the table is not told what is wrong with the index (fork issue #361)
     return ReadPermission.withoutDescribing(database, table.name(),
-        statement.table().get(statement.table().size() - 1).value(), "", () -> create(table, permitted));
+        statement.table().get(statement.table().size() - 1).value(), "",
+        () -> PostgreSQLQueryEngine.buildingIndex(database, table.documentType(), () -> create(table, permitted)));
   }
 
   private PostgreSQLResultSet create(final Table table, final Consumer<DocumentType> permitted) {
@@ -228,10 +235,9 @@ public final class CreateIndexPlan {
     }
 
     final DocumentType type = table.documentType();
-    permitted.accept(type);
     final String name = given != null ? given : freeName(table.name(), names);
+    final boolean engine = vector ? vectorIndex(table, columns.get(0)) : gin ? ginIndex(columns) : treeIndex(table, columns, permitted);
     PostgreSQLQueryEngine.holdPendingIndex(database, type, name);
-    final boolean engine = vector ? vectorIndex(table, columns.get(0)) : gin ? ginIndex(columns) : treeIndex(table, columns);
     commentBefore = Comments.ofIndex(type, name);
     Comments.setIndex(type, name, null);
     DeclaredIndexes.add(type, name,
@@ -325,7 +331,7 @@ public final class CreateIndexPlan {
   // ------------------------------------------------------------------------------------------------ the tree index
 
   /** @return whether an index of the engine stands behind the statement */
-  private boolean treeIndex(final Table table, final List<Column> columns) {
+  private boolean treeIndex(final Table table, final List<Column> columns, final Consumer<DocumentType> permitted) {
     // the name of a partial index of the engine, which holds the rows of the condition only (fork issue #978)
     final boolean partial = statement.unique() && statement.predicate() != null;
     for (int i = 0; i < columns.size(); i++) {
@@ -365,7 +371,7 @@ public final class CreateIndexPlan {
     final String[] properties = columns.stream().map(Column::property).toArray(String[]::new);
 
     if (partial)
-      return partialIndex(type, table, properties);
+      return partialIndex(type, table, properties, permitted);
 
     final TypeIndex existing = treeIndexOf(type, properties);
     if (existing != null) {
@@ -373,6 +379,7 @@ public final class CreateIndexPlan {
         throw unsupported("A unique index over columns that have an index that is not unique", statement.position());
       return true;
     }
+    permitted.accept(type);
     try {
       treeIndex(database, type.getName(), statement.unique(), properties);
     } catch (final RuntimeException e) {
@@ -387,7 +394,8 @@ public final class CreateIndexPlan {
   }
 
   /** The unique index that holds the key among the rows of the condition only; one with the same key and condition serves. */
-  private boolean partialIndex(final DocumentType type, final Table table, final String[] properties) {
+  private boolean partialIndex(final DocumentType type, final Table table, final String[] properties,
+      final Consumer<DocumentType> permitted) {
     final String written = statement.predicateText();
     // every language asks the condition of a record, so it can read nothing but the columns of the record
     try {
@@ -403,6 +411,7 @@ public final class CreateIndexPlan {
     final String condition = CheckExpression.withWordsFixed(written, CheckExpression.declared(type, type), database.getSchema());
     if (DeclaredIndexes.partialIndexOf(type, List.of(properties), condition) != null)
       return true;
+    permitted.accept(type);
     // the condition is kept with the index as it is written, and would not follow a rename of the table
     if (CheckExpression.qualifies(condition))
       throw new PostgreSQLFeatureNotSupportedException("A table written before a column in the WHERE clause of a unique index is"

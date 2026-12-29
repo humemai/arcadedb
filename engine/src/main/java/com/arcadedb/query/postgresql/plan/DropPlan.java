@@ -604,7 +604,7 @@ public final class DropPlan {
           "A rollback or a failure of a later statement would not bring back what it drops: send the DROP on its own, in autocommit");
   }
 
-  private static List<ForeignKey> declaredKeys(final DocumentType type) {
+  static List<ForeignKey> declaredKeys(final DocumentType type) {
     final Object value = type.getCustomValue(ForeignKey.CUSTOM_KEY);
     return value == null ? List.of() : ForeignKey.fromJson(value.toString());
   }

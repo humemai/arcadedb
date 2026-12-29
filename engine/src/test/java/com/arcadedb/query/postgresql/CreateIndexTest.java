@@ -188,6 +188,45 @@ class CreateIndexTest extends TestHelper {
   }
 
   @Test
+  void aFailedNestedBuildLeavesTheCallerFreeToCommit() {
+    run("CREATE TABLE t (id int, j json)");
+    database.begin();
+    run("INSERT INTO t (id) VALUES (17)");
+    assertThatThrownBy(() -> database.transaction(() -> run("CREATE INDEX i ON t (j)"), false))
+        .hasMessageContaining("json");
+    database.commit();
+    assertThat(values("SELECT id FROM t", "id")).hasSize(1);
+  }
+
+  @Test
+  void anAliasNeedsNoUniqueBuildAfterAnInsert() {
+    run("BEGIN");
+    run("INSERT INTO memory (id) VALUES (5)");
+    run("CREATE UNIQUE INDEX alias_i ON memory (id)");
+    run("COMMIT");
+    assertState("INSERT INTO memory (id) VALUES (5)", "23505");
+  }
+
+  @Test
+  void aNestedBuildAlsoChecksWritesOfItsCaller() {
+    database.begin();
+    run("INSERT INTO person (id) VALUES (1)");
+    database.transaction(() -> assertState("CREATE UNIQUE INDEX i ON person (id)", "0A000"), false);
+    database.rollback();
+  }
+
+  @Test
+  void aRefusedBuildDoesNotInvalidateTheSavepointOfAnUnrelatedWrite() {
+    run("BEGIN");
+    run("INSERT INTO memory (id) VALUES (5)");
+    run("SAVEPOINT s");
+    assertState("CREATE UNIQUE INDEX i ON person (id)", "0A000");
+    run("ROLLBACK TO s");
+    run("COMMIT");
+    assertThat(values("SELECT id FROM memory", "id")).hasSize(1);
+  }
+
+  @Test
   void aUniqueBuildCannotJudgePendingRowsByTheCommittedSnapshot() {
     run("INSERT INTO person (id) VALUES (1)");
     run("BEGIN");
