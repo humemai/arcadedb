@@ -8561,8 +8561,18 @@ public class TransactionContext implements Transaction {
     lastNotedBucket = bucketId;
     if (bucketFirstWriteSequences == null)
       bucketFirstWriteSequences = new LongLongHashMap(SMALL_PER_FILE_MAP);
-    if (bucketFirstWriteSequences.get(bucketId, -1L) < 0L)
+    if (bucketFirstWriteSequences.get(bucketId, -1L) < 0L) {
+      if (statement != null)
+        statement.firstBucketWrite(bucketId);
       bucketFirstWriteSequences.put(bucketId, database.getTransactionManager().getIndexRegistrationSequence());
+    }
+  }
+
+  // A write rolled back before CREATE INDEX must not count as a write preceding its registration.
+  // LongLongHashMap has no remove. Both readers use -1 for a bucket with no write.
+  void undoFirstBucketWrite(final int bucketId) {
+    bucketFirstWriteSequences.put(bucketId, -1L);
+    lastNotedBucket = -1;
   }
 
   /**

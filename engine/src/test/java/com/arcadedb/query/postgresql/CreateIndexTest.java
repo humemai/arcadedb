@@ -208,6 +208,22 @@ class CreateIndexTest extends TestHelper {
   }
 
   @ParameterizedTest
+  @ValueSource(strings = { "CREATE INDEX i ON t (a)", "CREATE UNIQUE INDEX i ON t (a)" })
+  void aWriteUndoneBeforeTheBuildDoesNotConflictWithALaterUpdate(final String statement) {
+    run("CREATE TABLE t (id int PRIMARY KEY, a int)");
+    run("INSERT INTO t VALUES (1, 1)");
+    run("BEGIN");
+    run("SAVEPOINT s");
+    run("UPDATE t SET a = 2 WHERE id = 1");
+    run("ROLLBACK TO s");
+    run(statement);
+    run("UPDATE t SET a = 3 WHERE id = 1");
+    run("COMMIT");
+    assertThat(values("SELECT id FROM t WHERE a = 3", "id")).hasSize(1);
+    assertThat(values("SELECT id FROM t WHERE a IN (1, 2)", "id")).isEmpty();
+  }
+
+  @ParameterizedTest
   @ValueSource(strings = { "CREATE UNIQUE INDEX i ON person (id)", "CREATE INDEX i ON person (id)" })
   void aNestedBuildAlsoChecksWritesOfItsCaller(final String statement) {
     database.begin();
