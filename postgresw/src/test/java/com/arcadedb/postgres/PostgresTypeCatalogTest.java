@@ -1135,6 +1135,22 @@ class PostgresTypeCatalogTest {
     }
 
     @Test
+    void wrappedNullArraysAreNotScalarElements() {
+      assertThat(PostgresCatalog.resolveForStatement("select conname from pg_constraint where contype = 'p'",
+          database, USER, null, true).rows).isNotEmpty();
+      for (final String element : List.of("(select c.confkey)", "nullif(c.confkey, c.confkey)",
+          "case when c.contype = 'f' then c.confkey end", "null::int[]")) {
+        assertThat(PostgresCatalog.resolveForStatement("select array(select k from generate_subscripts(array[" + element + "], 1) k) "
+            + "from pg_constraint c where c.contype = 'p'", database, USER, null, true))
+            .as(element).isSameAs(PostgresCatalog.DECLINED);
+        assertThat(PostgresCatalog.resolveForStatement("select k from (select array[" + element + "] as keys from pg_constraint c "
+            + "where c.contype = 'p') s, generate_subscripts(s.keys, 1) k", database, USER, null, true))
+            .as(element).isSameAs(PostgresCatalog.DECLINED);
+      }
+      assertThat(rowsOf("select k from pg_database, generate_subscripts(array[null::int], 1) k")).containsExactly(List.of(1));
+    }
+
+    @Test
     void correlatedUnmodelledArraysAreNotEmptyArrays() {
       for (final String argument : List.of("coalesce(c.conpfeqop, c.conffeqop)", "(select c.conpfeqop)",
           "coalesce(c.conbin, c.conbin)", "array[c.confkey]"))

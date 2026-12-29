@@ -31,7 +31,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BiPredicate;
-import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -362,13 +361,13 @@ abstract class PostgresCatalogExpression {
   }
 
   /** Keep array shape when a derived SELECT has no non-null sample, independently of its wire representation. */
-  final boolean projectsArray(final Predicate<ColumnReference> column) {
+  final boolean projectsArray(final BiPredicate<ColumnReference, ArgumentKind> column) {
     if (castType != null)
       return "[]".equals(castType);
     if (this instanceof ColumnReference reference)
-      return column.test(reference);
+      return column.test(reference, ArgumentKind.SUBSCRIPT_ARRAY);
     if (this instanceof AggregateCall aggregate)
-      return "array_agg".equals(aggregate.name) && aggregate.argument != null && !aggregate.argument.projectsArray(column);
+      return "array_agg".equals(aggregate.name) && aggregate.argument != null && aggregate.argument.knownScalarElement(column);
     if (this instanceof Subquery query)
       return query.kind == SubqueryKind.ARRAY;
     if (this instanceof FunctionCall function && "current_schemas".equals(function.name))
@@ -384,8 +383,14 @@ abstract class PostgresCatalogExpression {
       }
       return array;
     }
-    // A NULL array element still makes this a multidimensional constructor, even when the value looks scalar.
-    return this instanceof ArrayConstructor array && array.elements.stream().noneMatch(element -> element.projectsArray(column));
+    return this instanceof ArrayConstructor array && array.elements.stream().allMatch(element -> element.knownScalarElement(column));
+  }
+
+  // A scalar subquery or CASE may produce a NULL array. Seeing a null value does not prove a scalar element.
+  private boolean knownScalarElement(final BiPredicate<ColumnReference, ArgumentKind> column) {
+    if ("[]".equals(castType))
+      return false;
+    return this instanceof Literal || this instanceof ColumnReference ref && column.test(ref, ArgumentKind.INTEGER);
   }
 
   /** Check bound columns and all branches of a dimension, even those skipped by short-circuit evaluation. */

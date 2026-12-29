@@ -2190,7 +2190,7 @@ public class PostgresCatalog {
       final ArgumentKind kind = unnest ? ArgumentKind.ARRAY : !subscripts ? ArgumentKind.INTEGER
           : i == 0 ? ArgumentKind.SUBSCRIPT_ARRAY : ArgumentKind.DIMENSION;
       if (subscripts && !(kind == ArgumentKind.DIMENSION ? argument.canBind(kind, inputs::accepts)
-          : argument.projectsArray(ref -> inputs.accepts(ref, kind))))
+          : argument.projectsArray(inputs::accepts)))
         return null;
       kinds[i] = kind;
       try {
@@ -4782,10 +4782,10 @@ public class PostgresCatalog {
     for (final ProjectionItem item : projection.items)
       if (item.expression.isUntypedNull())
         answer.untypedNulls.add(item.alias);
-      else if (item.expression.projectsArray(ref -> {
+      else if (item.expression.projectsArray((ref, kind) -> {
         final FromEntry source = sourceOf(ref, from, columnsByRelation);
-        return source != null ? acceptsColumn(source, ref.name, ArgumentKind.SUBSCRIPT_ARRAY)
-            : outer != null && outer.acceptsColumnArgument(ref, ArgumentKind.SUBSCRIPT_ARRAY);
+        return source != null ? acceptsColumn(source, ref.name, kind)
+            : outer != null && outer.acceptsColumnArgument(ref, kind);
       }))
         answer.arrayColumns.add(item.alias);
     return answer;
