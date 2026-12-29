@@ -527,12 +527,16 @@ class CreateTableTest extends TestHelper {
 
   @Test
   void aSettledIndexNeedsNoBuildWhileADifferentOneIsPending() throws Exception {
-    run("CREATE TABLE t (a int, b int)");
+    run("CREATE TABLE t (a int, b int, CONSTRAINT t_a_key UNIQUE (a))");
     run("CREATE INDEX original ON t (a)");
     run("BEGIN");
     run("CREATE INDEX other_i ON t (b)");
     try (final var other = Executors.newSingleThreadExecutor()) {
-      other.submit(() -> run("CREATE INDEX IF NOT EXISTS original ON t (a)")).get(30, TimeUnit.SECONDS);
+      other.submit(() -> {
+        run("CREATE INDEX IF NOT EXISTS original ON t (a)");
+        run("CREATE INDEX IF NOT EXISTS t_a_key ON t (a)");
+        run("CREATE INDEX IF NOT EXISTS t ON t (a)");
+      }).get(30, TimeUnit.SECONDS);
     } finally {
       run("ROLLBACK");
     }

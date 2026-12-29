@@ -76,12 +76,14 @@ class CreateIndexTest extends TestHelper {
   @Test
   void aClusterKeepsIndexChangesOnExistingTablesOutsideExplicitBlocks(@org.junit.jupiter.api.io.TempDir final java.nio.file.Path dir) {
     try (var factory = new DatabaseFactory(dir.resolve("ha").toString()).setReplicatedNode(true); var node = factory.create()) {
-      node.command("postgresql", "CREATE TABLE t (a int, b int)").close();
+      node.command("postgresql", "CREATE TABLE t (a int, b int, CONSTRAINT t_a_key UNIQUE (a))").close();
       node.command("postgresql", "CREATE INDEX i ON t (a)").close();
       for (final String change : List.of("CREATE UNIQUE INDEX j ON t (b)", "CREATE INDEX alias_i ON t (a)")) {
         node.command("postgresql", "BEGIN").close();
         try {
           node.command("postgresql", "CREATE INDEX IF NOT EXISTS i ON t (a)").close();
+          node.command("postgresql", "CREATE INDEX IF NOT EXISTS t_a_key ON t (a)").close();
+          node.command("postgresql", "CREATE INDEX IF NOT EXISTS t ON t (b)").close();
           assertThatThrownBy(() -> node.command("postgresql", change).close())
               .satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).isEqualTo("0A000"));
         } finally {
@@ -321,6 +323,20 @@ class CreateIndexTest extends TestHelper {
     run("ROLLBACK TO s");
     run("COMMIT");
     assertThat(values("SELECT id FROM memory", "id")).hasSize(1);
+  }
+
+  @Test
+  void aNestedCommitKeepsAnAliasWithoutPreventingRollbackToASavepoint() {
+    run("BEGIN");
+    run("INSERT INTO memory (id) VALUES (5)");
+    run("SAVEPOINT s");
+    run("CREATE UNIQUE INDEX alias_i ON memory (id)");
+    database.transaction(() -> run("INSERT INTO memory (id) VALUES (6)"), false);
+    run("ROLLBACK TO s");
+    run("COMMIT");
+    assertThat(values("SELECT id FROM memory", "id")).hasSize(2);
+    run("DROP INDEX alias_i");
+    assertState("INSERT INTO memory (id) VALUES (5)", "23505");
   }
 
   @Test

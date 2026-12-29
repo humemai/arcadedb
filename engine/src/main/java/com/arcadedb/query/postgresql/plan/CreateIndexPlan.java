@@ -248,32 +248,36 @@ public final class CreateIndexPlan {
     // A settled name needs no build, even while another index on the table is being built.
     if (database.getSchema().getTypeOrNull(table.name()) != table.documentType())
       throw new PostgreSQLEvaluationException("55P03", "the table changed during schema lookup");
-    if (statement.ifNotExists() && given != null && DeclaredIndexes.of(table.documentType()).containsKey(given)) {
-      PostgreSQLQueryEngine.requireSettledIndex(database, table.documentType(), given);
+    if (statement.ifNotExists() && skipExisting(given))
       return answer("CREATE INDEX " + given + ": the relation exists, nothing to do");
-    }
-    scope.accept(table.documentType());
     return PostgreSQLQueryEngine.withIndexGuard(database, Map.of(table.name(), table.documentType()),
-        () -> build(table, permitted, given));
+        () -> build(table, scope, permitted, given));
   }
 
-  private PostgreSQLResultSet build(final Table table, final Consumer<DocumentType> permitted, final String given) {
-    PostgreSQLQueryEngine.requireSettledIndexes(database, table.documentType());
+  private boolean skipExisting(final String given) {
     // a dropped type does not hold the name of an index: PostgreSQL gives no row type to an index
     if (given != null && PostgreSQLQueryEngine.isRelationNameHeld(database, given))
       throw PostgreSQLEvaluationException.heldName(given);
-    if (given != null && AlterTablePlan.relationThere(database, given, null, Set.of())) {
+    if (given != null && AlterTablePlan.relationThere(database, given)) {
       if (statement.ifNotExists()) {
         // The name may belong to another table. A pending declaration cannot satisfy this migration.
         for (final DocumentType owner : database.getSchema().getTypes())
           if (!TablesSetAside.isSetAside(owner.getName()) && DeclaredIndexes.of(owner).containsKey(given))
             PostgreSQLQueryEngine.requireSettledIndex(database, owner, given);
-        return answer("CREATE INDEX " + given + ": the relation exists, nothing to do");
+        return true;
       }
       throw PostgreSQLEvaluationException.duplicateRelation(
           AlterTablePlan.holderOf(database, given), given);
     }
+    return false;
+  }
 
+  private PostgreSQLResultSet build(final Table table, final Consumer<DocumentType> scope,
+      final Consumer<DocumentType> permitted, final String given) {
+    PostgreSQLQueryEngine.requireSettledIndexes(database, table.documentType());
+    // The name can have been taken since the lookup before the guard.
+    if (skipExisting(given))
+      return answer("CREATE INDEX " + given + ": the relation exists, nothing to do");
     final String method = statement.method() == null ? "btree" : statement.method().value();
     final boolean vector = "hnsw".equals(method);
     final boolean gin = DeclaredIndexes.Index.GIN.equals(method);
@@ -315,6 +319,7 @@ public final class CreateIndexPlan {
     }
 
     final DocumentType type = table.documentType();
+    scope.accept(type);
     final boolean engine = vector ? vectorIndex(table, columns.get(0), permitted)
         : gin ? ginIndex(columns) : treeIndex(table, columns, permitted);
     final String name = given != null ? given : freeName(table.name(), names);

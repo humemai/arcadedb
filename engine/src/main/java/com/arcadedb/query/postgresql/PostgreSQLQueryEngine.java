@@ -819,7 +819,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       // a copy, as a take-back may note a change of its own
       final List<Change> since = new ArrayList<>(changes.subList(from, changes.size()));
       for (final Change change : since)
-        if (change.alters() && !since.contains(created.get(change.table())) && !change.declarationOnly()
+        // A nested commit may already have made the change permanent. There is then no undo that could touch rows.
+        if (change.back() != null && change.alters() && !since.contains(created.get(change.table())) && !change.declarationOnly()
             && change.hasRowsOf(transaction))
           throw new TransactionException("the table " + change.table().getName() + " was changed after it, and holds rows that"
               + " the transaction wrote before");
