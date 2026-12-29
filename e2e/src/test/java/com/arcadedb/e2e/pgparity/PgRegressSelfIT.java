@@ -45,7 +45,7 @@ class PgRegressSelfIT {
   private static final String FILE       = "self_test";
   private static final int    STATEMENTS = 27;
   private static final String RULES      = "self_test_rules";
-  private static final int    RULE_STATEMENTS = 175;
+  private static final int    RULE_STATEMENTS = 178;
   private static final String SETUP = "self_test_setup";
 
   private static RegressServer first;
@@ -248,7 +248,9 @@ class PgRegressSelfIT {
         .isEqualTo(RegressJudge.Verdict.PASSED);
     assertThat(line(result, "CREATE VIEW mood_view").verdict()).as(RegressReport.line(line(result, "CREATE VIEW mood_view")))
         .isEqualTo(RegressJudge.Verdict.PASSED);
-    // a json or jsonb value of a scalar or an array is compared as the value its text holds, on both sides (fork issue #567)
+    // Only json still holds serialized text. A jsonb string is already the value, even if it looks like JSON.
+    for (final String part : List.of("numeric_string", "path_string", "scalar_strings"))
+      assertThat(line(result, part).verdict()).as(part).isEqualTo(RegressJudge.Verdict.PASSED);
     for (final String part : List.of("empty_json", "text_json", "number_json", "null_json", "array_json", "true_json"))
       assertThat(line(result, part).verdict()).as(part).isEqualTo(RegressJudge.Verdict.PASSED);
     // the result of jsonb_path_query is a jsonb value, read as the value its text holds (fork issue #566)
