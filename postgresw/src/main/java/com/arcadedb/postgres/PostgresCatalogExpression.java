@@ -362,14 +362,18 @@ abstract class PostgresCatalogExpression {
 
   /** Keep array shape when a derived SELECT has no non-null sample, independently of its wire representation. */
   final boolean projectsArray(final BiPredicate<ColumnReference, ArgumentKind> column) {
-    if (castType != null)
-      return "[]".equals(castType);
+    // A cast can type a NULL literal, but it cannot supply an unmodelled column or flatten nested arrays.
+    if (castType != null && !"[]".equals(castType))
+      return false;
+    if (this instanceof Literal literal)
+      return literal.value == null && "[]".equals(castType);
     if (this instanceof ColumnReference reference)
       return column.test(reference, ArgumentKind.SUBSCRIPT_ARRAY);
     if (this instanceof AggregateCall aggregate)
       return "array_agg".equals(aggregate.name) && aggregate.argument != null && aggregate.argument.knownScalarElement(column);
-    if (this instanceof Subquery query)
-      return query.kind == SubqueryKind.ARRAY;
+    // ARRAY(SELECT ...) can accumulate arrays. Its output values alone cannot establish one dimension.
+    if (this instanceof Subquery)
+      return false;
     if (this instanceof FunctionCall function && "current_schemas".equals(function.name))
       return true;
     if (this instanceof FunctionCall call && "coalesce".equals(call.name)) {
@@ -1787,8 +1791,7 @@ abstract class PostgresCatalogExpression {
       if (value == UNKNOWN || position == UNKNOWN)
         return UNKNOWN;
       if (value == null) {
-        final boolean array = operand instanceof ColumnReference ref
-            ? resolver.acceptsColumnArgument(ref, ArgumentKind.SUBSCRIPT_ARRAY) : "[]".equals(operand.castType);
+        final boolean array = operand.projectsArray(resolver::acceptsColumnArgument);
         return array ? null : UNKNOWN;
       }
       if (!(value instanceof List<?> list))

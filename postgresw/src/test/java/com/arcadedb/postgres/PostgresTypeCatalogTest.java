@@ -1147,6 +1147,17 @@ class PostgresTypeCatalogTest {
             + "where c.contype = 'p') s, generate_subscripts(s.keys, 1) k", database, USER, null, true))
             .as(element).isSameAs(PostgresCatalog.DECLINED);
       }
+      for (final String argument : List.of("array[c.confkey]::int2[]", "array(select c.confkey)", "c.conpfeqop::oid[]")) {
+        assertThat(PostgresCatalog.resolveForStatement("select array(select k from generate_subscripts(" + argument + ", 1) k) "
+            + "from pg_constraint c where c.contype = 'p'", database, USER, null, true))
+            .as(argument).isSameAs(PostgresCatalog.DECLINED);
+        assertThat(PostgresCatalog.resolveForStatement("select k from (select " + argument + " as keys from pg_constraint c "
+            + "where c.contype = 'p') s, generate_subscripts(s.keys, 1) k", database, USER, null, true))
+            .as(argument).isSameAs(PostgresCatalog.DECLINED);
+      }
+      assertThat(PostgresCatalog.resolveForStatement("select ((select c.conpfeqop)::oid[])[1] from pg_constraint c",
+          database, USER, null, true)).isSameAs(PostgresCatalog.DECLINED);
+      assertThat(rowsOf("select k from pg_database, generate_subscripts(array[1]::int[], 1) k")).containsExactly(List.of(1));
       assertThat(rowsOf("select k from pg_database, generate_subscripts(array[null::int], 1) k")).containsExactly(List.of(1));
     }
 
