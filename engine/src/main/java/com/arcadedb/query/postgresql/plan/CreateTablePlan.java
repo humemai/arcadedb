@@ -420,7 +420,7 @@ public final class CreateTablePlan {
       if (referenced == null)
         throw new PostgreSQLUndefinedTableException(target);
       requireRead(referenced, reference);
-      indexes.hold(referenced.name(), referenced.documentType());
+      indexes.reference(referenced.name(), referenced.documentType());
       PostgreSQLQueryEngine.requireSettledIndexes(database, referenced.documentType());
       target = referenced.name();
       if (reference.columns().isEmpty() && referenced.primaryKey() == null)
@@ -854,7 +854,7 @@ public final class CreateTablePlan {
     if (referenced == null)
       throw new PostgreSQLUndefinedTableException(name);
     requireRead(referenced, reference);
-    indexes.hold(referenced.name(), referenced.documentType());
+    indexes.reference(referenced.name(), referenced.documentType());
     PostgreSQLQueryEngine.requireSettledIndexes(database, referenced.documentType());
     final Column column = referencedColumn(referenced, reference);
     if (referenced.kind() != Table.Kind.VERTEX)

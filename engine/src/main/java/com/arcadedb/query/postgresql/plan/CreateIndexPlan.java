@@ -191,6 +191,16 @@ public final class CreateIndexPlan {
         || definition.uniqueKeys().stream().anyMatch(key -> key.columns().equals(List.of(properties))));
   }
 
+  /** A failed child cleanup may still need this unique index. An unrelated table can be retried independently. */
+  public boolean maySupportReferenceFrom(final DocumentType child) {
+    if (built == null || !statement.unique() || referenceBefore)
+      return false;
+    final String parent = changed.getName();
+    return child instanceof EdgeType edge && (parent.equals(EdgeEndpoints.sourceTable(edge))
+        || parent.equals(EdgeEndpoints.targetTable(edge)))
+        || DropPlan.declaredKeys(child).stream().anyMatch(key -> parent.equals(key.referencedType()));
+  }
+
   private static boolean neededByReference(final Schema schema, final DocumentType changed, final String[] built) {
     final String table = changed.getName();
     final Set<String> columns = Set.copyOf(List.of(built));
@@ -228,16 +238,20 @@ public final class CreateIndexPlan {
     // a user who may not read the table is not told what is wrong with the index (fork issue #361)
     return ReadPermission.withoutDescribing(database, table.name(),
         statement.table().get(statement.table().size() - 1).value(), "",
-        () -> PostgreSQLQueryEngine.withIndexGuard(database, Map.of(table.name(), table.documentType()), () -> create(table, permitted)));
+        () -> create(table, permitted));
   }
 
   private PostgreSQLResultSet create(final Table table, final Consumer<DocumentType> permitted) {
     final String given = statement.name() == null ? null : statement.name().value();
+    // A settled name needs no build, even while another index on the table is being built.
+    if (database.getSchema().getTypeOrNull(table.name()) != table.documentType())
+      throw new PostgreSQLEvaluationException("55P03", "the table changed during schema lookup");
     if (statement.ifNotExists() && given != null && DeclaredIndexes.of(table.documentType()).containsKey(given)) {
       PostgreSQLQueryEngine.requireSettledIndex(database, table.documentType(), given);
       return answer("CREATE INDEX " + given + ": the relation exists, nothing to do");
     }
-    return build(table, permitted, given);
+    return PostgreSQLQueryEngine.withIndexGuard(database, Map.of(table.name(), table.documentType()),
+        () -> build(table, permitted, given));
   }
 
   private PostgreSQLResultSet build(final Table table, final Consumer<DocumentType> permitted, final String given) {

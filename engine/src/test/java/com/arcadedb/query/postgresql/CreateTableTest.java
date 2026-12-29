@@ -945,7 +945,11 @@ class CreateTableTest extends TestHelper {
       final AfterRecordReadListener listener = record -> {
         if (record.asDocument().getTypeName().equals("child") && checked.compareAndSet(false, true))
           try {
-            other.submit(() -> assertThatThrownBy(() -> PostgreSQLQueryEngine.requireSettledIndexes(database, parent))
+            other.submit(() -> assertThatThrownBy(() -> {
+              try (final var writer = new PostgreSQLQueryEngine.IndexGuard(database)) {
+                writer.hold("parent", parent);
+              }
+            })
                 .satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).isEqualTo("55P03"))).get(10, TimeUnit.SECONDS);
           } catch (final Exception failure) {
             throw new AssertionError(failure);
@@ -965,11 +969,44 @@ class CreateTableTest extends TestHelper {
   }
 
   @Test
+  void anUnrelatedTableAwaitingRestoreDoesNotDelayIndexRollback() throws Exception {
+    run("CREATE TABLE t (a int)");
+    run("CREATE TABLE x (a int)");
+    run("BEGIN");
+    run("CREATE UNIQUE INDEX i ON t (a)");
+    run("DROP TABLE x");
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      other.submit(() -> run("CREATE TABLE x (n int)")).get(30, TimeUnit.SECONDS);
+      run("ROLLBACK");
+      try {
+        run("INSERT INTO t VALUES (1), (1)");
+        other.submit(() -> run("CREATE INDEX i ON t (a)")).get(30, TimeUnit.SECONDS);
+      } finally {
+        other.submit(() -> run("DROP TABLE x")).get(30, TimeUnit.SECONDS);
+      }
+    }
+    run("SELECT a FROM x");
+  }
+
+  @Test
+  void independentChildrenShareTheParentButCannotDropItsIndex() {
+    run("CREATE TABLE parent (id int)");
+    run("CREATE UNIQUE INDEX i ON parent (id)");
+    try (final var first = new PostgreSQLQueryEngine.IndexGuard(database)) {
+      first.reference("parent", database.getSchema().getType("parent"));
+      run("CREATE TABLE child (pid int REFERENCES parent (id))");
+      assertState("DROP INDEX i", "55P03");
+    }
+    assertState("DROP INDEX i", "2BP01");
+  }
+
+  @Test
   void aSecondSchemaStatementCannotDropOrRenameAnIndexBeingChanged() {
     run("CREATE TABLE t (a int)");
     run("CREATE UNIQUE INDEX i ON t (a)");
     try (final var guard = new PostgreSQLQueryEngine.IndexGuard(database)) {
       guard.hold("t", database.getSchema().getType("t"));
+      run("CREATE INDEX IF NOT EXISTS i ON t (a)");
       assertState("DROP INDEX i", "55P03");
       assertState("ALTER INDEX i RENAME TO j", "55P03");
     }

@@ -662,7 +662,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   private record Step(DocumentType table, Runnable work) {
     /** Whether {@code other}, which failed, has to be done first. */
     boolean waitsFor(final Step other) {
-      return table == null || other.table == null || table == other.table;
+      return table == null || other.table == null || table == other.table
+          || work instanceof UndoIndex undo && undo.plan().maySupportReferenceFrom(other.table);
     }
   }
 
@@ -918,9 +919,10 @@ public class PostgreSQLQueryEngine implements QueryEngine {
           if (committed)
             left.addLast(new Step(change.table(), work));
           else
-            // the last change first
-            // Index rollback checks dependencies across tables. A child drop awaiting retry must run first.
-            left.addFirst(new Step(work instanceof UndoIndex ? null : change.table(), work));
+            // The last change first. Keep a pending index's release with its own table, even when
+            // putting an unrelated table back under its old name must be retried.
+            left.addFirst(new Step(work instanceof Release release && release.name() instanceof PendingIndex pending
+                ? pending.table() : change.table(), work));
       }
       if (afterRestore != null)
         left.addAll(afterRestore);
@@ -1064,8 +1066,12 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       RuntimeException failure = null;
       for (final Iterator<Step> steps = left.iterator(); steps.hasNext(); ) {
         final Step step = steps.next();
-        if (failed.stream().anyMatch(step::waitsFor))
+        if (failed.stream().anyMatch(step::waitsFor)) {
+          // A deferred parent undo must still block its own release and earlier changes to the parent.
+          if (step.work() instanceof UndoIndex)
+            failed.add(step);
           continue;
+        }
         try {
           StatementGuard.unstopped(step.work());
           steps.remove();
@@ -1120,6 +1126,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
    */
   private final Map<Object, Set<Owed>> heldNames = new ConcurrentHashMap<>();
   private final Map<DocumentType, Thread> building = new IdentityHashMap<>();
+  // Guarded by building. Independent foreign keys can read the same parent concurrently.
+  private final Map<DocumentType, Integer> referencing = new IdentityHashMap<>();
 
   /** Gives up the hold of an outermost transaction on a name. */
   private record Release(Map<Object, Set<Owed>> heldNames, Object name, Owed holder) implements Runnable {
@@ -1626,6 +1634,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   public static final class IndexGuard implements AutoCloseable {
     private final Database database;
     private final Set<DocumentType> held = Collections.newSetFromMap(new IdentityHashMap<>());
+    private final Set<DocumentType> reading = Collections.newSetFromMap(new IdentityHashMap<>());
     private PostgreSQLQueryEngine engine;
 
     public IndexGuard(final Database database) {
@@ -1633,14 +1642,30 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     }
 
     public void hold(final String name, final DocumentType table) {
+      acquire(name, table, false);
+    }
+
+    public void reference(final String name, final DocumentType table) {
+      acquire(name, table, true);
+    }
+
+    private void acquire(final String name, final DocumentType table, final boolean shared) {
       if (engine == null)
         engine = (PostgreSQLQueryEngine) ((DatabaseInternal) database).getQueryEngine(ENGINE_NAME);
       synchronized (engine.building) {
         for (final DocumentType busy : engine.building.keySet())
           if (!held.contains(busy) && sharesIndexes(busy, table))
             throw new PostgreSQLEvaluationException("55P03", "an index is being changed on the table");
-        held.add(table);
-        engine.building.put(table, Thread.currentThread());
+        if (shared) {
+          if (!held.contains(table) && reading.add(table))
+            engine.referencing.merge(table, 1, Integer::sum);
+        } else {
+          for (final DocumentType busy : engine.referencing.keySet())
+            if (sharesIndexes(busy, table))
+              throw new PostgreSQLEvaluationException("55P03", "a foreign key is being declared on the index");
+          held.add(table);
+          engine.building.put(table, Thread.currentThread());
+        }
       }
       // A catalog snapshot can predate a DROP followed by CREATE under the same name.
       if (database.getSchema().getTypeOrNull(name) != table)
@@ -1651,6 +1676,9 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     public void close() {
       if (engine != null)
         synchronized (engine.building) {
+          for (final DocumentType table : reading)
+            engine.referencing.compute(table, (key, count) -> count == 1 ? null : count - 1);
+          reading.clear();
           held.forEach(engine.building::remove);
           held.clear();
         }
