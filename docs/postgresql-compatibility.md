@@ -11,7 +11,7 @@ The `postgresql` language lives on [the prototype branch](https://github.com/hum
 | Push to the prototype, including a merge | All six workflows below, including all 760 wire statements, the agent tests, client tests, and the eight-file regression subset. |
 | Full PostgreSQL regression run | Start [the regression workflow](../.github/workflows/pg-regress.yml) with `files=all` for a broad comparison before reporting compatibility or after a major change. |
 
-Use [the Actions history](https://github.com/humemai/arcadedb/actions?query=branch%3Afeat%2Fpostgresql-prototype) to check which jobs ran on the commit under review. The workflows run on changes to this branch. See the [CI tiers](postgresql-regression-rules.md#the-two-tiers-of-ci) for the trigger rules.
+For a pull request, open its Checks tab. For a merged commit, open [the prototype branch runs](https://github.com/humemai/arcadedb/actions?query=branch%3Afeat%2Fpostgresql-prototype) and match the commit ID. See the [CI tiers](postgresql-regression-rules.md#the-two-tiers-of-ci) for the trigger rules.
 
 ## Results for [`e07c0f302e`](https://github.com/humemai/arcadedb/commit/e07c0f302eaff684556e6b787122a8a4ae3e9539)
 
@@ -20,12 +20,12 @@ This snapshot uses the same fork commit for every row. The links go to the indiv
 | Suite | Result |
 | --- | --- |
 | [Wire comparison](https://github.com/humemai/arcadedb/actions/runs/52478863453) | 753 of 760 matched, including matching errors. Of the statements PostgreSQL accepted, 638 of 645 matched. For errors, 115 of 115 matched by SQLSTATE. |
-| [Embedded answer comparison](https://github.com/humemai/arcadedb/actions/runs/52478863518) | 604 of 607 matched on the small fixture. The remaining cases include 1 different answer and 2 refusals. |
+| [Embedded answer comparison](https://github.com/humemai/arcadedb/actions/runs/52478863518) | 604 of 607 matched on the small fixture. The remaining cases were one difference in how `information_schema.columns` describes the record ID and two refusals. |
 | [Regression subset](https://github.com/humemai/arcadedb/actions/runs/52478863252) | 587 of 1,926 passed. The rest include blocked and out-of-scope statements. See the breakdown in the job summary. |
 | [Engine tests](https://github.com/humemai/arcadedb/actions/runs/52478863304) | The package tests passed. |
 | [Client tests](https://github.com/humemai/arcadedb/actions/runs/52478863516) | The server image passed the client suites. |
 
-The [agent measure](https://github.com/humemai/arcadedb/actions/runs/52478863499) compares statements as written. A silent difference means that the statement succeeds but PostgreSQL returns another answer or rejects it. The matching rate counts non-volatile statements. See the [scoring rules](postgresql-agent-measure.md#rules).
+The [agent measure](https://github.com/humemai/arcadedb/actions/runs/52478863499) compares statements as written. The silent difference count covers successful statements for which PostgreSQL returns another answer or rejects the statement. It excludes [listed differences](../postgresw/src/test/resources/agentmeasure/listed.tsv) and differences traced to an earlier failure. The matching rate counts non-volatile statements. See the [scoring rules](postgresql-agent-measure.md#rules).
 
 | Workload | Matched PostgreSQL | Silent differences |
 | --- | ---: | ---: |
