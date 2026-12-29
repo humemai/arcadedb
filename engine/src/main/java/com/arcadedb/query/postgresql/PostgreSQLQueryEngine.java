@@ -256,26 +256,25 @@ public class PostgreSQLQueryEngine implements QueryEngine {
           new Step(null, () -> CommitWitnesses.deleteLeftovers(database.getWrappedDatabaseInstance(), openedAt))))));
   }
 
-  /** The catalog as it was built, and the number of schema changes of the database that it was built after. */
-  private record CatalogSnapshot(long schemaChanges, RelationalCatalog catalog) {
+  private record CatalogSnapshot(long schemaChanges, long typeChanges, RelationalCatalog catalog) {
   }
 
   private volatile CatalogSnapshot catalogSnapshot;
 
   /**
-   * The relational catalog of the schema as it is now (fork issue #88). It is a function of the schema alone, so it is kept and
-   * given back until the schema changes. Every schema change of the database (a type, a property, an index, a custom value of a type,
-   * from any thread, or applied from another server) ends by emptying the plan cache of {@code sql}, which counts the times it is
-   * emptied; the count is read before the catalog is built, so a change that happens meanwhile leaves a catalog that is never given
-   * back. The catalog of an older count that a slow thread stores late is replaced at the next call, which sees a count that differs.
+   * The catalog holds references to the schema's types (fork issue #88). A follower invalidates the plan cache when it
+   * receives a new schema file, before it publishes the replacement types. A query in between can cache the old objects
+   * under the new plan epoch. Check the type serial as well, since it advances after publication. Read both counters
+   * before building so a change during the build invalidates the result on the next call.
    */
   RelationalCatalog catalog() {
     final long schemaChanges = database.getExecutionPlanCache().getInvalidationEpoch();
+    final long typeChanges = database.getSchema().getEmbedded().getTypesChangeSerial();
     final CatalogSnapshot kept = catalogSnapshot;
-    if (kept != null && kept.schemaChanges() == schemaChanges)
+    if (kept != null && kept.schemaChanges() == schemaChanges && kept.typeChanges() == typeChanges)
       return kept.catalog();
     final RelationalCatalog built = RelationalCatalog.of(database);
-    catalogSnapshot = new CatalogSnapshot(schemaChanges, built);
+    catalogSnapshot = new CatalogSnapshot(schemaChanges, typeChanges, built);
     return built;
   }
 
