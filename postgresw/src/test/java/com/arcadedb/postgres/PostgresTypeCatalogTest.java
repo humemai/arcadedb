@@ -1136,6 +1136,8 @@ class PostgresTypeCatalogTest {
 
     @Test
     void partialAliasesPreserveUnreferencedDuplicateColumnsAndTableFunctionsKeepTheirOwnNamespace() {
+      assertThat(rowsOf("select s.b from (select oid as id, datname as a, oid as b from pg_database) s(a) "
+          + "join pg_database d on d.oid = s.b")).hasSize(1);
       assertThat(rowsOf("select s.a from (select oid, datname, datname from pg_database) s(a) "
           + "join pg_database d on d.oid = s.a")).hasSize(1);
       database.transaction(() -> database.getSchema().createDocumentType("generate_series"));

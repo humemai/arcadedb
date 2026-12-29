@@ -2039,18 +2039,18 @@ public class PostgresCatalog {
         names.set(i, entry.columnAliases.get(i));
     }
 
-    // Keep the projection's internal keys intact. An alias list must not combine two values under one key.
-    if (entry.columnAliases != null) {
-      final Set<String> aliases = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
-      for (final String name : names)
-        if (!aliases.add(name))
-          return null;
-    }
     entry.derivedFiltersExactly = inner.filtersExactly;
     entry.derivedArrays = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
-    for (int i = 0; i < names.size(); i++)
-      if (inner.arrayColumns.contains(announced.get(i)))
-        entry.derivedArrays.add(names.get(i));
+    // Duplicate output names are legal. Never bind an array through an ambiguous name, but leave
+    // unrelated columns and the existing row keys alone, including after a partial alias list.
+    final Set<String> seen = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+    for (int i = 0; i < names.size(); i++) {
+      final String name = announcedName(names.get(i));
+      if (!seen.add(name))
+        entry.derivedArrays.remove(name);
+      else if (inner.arrayColumns.contains(announced.get(i)))
+        entry.derivedArrays.add(name);
+    }
     final List<Map<String, Object>> rows = new ArrayList<>(inner.rows.size());
     for (final Map<String, Object> innerRow : inner.rows) {
       final Map<String, Object> row = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
