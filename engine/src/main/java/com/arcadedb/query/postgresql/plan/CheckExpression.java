@@ -226,7 +226,8 @@ public final class CheckExpression {
     } catch (final PostgreSQLEvaluationException asEnum) {
       // a check added when an enum column was read as its text, such as length(mood) > 0, still holds as it did
       return compile(declaring.getName(), projection.expression(), declared.andThen(
-          column -> column == null || column.enumType() == null ? column : Column.declaration(column.name(), ColumnType.VARCHAR)), type.getSchema());
+          column -> column == null || column.enumType() == null ? column : Column.declaration(column.name(), ColumnType.VARCHAR)),
+          Purpose.CHECK, type.getSchema(), true);
     }
   }
 
@@ -498,6 +499,11 @@ public final class CheckExpression {
 
   private static CheckExpression compile(final String table, final Expression expression,
       final Function<String, Column> declared, final Purpose purpose, final Schema schema) {
+    return compile(table, expression, declared, purpose, schema, false);
+  }
+
+  private static CheckExpression compile(final String table, final Expression expression,
+      final Function<String, Column> declared, final Purpose purpose, final Schema schema, final boolean legacyEnumSubscripts) {
     walk(expression, node -> requireAllowed(node, purpose));
 
     final Map<String, Integer> slots = new LinkedHashMap<>();
@@ -535,6 +541,11 @@ public final class CheckExpression {
       @Override
       public Evaluable column(final Expression.ColumnRef reference) {
         return read.apply(reference);
+      }
+
+      @Override
+      public boolean legacyEnumSubscripts() {
+        return legacyEnumSubscripts;
       }
 
       @Override

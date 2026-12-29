@@ -667,6 +667,8 @@ public final class Jsonb {
     case TEXT:
     case VARCHAR:
       return value;
+    case ENUM:
+      return Casts.toText(value, type);
     case BPCHAR:
       // with its spaces, as PostgreSQL writes it
       return value.toString();

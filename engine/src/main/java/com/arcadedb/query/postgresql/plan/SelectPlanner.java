@@ -4543,12 +4543,13 @@ public class SelectPlanner {
       if (type == PgType.ARRAY && ValueInput.isElementType(ValueInput.elementType(argument.typeName())))
         return new SelectPlan.AggregateSpec(name, type, PgType.ARRAY, argument.typeName(), argument, call.distinct(), null, null,
             new Evaluable[0], List.of());
-      if (!ValueInput.isElementType(type))
+      if (type != PgType.ENUM && !ValueInput.isElementType(type))
         throw new PostgreSQLFeatureNotSupportedException(
             "array_agg of a value of type " + type.displayName() + " is not supported: an array has one dimension of booleans,"
                 + " numbers, text, uuids, bytea, dates or timestamps",
             "Use jsonb_agg, which collects any value");
-      return new SelectPlan.AggregateSpec(name, type, PgType.ARRAY, "_" + type.typeName(), argument, call.distinct(), null, null,
+      final String arrayType = type == PgType.ENUM ? ValueInput.enumArrayType(argument.typeName()) : "_" + type.typeName();
+      return new SelectPlan.AggregateSpec(name, type, PgType.ARRAY, arrayType, argument, call.distinct(), null, null,
           new Evaluable[0], List.of());
     }
     if (type == PgType.VECTOR || type == PgType.INTERVAL)

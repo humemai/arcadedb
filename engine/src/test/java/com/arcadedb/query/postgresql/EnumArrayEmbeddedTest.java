@@ -20,6 +20,7 @@ package com.arcadedb.query.postgresql;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.postgresql.plan.CheckExpression;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
@@ -69,6 +70,42 @@ class EnumArrayEmbeddedTest extends TestHelper {
     assertThat(column("SELECT ('{NULL,ok}'::mood[])[1] AS a")).containsOnlyNulls();
     assertThat(column("SELECT ('{sad,ok}'::mood[])[2] AS a")).containsExactly("ok");
     fails("SELECT ('{sad}'::mood[])[1] = 'missing'", "22P02");
+  }
+
+  @Test
+  void aSubscriptOfASliceOrASetResultStillReadsALabel() {
+    command("CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')");
+    assertThat(column("SELECT (('{sad,ok}'::mood[])[1:2])[1]::text AS a")).containsExactly("sad");
+    assertThat(column("SELECT vals[1]::text AS a FROM (SELECT '{sad}'::mood[] AS vals UNION ALL SELECT '{ok}') s"))
+        .containsExactlyInAnyOrder("sad", "ok");
+    assertThat(column("SELECT to_jsonb(('{sad}'::mood[])[1]) AS a")).containsExactly("sad");
+    assertThat(column("SELECT json_build_array(('{sad}'::mood[])[1]) AS a")).containsExactly("[\"sad\"]");
+  }
+
+  @Test
+  void labelsWorkInArrayExpressions() {
+    command("CREATE TYPE mood AS ENUM ('sad', 'ok')");
+    command("CREATE TYPE colour AS ENUM ('red')");
+    final String item = "('{ok}'::mood[])[1]";
+    assertThat(column("SELECT array_position('{sad,ok}'::mood[], " + item + ") AS a")).containsExactly(2);
+    for (final String array : List.of("ARRAY[" + item + "]", "array_agg(" + item + ")", "ARRAY(SELECT " + item + ")",
+        "array_append('{}'::mood[], " + item + ")", "array_prepend(" + item + ", '{}'::mood[])",
+        "array_remove('{sad,ok}'::mood[], 'sad')", "'{}'::mood[] || " + item, item + " || '{}'::mood[]")) {
+      assertThat(column("SELECT " + array + " AS a")).as(array).containsExactly(List.of("ok"));
+      assertThat(column("SELECT pg_typeof(" + array + ")::text AS a")).as(array).containsExactly("mood[]");
+    }
+    fails("SELECT array_append('{red}'::colour[], " + item + ")", "42883");
+    fails("SELECT '{red}'::colour[] || " + item, "42883");
+  }
+
+  @Test
+  void aStoredCheckThatReadTheLabelAsTextCanStillBeEnforced() {
+    command("CREATE TYPE mood AS ENUM ('sad', 'ok')");
+    command("CREATE TABLE t (name text)");
+    final var table = database.getSchema().getType("t");
+    final CheckExpression old = CheckExpression.of(table, table, "name <> ('{sad}'::mood[])[1]");
+    assertThat(old.isViolatedBy(database.newDocument("t").set("name", "sad"))).isTrue();
+    assertThat(old.isViolatedBy(database.newDocument("t").set("name", "ok"))).isFalse();
   }
 
   @Test

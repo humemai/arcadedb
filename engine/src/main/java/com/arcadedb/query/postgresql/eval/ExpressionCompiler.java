@@ -146,6 +146,11 @@ public final class ExpressionCompiler {
       return null;
     }
 
+    /** Re-reading a stored check that only compiled when enum subscripts returned text. */
+    default boolean legacyEnumSubscripts() {
+      return false;
+    }
+
     /** Plans a subquery of an expression; {@code null} where the clause has no subqueries. */
     default SubqueryPlanner subqueries() {
       return null;
@@ -1278,7 +1283,7 @@ public final class ExpressionCompiler {
     if (base.type() == PgType.ARRAY) {
       // arr[i]: the element at a position counted from 1, NULL outside the array or for a NULL position (fork issue #488)
       // Like unnest, keep an enum label as a value of its declared type so comparisons use declaration order.
-      final boolean labels = ValueInput.isEnumArray(base.typeName());
+      final boolean labels = ValueInput.isEnumArray(base.typeName()) && !scope.legacyEnumSubscripts();
       final PgType element = labels ? PgType.ENUM : ValueInput.elementType(base.typeName());
       if (element == null)
         throw new PostgreSQLFeatureNotSupportedException("A subscript of this array is not supported by the postgresql language ("
@@ -1287,6 +1292,7 @@ public final class ExpressionCompiler {
       if (position == null)
         throw new PostgreSQLEvaluationException("42804", "array subscript must have type integer");
       final String elementName = labels ? ValueInput.enumElement(base.typeName()) : element.typeName();
+      final EnumTypes enumType = labels ? scope.enumType(elementName) : null;
       return new Evaluable.Node(element, elementName, row -> {
         final Object array = base.eval(row);
         final Object at = position.eval(row);
@@ -1294,7 +1300,14 @@ public final class ExpressionCompiler {
           return null;
         final List<Object> items = oneDimension("subscript", array, element);
         final int index = ((Number) at).intValue();
-        return index >= 1 && index <= items.size() ? items.get(index - 1) : null;
+        final Object item = index >= 1 && index <= items.size() ? items.get(index - 1) : null;
+        // A set operation may have read a literal as an array of strings.
+        if (labels && item instanceof String label) {
+          if (enumType == null || enumType.indexOf(label) < 0)
+            throw PostgreSQLEvaluationException.invalidEnumLabel(label, elementName);
+          return enumType.valueOf(label);
+        }
+        return item;
       }, base, position);
     }
     throw new PostgreSQLEvaluationException("42804",
@@ -1747,7 +1760,7 @@ public final class ExpressionCompiler {
    * adds nothing ({@code NULL} when both are), and a {@code NULL} element is appended as one. The element types are the one of the
    * result, as {@code integer[] || bigint} is a {@code bigint[]}.
    */
-  private static Evaluable arrayConcat(final Evaluable leftSide, final Evaluable rightSide) {
+  private Evaluable arrayConcat(final Evaluable leftSide, final Evaluable rightSide) {
     // there is no array of character(n), so one that is added is a text (fork issue #872). PostgreSQL makes the array one of
     // character when it is on the left, which shows its spaces
     final Evaluable left = shown(leftSide);
@@ -1756,6 +1769,13 @@ public final class ExpressionCompiler {
     final PgType b = right.type();
     final boolean leftArray = a == PgType.ARRAY || a == PgType.UNKNOWN;
     final boolean rightArray = b == PgType.ARRAY || b == PgType.UNKNOWN;
+    if (a == PgType.ARRAY && b == PgType.ENUM || a == PgType.ENUM && b == PgType.ARRAY) {
+      final Evaluable array = a == PgType.ARRAY ? left : right;
+      final Evaluable item = a == PgType.ENUM ? left : right;
+      if (!ValueInput.enumArrayType(item.typeName()).equals(array.typeName()))
+        throw PostgreSQLEvaluationException.noOperator("||", left.typeName(), right.typeName());
+      return arrayFunction(a == PgType.ARRAY ? "array_append" : "array_prepend", new Evaluable[] { left, right });
+    }
     if (a == PgType.ARRAY && b == PgType.ARRAY && differentEnumArrays(left.typeName(), right.typeName()))
       throw PostgreSQLEvaluationException.noOperator("||", ValueInput.shownType(left.typeName()),
           ValueInput.shownType(right.typeName()));
@@ -1810,7 +1830,7 @@ public final class ExpressionCompiler {
    * resolves {@code anycompatiblearray}; the first literal of {@code array_cat} is one of the type of the second array, and of
    * {@code text} beside another literal.
    */
-  private static Evaluable literalArray(final String name, final Evaluable[] args, final int arrayAt) {
+  private Evaluable literalArray(final String name, final Evaluable[] args, final int arrayAt) {
     final Evaluable array = args[arrayAt];
     if (array.type() == PgType.UNKNOWN && args.length == 2 && name.equals("array_cat")) {
       final PgType item = args[1].type() == PgType.UNKNOWN ? PgType.TEXT
@@ -1820,6 +1840,11 @@ public final class ExpressionCompiler {
     if (array.type() == PgType.UNKNOWN && args.length >= 2 && (name.equals("array_append") || name.equals("array_prepend")
         || name.equals("array_remove") || name.equals("array_position"))) {
       final PgType item = args[1 - arrayAt].type();
+      if (item == PgType.ENUM) {
+        final EnumTypes type = scope.enumType(args[1 - arrayAt].typeName());
+        if (type != null)
+          return enumArrayCast(array, type);
+      }
       if (item != PgType.UNKNOWN && item != PgType.ARRAY && ValueInput.elementType("_" + item.typeName()) == item)
         return arrayOfUntyped(array, item);
     }
@@ -1920,16 +1945,30 @@ public final class ExpressionCompiler {
       final int itemAt = arrayAt == 0 ? 1 : 0;
       if (args.length != 2 && !(name.equals("array_position") && args.length == 3))
         throw PostgreSQLEvaluationException.noFunction(name, types(args));
-      final Evaluable item = require(args[itemAt], element, name, args);
+      final EnumTypes labels = ValueInput.isEnumArray(array.typeName()) ? scope.enumType(ValueInput.enumElement(array.typeName())) : null;
+      final Evaluable item;
+      if (labels != null) {
+        final Evaluable value = args[itemAt];
+        if (value.type() == PgType.ENUM && labels.name().equals(value.typeName()))
+          item = value;
+        else if (value.type() == PgType.UNKNOWN)
+          item = enumOf(value, labels);
+        else
+          item = null;
+        if (item == null)
+          throw PostgreSQLEvaluationException.noFunction(name, types(args));
+      } else
+        item = require(args[itemAt], element, name, args);
       final Evaluable start = args.length == 3 ? require(args[2], PgType.INT4, name, args) : null;
       final Evaluable[] inputs = start == null ? new Evaluable[] { array, item } : new Evaluable[] { array, item, start };
       return new Evaluable.Node(name.equals("array_position") ? PgType.INT4 : PgType.ARRAY,
-          name.equals("array_position") ? PgType.INT4.typeName() : arrayType, row -> {
+          name.equals("array_position") ? PgType.INT4.typeName() : labels != null ? array.typeName() : arrayType, row -> {
         final Object value = array.eval(row);
         final Object one = item.eval(row);
         if (value == null && !name.startsWith("array_append") && !name.equals("array_prepend"))
           return null;
-        final List<Object> items = value == null ? new ArrayList<>() : new ArrayList<>(oneDimension(name, value, element));
+        final List<Object> items = value == null ? new ArrayList<>()
+            : labels != null ? enumLabels(value, labels) : new ArrayList<>(oneDimension(name, value, element));
         switch (name) {
         case "array_append" -> items.add(one);
         case "array_prepend" -> items.add(0, one);
@@ -2014,7 +2053,7 @@ public final class ExpressionCompiler {
     if (e.base() instanceof Expression.Subscript)
       throw new PostgreSQLFeatureNotSupportedException("A subscript after a slice is not supported by the postgresql language ("
           + e.position() + ")", "Take the slice and the element in two steps, or use unnest");
-    final PgType element = ValueInput.elementType(base.typeName());
+    final PgType element = ValueInput.isEnumArray(base.typeName()) ? PgType.ENUM : ValueInput.elementType(base.typeName());
     if (element == null)
       throw new PostgreSQLFeatureNotSupportedException("A slice of this array is not supported by the postgresql language ("
           + e.position() + ")", "Select the whole array and read the elements in your program, or use unnest");
@@ -2555,10 +2594,10 @@ public final class ExpressionCompiler {
       final Function<Object[], List<Object[]>> rowsOf) {
     final boolean nested = column == PgType.ARRAY;
     final PgType element = column == PgType.UNKNOWN ? PgType.TEXT : column;
-    if (!nested && !ValueInput.isElementType(element))
+    if (!nested && element != PgType.ENUM && !ValueInput.isElementType(element))
       throw PostgreSQLEvaluationException.unsupported("ARRAY(SELECT ...) of a value of type " + column.displayName()
           + " is not supported: an array holds booleans, numbers, text, uuids, bytea, dates, timestamps, or arrays of them");
-    final String typeName = nested ? columnTypeName : "_" + element.typeName();
+    final String typeName = nested ? columnTypeName : element == PgType.ENUM ? ValueInput.enumArrayType(columnTypeName) : "_" + element.typeName();
     return new Evaluable.Node(PgType.ARRAY, typeName, row -> {
       final List<Object[]> rows = rowsOf.apply(row);
       final List<Object> out = new ArrayList<>(rows.size());
@@ -3367,11 +3406,12 @@ public final class ExpressionCompiler {
     final PgType element = commonType(items, "ARRAY");
     if (element == PgType.ARRAY)
       return arrayOfArrays(items);
-    if (!ValueInput.isElementType(element))
+    if (element != PgType.ENUM && !ValueInput.isElementType(element))
       throw PostgreSQLEvaluationException.unsupported("An array of " + element.displayName()
           + " is not supported: one dimension of booleans, numbers, text, bytea, dates or timestamps");
     final Evaluable[] converted = coerceAll(items, element, "ARRAY").toArray(new Evaluable[0]);
-    return new Evaluable.Node(PgType.ARRAY, "_" + element.typeName(), row -> {
+    final String typeName = element == PgType.ENUM ? ValueInput.enumArrayType(converted[0].typeName()) : "_" + element.typeName();
+    return new Evaluable.Node(PgType.ARRAY, typeName, row -> {
       final List<Object> out = new ArrayList<>(converted.length);
       for (final Evaluable item : converted)
         out.add(item.eval(row));
