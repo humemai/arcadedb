@@ -1138,7 +1138,7 @@ class PostgresTypeCatalogTest {
     void subscriptInputsMustBeUnambiguousAndTyped() {
       assertThat(resolve("select s.x from (select oid as x, datname as x, datdba as x from pg_database) s(a) "
           + "join pg_database d on d.oid = s.a")).isSameAs(PostgresCatalog.DECLINED);
-      for (final String argument : List.of("array[]", "null::int::int[]", "cast(cast(null as int) as int[])",
+      for (final String argument : List.of("array[]", "array[1, 'x']", "array[1, true]", "null::int::int[]", "cast(cast(null as int) as int[])",
           "d.indkey::text::int2[]")) {
         assertThat(resolve("select k from pg_index d, generate_subscripts(" + argument + ", 1) k"))
             .as(argument).isSameAs(PostgresCatalog.DECLINED);

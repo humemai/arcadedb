@@ -2039,13 +2039,13 @@ public class PostgresCatalog {
         names.set(i, entry.columnAliases.get(i));
     }
 
-    // Keep repeated outputs separate until a reference actually needs to choose between them.
-    final ColumnKeys keys = new ColumnKeys();
-    names.replaceAll(name -> keys.unique(announcedName(name)));
-    // A partial alias list can leave two identically named outputs. Keep the first one addressable by
-    // position for SELECT s.*, but do not expose it under the ambiguous bare name.
-    if (!keys.copies.isEmpty())
-      names.replaceAll(name -> keys.copies.containsKey(name) ? name + '\0' + 1 : name);
+    // Keep the projection's internal keys intact. An alias list must not combine two values under one key.
+    if (entry.columnAliases != null) {
+      final Set<String> aliases = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+      for (final String name : names)
+        if (!aliases.add(announcedName(name)))
+          return null;
+    }
     entry.derivedFiltersExactly = inner.filtersExactly;
     entry.derivedArrays = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
     for (int i = 0; i < names.size(); i++)
@@ -5601,8 +5601,6 @@ public class PostgresCatalog {
         if (reference.qualifier != null && qualified != i)
           continue;
         final Map<String, Object> columns = row.columnsOf(from, i);
-        if (columns != null && from.get(i).derived != null && columns.containsKey(reference.name + '\0' + 1))
-          return false;
         if (columns != null && columns.containsKey(reference.name))
           return !columns.containsKey(reference.name + "\0" + 2) && acceptsColumn(from.get(i), reference.name, kind);
       }
@@ -5625,8 +5623,6 @@ public class PostgresCatalog {
       // resolves it too when only one of them does - and then the query around a sub-select.
       for (int i = 0; i < from.size(); i++) {
         final Map<String, Object> columns = row.columnsOf(from, i);
-        if (columns != null && from.get(i).derived != null && columns.containsKey(name + '\0' + 1))
-          return PostgresCatalogExpression.UNKNOWN;
         if (columns != null && columns.containsKey(name)) {
           if (row.isAmbiguous(columns, name))
             return PostgresCatalogExpression.UNKNOWN;

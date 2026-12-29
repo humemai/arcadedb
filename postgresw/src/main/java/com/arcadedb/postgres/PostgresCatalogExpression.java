@@ -400,9 +400,11 @@ abstract class PostgresCatalogExpression {
 
   // A scalar subquery or CASE may produce a NULL array. Seeing a null value does not prove a scalar element.
   private boolean knownScalarElement(final BiPredicate<ColumnReference, ArgumentKind> column) {
-    if (chainedCast || "[]".equals(castType))
+    // Only integer constructors are modelled. Mixed types need PostgreSQL's coercion rules.
+    if (chainedCast || castType != null && !Set.of("int", "int4", "integer", "int2", "smallint", "int8", "bigint", "oid").contains(castType))
       return false;
-    return this instanceof Literal || this instanceof ColumnReference ref && column.test(ref, ArgumentKind.INTEGER);
+    return this instanceof Literal literal && ArgumentKind.INTEGER.accepts(literal.value)
+        || this instanceof ColumnReference ref && column.test(ref, ArgumentKind.INTEGER);
   }
 
   /** Check bound columns and all branches of a dimension, even those skipped by short-circuit evaluation. */
