@@ -22,6 +22,7 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.plan.CheckExpression;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.GeneratedColumn;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -78,6 +79,10 @@ class EnumArrayEmbeddedTest extends TestHelper {
     assertThat(column("SELECT (('{sad,ok}'::mood[])[1:2])[1]::text AS a")).containsExactly("sad");
     assertThat(column("SELECT vals[1]::text AS a FROM (SELECT '{sad}'::mood[] AS vals UNION ALL SELECT '{ok}') s"))
         .containsExactlyInAnyOrder("sad", "ok");
+    assertThat(column("SELECT ('{sad,ok}'::mood[])[1:1] AS a UNION SELECT '{sad}'")).containsExactly(List.of("sad"));
+    assertThat(column("SELECT 'ok' = ANY(v) AS a FROM (SELECT ARRAY[('{sad}'::mood[])[1]] AS v UNION ALL SELECT '{ok}') s"))
+        .containsExactlyInAnyOrder(false, true);
+    assertThat(column("SELECT array_agg(('{sad,ok}'::mood[])[1:2]) AS a")).containsExactly(List.of(List.of("sad", "ok")));
     assertThat(column("SELECT to_jsonb(('{sad}'::mood[])[1]) AS a")).containsExactly("sad");
     assertThat(column("SELECT json_build_array(('{sad}'::mood[])[1]) AS a")).containsExactly("[\"sad\"]");
   }
@@ -88,6 +93,9 @@ class EnumArrayEmbeddedTest extends TestHelper {
     command("CREATE TYPE colour AS ENUM ('red')");
     final String item = "('{ok}'::mood[])[1]";
     assertThat(column("SELECT array_position('{sad,ok}'::mood[], " + item + ") AS a")).containsExactly(2);
+    assertThat(column("SELECT " + item + " = ANY(COALESCE('{ok}'::mood[], '{}')) AS a")).containsExactly(true);
+    assertThat(column("SELECT ('{sad}'::mood[] || '{ok}'::mood[]) || " + item + " AS a"))
+        .containsExactly(List.of("sad", "ok", "ok"));
     for (final String array : List.of("ARRAY[" + item + "]", "array_agg(" + item + ")", "ARRAY(SELECT " + item + ")",
         "array_append('{}'::mood[], " + item + ")", "array_prepend(" + item + ", '{}'::mood[])",
         "array_remove('{sad,ok}'::mood[], 'sad')", "'{}'::mood[] || " + item, item + " || '{}'::mood[]")) {
@@ -101,11 +109,16 @@ class EnumArrayEmbeddedTest extends TestHelper {
   @Test
   void aStoredCheckThatReadTheLabelAsTextCanStillBeEnforced() {
     command("CREATE TYPE mood AS ENUM ('sad', 'ok')");
-    command("CREATE TABLE t (name text)");
+    command("CREATE TABLE t (name text, m mood)");
     final var table = database.getSchema().getType("t");
     final CheckExpression old = CheckExpression.of(table, table, "name <> ('{sad}'::mood[])[1]");
     assertThat(old.isViolatedBy(database.newDocument("t").set("name", "sad"))).isTrue();
     assertThat(old.isViolatedBy(database.newDocument("t").set("name", "ok"))).isFalse();
+    final CheckExpression mixed = CheckExpression.of(table, table, "m >= 'ok' AND name <> ('{sad}'::mood[])[1]");
+    assertThat(mixed.isViolatedBy(database.newDocument("t").set("name", "ok").set("m", "sad"))).isTrue();
+    final CheckExpression generated = CheckExpression.ofColumn(table, table,
+        new GeneratedColumn("name", "upper(('{sad,ok}'::mood[])[1])"));
+    assertThat(generated.valueFor(database.newDocument("t"))).isEqualTo("SAD");
   }
 
   @Test

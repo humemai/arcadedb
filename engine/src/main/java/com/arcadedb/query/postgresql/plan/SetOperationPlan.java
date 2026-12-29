@@ -23,6 +23,7 @@ import com.arcadedb.query.postgresql.StatementGuard;
 import com.arcadedb.query.postgresql.ast.SetOperationStatement;
 import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.postgresql.eval.Evaluable;
+import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.eval.TemporaryFiles;
@@ -331,7 +332,7 @@ final class SetOperationPlan implements QueryPlan {
     final PgType element = ValueInput.elementType(typeName);
     // a literal beside an array is an array of the same elements
     if (from == PgType.UNKNOWN)
-      return ValueInput.parseArray((String) value, element);
+      return enumType == null ? ValueInput.parseArray((String) value, element) : ExpressionCompiler.enumLabels(value, enumType);
     return element == null || fromName.equals(typeName) ? value : ValueInput.toArray(value, element);
   }
 

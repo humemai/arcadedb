@@ -2828,7 +2828,9 @@ public class SelectPlanner {
         final String literal = recursive.literal(i);
         final PgType element = type == PgType.ARRAY ? ValueInput.elementType(typeNames.get(i)) : null;
         recursive.inferParameter(i, type, typeNames.get(i));
-        recursive.typeLiteral(i, type, literal == null ? null : element != null ? ValueInput.parseArray(literal, element)
+        recursive.typeLiteral(i, type, literal == null ? null : element != null && ValueInput.isEnumArray(typeName)
+            ? ExpressionCompiler.enumLabels(literal, EnumTypes.find(database, ValueInput.enumElement(typeName)))
+            : element != null ? ValueInput.parseArray(literal, element)
             : SetOperationPlan.read(literal, type, type == PgType.ENUM ? EnumTypes.find(database, typeNames.get(i)) : null));
       }
       final PgType produced = recursive.outputTypes().get(i);
@@ -2953,7 +2955,8 @@ public class SelectPlanner {
       final String typeName = common.name();
       left.inferParameter(i, type, typeName);
       right.inferParameter(i, type, typeName);
-      enums.add(type == PgType.ENUM ? EnumTypes.find(database, typeName) : null);
+      enums.add(type == PgType.ENUM ? EnumTypes.find(database, typeName)
+          : type == PgType.ARRAY && ValueInput.isEnumArray(typeName) ? EnumTypes.find(database, ValueInput.enumElement(typeName)) : null);
       types.add(type);
       names.add(left.columns().get(i).name());
       columns.add(new PostgreSQLResultSet.Column(left.columns().get(i).name(), typeName, null, 0,
