@@ -455,11 +455,11 @@ class CreateTableTest extends TestHelper {
   }
 
   @Test
-  void anIndexOfATableThatTheTransactionDidNotMakeStaysRefused() {
+  void rollbackUndoesIndexesOnExistingTablesAlongsideNewTables() {
     run("CREATE TABLE old (a int)");
     run("BEGIN");
     run("CREATE TABLE t (a int)");
-    assertState("CREATE INDEX ON old (a)", "0A000");
+    run("CREATE INDEX ON old (a)");
     run("ROLLBACK");
     assertThat(database.getSchema().existsType("t")).isFalse();
     assertThat(database.getSchema().getType("old").getPolymorphicIndexByProperties("a")).isNull();
@@ -476,10 +476,11 @@ class CreateTableTest extends TestHelper {
     run("CREATE TABLE u (a int)");
     database.commit();
     database.begin();
-    assertState("CREATE INDEX ON u (a)", "0A000");
+    run("CREATE INDEX ON u (a)");
     run("CREATE TABLE v (a int)");
     run("CREATE INDEX ON v (a)");
     database.rollback();
+    assertThat(database.getSchema().getType("u").getPolymorphicIndexByProperties("a")).isNull();
     run("CREATE TABLE IF NOT EXISTS v (b int)");
     assertThat(columns("SELECT * FROM v")).containsExactly("b");
   }

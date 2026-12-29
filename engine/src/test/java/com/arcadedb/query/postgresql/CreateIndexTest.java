@@ -174,11 +174,29 @@ class CreateIndexTest extends TestHelper {
   }
 
   @Test
-  void aTransactionBlockRefusesIt() {
+  void aMigrationCanRollBackAndRetryAnIndexOnAnExistingTable() {
+    run("INSERT INTO person (id) VALUES (1)");
     run("BEGIN");
-    assertState("CREATE INDEX ON person (id)", "0A000");
+    run("CREATE UNIQUE INDEX person_id ON person (id)");
+    assertThat(database.getSchema().getType("person").getPolymorphicIndexByProperties("id").isUnique()).isTrue();
     run("ROLLBACK");
     assertThat(database.getSchema().getType("person").getPolymorphicIndexByProperties("id")).isNull();
+    run("BEGIN");
+    run("CREATE UNIQUE INDEX person_id ON person (id)");
+    run("COMMIT");
+    assertState("INSERT INTO person (id) VALUES (1)", "23505");
+  }
+
+  @Test
+  void rollingBackToASavepointRemovesTheUniqueIndexButKeepsEarlierRows() {
+    run("INSERT INTO person (id) VALUES (1)");
+    run("BEGIN");
+    run("SAVEPOINT before_index");
+    run("CREATE UNIQUE INDEX person_id ON person (id)");
+    run("ROLLBACK TO before_index");
+    run("INSERT INTO person (id) VALUES (1)");
+    run("COMMIT");
+    assertThat(values("SELECT id FROM person", "id")).hasSize(2);
   }
 
   private void run(final String statement) {

@@ -164,15 +164,11 @@ class PostgreSQLCreateTableInBlockTest extends PostgreSQLSideBySideTestBase {
               print(state(f"INSERT INTO sent VALUES ({key}), ({key})"), state("DROP INDEX sent_a"))
               conn.execute("DELETE FROM sent")
 
-          # one simple query message: PostgreSQL takes the index back, and the language refuses it and says what to do
+          # The error after CREATE INDEX in a simple query must take the index back.
           try:
               conn.execute("CREATE UNIQUE INDEX sent_a ON sent (a); SELECT nope FROM sent")
           except psycopg.Error as e:
-              if e.sqlstate == "0A000":
-                  told = f"{e} {e.diag.message_hint}"
-                  assert "send the statement on its own" in told, told
-              else:
-                  assert e.sqlstate == "42703", (e.sqlstate, str(e))
+              assert e.sqlstate == "42703", (e.sqlstate, str(e))
               print("simple query failed")
           index(1)
           # a pipeline, as messages before one Sync: both take the index back
@@ -280,9 +276,17 @@ class PostgreSQLCreateTableInBlockTest extends PostgreSQLSideBySideTestBase {
         sameError(postgres, arcade, "CREATE TABLE t8 (a int); CREATE INDEX t8_a ON t8 (a); SELECT nope FROM t8", "42703");
         sameError(postgres, arcade, "SELECT * FROM t8", "42P01");
 
-        // the index of a table that was there before the block is refused
-        arcade.setAutoCommit(false);
-        refused(arcade, "CREATE INDEX ON t2 (v)", "CREATE INDEX inside a transaction block");
+        // A migration on an existing table can roll back and reuse the same name (fork issue #1007).
+        for (final Connection connection : new Connection[] { postgres, arcade })
+          connection.setAutoCommit(false);
+        both(postgres, arcade, "CREATE UNIQUE INDEX t2_v ON t2 (v)");
+        postgres.rollback();
+        arcade.rollback();
+        both(postgres, arcade, "CREATE UNIQUE INDEX t2_v ON t2 (v)");
+        postgres.commit();
+        arcade.commit();
+        sameError(postgres, arcade, "INSERT INTO t2 (v) VALUES ('a')", "23505");
+        postgres.rollback();
         arcade.rollback();
 
         // statements that JDBC sends together, as messages before one Sync: the error takes the index of a table that was there

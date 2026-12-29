@@ -53,7 +53,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Set;
 import java.util.Map;
-import java.util.function.Consumer;
 
 /**
  * {@code CREATE INDEX} (fork issue #125). The default method and {@code btree} make the tree index of the engine, {@code hnsw} the
@@ -152,24 +151,18 @@ public final class CreateIndexPlan {
     });
   }
 
-  /**
-   * Makes the index; the answer has no column and no row.
-   *
-   * @param permitted asked about the table once its name, the name of the index and the columns hold, and before anything is
-   *                  changed: it throws when the schema of that table may not be changed now. A statement that changes nothing
-   *                  ({@code IF NOT EXISTS} of a taken name) does not ask.
-   */
-  public PostgreSQLResultSet execute(final Consumer<DocumentType> permitted) {
+  /** Makes the index and returns no rows. */
+  public PostgreSQLResultSet execute() {
     // asked before anything is looked up, as by AlterTablePlan: the answers below say which tables, columns, and indexes there
     // are, and IF NOT EXISTS would answer for a name that is taken (fork issue #357)
     ((DatabaseInternal) database).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     final Table table = table();
     // a user who may not read the table is not told what is wrong with the index (fork issue #361)
     return ReadPermission.withoutDescribing(database, table.name(),
-        statement.table().get(statement.table().size() - 1).value(), "", () -> create(table, permitted));
+        statement.table().get(statement.table().size() - 1).value(), "", () -> create(table));
   }
 
-  private PostgreSQLResultSet create(final Table table, final Consumer<DocumentType> permitted) {
+  private PostgreSQLResultSet create(final Table table) {
     final String given = statement.name() == null ? null : statement.name().value();
     // a dropped type does not hold the name of an index: PostgreSQL gives no row type to an index
     if (given != null && PostgreSQLQueryEngine.isRelationNameHeld(database, given))
@@ -220,8 +213,6 @@ public final class CreateIndexPlan {
       CheckExpression.checkIndexCondition(table.name(), statement.predicate(),
           column -> table.findColumn(new Identifier(column, true)), database.getSchema());
     }
-
-    permitted.accept(database.getSchema().getType(table.name()));
 
     final boolean engine = vector ? vectorIndex(table, columns.get(0)) : gin ? ginIndex(columns) : treeIndex(table, columns);
     final String name = given != null ? given : freeName(table.name(), names);
