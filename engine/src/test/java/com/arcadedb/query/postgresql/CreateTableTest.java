@@ -671,6 +671,54 @@ class CreateTableTest extends TestHelper {
   }
 
   @Test
+  void aNestedRollbackCannotLeaveAnIndexUnderAnAlreadyHeldName() {
+    database.begin();
+    run("CREATE TABLE p (x int, y int)");
+    run("CREATE INDEX i ON p (x)");
+    run("ALTER INDEX i RENAME TO j");
+    assertThatThrownBy(() -> database.transaction(() -> {
+      run("CREATE UNIQUE INDEX i ON p (y)");
+      throw new IllegalStateException("trigger rollback");
+    }, false)).isInstanceOf(IllegalStateException.class).hasMessage("trigger rollback");
+    assertThatThrownBy(database::commit).hasMessageContaining("nested transaction");
+    database.rollbackAllNested();
+    assertThat(database.getSchema().existsType("p")).isFalse();
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = { true, false })
+  void aTableWithNestedCommittedRowsSurvivesWithoutTheOuterIndex(final boolean createdInside) {
+    database.begin();
+    if (!createdInside)
+      run("CREATE TABLE q (x int)");
+    database.transaction(() -> {
+      if (createdInside)
+        run("CREATE TABLE q (x int)");
+      run("INSERT INTO q VALUES (1)");
+    }, false);
+    run("CREATE UNIQUE INDEX j ON q (x)");
+    database.rollback();
+    assertThat(database.countType("q", false)).isOne();
+    assertThat(database.getSchema().getType("q").getAllIndexes(false)).isEmpty();
+    run("INSERT INTO q VALUES (1)");
+  }
+
+  @Test
+  void aPendingParentKeyDoesNotHideTheChildsOwnCommittedKey() {
+    database.command("sql", "CREATE VERTEX TYPE parent").close();
+    database.command("sql", "CREATE PROPERTY parent.a INTEGER").close();
+    database.command("sql", "CREATE VERTEX TYPE child EXTENDS parent").close();
+    run("CREATE UNIQUE INDEX child_i ON child (a)");
+    run("BEGIN");
+    run("CREATE UNIQUE INDEX parent_i ON parent (a)");
+    run("CREATE TABLE c (x int REFERENCES child (a))");
+    run("CREATE TABLE e (source_id int NOT NULL REFERENCES child (a), target_id int NOT NULL REFERENCES child (a))");
+    run("ROLLBACK");
+    assertThat(database.getSchema().getType("parent").getAllIndexes(false)).isEmpty();
+    assertThat(database.getSchema().getType("child").getAllIndexes(false)).hasSize(1);
+  }
+
+  @Test
   void aTableAndItsIndexCanBeCreatedAtDifferentTransactionLevels() {
     database.begin();
     run("CREATE TABLE p (x int)");

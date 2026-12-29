@@ -680,6 +680,12 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     }
   }
 
+  private static boolean writesTo(final TransactionContext transaction, final DocumentType table) {
+    final IntHashSet buckets = new IntHashSet();
+    table.getBucketIds(true).forEach(buckets::add);
+    return transaction.hasChangesInFiles(buckets);
+  }
+
   /**
    * One change of the schema that a transaction made: how to take it back, and what is left to do once it is final, {@code null} for
    * nothing.
@@ -708,13 +714,9 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       return withRows || !alters ? this : new Change(back, finish, table, true, hasRowsOf(transaction));
     }
 
-    /** Whether it is an {@code ALTER TABLE} of a table that the open {@code transaction} wrote rows to. */
+    /** Whether the open transaction wrote rows that may need this schema change. */
     boolean hasRowsOf(final TransactionContext transaction) {
-      if (!alters)
-        return false;
-      final IntHashSet buckets = new IntHashSet();
-      table.getBucketIds(true).forEach(buckets::add);
-      return transaction.hasChangesInFiles(buckets);
+      return alters && writesTo(transaction, table);
     }
 
     /** The change of a nested level that has committed. Its rows are committed for good, whatever the outer transaction does. */
@@ -1265,8 +1267,9 @@ public class PostgreSQLQueryEngine implements QueryEngine {
           if (!createdByTransaction(plan.changed()))
             // Like ALTER TABLE, a nested commit of rows can make this change permanent (fork issue #899).
             owed().add(new Change(new UndoIndex(plan), null, plan.changed(), true, false));
-          else if (hasIndexSavepoint())
-            // the table may be older than the savepoint, and then stays without the index
+          else if (owed().outer != null || hasIndexSavepoint())
+            // A nested rollback must refuse the outer commit even when the name was held already.
+            // A rollback to a savepoint may keep the table without the index.
             owed().add(new Change(new ToSavepoint(new UndoIndex(plan)), null, plan.changed(), true, false));
         }
         return made;
@@ -1638,7 +1641,9 @@ public class PostgreSQLQueryEngine implements QueryEngine {
    */
   public static boolean pendingKey(final Database database, final DocumentType table, final List<String> order) {
     for (final CreateIndexPlan plan : pendingIndexes(database, table, false))
-      if (plan.builtUniqueKey(order))
+      // An inherited key matters only when the child lacks a unique index of its own for this order.
+      if (plan.builtUniqueKey(order) && (plan.changed() == table || table.getAllIndexes(false).stream()
+          .noneMatch(index -> index.isUniqueIfPresent() && index.getPropertyNames().equals(order))))
         return true;
     return false;
   }
@@ -1753,9 +1758,11 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       return rows;
     owed.driven = true;
     owed.replicated = replicated;
-    if (owed.outer != null)
+    if (owed.outer != null) {
       owed.changes.replaceAll(change -> change.withRowsOf(transaction));
-    else if (replicated) {
+      // A table with independently committed rows survives an outer rollback. Later builds need their own undo.
+      owed.created.keySet().removeIf(table -> writesTo(transaction, table));
+    } else if (replicated) {
       boolean witnessed = false;
       try {
         owed.witnessCommit();
@@ -1786,19 +1793,26 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       return null;
     // what the level wrote can only be asked while it is open
     final Map<Owed, Map<Change, Change>> kept = new IdentityHashMap<>();
+    final Map<Owed, List<DocumentType>> filled = new IdentityHashMap<>();
     for (int level = context.getTransactionDepth() - 2; level >= 0; level--)
-      if (context.getTransactionAt(level).getAttachment(OWED) instanceof Owed enclosing)
+      if (context.getTransactionAt(level).getAttachment(OWED) instanceof Owed enclosing) {
         for (final Change change : enclosing.changes)
           if (change.hasRowsOf(transaction))
             kept.computeIfAbsent(enclosing, owed -> new IdentityHashMap<>()).put(change, change.staying());
-    if (kept.isEmpty())
+        for (final DocumentType table : enclosing.created.keySet())
+          if (writesTo(transaction, table))
+            filled.computeIfAbsent(enclosing, owed -> new ArrayList<>()).add(table);
+      }
+    if (kept.isEmpty() && filled.isEmpty())
       return null;
     // a callback of another that fails after the commit makes the commit throw as well
     final boolean[] committed = new boolean[1];
     transaction.addAfterCommitCallback(() -> committed[0] = true);
     return failure -> {
-      if (committed[0] || failure == null || failure instanceof TransactionCommittedRemotelyException || isUnknownOutcome(failure))
+      if (committed[0] || failure == null || failure instanceof TransactionCommittedRemotelyException || isUnknownOutcome(failure)) {
         kept.forEach((enclosing, changes) -> enclosing.changes.replaceAll(change -> changes.getOrDefault(change, change)));
+        filled.forEach((enclosing, tables) -> tables.forEach(enclosing.created::remove));
+      }
     };
   }
 
