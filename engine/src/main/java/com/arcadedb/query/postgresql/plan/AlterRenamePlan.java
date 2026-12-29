@@ -51,6 +51,7 @@ public final class AlterRenamePlan {
   private final RelationalCatalog    catalog;
   private final AlterRenameStatement statement;
   private       Runnable             takeBack;
+  private       DocumentType         indexedTable;
 
   public AlterRenamePlan(final Database database, final RelationalCatalog catalog, final AlterRenameStatement statement) {
     this.database = database;
@@ -93,6 +94,11 @@ public final class AlterRenamePlan {
   /** Takes the rename back, {@code null} when the statement changed nothing: for a transaction that is rolled back. */
   public Runnable takeBack() {
     return takeBack;
+  }
+
+  /** Keep index rename undo ordered with the other changes on its table. A view has no such table. */
+  public DocumentType indexedTable() {
+    return indexedTable;
   }
 
   public PostgreSQLResultSet execute() {
@@ -176,6 +182,7 @@ public final class AlterRenamePlan {
   }
 
   private void renameIndex(final DocumentType type, final String from, final String to) {
+    indexedTable = type;
     final String table = type.getName();
     // Rollback needs both the old name free and the new name still attached to this index.
     PostgreSQLQueryEngine.holdName(database, from);

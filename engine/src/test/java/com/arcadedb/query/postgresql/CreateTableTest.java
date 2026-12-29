@@ -974,18 +974,23 @@ class CreateTableTest extends TestHelper {
     run("CREATE TABLE x (a int)");
     run("BEGIN");
     run("CREATE UNIQUE INDEX i ON t (a)");
+    run("ALTER INDEX i RENAME TO j");
     run("DROP TABLE x");
     try (final var other = Executors.newSingleThreadExecutor()) {
       other.submit(() -> run("CREATE TABLE x (n int)")).get(30, TimeUnit.SECONDS);
       run("ROLLBACK");
       try {
         run("INSERT INTO t VALUES (1), (1)");
-        other.submit(() -> run("CREATE INDEX i ON t (a)")).get(30, TimeUnit.SECONDS);
+        other.submit(() -> run("CREATE INDEX j ON t (a)")).get(30, TimeUnit.SECONDS);
       } finally {
         other.submit(() -> run("DROP TABLE x")).get(30, TimeUnit.SECONDS);
       }
     }
+    // Schema changes retry the restore immediately. SELECT alone may observe the retry backoff.
+    run("CREATE INDEX restored ON x (a)");
     run("SELECT a FROM x");
+    // A delayed undo must never rename the other session's committed index.
+    run("DROP INDEX j");
   }
 
   @Test

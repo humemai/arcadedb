@@ -1276,7 +1276,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         final AlterRenamePlan plan = new AlterRenamePlan(database, catalog(), rename);
         final PostgreSQLResultSet renamed = plan.execute();
         if (database.isTransactionActive() && plan.takeBack() != null)
-          takenBackBy(plan.takeBack());
+          owed().add(Change.takenBackBy(plan.indexedTable(), plan.takeBack()));
         return renamed;
       }
       if (statement instanceof CreateTypeStatement || statement instanceof AlterTypeStatement) {
