@@ -1067,8 +1067,9 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       for (final Iterator<Step> steps = left.iterator(); steps.hasNext(); ) {
         final Step step = steps.next();
         if (failed.stream().anyMatch(step::waitsFor)) {
-          // A deferred parent undo must still block its own release and earlier changes to the parent.
-          if (step.work() instanceof UndoIndex)
+          // A deferred parent undo still blocks changes to that parent. A view or comment can also
+          // need the old name of an index on any table. Releasing a reservation changes no schema.
+          if (step.work() instanceof UndoIndex || (step.table() == null && !(step.work() instanceof Release)))
             failed.add(step);
           continue;
         }

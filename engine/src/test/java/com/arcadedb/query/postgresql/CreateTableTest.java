@@ -968,6 +968,31 @@ class CreateTableTest extends TestHelper {
     assertState("INSERT INTO child VALUES (2)", "23503");
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = { "CREATE VIEW i AS SELECT 1 AS n", "COMMENT ON INDEX j IS 'new'" })
+  void aDeferredViewOrCommentIsUndoneBeforeAnIndexRename(final String change) throws Exception {
+    run("CREATE TABLE t (a int)");
+    run("CREATE TABLE x (a int)");
+    run("CREATE INDEX i ON t (a)");
+    run("COMMENT ON INDEX i IS 'old'");
+    run("BEGIN");
+    run("ALTER INDEX i RENAME TO j");
+    run(change);
+    run("DROP TABLE x");
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      other.submit(() -> run("CREATE TABLE x (n int)")).get(30, TimeUnit.SECONDS);
+      try {
+        run("ROLLBACK");
+      } finally {
+        other.submit(() -> run("DROP TABLE x")).get(30, TimeUnit.SECONDS);
+      }
+    }
+    // A schema change retries the postponed steps without waiting for the backoff.
+    run("CREATE INDEX restored ON x (a)");
+    assertThat(lines("SELECT obj_description('public.i'::regclass, 'pg_class') AS v")).containsExactly("old");
+    run("DROP INDEX i");
+  }
+
   @Test
   void anUnrelatedTableAwaitingRestoreDoesNotDelayIndexRollback() throws Exception {
     run("CREATE TABLE t (a int)");
