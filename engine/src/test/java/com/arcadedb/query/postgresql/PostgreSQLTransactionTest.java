@@ -140,8 +140,8 @@ class PostgreSQLTransactionTest extends TestHelper {
     assertState(() -> command("SELECT 1"), "25P02");
     command("ROLLBACK");
     command("BEGIN");
-    // an index of a table that the block did not make is refused (fork issue #277)
-    assertState(() -> command("CREATE INDEX ON person (name)"), "0A000");
+    command("CREATE INDEX person_names ON person (name)");
+    assertState(() -> command("CREATE INDEX person_names ON person (name)"), "42P07");
     assertState(() -> command("SELECT 1"), "25P02");
     command("ROLLBACK");
     assertThat(count("person")).isEqualTo(5L);

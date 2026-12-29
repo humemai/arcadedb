@@ -24,7 +24,6 @@ import org.testcontainers.containers.GenericContainer;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
-import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
@@ -33,7 +32,6 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** A unique index with a {@code WHERE} holds over the rows the condition is true of, as in PostgreSQL 18 (fork issue #978). */
 class PostgreSQLUniquePartialTest extends PostgreSQLSideBySideTestBase {
@@ -148,14 +146,15 @@ class PostgreSQLUniquePartialTest extends PostgreSQLSideBySideTestBase {
         sameValues(postgres, arcade, "SELECT id, code, gone FROM s ORDER BY id");
         assertThat(failures).as(String.join("\n", failures)).isEmpty();
 
-        // a table that was there before the block takes no index inside it, after a savepoint either; PostgreSQL does
-        arcade.setAutoCommit(false);
-        run(arcade, "SAVEPOINT one");
-        assertThatThrownBy(() -> run(arcade, "CREATE UNIQUE INDEX s_other ON s (id) WHERE gone IS NULL"))
-            .isInstanceOfSatisfying(SQLException.class, e -> assertThat(e.getSQLState()).isEqualTo("0A000"));
-        run(arcade, "ROLLBACK TO SAVEPOINT one");
-        arcade.commit();
-        arcade.setAutoCommit(true);
+        // A partial index on an existing table goes back with the savepoint.
+        block(postgres, arcade, true);
+        both(postgres, arcade, "SAVEPOINT one");
+        both(postgres, arcade, "CREATE UNIQUE INDEX s_other ON s (id) WHERE gone IS NULL");
+        final String other = "SELECT indexname FROM pg_indexes WHERE tablename = 's' AND indexname = 's_other'";
+        sameValues(postgres, arcade, other);
+        both(postgres, arcade, "ROLLBACK TO SAVEPOINT one");
+        block(postgres, arcade, false);
+        sameValues(postgres, arcade, other);
         // the index of a table of the same block goes back with a savepoint taken before it
         block(postgres, arcade, true);
         both(postgres, arcade, "CREATE TABLE n (code text, gone int)");

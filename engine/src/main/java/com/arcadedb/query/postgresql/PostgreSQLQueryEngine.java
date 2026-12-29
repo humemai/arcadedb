@@ -24,6 +24,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.database.async.DatabaseAsyncExecutorImpl;
@@ -155,6 +156,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 import java.util.function.Consumer;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.logging.Level;
@@ -254,26 +256,25 @@ public class PostgreSQLQueryEngine implements QueryEngine {
           new Step(null, () -> CommitWitnesses.deleteLeftovers(database.getWrappedDatabaseInstance(), openedAt))))));
   }
 
-  /** The catalog as it was built, and the number of schema changes of the database that it was built after. */
-  private record CatalogSnapshot(long schemaChanges, RelationalCatalog catalog) {
+  private record CatalogSnapshot(long schemaChanges, long typeChanges, RelationalCatalog catalog) {
   }
 
   private volatile CatalogSnapshot catalogSnapshot;
 
   /**
-   * The relational catalog of the schema as it is now (fork issue #88). It is a function of the schema alone, so it is kept and
-   * given back until the schema changes. Every schema change of the database (a type, a property, an index, a custom value of a type,
-   * from any thread, or applied from another server) ends by emptying the plan cache of {@code sql}, which counts the times it is
-   * emptied; the count is read before the catalog is built, so a change that happens meanwhile leaves a catalog that is never given
-   * back. The catalog of an older count that a slow thread stores late is replaced at the next call, which sees a count that differs.
+   * The catalog holds references to the schema's types (fork issue #88). A follower invalidates the plan cache when it
+   * receives a new schema file, before it publishes the replacement types. A query in between can cache the old objects
+   * under the new plan epoch. Check the type serial as well, since it advances after publication. Read both counters
+   * before building so a change during the build invalidates the result on the next call.
    */
   RelationalCatalog catalog() {
     final long schemaChanges = database.getExecutionPlanCache().getInvalidationEpoch();
+    final long typeChanges = database.getSchema().getEmbedded().getTypesChangeSerial();
     final CatalogSnapshot kept = catalogSnapshot;
-    if (kept != null && kept.schemaChanges() == schemaChanges)
+    if (kept != null && kept.schemaChanges() == schemaChanges && kept.typeChanges() == typeChanges)
       return kept.catalog();
     final RelationalCatalog built = RelationalCatalog.of(database);
-    catalogSnapshot = new CatalogSnapshot(schemaChanges, built);
+    catalogSnapshot = new CatalogSnapshot(schemaChanges, typeChanges, built);
     return built;
   }
 
@@ -660,7 +661,23 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   private record Step(DocumentType table, Runnable work) {
     /** Whether {@code other}, which failed, has to be done first. */
     boolean waitsFor(final Step other) {
-      return table == null || other.table == null || table == other.table;
+      return table == null || other.table == null || table == other.table
+          || work instanceof UndoIndex undo && undo.plan().maySupportReferenceFrom(other.table)
+          || work instanceof AlterRenamePlan.UndoIndexRename rename && rename.mayRecoverNameAfter(other.table);
+    }
+  }
+
+  private record UndoFailedAlter(AlterTablePlan plan) implements Runnable {
+    @Override
+    public void run() {
+      plan.takeBack();
+    }
+  }
+
+  private record UndoIndex(CreateIndexPlan plan) implements Runnable {
+    @Override
+    public void run() {
+      plan.takeBack();
     }
   }
 
@@ -672,15 +689,26 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     }
   }
 
+  private static boolean writesTo(final TransactionContext transaction, final DocumentType table) {
+    final IntHashSet buckets = new IntHashSet();
+    table.getBucketIds(true).forEach(buckets::add);
+    return transaction.hasChangesInFiles(buckets);
+  }
+
   /**
    * One change of the schema that a transaction made: how to take it back, and what is left to do once it is final, {@code null} for
    * nothing.
    *
    * @param table    the only table that the change is about, {@code null} when it may be about more
-   * @param alters   whether it is an {@code ALTER TABLE}
+   * @param alters   whether a nested commit of rows should keep the table or index change
    * @param withRows whether rows changed with it, so that the schema has to stay beside them once they are committed
    */
   private record Change(Runnable back, Runnable finish, DocumentType table, boolean alters, boolean withRows) {
+    private boolean declarationOnly() {
+      final Runnable undo = back instanceof ToSavepoint savepoint ? savepoint.back() : back;
+      return undo instanceof UndoIndex index && !index.plan().builtIndex();
+    }
+
     static Change takenBackBy(final DocumentType table, final Runnable back) {
       return new Change(back, null, table, false, false);
     }
@@ -695,13 +723,9 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       return withRows || !alters ? this : new Change(back, finish, table, true, hasRowsOf(transaction));
     }
 
-    /** Whether it is an {@code ALTER TABLE} of a table that the open {@code transaction} wrote rows to. */
+    /** Whether the open transaction wrote rows that may need this schema change. */
     boolean hasRowsOf(final TransactionContext transaction) {
-      if (!alters)
-        return false;
-      final IntHashSet buckets = new IntHashSet();
-      table.getBucketIds(true).forEach(buckets::add);
-      return transaction.hasChangesInFiles(buckets);
+      return alters && writesTo(transaction, table);
     }
 
     /** The change of a nested level that has committed. Its rows are committed for good, whatever the outer transaction does. */
@@ -721,7 +745,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
    * nested level leaves its changes to the one around it, however it ends, so that the outermost transaction decides (fork issues
    * #864 and #865).
    */
-  private final class Owed {
+  private final class Owed implements TransactionContext.RunsWhereConcluded {
     private final TransactionContext transaction;
     /** what the transaction around this one owes, {@code null} for the outermost one */
     private final Owed               outer;
@@ -752,12 +776,23 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       transaction.addAfterCommitCallback(() -> committed = true);
       transaction.addBeforeCommitCallbackIfAbsent(OWED + ":committed",
           () -> transaction.addAfterCommitCallback(() -> committed = true));
-      transaction.addAfterCompletionCallbackIfAbsent(OWED, (TransactionContext.RunsWhereConcluded) () -> {
-        ended = true;
-        // queued while the database is still locked, so that no statement of another session comes before it
-        if (committed || !replicated)
-          conclude();
-      });
+      transaction.addAfterCompletionCallbackIfAbsent(OWED, this);
+    }
+
+    @Override
+    public void run() {
+      ended = true;
+      // queued while the database is still locked, so that no statement of another session comes before it
+      if (committed || !replicated)
+        conclude();
+    }
+
+    @Override
+    public void abandoned() {
+      // The sweep leaves schema changes in place. No take-back will need these names.
+      for (final Change change : changes)
+        if (change.back() instanceof Release release)
+          release.run();
     }
 
     private void add(final Change change) {
@@ -784,13 +819,16 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       // a copy, as a take-back may note a change of its own
       final List<Change> since = new ArrayList<>(changes.subList(from, changes.size()));
       for (final Change change : since)
-        if (change.alters() && !since.contains(created.get(change.table())) && change.hasRowsOf(transaction))
+        // A nested commit may already have made the change permanent. There is then no undo that could touch rows.
+        if (change.back() != null && change.alters() && !since.contains(created.get(change.table())) && !change.declarationOnly()
+            && change.hasRowsOf(transaction))
           throw new TransactionException("the table " + change.table().getName() + " was changed after it, and holds rows that"
               + " the transaction wrote before");
       for (int i = since.size() - 1; i >= 0; i--) {
         // null for what stays beside rows that a nested level committed
         if (since.get(i).back() != null)
           StatementGuard.unstopped(since.get(i).back());
+        created.remove(since.get(i).table(), since.get(i));
         changes.remove(from + i);
       }
     }
@@ -856,15 +894,39 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     /** What is to do for the changes, now that it is known whether the outermost transaction committed. */
     private Deque<Step> owedSteps() {
       final Deque<Step> left = new ArrayDeque<>();
+      Set<DocumentType> restoring = null;
+      if (committed)
+        for (final Change change : changes)
+          if (change.finish() instanceof UndoFailedAlter) {
+            if (restoring == null)
+              restoring = Collections.newSetFromMap(new IdentityHashMap<>());
+            restoring.add(change.table());
+          }
+      Deque<Step> afterRestore = null;
       for (final Change change : changes) {
         final Runnable work = committed ? change.finish() : change.back() instanceof ToSavepoint ? null : change.back();
+        if (committed && work instanceof Release release && release.name() instanceof PendingIndex pending) {
+          // A committed index needs no take-back. Only a failed ALTER can still restore this table's
+          // declarations on commit. Release its holds after the last such undo, including on a retry.
+          if (restoring != null && restoring.contains(pending.table())) {
+            if (afterRestore == null)
+              afterRestore = new ArrayDeque<>();
+            afterRestore.addLast(new Step(pending.table(), release));
+          } else
+            release.run();
+          continue;
+        }
         if (work != null)
           if (committed)
             left.addLast(new Step(change.table(), work));
           else
-            // the last change first
-            left.addFirst(new Step(change.table(), work));
+            // The last change first. Keep a pending index's release with its own table, even when
+            // putting an unrelated table back under its old name must be retried.
+            left.addFirst(new Step(work instanceof Release release && release.name() instanceof PendingIndex pending
+                ? pending.table() : change.table(), work));
       }
+      if (afterRestore != null)
+        left.addAll(afterRestore);
       if (witness != null) {
         final RID told = witness;
         left.addLast(new Step(null, () -> CommitWitnesses.delete(database.getWrappedDatabaseInstance(), told)));
@@ -920,6 +982,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
           }
         }
         changes.forEach(change -> outer.add(committed ? change.ofCommittedLevel() : change));
+        if (committed)
+          outer.created.putAll(created);
         return;
       }
       final Deque<Step> left = owedSteps();
@@ -1003,9 +1067,14 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       RuntimeException failure = null;
       for (final Iterator<Step> steps = left.iterator(); steps.hasNext(); ) {
         final Step step = steps.next();
-        if (failed.stream().anyMatch(step::waitsFor))
-          continue;
         try {
+          if (failed.stream().anyMatch(step::waitsFor)) {
+            // Keep the index's changes and releases in order. A waiting view or comment
+            // must not turn a failure on one table into a barrier for every other table.
+            if (step.work() instanceof UndoIndex || step.work() instanceof AlterRenamePlan.UndoIndexRename)
+              failed.add(step);
+            continue;
+          }
           StatementGuard.unstopped(step.work());
           steps.remove();
           // the next one has all its tries
@@ -1055,13 +1124,15 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   /**
    * The names of the sequences, views, and enum types that open transactions have dropped, each with what those outermost
    * transactions owe: a rollback brings it back, so no other session may take the name before (fork issues #918 and #936). A
-   * name may have more than one holder: a
-   * transaction may make a sequence of the name it dropped, and another session may drop that one.
+   * name may have more than one holder. A pending index is held under its table and name instead of a bare name.
    */
-  private final Map<String, Set<Owed>> heldNames = new ConcurrentHashMap<>();
+  private final Map<Object, Set<Owed>> heldNames = new ConcurrentHashMap<>();
+  private final Map<DocumentType, Thread> building = new IdentityHashMap<>();
+  // Guarded by building. Independent foreign keys can read the same parent concurrently.
+  private final Map<DocumentType, Integer> referencing = new IdentityHashMap<>();
 
-  /** Gives up the hold of an outermost transaction on a name that it dropped. */
-  private record Release(Map<String, Set<Owed>> heldNames, String name, Owed holder) implements Runnable {
+  /** Gives up the hold of an outermost transaction on a name. */
+  private record Release(Map<Object, Set<Owed>> heldNames, Object name, Owed holder) implements Runnable {
     @Override
     public void run() {
       heldNames.computeIfPresent(name, (key, holders) -> {
@@ -1207,7 +1278,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         final AlterRenamePlan plan = new AlterRenamePlan(database, catalog(), rename);
         final PostgreSQLResultSet renamed = plan.execute();
         if (database.isTransactionActive() && plan.takeBack() != null)
-          takenBackBy(plan.takeBack());
+          owed().add(Change.takenBackBy(plan.takeBack() instanceof AlterRenamePlan.UndoIndexRename index ? index.table() : null,
+              plan.takeBack()));
         return renamed;
       }
       if (statement instanceof CreateTypeStatement || statement instanceof AlterTypeStatement) {
@@ -1224,15 +1296,18 @@ public class PostgreSQLQueryEngine implements QueryEngine {
           requireOutsideBlock(state);
         TransactionClock.now(database);
         final CreateIndexPlan plan = new CreateIndexPlan(database, catalog(), create);
-        final PostgreSQLResultSet made = plan.execute(table -> requireTableOfBlock(state, table, create));
-        // a transaction that a server opened around the statement can still be ended by a later one of the same run (fork issue
-        // #293): the index of a table that was there before is taken back then, and that of a table it made goes with the table
+        final PostgreSQLResultSet made = plan.execute(table -> checkIndexScope(state, table, create),
+            table -> checkIndexBuild(table, create));
+        // On a pre-existing table, both an explicit block and a server request must undo just the index
+        // (fork issues #1007 and #293). A new table takes its indexes with it on rollback.
         if (plan.changed() != null && database.isTransactionActive()) {
           if (!createdByTransaction(plan.changed()))
-            takenBackBy(plan::takeBack);
-          else if (database.getTransaction().hasSavepoints())
-            // the table may be older than the savepoint, and then stays without the index
-            owed().add(new Change(new ToSavepoint(plan::takeBack), null, plan.changed(), true, false));
+            // Like ALTER TABLE, a nested commit of rows can make this change permanent (fork issue #899).
+            owed().add(new Change(new UndoIndex(plan), null, plan.changed(), true, false));
+          else if (owed().outer != null || hasIndexSavepoint())
+            // A nested rollback must refuse the outer commit even when the name was held already.
+            // A rollback to a savepoint may keep the table without the index.
+            owed().add(new Change(new ToSavepoint(new UndoIndex(plan)), null, plan.changed(), true, false));
         }
         return made;
       }
@@ -1246,7 +1321,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
           // failed statement changed: it then happens after a rollback, and after a commit of the caller too
           if (plan.takeBackPending() && database.isTransactionActive())
             // as the change itself, not over rows that the transaction still has pending
-            owed().add(new Change(plan::takeBack, plan::takeBack, plan.table(), true, false));
+            owed().add(new Change(plan::takeBack, new UndoFailedAlter(plan), plan.table(), true, false));
           else if (plan.takeBackPending())
             complete(plan::takeBack);
           throw e;
@@ -1331,7 +1406,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         final CommentPlan plan = new CommentPlan(database, catalog(), comment);
         final PostgreSQLResultSet kept = plan.execute();
         if (database.isTransactionActive())
-          takenBackBy(plan::takeBack);
+          owed().add(Change.takenBackBy(plan.indexedTable(), plan::takeBack));
         return kept;
       }
       if (statement instanceof TruncateStatement truncate) {
@@ -1489,6 +1564,10 @@ public class PostgreSQLQueryEngine implements QueryEngine {
    * transaction, the name stays taken for every other one until it has ended and what it owes the schema is done.
    */
   public static void holdName(final Database database, final String name) {
+    hold(database, name);
+  }
+
+  private static void hold(final Database database, final Object name) {
     if (database.isTransactionActive() && database instanceof DatabaseInternal internal
         && internal.getQueryEngine(ENGINE_NAME) instanceof PostgreSQLQueryEngine engine) {
       final Owed owed = engine.owed();
@@ -1511,6 +1590,184 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   /** What the name of a dropped type is held under: it is no name of a relation (fork issue #951). No name starts with NUL. */
   private static final String TYPE_HELD = "\u0000";
 
+  // DROP TABLE can set the table aside and free its index names. The type's own hash depends on
+  // its mutable name, so identify it by instance through renames and release of the hold.
+  private record PendingIndex(DocumentType table, String name) {
+    @Override
+    public boolean equals(final Object other) {
+      return other instanceof PendingIndex index && table == index.table && name.equals(index.name);
+    }
+
+    @Override
+    public int hashCode() {
+      return 31 * System.identityHashCode(table) + name.hashCode();
+    }
+  }
+
+  public static void holdPendingIndex(final Database database, final DocumentType table, final String name) {
+    hold(database, new PendingIndex(table, name));
+  }
+
+  /** ALTER TABLE can restore the entire index declaration on rollback. No SQL name contains NUL. */
+  public static void holdPendingAlter(final Database database, final DocumentType table) {
+    holdPendingIndex(database, table, TYPE_HELD);
+  }
+
+  private static boolean sharesIndexes(final DocumentType a, final DocumentType b) {
+    return a == b || inheritsFrom(a, b) || inheritsFrom(b, a);
+  }
+
+  // isSubTypeOf(String) also matches aliases and names that differ only by case.
+  private static boolean inheritsFrom(final DocumentType child, final DocumentType parent) {
+    if (child.getSuperTypes().isEmpty())
+      return false;
+    final Set<DocumentType> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+    final Deque<DocumentType> todo = new ArrayDeque<>(child.getSuperTypes());
+    while (!todo.isEmpty()) {
+      final DocumentType next = todo.removeFirst();
+      if (next == parent)
+        return true;
+      if (seen.add(next))
+        todo.addAll(next.getSuperTypes());
+    }
+    return false;
+  }
+
+  // Register before looking up an index. A foreign key must protect its parent from the first lookup
+  // until the declaration is installed, even while the child builds its own index or scans its rows.
+  public static final class IndexGuard implements AutoCloseable {
+    private final Database database;
+    private final Set<DocumentType> held = Collections.newSetFromMap(new IdentityHashMap<>());
+    private final Set<DocumentType> reading = Collections.newSetFromMap(new IdentityHashMap<>());
+    private PostgreSQLQueryEngine engine;
+
+    public IndexGuard(final Database database) {
+      this.database = database;
+    }
+
+    public void hold(final String name, final DocumentType table) {
+      acquire(name, table, false);
+    }
+
+    public void reference(final String name, final DocumentType table) {
+      acquire(name, table, true);
+    }
+
+    private void acquire(final String name, final DocumentType table, final boolean shared) {
+      if (engine == null)
+        engine = (PostgreSQLQueryEngine) ((DatabaseInternal) database).getQueryEngine(ENGINE_NAME);
+      synchronized (engine.building) {
+        for (final DocumentType busy : engine.building.keySet())
+          if (!held.contains(busy) && sharesIndexes(busy, table))
+            throw new PostgreSQLEvaluationException("55P03", "an index is being changed on the table");
+        if (shared) {
+          if (!held.contains(table) && reading.add(table))
+            engine.referencing.merge(table, 1, Integer::sum);
+        } else {
+          for (final DocumentType busy : engine.referencing.keySet())
+            if (sharesIndexes(busy, table))
+              throw new PostgreSQLEvaluationException("55P03", "a foreign key is being declared on the index");
+          held.add(table);
+          engine.building.put(table, Thread.currentThread());
+        }
+      }
+      // A catalog snapshot can predate a DROP followed by CREATE under the same name.
+      if (database.getSchema().getTypeOrNull(name) != table)
+        throw new PostgreSQLEvaluationException("55P03", "the table changed during schema lookup");
+    }
+
+    @Override
+    public void close() {
+      if (engine != null)
+        synchronized (engine.building) {
+          for (final DocumentType table : reading)
+            engine.referencing.compute(table, (key, count) -> count == 1 ? null : count - 1);
+          reading.clear();
+          held.forEach(engine.building::remove);
+          held.clear();
+        }
+    }
+  }
+
+  public static PostgreSQLResultSet withIndexGuard(final Database database, final Map<String, DocumentType> tables,
+      final Supplier<PostgreSQLResultSet> build) {
+    try (final IndexGuard indexes = new IndexGuard(database)) {
+      tables.forEach(indexes::hold);
+      return build.get();
+    }
+  }
+
+  /** A constraint, column change, or second index name can also reuse or replace the same physical index. */
+  public static void requireSettledIndexes(final Database database, final DocumentType table) {
+    if (database instanceof DatabaseInternal internal
+        && internal.getQueryEngine(ENGINE_NAME) instanceof PostgreSQLQueryEngine engine) {
+      synchronized (engine.building) {
+        for (final var entry : engine.building.entrySet())
+          if (entry.getValue() != Thread.currentThread() && sharesIndexes(entry.getKey(), table))
+            throw new PostgreSQLEvaluationException("55P03", "an index is being built on the table");
+      }
+      // Even the session that issued a failed ALTER must wait when its undo was deferred.
+      // It will restore the old index declarations at either commit or rollback.
+      if (database.isTransactionActive()) {
+        final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContext(database.getDatabasePath());
+        for (int level = context.getTransactionDepth() - 1; level >= 0; level--) {
+          final TransactionContext transaction = context.getTransactionAt(level);
+          if (transaction.isActive() && transaction.getAttachment(OWED) instanceof Owed owed)
+            for (final Change change : owed.changes)
+              if (change.finish() instanceof UndoFailedAlter && sharesIndexes(change.table(), table))
+                throw new PostgreSQLEvaluationException("55P03", "the table awaits rollback of a failed ALTER TABLE");
+        }
+      }
+      for (final Object key : engine.heldNames.keySet())
+        if (key instanceof PendingIndex pending && sharesIndexes(pending.table(), table))
+          requireSettledIndex(database, pending.table(), pending.name());
+    }
+  }
+
+  /** Track an index rename or a declaration removed by DROP COLUMN (null), and restore it on rollback. */
+  public static Runnable trackIndexRename(final Database database, final DocumentType table, final String from, final String to) {
+    for (final CreateIndexPlan plan : pendingIndexes(database, table, true))
+      if (plan.rename(from, to))
+        return () -> plan.rename(to, from);
+    return () -> { };
+  }
+
+  /**
+   * A new table can survive rollback when another session writes to it. Its foreign keys and link
+   * endpoints must not depend on a unique index that the same rollback would remove (fork issue #1007).
+   * A new table owns its indexes, so only a physical build on an existing table counts here.
+   */
+  public static Set<DocumentType> pendingKeyOwners(final Database database, final DocumentType table, final List<String> order) {
+    final Set<DocumentType> owners = new HashSet<>();
+    for (final CreateIndexPlan plan : pendingIndexes(database, table, false))
+      if (plan.builtUniqueKey(order))
+        owners.add(plan.changed());
+    return owners;
+  }
+
+  private static List<CreateIndexPlan> pendingIndexes(final Database database, final DocumentType table, final boolean rename) {
+    if (!database.isTransactionActive())
+      return List.of();
+    final List<CreateIndexPlan> plans = new ArrayList<>();
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContext(database.getDatabasePath());
+    for (int level = context.getTransactionDepth() - 1; level >= 0; level--) {
+      final TransactionContext transaction = context.getTransactionAt(level);
+      if (transaction.isActive() && transaction.getAttachment(OWED) instanceof Owed owed)
+        for (final Change change : owed.changes.reversed()) {
+          final Runnable back = rename && change.back() instanceof ToSavepoint savepoint ? savepoint.back() : change.back();
+          if (back instanceof UndoIndex undo && (change.table() == table || !rename && inheritsFrom(table, change.table())))
+            plans.add(undo.plan());
+        }
+    }
+    return plans;
+  }
+
+  public static void requireSettledIndex(final Database database, final DocumentType table, final String name) {
+    if (heldByAnother(database, new PendingIndex(table, name)))
+      // A caller who supplied a physical name need not have permission to read the declaration.
+      throw new PostgreSQLEvaluationException("55P03", "index is being changed by another transaction");
+  }
+
   /** As {@link #holdName}, for the name of a type, which an index may take. */
   public static void holdTypeName(final Database database, final String name) {
     holdName(database, TYPE_HELD + name);
@@ -1523,6 +1780,10 @@ public class PostgreSQLQueryEngine implements QueryEngine {
 
   /** As {@link #isNameHeld}, without the types: for the name of an index. */
   public static boolean isRelationNameHeld(final Database database, final String name) {
+    return heldByAnother(database, name);
+  }
+
+  private static boolean heldByAnother(final Database database, final Object name) {
     if (!(database instanceof DatabaseInternal internal
         && internal.getQueryEngine(ENGINE_NAME) instanceof PostgreSQLQueryEngine engine))
       return false;
@@ -1530,8 +1791,16 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     if (holders == null)
       return false;
     final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
-    final Object own = context == null || context.getTransactionDepth() == 0 ? null : context.getTransactionAt(0).getAttachment(OWED);
-    return holders.stream().anyMatch(holder -> holder != own);
+    // Match owed(): an after-completion callback can start a transaction above one that has ended.
+    if (context != null)
+      for (int level = 0; level < context.getTransactionDepth(); level++) {
+        final TransactionContext transaction = context.getTransactionAt(level);
+        if (transaction.isActive()) {
+          final Object own = transaction.getAttachment(OWED);
+          return holders.stream().anyMatch(holder -> holder != own);
+        }
+      }
+    return !holders.isEmpty();
   }
 
   /**
@@ -1586,9 +1855,11 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       return rows;
     owed.driven = true;
     owed.replicated = replicated;
-    if (owed.outer != null)
+    if (owed.outer != null) {
       owed.changes.replaceAll(change -> change.withRowsOf(transaction));
-    else if (replicated) {
+      // A table with independently committed rows survives an outer rollback. Later builds need their own undo.
+      owed.created.keySet().removeIf(table -> writesTo(transaction, table));
+    } else if (replicated) {
       boolean witnessed = false;
       try {
         owed.witnessCommit();
@@ -1619,19 +1890,26 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       return null;
     // what the level wrote can only be asked while it is open
     final Map<Owed, Map<Change, Change>> kept = new IdentityHashMap<>();
+    final Map<Owed, List<DocumentType>> filled = new IdentityHashMap<>();
     for (int level = context.getTransactionDepth() - 2; level >= 0; level--)
-      if (context.getTransactionAt(level).getAttachment(OWED) instanceof Owed enclosing)
+      if (context.getTransactionAt(level).getAttachment(OWED) instanceof Owed enclosing) {
         for (final Change change : enclosing.changes)
           if (change.hasRowsOf(transaction))
             kept.computeIfAbsent(enclosing, owed -> new IdentityHashMap<>()).put(change, change.staying());
-    if (kept.isEmpty())
+        for (final DocumentType table : enclosing.created.keySet())
+          if (writesTo(transaction, table))
+            filled.computeIfAbsent(enclosing, owed -> new ArrayList<>()).add(table);
+      }
+    if (kept.isEmpty() && filled.isEmpty())
       return null;
     // a callback of another that fails after the commit makes the commit throw as well
     final boolean[] committed = new boolean[1];
     transaction.addAfterCommitCallback(() -> committed[0] = true);
     return failure -> {
-      if (committed[0] || failure == null || failure instanceof TransactionCommittedRemotelyException || isUnknownOutcome(failure))
+      if (committed[0] || failure == null || failure instanceof TransactionCommittedRemotelyException || isUnknownOutcome(failure)) {
         kept.forEach((enclosing, changes) -> enclosing.changes.replaceAll(change -> changes.getOrDefault(change, change)));
+        filled.forEach((enclosing, tables) -> tables.forEach(enclosing.created::remove));
+      }
     };
   }
 
@@ -1813,22 +2091,6 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   }
 
   /**
-   * A transaction block can stay open for long, and other sessions see an index as soon as it is made. So {@code CREATE INDEX}
-   * runs in a transaction block only on a table that the same transaction made, whose rollback drops the table with its indexes,
-   * and is refused with SQLSTATE {@code 0A000} on any other (fork issue #277). A block is a transaction that this language
-   * opened, or the caller: a transaction that a server opened around one request, as its auto-commit, is not one. There the
-   * statement runs, and a rollback takes the index back (fork issue #293).
-   */
-  private void requireTableOfBlock(final Block state, final DocumentType table, final CreateIndexStatement create) {
-    if (!database.isTransactionActive())
-      return;
-    if ((state.open || !database.getTransaction().isImplicit()) && !createdByTransaction(table))
-      throw new PostgreSQLFeatureNotSupportedException("CREATE INDEX inside a transaction block is not supported by the"
-          + " postgresql language on a table that the block did not create, because a rollback would not take the index back ("
-          + create.position() + ")");
-  }
-
-  /**
    * {@code CREATE INDEX CONCURRENTLY} builds the index as {@code CREATE INDEX} does, and is refused as PostgreSQL refuses it, with
    * SQLSTATE {@code 25001} before anything is looked up (fork issue #380): in a block of {@code BEGIN} or of the caller, in a
    * simple query message with several statements, after writes of a run of messages before one {@code Sync}, and when statements
@@ -1846,9 +2108,70 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       throw new PostgreSQLEvaluationException("25001", "CREATE INDEX CONCURRENTLY cannot run inside a transaction block");
   }
 
-  /** Whether {@code CREATE TABLE} made the table in the current transaction. */
+  private void checkIndexScope(final Block state, final DocumentType table, final CreateIndexStatement create) {
+    // A leader change can reload the schema, replacing the type that owns the pending index.
+    // Keep the old restriction on clusters until the undo can follow that change safely.
+    if (database.isTransactionActive() && (state.open || !database.getTransaction().isImplicit())
+        && database.getSchema().getEmbedded().isReplicatedNode() && !createdByTransaction(table))
+      throw new PostgreSQLFeatureNotSupportedException("CREATE INDEX on an existing table inside a transaction block is not"
+          + " supported by the postgresql language on a high availability cluster (" + create.position() + ")",
+          "Create the index outside the transaction on the leader");
+  }
+
+  // Unique builds inspect committed rows before applying the caller's changes. On a populated table that can
+  // both reject a key that the migration just removed and miss a conflict until commit.
+  private void checkIndexBuild(final DocumentType table, final CreateIndexStatement create) {
+    // Only the target database's own workers would wait for themselves. Do not start a pool to check.
+    final DatabaseAsyncExecutorImpl executor = database.getEmbedded() instanceof LocalDatabase local ? local.getAsyncIfExists() : null;
+    if (executor != null && executor.isCurrentThreadOneOfMyWorkers())
+      throw new PostgreSQLFeatureNotSupportedException("CREATE INDEX in an asynchronous transaction is not supported by the"
+          + " postgresql language (" + create.position() + ")", "Build the index synchronously outside the asynchronous transaction");
+    if (!database.isTransactionActive())
+      return;
+    final IntHashSet buckets = new IntHashSet();
+    table.getBucketIds(true).forEach(buckets::add);
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContext(database.getDatabasePath());
+    final boolean newTable = createdByTransaction(table);
+    for (int level = 0; level < context.getTransactionDepth(); level++) {
+      final TransactionContext transaction = context.getTransactionAt(level);
+      if (!transaction.isActive())
+        continue;
+      // A nested build cannot see an enclosing level's pending rows. A later write there can also
+      // make the same commit fail on every retry when the engine reconciles the newly registered index.
+      if (level < context.getTransactionDepth() - 1 && transaction.hasChangesInFiles(buckets))
+        throw new PostgreSQLFeatureNotSupportedException("CREATE INDEX after changing rows of the table in an enclosing"
+            + " transaction is not supported by the postgresql language (" + create.position() + ")",
+            "Build the index in the transaction that changed the rows or commit the changes first");
+      if (newTable)
+        continue;
+      if (create.unique() && transaction.hasChangesInFiles(buckets))
+        throw new PostgreSQLFeatureNotSupportedException("CREATE UNIQUE INDEX after changing rows of an existing table in the"
+            + " same transaction is not supported by the postgresql language (" + create.position() + ")",
+            "Commit the row changes before creating the unique index");
+      // Removing files after a failed build invalidates the statement journal if any index entries are queued.
+      if (transaction.hasSavepoints() && (!transaction.getIndexChanges().isEmpty() || transaction.hasChangesInFiles(buckets)))
+        throw new PostgreSQLFeatureNotSupportedException("CREATE INDEX with pending writes that can affect a savepoint"
+            + " is not supported by the postgresql language (" + create.position() + ")",
+            "Commit the row changes before building the index");
+    }
+  }
+
+  /** The current level may be building an index on a table made in an enclosing level. */
   private boolean createdByTransaction(final DocumentType table) {
-    return database.getTransaction().getAttachment(OWED) instanceof Owed owed && owed.created.containsKey(table);
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContext(database.getDatabasePath());
+    for (int level = context.getTransactionDepth() - 1; level >= 0; level--) {
+      final TransactionContext transaction = context.getTransactionAt(level);
+      if (transaction.isActive() && transaction.getAttachment(OWED) instanceof Owed owed && owed.created.containsKey(table))
+        return true;
+    }
+    return false;
+  }
+
+  private boolean hasIndexSavepoint() {
+    for (Owed level = owed(); level != null; level = level.outer)
+      if (level.transaction.hasSavepoints())
+        return true;
+    return false;
   }
 
   private static boolean writes(final Statement statement) {

@@ -33,6 +33,7 @@ import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.ColumnType;
 import com.arcadedb.query.postgresql.catalog.Comments;
 import com.arcadedb.query.postgresql.catalog.DeclaredIndexes;
+import com.arcadedb.query.postgresql.catalog.EdgeEndpoints;
 import com.arcadedb.query.postgresql.catalog.TablesSetAside;
 import com.arcadedb.query.postgresql.catalog.Identifier;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
@@ -108,6 +109,8 @@ public final class CreateIndexPlan {
   /** The comment of a dropped index of the same name, which comes back with that index. */
   private String       commentBefore;
   private String[]     built;
+  private boolean      constraintBefore;
+  private boolean      referenceBefore;
   /** The name in the engine of the partial index built, and its condition. */
   private String       builtPartial;
   private String       builtCondition;
@@ -124,17 +127,45 @@ public final class CreateIndexPlan {
     return changed;
   }
 
+  /** A name for an existing index or a catalog-only index requires no physical cleanup. */
+  public boolean builtIndex() {
+    return built != null || builtPartial != null;
+  }
+
+  /** The old name can immediately be used again for another index, even on this same table. */
+  public boolean rename(final String from, final String to) {
+    if (!java.util.Objects.equals(recorded, from))
+      return false;
+    recorded = to;
+    return true;
+  }
+
+  /** A second name for an existing key and a partial index do not supply a new referenced key. */
+  public boolean builtUniqueKey(final List<String> order) {
+    if (recorded == null || built == null || !statement.unique() || built.length != order.size())
+      return false;
+    // RENAME COLUMN rewrites the declaration. DROP COLUMN removes it.
+    final DeclaredIndexes.Index index = DeclaredIndexes.of(changed).get(recorded);
+    return index != null && index.columns().equals(order);
+  }
+
   /**
    * Takes back what the statement made, when the transaction that ran it does not commit (fork issue #293): the name it recorded,
    * and the index it built. An index that holds a name which another statement recorded meanwhile stays, and a table that is not
    * there any more is left alone.
    */
   public void takeBack() {
+    if (recorded == null)
+      return;
     final String table = changed.getName();
     // no other schema change comes between the look and the drop
     database.executeInWriteLock(() -> {
       final Schema schema = database.getSchema();
       if (!schema.existsType(table) || schema.getType(table) != changed)
+        return null;
+      // A child table can survive rollback when another session has written to it. Its foreign key must
+      // retain the supporting unique index and a visible declaration for as long as it remains in use.
+      if (built != null && statement.unique() && !referenceBefore && neededByReference(schema, changed, built))
         return null;
       DeclaredIndexes.remove(changed, List.of(recorded));
       Comments.setIndex(changed, recorded, commentBefore);
@@ -145,6 +176,8 @@ public final class CreateIndexPlan {
       if (built != null && DeclaredIndexes.of(changed).values().stream()
           .noneMatch(index -> index.engine() && !index.partial() && index.columns().equals(List.of(built)))) {
         final TypeIndex index = treeIndexOf(changed, built);
+        if (!constraintBefore && backsConstraint(changed, built))
+          return null;
         if (index != null)
           schema.dropIndex(index.getName());
       }
@@ -152,35 +185,99 @@ public final class CreateIndexPlan {
     });
   }
 
+  private static boolean backsConstraint(final DocumentType type, final String[] properties) {
+    final TableDefinition definition = TableDefinition.of(type);
+    return definition != null && (definition.primaryKey() != null && definition.primaryKey().columns().equals(List.of(properties))
+        || definition.uniqueKeys().stream().anyMatch(key -> key.columns().equals(List.of(properties))));
+  }
+
+  /** A failed child cleanup may still need this unique index. An unrelated table can be retried independently. */
+  public boolean maySupportReferenceFrom(final DocumentType child) {
+    if (built == null || !statement.unique() || referenceBefore)
+      return false;
+    final String parent = changed.getName();
+    return child instanceof EdgeType edge && (parent.equals(EdgeEndpoints.sourceTable(edge))
+        || parent.equals(EdgeEndpoints.targetTable(edge)))
+        || DropPlan.declaredKeys(child).stream().anyMatch(key -> parent.equals(key.referencedType()));
+  }
+
+  private static boolean neededByReference(final Schema schema, final DocumentType changed, final String[] built) {
+    final String table = changed.getName();
+    final Set<String> columns = Set.copyOf(List.of(built));
+    final List<TypeIndex> alternatives = changed.getAllIndexes(false).stream()
+        .filter(index -> (index.getType() == Schema.INDEX_TYPE.LSM_TREE || index.getType() == Schema.INDEX_TYPE.HASH)
+            && index.isUnique() && !index.getPropertyNames().equals(List.of(built)) && Set.copyOf(index.getPropertyNames()).equals(columns))
+        .toList();
+    for (final DocumentType type : schema.getTypes()) {
+      if (type instanceof EdgeType edge && built.length == 1
+          && (table.equals(EdgeEndpoints.sourceTable(edge)) && built[0].equals(edge.getCustomValue(EdgeEndpoints.SOURCE_COLUMN_KEY))
+          || table.equals(EdgeEndpoints.targetTable(edge)) && built[0].equals(edge.getCustomValue(EdgeEndpoints.TARGET_COLUMN_KEY))))
+        return true;
+      for (final var key : DropPlan.declaredKeys(type))
+        if (key.referencedType().equals(table) && Set.copyOf(key.referencedColumns()).equals(columns)) {
+          // An alternative must have a matching index on the referring side, just as in ForeignKeys.resolve.
+          if (alternatives.stream().noneMatch(candidate -> type.getAllIndexes(false).stream()
+              .anyMatch(index -> (index.getType() == Schema.INDEX_TYPE.LSM_TREE || index.getType() == Schema.INDEX_TYPE.HASH)
+                  && index.getPropertyNames().equals(key.columnsInKeyOrder(candidate.getPropertyNames())))))
+            return true;
+        }
+    }
+    return false;
+  }
+
   /**
    * Makes the index; the answer has no column and no row.
    *
-   * @param permitted asked about the table once its name, the name of the index and the columns hold, and before anything is
-   *                  changed: it throws when the schema of that table may not be changed now. A statement that changes nothing
-   *                  ({@code IF NOT EXISTS} of a taken name) does not ask.
+   * @param scope checks the transaction before changing even just an index name.
+   * @param permitted checks the table before a physical build. A second name for an existing index skips it.
    */
-  public PostgreSQLResultSet execute(final Consumer<DocumentType> permitted) {
+  public PostgreSQLResultSet execute(final Consumer<DocumentType> scope, final Consumer<DocumentType> permitted) {
     // asked before anything is looked up, as by AlterTablePlan: the answers below say which tables, columns, and indexes there
     // are, and IF NOT EXISTS would answer for a name that is taken (fork issue #357)
     ((DatabaseInternal) database).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     final Table table = table();
     // a user who may not read the table is not told what is wrong with the index (fork issue #361)
     return ReadPermission.withoutDescribing(database, table.name(),
-        statement.table().get(statement.table().size() - 1).value(), "", () -> create(table, permitted));
+        statement.table().get(statement.table().size() - 1).value(), "",
+        () -> create(table, scope, permitted));
   }
 
-  private PostgreSQLResultSet create(final Table table, final Consumer<DocumentType> permitted) {
+  private PostgreSQLResultSet create(final Table table, final Consumer<DocumentType> scope,
+      final Consumer<DocumentType> permitted) {
     final String given = statement.name() == null ? null : statement.name().value();
+    // A settled name needs no build, even while another index on the table is being built.
+    if (database.getSchema().getTypeOrNull(table.name()) != table.documentType())
+      throw new PostgreSQLEvaluationException("55P03", "the table changed during schema lookup");
+    if (statement.ifNotExists() && skipExisting(given))
+      return answer("CREATE INDEX " + given + ": the relation exists, nothing to do");
+    return PostgreSQLQueryEngine.withIndexGuard(database, Map.of(table.name(), table.documentType()),
+        () -> build(table, scope, permitted, given));
+  }
+
+  private boolean skipExisting(final String given) {
     // a dropped type does not hold the name of an index: PostgreSQL gives no row type to an index
     if (given != null && PostgreSQLQueryEngine.isRelationNameHeld(database, given))
       throw PostgreSQLEvaluationException.heldName(given);
-    if (given != null && AlterTablePlan.relationThere(database, given, null, Set.of())) {
-      if (statement.ifNotExists())
-        return answer("CREATE INDEX " + given + ": the relation exists, nothing to do");
+    if (given != null && AlterTablePlan.relationThere(database, given)) {
+      if (statement.ifNotExists()) {
+        // The name may belong to another table. A pending declaration cannot satisfy this migration.
+        for (final DocumentType owner : database.getSchema().getTypes())
+          if (!TablesSetAside.isSetAside(owner.getName()) && DeclaredIndexes.of(owner).containsKey(given))
+            PostgreSQLQueryEngine.requireSettledIndex(database, owner, given);
+        return true;
+      }
       throw PostgreSQLEvaluationException.duplicateRelation(
           AlterTablePlan.holderOf(database, given), given);
     }
+    return false;
+  }
 
+  private PostgreSQLResultSet build(final Table table, final Consumer<DocumentType> scope,
+      final Consumer<DocumentType> permitted, final String given) {
+    PostgreSQLQueryEngine.requireSettledIndexes(database, table.documentType());
+    // The name can have been taken since the lookup before the guard.
+    if (skipExisting(given))
+      return answer("CREATE INDEX " + given + ": the relation exists, nothing to do");
     final String method = statement.method() == null ? "btree" : statement.method().value();
     final boolean vector = "hnsw".equals(method);
     final boolean gin = DeclaredIndexes.Index.GIN.equals(method);
@@ -221,11 +318,12 @@ public final class CreateIndexPlan {
           column -> table.findColumn(new Identifier(column, true)), database.getSchema());
     }
 
-    permitted.accept(database.getSchema().getType(table.name()));
-
-    final boolean engine = vector ? vectorIndex(table, columns.get(0)) : gin ? ginIndex(columns) : treeIndex(table, columns);
+    final DocumentType type = table.documentType();
+    scope.accept(type);
+    final boolean engine = vector ? vectorIndex(table, columns.get(0), permitted)
+        : gin ? ginIndex(columns) : treeIndex(table, columns, permitted);
     final String name = given != null ? given : freeName(table.name(), names);
-    final DocumentType type = database.getSchema().getType(table.name());
+    PostgreSQLQueryEngine.holdPendingIndex(database, type, name);
     commentBefore = Comments.ofIndex(type, name);
     Comments.setIndex(type, name, null);
     DeclaredIndexes.add(type, name,
@@ -319,7 +417,7 @@ public final class CreateIndexPlan {
   // ------------------------------------------------------------------------------------------------ the tree index
 
   /** @return whether an index of the engine stands behind the statement */
-  private boolean treeIndex(final Table table, final List<Column> columns) {
+  private boolean treeIndex(final Table table, final List<Column> columns, final Consumer<DocumentType> permitted) {
     // the name of a partial index of the engine, which holds the rows of the condition only (fork issue #978)
     final boolean partial = statement.unique() && statement.predicate() != null;
     for (int i = 0; i < columns.size(); i++) {
@@ -335,7 +433,7 @@ public final class CreateIndexPlan {
             + "\" does not accept data type " + PgType.of(type).displayName());
     }
 
-    final DocumentType type = database.getSchema().getType(table.name());
+    final DocumentType type = table.documentType();
     if (columns.stream().anyMatch(Column::isSynthetic)) {
       // a record id is unique by itself, and the two ends of a unique edge type are unique together
       final boolean uniqueAlready = columns.size() == 1 && columns.get(0).kind() == Column.Kind.IDENTITY
@@ -359,13 +457,20 @@ public final class CreateIndexPlan {
     final String[] properties = columns.stream().map(Column::property).toArray(String[]::new);
 
     if (partial)
-      return partialIndex(type, table, properties);
+      return partialIndex(type, table, properties, permitted);
 
     final TypeIndex existing = treeIndexOf(type, properties);
     if (existing != null) {
       if (statement.unique() && !existing.isUnique())
         throw unsupported("A unique index over columns that have an index that is not unique", statement.position());
       return true;
+    }
+    permitted.accept(type);
+    if (database.isTransactionActive()) {
+      // A raw SQL DROP INDEX can leave a key without its physical index. Rolling back a repair
+      // must restore that exact state so the same migration can be retried.
+      constraintBefore = backsConstraint(type, properties);
+      referenceBefore = statement.unique() && neededByReference(database.getSchema(), type, properties);
     }
     try {
       treeIndex(database, type.getName(), statement.unique(), properties);
@@ -381,7 +486,8 @@ public final class CreateIndexPlan {
   }
 
   /** The unique index that holds the key among the rows of the condition only; one with the same key and condition serves. */
-  private boolean partialIndex(final DocumentType type, final Table table, final String[] properties) {
+  private boolean partialIndex(final DocumentType type, final Table table, final String[] properties,
+      final Consumer<DocumentType> permitted) {
     final String written = statement.predicateText();
     // every language asks the condition of a record, so it can read nothing but the columns of the record
     try {
@@ -397,6 +503,7 @@ public final class CreateIndexPlan {
     final String condition = CheckExpression.withWordsFixed(written, CheckExpression.declared(type, type), database.getSchema());
     if (DeclaredIndexes.partialIndexOf(type, List.of(properties), condition) != null)
       return true;
+    permitted.accept(type);
     // the condition is kept with the index as it is written, and would not follow a rename of the table
     if (CheckExpression.qualifies(condition))
       throw new PostgreSQLFeatureNotSupportedException("A table written before a column in the WHERE clause of a unique index is"
@@ -476,7 +583,7 @@ public final class CreateIndexPlan {
 
   // ------------------------------------------------------------------------------------------------ the vector index
 
-  private boolean vectorIndex(final Table table, final Column column) {
+  private boolean vectorIndex(final Table table, final Column column, final Consumer<DocumentType> permitted) {
     final CreateIndexStatement.Element element = statement.elements().get(0);
     if (statement.unique())
       throw unsupported("A unique hnsw index", statement.position());
@@ -492,7 +599,7 @@ public final class CreateIndexPlan {
       throw unsupported("The operator class " + element.operatorClass().value(), element.operatorClass().position());
 
     final Map<String, Long> parameters = parameters();
-    final DocumentType type = database.getSchema().getType(table.name());
+    final DocumentType type = table.documentType();
     final Property property = type.getPolymorphicPropertyIfExists(column.property());
     if (property == null || property.getMin() == null || !property.getMin().equals(property.getMax()))
       throw unsupported("An hnsw index over a column without a number of dimensions (declare it vector(n) in CREATE TABLE)",
@@ -503,9 +610,10 @@ public final class CreateIndexPlan {
       // the engine keeps one index over a property, and nothing here could say that it is the one this statement asks for
       throw unsupported("A second index over the column " + column.name(), element.position());
 
+    permitted.accept(type);
     database.transaction(() -> {
       final TypeLSMVectorIndexBuilder builder = database.getSchema()
-          .buildTypeIndex(table.name(), new String[] { column.property() }).withLSMVectorType().withDimensions(dimensions)
+          .buildTypeIndex(type.getName(), new String[] { column.property() }).withLSMVectorType().withDimensions(dimensions)
           .withSimilarity(similarity);
       if (parameters.containsKey("m"))
         builder.withMaxConnections((int) (2 * parameters.get("m")));

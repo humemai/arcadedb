@@ -20,6 +20,7 @@ package com.arcadedb.query.postgresql;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.query.postgresql.catalog.Sequences;
 import com.arcadedb.query.postgresql.catalog.TablesSetAside;
@@ -32,6 +33,9 @@ import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -126,12 +130,115 @@ class OwedAfterTransactionTest extends TestHelper {
   @Test
   void aCommitWithNothingToFinishDoesNotWaitForASettle() throws Exception {
     whileASettleIsHeldUp(() -> {
-      final Thread other = new Thread(() -> database.transaction(() -> rows("CREATE TABLE v (id integer)")));
+      final FutureTask<Void> commit = new FutureTask<>(() -> {
+        database.transaction(() -> {
+          rows("CREATE TABLE v (id integer)");
+          rows("CREATE INDEX v_i ON v (id)");
+        });
+        return null;
+      });
+      final Thread other = new Thread(commit);
       other.setDaemon(true);
       other.start();
-      other.join(10_000);
-      assertThat(other.isAlive()).isFalse();
+      commit.get(10, TimeUnit.SECONDS);
     });
+  }
+
+  @Test
+  void aTransactionStartedByACompletionCallbackRecognizesItsOwnIndex() throws Exception {
+    rows("CREATE TABLE t (id integer)");
+    rows("CREATE INDEX i ON t (id)");
+    final FutureTask<Void> rename = new FutureTask<>(() -> {
+      database.transaction(() -> {
+        rows("ALTER INDEX i RENAME TO j");
+        rows("ALTER INDEX j RENAME TO k");
+      });
+      return null;
+    });
+    database.begin();
+    ((DatabaseInternal) database).getTransaction().addAfterCompletionCallbackIfAbsent("rename", rename);
+    // Commit runs callbacks under the read lock. Take the write lock first so the two renames can reenter it.
+    database.executeInWriteLock(() -> {
+      database.commit();
+      return null;
+    });
+    // Surface the original exception if the synchronous callback failed.
+    rename.get(0, TimeUnit.SECONDS);
+    rows("DROP INDEX k");
+    assertThat(database.getSchema().getType("t").getPolymorphicIndexByProperties("id")).isNull();
+  }
+
+  @Test
+  void anAlterThatStillOwesAnIndexRestoreKeepsTheHoldThroughCommit() throws Exception {
+    rows("CREATE TABLE t (a int, b int)");
+    rows("CREATE INDEX ib ON t (b)");
+    rows("INSERT INTO t VALUES (-1, 1)");
+    final AtomicBoolean held = new AtomicBoolean();
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      other.submit(() -> rows("BEGIN")).get(10, TimeUnit.SECONDS);
+      try {
+        database.begin();
+        rows("CREATE TABLE x (i int)");
+        assertThatThrownBy(() -> rows("ALTER TABLE t DROP COLUMN b, ADD CHECK (a > 0)"))
+            .satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).isEqualTo("23514"));
+        assertThatThrownBy(() -> rows("CREATE UNIQUE INDEX i ON t (a)"))
+            .satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).isEqualTo("55P03"));
+        database.transaction(() -> assertThatThrownBy(() -> rows("CREATE INDEX ib ON t (a)"))
+            .satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).isEqualTo("55P03")), false);
+        rows("CREATE INDEX x_i ON x (i)");
+        final var type = database.getSchema().getType("t");
+        // After the transaction has ended but before it can restore the old index declarations.
+        ((DatabaseInternal) database).getTransaction().addAfterCompletionCallbackIfAbsent("test", () -> {
+          try {
+            held.set(other.submit(() -> {
+              try {
+                PostgreSQLQueryEngine.requireSettledIndexes(database, type);
+                return false;
+              } catch (final RuntimeException failure) {
+                return "55P03".equals(PostgreSQLErrors.sqlState(failure));
+              }
+            }).get(10, TimeUnit.SECONDS));
+          } catch (final Exception failure) {
+            throw new AssertionError(failure);
+          }
+        });
+        database.commit();
+        assertThat(held).isTrue();
+        other.submit(() -> rows("CREATE UNIQUE INDEX i ON t (a)")).get(10, TimeUnit.SECONDS);
+      } finally {
+        other.submit(() -> rows("ROLLBACK")).get(10, TimeUnit.SECONDS);
+      }
+    }
+    rows("DROP INDEX ib");
+  }
+
+  @Test
+  void aCommittedIndexDoesNotWaitForTheNextAutocommitStatement() throws Exception {
+    rows("CREATE TABLE t (id integer)");
+    rows("CREATE INDEX i ON t (id)");
+    whileASettleIsHeldUp(() -> {
+      database.async().transaction(() -> rows("ALTER INDEX i RENAME TO j"));
+      assertThat(database.async().waitCompletion(10_000)).isTrue();
+    });
+    database.transaction(() -> rows("ALTER INDEX j RENAME TO k"));
+    rows("DROP INDEX k");
+  }
+
+  @Test
+  void aForeignRollbackReleasesTheIndexWithoutRunningTheAbandonedRenameUndo() throws Exception {
+    rows("CREATE TABLE t (id integer)");
+    rows("CREATE INDEX i ON t (id)");
+    // Keep the worker idle so an actual sweep cannot race this foreign rollback.
+    try (final var owner = Executors.newSingleThreadExecutor()) {
+      final TransactionContext transaction = owner.submit(() -> {
+        database.begin();
+        rows("ALTER INDEX i RENAME TO j");
+        return ((DatabaseInternal) database).getTransaction();
+      }).get(10, TimeUnit.SECONDS);
+      transaction.rollback();
+    }
+    rows("ALTER INDEX j RENAME TO k");
+    rows("DROP INDEX k");
   }
 
   @Test

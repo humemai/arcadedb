@@ -2371,11 +2371,20 @@ public class TransactionContext implements Transaction {
       if (completionOwner == Thread.currentThread())
         // With the interrupt flag cleared by rollback() (#12805, #13431): the work owed commits a transaction of its own
         fireOrDefer(null, false, completion);
-      else
+      else {
+        // Never run the carrier's work on the sweeping thread. Release only reservations tied to that work.
+        for (final Runnable callback : completion.values())
+          if (callback instanceof RunsWhereConcluded local)
+            try {
+              local.abandoned();
+            } catch (final Exception e) {
+              LogManager.instance().log(this, Level.WARNING, "Error abandoning an after-completion callback: %s", e, e.getMessage());
+            }
         LogManager.instance().log(this, Level.INFO,
             "Dropping %d after-completion callback(s) of a transaction rolled back by another thread than the one that carries it: "
                 + "the work they stand for is not done (a continuous aggregate catches up at its next refresh)",
             null, completion.size());
+      }
     }
   }
 
@@ -2545,6 +2554,9 @@ public class TransactionContext implements Transaction {
    * ended it has to find done. A commit keeps it with the others, behind the after-commit callbacks.
    */
   public interface RunsWhereConcluded extends Runnable {
+    /** Release in-memory reservations when a foreign rollback discards the callback. Never access the sweeping thread's database context. */
+    default void abandoned() {
+    }
   }
 
   public boolean hasAfterCompletionCallbackKey(final String key) {
@@ -8549,8 +8561,18 @@ public class TransactionContext implements Transaction {
     lastNotedBucket = bucketId;
     if (bucketFirstWriteSequences == null)
       bucketFirstWriteSequences = new LongLongHashMap(SMALL_PER_FILE_MAP);
-    if (bucketFirstWriteSequences.get(bucketId, -1L) < 0L)
+    if (bucketFirstWriteSequences.get(bucketId, -1L) < 0L) {
+      if (statement != null)
+        statement.firstBucketWrite(bucketId);
       bucketFirstWriteSequences.put(bucketId, database.getTransactionManager().getIndexRegistrationSequence());
+    }
+  }
+
+  // A write rolled back before CREATE INDEX must not count as a write preceding its registration.
+  // LongLongHashMap has no remove. Both readers use -1 for a bucket with no write.
+  void undoFirstBucketWrite(final int bucketId) {
+    bucketFirstWriteSequences.put(bucketId, -1L);
+    lastNotedBucket = -1;
   }
 
   /**

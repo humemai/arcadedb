@@ -95,6 +95,21 @@ public final class AlterRenamePlan {
     return takeBack;
   }
 
+  /** Another table, view, or constraint created in the same transaction may still have the original name. */
+  public record UndoIndexRename(Database database, DocumentType table, String from, Runnable back) implements Runnable {
+    public boolean mayRecoverNameAfter(final DocumentType pending) {
+      // A table that survived its own rollback keeps the name. An unrelated restore cannot release it.
+      // For a view, sequence, or constraint the owner may be unknown, so wait while the name is taken.
+      final DocumentType holder = database.getSchema().getTypeOrNull(from);
+      return holder != null ? holder == pending : AlterTablePlan.relationThere(database, from);
+    }
+
+    @Override
+    public void run() {
+      back.run();
+    }
+  }
+
   public PostgreSQLResultSet execute() {
     ((DatabaseInternal) database).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
     final String kind = statement.index() ? "INDEX" : "VIEW";
@@ -118,11 +133,24 @@ public final class AlterRenamePlan {
     }
     if (!statement.index() && view == null)
       throw new PostgreSQLEvaluationException("42809", "\"" + name + "\" is not a view");
+    if (indexed != null)
+      return PostgreSQLQueryEngine.withIndexGuard(database, Map.of(indexed.getName(), indexed),
+          () -> rename(kind, name, to, indexed, view));
+    return rename(kind, name, to, null, view);
+  }
+
+  private PostgreSQLResultSet rename(final String kind, final String name, final String to, final DocumentType indexed,
+      final Views view) {
+    final String from = indexed == null ? null : indexName(indexed, name);
+    if (indexed != null && from == null)
+      throw new PostgreSQLEvaluationException("55P03", "the index changed during schema lookup");
+    if (indexed != null)
+      PostgreSQLQueryEngine.requireSettledIndexes(database, indexed);
     PostgreSQLQueryEngine.requireNameNotHeld(database, to);
     if (AlterTablePlan.relationNamed(database, to))
       throw PostgreSQLEvaluationException.duplicateRelation(AlterTablePlan.holderOf(database, to), to);
     if (indexed != null)
-      renameIndex(indexed, indexName(indexed, name), to);
+      renameIndex(indexed, from, to);
     else
       renameView(view, to);
     return answer("ALTER " + kind + " " + name + " RENAME TO " + to);
@@ -164,16 +192,20 @@ public final class AlterRenamePlan {
 
   private void renameIndex(final DocumentType type, final String from, final String to) {
     final String table = type.getName();
-    // as for a view: the old name stays taken until the transaction ends
+    // Rollback needs both the old name free and the new name still attached to this index.
     PostgreSQLQueryEngine.holdName(database, from);
+    PostgreSQLQueryEngine.holdPendingIndex(database, type, to);
     move(type, from, to);
-    takeBack = () -> {
+    final Runnable undoTracking = PostgreSQLQueryEngine.trackIndexRename(database, type, from, to);
+    takeBack = new UndoIndexRename(database, type, from, () -> {
       if (database.getSchema().existsType(table)) {
         final DocumentType now = database.getSchema().getType(table);
-        if (DeclaredIndexes.of(now).containsKey(to) && !AlterTablePlan.relationThere(database, from))
+        if (DeclaredIndexes.of(now).containsKey(to) && !AlterTablePlan.relationThere(database, from)) {
           move(now, to, from);
+          undoTracking.run();
+        }
       }
-    };
+    });
   }
 
   /** The names stay in their order, and the comment goes with its index. */

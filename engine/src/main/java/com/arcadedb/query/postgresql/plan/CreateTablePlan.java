@@ -251,6 +251,12 @@ public final class CreateTablePlan {
    *               everything is looked at again after it: another session can have made something of the name. {@code null} for nothing
    */
   PostgreSQLResultSet execute(final Runnable before) {
+    try (final var indexes = new PostgreSQLQueryEngine.IndexGuard(database)) {
+      return execute(before, indexes);
+    }
+  }
+
+  private PostgreSQLResultSet execute(final Runnable before, final PostgreSQLQueryEngine.IndexGuard indexes) {
     // asked before anything is looked up, as by AlterTablePlan: the answers below say which tables, columns, and keys there
     // are, and IF NOT EXISTS would answer for a table that is there (fork issue #357)
     ((DatabaseInternal) database).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
@@ -313,7 +319,7 @@ public final class CreateTablePlan {
     final Map<String, End> endTables = new LinkedHashMap<>();
     for (final String end : ENDS)
       if (ends.containsKey(end))
-        endTables.put(end, referencedEnd(table, columns.get(end), ends.get(end)));
+        endTables.put(end, referencedEnd(table, columns.get(end), ends.get(end), indexes));
 
     final List<Key> unique = distinctKeys(keys, primary);
     boolean uniqueEnds = false;
@@ -339,7 +345,7 @@ public final class CreateTablePlan {
     final List<com.arcadedb.schema.ForeignKey> checked = new ArrayList<>();
     for (final ForeignKey key : foreignKeys)
       if (!endKeys.contains(key))
-        checked.add(checkedKey(table, columns, unique, key, keyName(table, key, keyNames)));
+        checked.add(checkedKey(table, columns, unique, key, keyName(table, key, keyNames), indexes));
 
     final List<CheckConstraint> checks = checks(table, columns, endTables.keySet(), written, keyNames);
     final Map<String, String> notNull = AlterTablePlan.notNullNames(table, statement.columns());
@@ -350,6 +356,8 @@ public final class CreateTablePlan {
           || definition.uniqueKeys().stream().anyMatch(key -> key.name().equals(check.name())))
         throw unsupported("A CHECK with the name " + check.name() + " of a key", statement.position());
     if (before != null) {
+      // The callback can itself run statements. The second pass acquires its own guards.
+      indexes.close();
       before.run();
       return execute(null);
     }
@@ -387,7 +395,7 @@ public final class CreateTablePlan {
    * index, of the table itself or of another one, with types that compare as the referring ones do.
    */
   com.arcadedb.schema.ForeignKey checkedKey(final String table, final Map<String, Spec> columns, final List<Key> unique,
-      final ForeignKey key, final String name) {
+      final ForeignKey key, final String name, final PostgreSQLQueryEngine.IndexGuard indexes) {
     final CreateTableStatement.Reference reference = key.reference();
     final com.arcadedb.schema.ForeignKey.Action onDelete = action(reference.onDelete(), reference.position());
     final com.arcadedb.schema.ForeignKey.Action onUpdate = action(reference.onUpdate(), reference.position());
@@ -412,6 +420,8 @@ public final class CreateTablePlan {
       if (referenced == null)
         throw new PostgreSQLUndefinedTableException(target);
       requireRead(referenced, reference);
+      indexes.reference(referenced.name(), referenced.documentType());
+      PostgreSQLQueryEngine.requireSettledIndexes(database, referenced.documentType());
       target = referenced.name();
       if (reference.columns().isEmpty() && referenced.primaryKey() == null)
         throw noPrimaryKey(target);
@@ -426,9 +436,7 @@ public final class CreateTablePlan {
         properties.add(column.property());
         types.add(column.type());
       }
-      if (database.getSchema().getType(target).getAllIndexes(false).stream()
-          .noneMatch(index -> index.isUnique() && sameColumns(index.getPropertyNames(), properties)))
-        throw noUniqueKey(target);
+      keyOrder(referenced.documentType(), properties);
     }
     if (properties.size() != key.columns().size())
       throw new PostgreSQLEvaluationException("42830", "number of referencing and referenced columns for foreign key disagree");
@@ -449,6 +457,26 @@ public final class CreateTablePlan {
   private void requireRead(final Table referenced, final CreateTableStatement.Reference reference) {
     SecurityHelper.requireReadOfTable((DatabaseInternal) database, referenced.documentType(), true,
         reference.table().get(reference.table().size() - 1).value());
+  }
+
+  /** Use an already committed key even if a pending index has the same columns in another order. */
+  private List<String> keyOrder(final DocumentType target, final List<String> properties) {
+    boolean pending = false;
+    for (final var index : target.getAllIndexes(false)) {
+      if (!index.isUnique() || !sameColumns(index.getPropertyNames(), properties))
+        continue;
+      if (!PostgreSQLQueryEngine.pendingKeyOwners(database, target, index.getPropertyNames()).contains(target))
+        return index.getPropertyNames();
+      pending = true;
+    }
+    if (pending)
+      throw uncommittedKey();
+    throw noUniqueKey(target.getName());
+  }
+
+  private static PostgreSQLEvaluationException uncommittedKey() {
+    return new PostgreSQLEvaluationException("55P03",
+        "cannot reference an uncommitted unique index on an existing table. Hint: Commit the index before adding the reference");
   }
 
   private static boolean sameColumns(final List<String> key, final List<String> columns) {
@@ -496,9 +524,7 @@ public final class CreateTablePlan {
     if (checked.isEmpty())
       return;
     for (final com.arcadedb.schema.ForeignKey key : checked) {
-      final List<String> keyOrder = database.getSchema().getType(key.referencedType()).getAllIndexes(false).stream()
-          .filter(index -> index.isUnique() && sameColumns(index.getPropertyNames(), key.referencedColumns()))
-          .findFirst().orElseThrow(() -> noUniqueKey(key.referencedType())).getPropertyNames();
+      final List<String> keyOrder = keyOrder(database.getSchema().getType(key.referencedType()), key.referencedColumns());
       final List<String> properties = key.columnsInKeyOrder(keyOrder);
       if (type.getAllIndexes(false).stream().noneMatch(index -> index.getPropertyNames().equals(properties)))
         CreateIndexPlan.treeIndex(database, type.getName(), false, properties.toArray(new String[0]));
@@ -814,7 +840,8 @@ public final class CreateTablePlan {
    * for their number), a unique key ({@code 42830}) and the type ({@code 42804}). What PostgreSQL accepts and the engine cannot
    * keep is {@code 0A000}, with the column definition to write. A reference to the record id keeps the one form it had.
    */
-  private End referencedEnd(final String table, final Spec spec, final ForeignKey key) {
+  private End referencedEnd(final String table, final Spec spec, final ForeignKey key,
+      final PostgreSQLQueryEngine.IndexGuard indexes) {
     final CreateTableStatement.Reference reference = key.reference();
     // an edge never stays without its ends, so there is nothing to check later
     if (reference.deferral() != com.arcadedb.schema.ForeignKey.Deferral.NOT_DEFERRABLE)
@@ -827,6 +854,8 @@ public final class CreateTablePlan {
     if (referenced == null)
       throw new PostgreSQLUndefinedTableException(name);
     requireRead(referenced, reference);
+    indexes.reference(referenced.name(), referenced.documentType());
+    PostgreSQLQueryEngine.requireSettledIndexes(database, referenced.documentType());
     final Column column = referencedColumn(referenced, reference);
     if (referenced.kind() != Table.Kind.VERTEX)
       throw refusedReference(reference.position());
@@ -839,6 +868,10 @@ public final class CreateTablePlan {
     }
     if (column.kind() != Column.Kind.PROPERTY || !RelationalCatalog.hasUniqueKey(referenced.documentType(), column.property()))
       throw noUniqueKey(referenced.name());
+    final Set<DocumentType> pending = PostgreSQLQueryEngine.pendingKeyOwners(database, referenced.documentType(),
+        List.of(column.property()));
+    if (!pending.isEmpty() && !RelationalCatalog.hasUniqueKey(referenced.documentType(), column.property(), pending))
+      throw uncommittedKey();
     // its value changes with the columns it reads, which the rules of the ends do not watch
     if (column.isGenerated())
       throw new PostgreSQLFeatureNotSupportedException("A link table that refers to a generated column is not supported by the"

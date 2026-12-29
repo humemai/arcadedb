@@ -24,6 +24,8 @@ import org.junit.jupiter.api.Test;
 
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -126,6 +128,42 @@ class AlterRenameTest extends TestHelper {
     sql("ALTER INDEX i RENAME TO i2");
     assertThat(indexes()).containsExactlyInAnyOrder("i2");
     assertThat(values("SELECT count(*) AS v FROM \"I\"")).containsExactly("0");
+  }
+
+  @Test
+  void aRenameProtectsTheResolvedNameUntilCommit() throws Exception {
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      sql("BEGIN");
+      sql("ALTER INDEX i RENAME TO \"Mixed\"");
+      // The unquoted lookup resolves to the same declaration as the quoted one.
+      assertThat(other.submit(() -> state("ALTER INDEX mixed RENAME TO stolen")).get(30, TimeUnit.SECONDS)).isEqualTo("55P03");
+      assertThat(other.submit(() -> state("DROP INDEX \"Mixed\"")).get(30, TimeUnit.SECONDS)).isEqualTo("55P03");
+      sql("COMMIT");
+      other.submit(() -> sql("ALTER INDEX mixed RENAME TO settled")).get(30, TimeUnit.SECONDS);
+      assertThat(indexes()).containsExactly("settled");
+      other.submit(() -> sql("DROP INDEX settled")).get(30, TimeUnit.SECONDS);
+      assertThat(indexes()).isEmpty();
+    }
+  }
+
+  @Test
+  void rollbackToSavepointReleasesOnlyTheLaterIndexName() throws Exception {
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      sql("BEGIN");
+      sql("ALTER INDEX i RENAME TO retained");
+      sql("SAVEPOINT s");
+      sql("ALTER INDEX retained RENAME TO transient_name");
+      assertThat(other.submit(() -> state("DROP INDEX transient_name")).get(30, TimeUnit.SECONDS)).isEqualTo("55P03");
+      sql("ROLLBACK TO s");
+      assertThat(indexes()).containsExactly("retained");
+      other.submit(() -> {
+        PostgreSQLQueryEngine.requireSettledIndex(database, database.getSchema().getType("t"), "transient_name");
+        assertThat(state("DROP INDEX retained")).isEqualTo("55P03");
+      }).get(30, TimeUnit.SECONDS);
+      sql("ROLLBACK");
+      assertThat(indexes()).containsExactly("i");
+      assertThat(values("SELECT obj_description('i'::regclass) AS v")).containsExactly("of i");
+    }
   }
 
   @Test

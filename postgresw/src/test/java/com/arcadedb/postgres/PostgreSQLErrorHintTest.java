@@ -168,9 +168,12 @@ class PostgreSQLErrorHintTest extends PostgreSQLSessionAgainstPostgresTestBase {
         try (final Connection own = arcade.connect(simple)) {
           assertThat(answer(own, "CREATE TABLE t" + simple + " (a int)")).doesNotStartWith("error");
           own.setAutoCommit(false);
-          final ServerErrorMessage create = error(own, "CREATE INDEX ON t" + simple + " (a)");
-          assertThat(create.getSQLState()).isEqualTo("0A000");
-          assertThat(create.getHint()).contains("autocommit=True").contains("isolation_level=\"AUTOCOMMIT\"");
+          final String create = "CREATE INDEX idx" + simple + " ON t" + simple + " (a)";
+          assertThat(answer(own, create)).doesNotStartWith("error");
+          final ServerErrorMessage drop = error(own, "DROP INDEX idx" + simple);
+          assertThat(drop).isNotNull();
+          assertThat(drop.getSQLState()).isEqualTo("0A000");
+          assertThat(drop.getHint()).contains("autocommit=True").contains("isolation_level=\"AUTOCOMMIT\"");
           // the block is aborted
           final ServerErrorMessage savepoint = error(own, "ROLLBACK TO SAVEPOINT a");
           assertThat(savepoint.getSQLState()).isEqualTo("3B001");
@@ -178,7 +181,9 @@ class PostgreSQLErrorHintTest extends PostgreSQLSessionAgainstPostgresTestBase {
           assertThat(error(own, "SELECT 1").getSQLState()).isEqualTo("25P02");
           own.rollback();
           own.setAutoCommit(true);
-          assertThat(answer(own, "CREATE INDEX ON t" + simple + " (a)")).doesNotStartWith("error");
+          // The failed transaction gave the name back.
+          assertThat(answer(own, create)).doesNotStartWith("error");
+          assertThat(answer(own, "DROP INDEX idx" + simple)).doesNotStartWith("error");
         }
     });
   }

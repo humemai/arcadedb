@@ -20,10 +20,12 @@ package com.arcadedb.query.postgresql;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.ErrorCategory;
 import com.arcadedb.query.OperationType;
 import com.arcadedb.query.QueryEngine;
+import com.arcadedb.query.postgresql.catalog.DeclaredIndexes;
 import com.arcadedb.query.postgresql.catalog.Sequences;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.sql.executor.Result;
@@ -41,6 +43,9 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -452,11 +457,11 @@ class CreateTableTest extends TestHelper {
   }
 
   @Test
-  void anIndexOfATableThatTheTransactionDidNotMakeStaysRefused() {
+  void rollbackUndoesIndexesOnExistingTablesAlongsideNewTables() {
     run("CREATE TABLE old (a int)");
     run("BEGIN");
     run("CREATE TABLE t (a int)");
-    assertState("CREATE INDEX ON old (a)", "0A000");
+    run("CREATE INDEX ON old (a)");
     run("ROLLBACK");
     assertThat(database.getSchema().existsType("t")).isFalse();
     assertThat(database.getSchema().getType("old").getPolymorphicIndexByProperties("a")).isNull();
@@ -473,12 +478,753 @@ class CreateTableTest extends TestHelper {
     run("CREATE TABLE u (a int)");
     database.commit();
     database.begin();
-    assertState("CREATE INDEX ON u (a)", "0A000");
+    run("CREATE INDEX ON u (a)");
     run("CREATE TABLE v (a int)");
     run("CREATE INDEX ON v (a)");
     database.rollback();
+    assertThat(database.getSchema().getType("u").getPolymorphicIndexByProperties("a")).isNull();
     run("CREATE TABLE IF NOT EXISTS v (b int)");
     assertThat(columns("SELECT * FROM v")).containsExactly("b");
+  }
+
+  @Test
+  void aCompositeForeignKeyChecksTheWholeKeyInEitherOrder() {
+    run("CREATE TABLE t (a int, b int)");
+    run("BEGIN");
+    run("CREATE UNIQUE INDEX i ON t (b, a)");
+    assertState("CREATE TABLE c (x int, y int, FOREIGN KEY (x, y) REFERENCES t (a, b))", "55P03");
+    run("ROLLBACK");
+    run("INSERT INTO t VALUES (1, 2), (1, 2)");
+  }
+
+  @Test
+  void aCommittedNestedWriteKeepsTheIndexBehindItsForeignKey() {
+    run("CREATE TABLE p (id int PRIMARY KEY)");
+    run("INSERT INTO p VALUES (1)");
+    run("CREATE TABLE c (a int)");
+    database.begin();
+    run("CREATE INDEX i ON c (a)");
+    run("ALTER TABLE c ADD FOREIGN KEY (a) REFERENCES p (id)");
+    database.transaction(() -> run("INSERT INTO c VALUES (1)"), false);
+    database.rollback();
+    run("INSERT INTO p VALUES (2)");
+    run("INSERT INTO c VALUES (2)");
+    assertState("INSERT INTO c VALUES (3)", "23503");
+  }
+
+  @Test
+  void aNestedWriteKeepsTheDeclarationOfTheRenamedColumnIndex() {
+    run("CREATE TABLE t (a int)");
+    database.begin();
+    run("CREATE UNIQUE INDEX i ON t (a)");
+    run("ALTER TABLE t RENAME COLUMN a TO b");
+    database.transaction(() -> run("INSERT INTO t VALUES (1)"), false);
+    database.rollback();
+    assertState("INSERT INTO t VALUES (1)", "23505");
+    run("DROP INDEX i");
+    run("INSERT INTO t VALUES (1)");
+  }
+
+  @Test
+  void aSettledIndexNeedsNoBuildWhileADifferentOneIsPending() throws Exception {
+    run("CREATE TABLE t (a int, b int, CONSTRAINT t_a_key UNIQUE (a))");
+    run("CREATE INDEX original ON t (a)");
+    run("BEGIN");
+    run("CREATE INDEX other_i ON t (b)");
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      other.submit(() -> {
+        run("CREATE INDEX IF NOT EXISTS original ON t (a)");
+        run("CREATE INDEX IF NOT EXISTS t_a_key ON t (a)");
+        run("CREATE INDEX IF NOT EXISTS t ON t (a)");
+      }).get(30, TimeUnit.SECONDS);
+    } finally {
+      run("ROLLBACK");
+    }
+  }
+
+  @Test
+  void anOlderForeignKeyDoesNotKeepARolledBackIndexWithReversedColumns() {
+    run("CREATE TABLE t (a int, b int, PRIMARY KEY (a, b))");
+    run("CREATE TABLE c (x int, y int, FOREIGN KEY (x, y) REFERENCES t (a, b))");
+    run("BEGIN");
+    run("CREATE UNIQUE INDEX i ON t (b, a)");
+    run("ROLLBACK");
+    run("CREATE UNIQUE INDEX i ON t (b, a)");
+  }
+
+  @Test
+  void anEdgeCanUseTheNewUniqueKeyAfterCommit() {
+    run("CREATE TABLE t (a int)");
+    run("INSERT INTO t VALUES (1)");
+    final String edge = "CREATE TABLE e (source_id int NOT NULL REFERENCES t (a), target_id int NOT NULL REFERENCES t (a))";
+    run("BEGIN");
+    run("CREATE UNIQUE INDEX i ON t (a)");
+    run("SAVEPOINT s");
+    assertState(edge, "55P03");
+    run("ROLLBACK TO s");
+    run("COMMIT");
+    run(edge);
+    run("INSERT INTO e VALUES (1, 1)");
+    assertThat(rows("SELECT * FROM e")).hasSize(1);
+  }
+
+  @Test
+  void anEdgeCannotDependOnAPendingKeyOfASupertype() {
+    database.command("sql", "CREATE VERTEX TYPE parent").close();
+    database.command("sql", "CREATE PROPERTY parent.a INTEGER").close();
+    database.command("sql", "CREATE VERTEX TYPE child EXTENDS parent").close();
+    run("INSERT INTO child (a) VALUES (1)");
+    run("BEGIN");
+    run("CREATE UNIQUE INDEX i ON parent (a)");
+    assertState("CREATE TABLE e (source_id int NOT NULL REFERENCES child (a), target_id int NOT NULL REFERENCES child (a))", "55P03");
+    run("ROLLBACK");
+    assertThat(database.getSchema().existsType("e")).isFalse();
+    run("INSERT INTO child (a) VALUES (1)");
+  }
+
+  @Test
+  void anEdgeCanUseACommittedKeyOfAnotherSupertype() {
+    createParents();
+    run("CREATE UNIQUE INDEX second_key ON otherparent (k)");
+    database.command("sql", "CREATE VERTEX TYPE child EXTENDS firstparent, otherparent").close();
+    run("BEGIN");
+    run("CREATE UNIQUE INDEX first_key ON firstparent (k)");
+    run("CREATE TABLE e (source_id int NOT NULL REFERENCES child (k), target_id int NOT NULL REFERENCES child (k))");
+    run("COMMIT");
+    run("INSERT INTO child (k) VALUES (1)");
+    run("INSERT INTO e VALUES (1, 1)");
+    assertThat(rows("SELECT * FROM e")).hasSize(1);
+  }
+
+  @Test
+  void anEdgeCannotDependOnTwoPendingInheritedKeys() {
+    createParents();
+    database.command("sql", "CREATE VERTEX TYPE child EXTENDS firstparent, otherparent").close();
+    run("BEGIN");
+    run("CREATE UNIQUE INDEX first_key ON firstparent (k)");
+    run("CREATE UNIQUE INDEX second_key ON otherparent (k)");
+    assertState("CREATE TABLE e (source_id int NOT NULL REFERENCES child (k), target_id int NOT NULL REFERENCES child (k))", "55P03");
+    run("ROLLBACK");
+    assertThat(database.getSchema().existsType("e")).isFalse();
+  }
+
+  private void createParents() {
+    for (final String parent : List.of("firstparent", "otherparent")) {
+      database.command("sql", "CREATE VERTEX TYPE " + parent).close();
+      database.command("sql", "CREATE PROPERTY " + parent + ".k INTEGER").close();
+    }
+  }
+
+  @Test
+  void aCommittedNestedWriteKeepsTheIndexBehindItsUniqueConstraint() {
+    run("CREATE TABLE t (a int)");
+    database.begin();
+    run("CREATE UNIQUE INDEX i ON t (a)");
+    run("ALTER TABLE t ADD CONSTRAINT uk UNIQUE (a)");
+    database.transaction(() -> run("INSERT INTO t VALUES (1)"), false);
+    database.rollback();
+    assertState("INSERT INTO t VALUES (1)", "23505");
+  }
+
+  @Test
+  void similarlyNamedTablesDoNotShareIndexes() throws Exception {
+    run("CREATE TABLE foo (a int)");
+    run("CREATE TABLE \"Foo\" (a int)");
+    run("BEGIN");
+    run("CREATE INDEX i ON foo (a)");
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      other.submit(() -> run("CREATE INDEX j ON \"Foo\" (a)")).get(30, TimeUnit.SECONDS);
+    } finally {
+      run("ROLLBACK");
+    }
+    run("DROP INDEX j");
+  }
+
+  @Test
+  void anExistingTableNeedsACommittedUniqueIndexBeforeAReference() {
+    run("CREATE TABLE p (id int PRIMARY KEY)");
+    run("CREATE TABLE c (a int, b int)");
+    run("INSERT INTO c (b) VALUES (1)");
+    run("BEGIN");
+    run("ALTER TABLE c ADD FOREIGN KEY (a) REFERENCES p (id)");
+    run("CREATE UNIQUE INDEX j ON c (b)");
+    assertState("CREATE TABLE d (x int REFERENCES c (b))", "55P03");
+    run("ROLLBACK");
+    assertThat(database.getSchema().existsType("d")).isFalse();
+    run("BEGIN");
+    run("CREATE UNIQUE INDEX j ON c (b)");
+    run("COMMIT");
+    run("CREATE TABLE d (x int REFERENCES c (b))");
+    run("INSERT INTO d VALUES (1)");
+    assertState("INSERT INTO d VALUES (2)", "23503");
+  }
+
+  @Test
+  void aReferenceCannotKeepAnAddedColumnAfterRollback() {
+    run("CREATE TABLE t (id int)");
+    run("BEGIN");
+    run("ALTER TABLE t ADD COLUMN b int");
+    run("CREATE UNIQUE INDEX i ON t (b)");
+    assertState("CREATE TABLE d (x int REFERENCES t (b))", "55P03");
+    run("ROLLBACK");
+    run("ALTER TABLE t ADD COLUMN b int");
+  }
+
+  @Test
+  void aReferenceAddedByAlterTableAlsoRequiresACommittedKey() {
+    run("CREATE TABLE t (a int)");
+    run("CREATE TABLE c (x int)");
+    run("BEGIN");
+    run("CREATE UNIQUE INDEX i ON t (a)");
+    run("ALTER INDEX i RENAME TO j");
+    assertState("ALTER TABLE c ADD FOREIGN KEY (x) REFERENCES t (a)", "55P03");
+    run("ROLLBACK");
+    run("INSERT INTO c VALUES (3)");
+  }
+
+  @Test
+  void rollingBackARepairDoesNotKeepAnIndexForAnOlderBrokenReference() {
+    run("CREATE TABLE p (a int UNIQUE)");
+    run("CREATE TABLE c (x int REFERENCES p (a))");
+    database.command("sql", "DROP INDEX `p[a]`").close();
+    run("BEGIN");
+    run("SAVEPOINT s");
+    run("CREATE UNIQUE INDEX i ON p (a)");
+    run("ROLLBACK TO s");
+    assertThat(database.getSchema().getType("p").getAllIndexes(false)).isEmpty();
+    run("CREATE UNIQUE INDEX i ON p (a)");
+    run("ROLLBACK");
+    run("CREATE UNIQUE INDEX i ON p (a)");
+    assertState("INSERT INTO c VALUES (1)", "23503");
+  }
+
+  @Test
+  void anOlderBrokenConstraintDoesNotKeepANonUniqueIndexOnRollback() {
+    run("CREATE TABLE p (a int UNIQUE)");
+    database.command("sql", "DROP INDEX `p[a]`").close();
+    run("BEGIN");
+    run("CREATE INDEX i ON p (a)");
+    run("ROLLBACK");
+    assertThat(database.getSchema().getType("p").getAllIndexes(false)).isEmpty();
+    run("CREATE UNIQUE INDEX i ON p (a)");
+  }
+
+  @Test
+  void aNestedRollbackCannotLeaveAnIndexUnderAnAlreadyHeldName() {
+    database.begin();
+    run("CREATE TABLE p (x int, y int)");
+    run("CREATE INDEX i ON p (x)");
+    run("ALTER INDEX i RENAME TO j");
+    assertThatThrownBy(() -> database.transaction(() -> {
+      run("CREATE UNIQUE INDEX i ON p (y)");
+      throw new IllegalStateException("trigger rollback");
+    }, false)).isInstanceOf(IllegalStateException.class).hasMessage("trigger rollback");
+    assertThatThrownBy(database::commit).hasMessageContaining("nested transaction");
+    database.rollbackAllNested();
+    assertThat(database.getSchema().existsType("p")).isFalse();
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = { true, false })
+  void aTableWithNestedCommittedRowsSurvivesWithoutTheOuterIndex(final boolean createdInside) {
+    database.begin();
+    if (!createdInside)
+      run("CREATE TABLE q (x int)");
+    database.transaction(() -> {
+      if (createdInside)
+        run("CREATE TABLE q (x int)");
+      run("INSERT INTO q VALUES (1)");
+    }, false);
+    run("CREATE UNIQUE INDEX j ON q (x)");
+    database.rollback();
+    assertThat(database.countType("q", false)).isOne();
+    assertThat(database.getSchema().getType("q").getAllIndexes(false)).isEmpty();
+    run("INSERT INTO q VALUES (1)");
+  }
+
+  @Test
+  void aPendingParentKeyDoesNotHideTheChildsOwnCommittedKey() {
+    database.command("sql", "CREATE VERTEX TYPE parent").close();
+    database.command("sql", "CREATE PROPERTY parent.a INTEGER").close();
+    database.command("sql", "CREATE VERTEX TYPE child EXTENDS parent").close();
+    run("CREATE UNIQUE INDEX child_i ON child (a)");
+    run("BEGIN");
+    run("CREATE UNIQUE INDEX parent_i ON parent (a)");
+    run("CREATE TABLE c (x int REFERENCES child (a))");
+    run("CREATE TABLE e (source_id int NOT NULL REFERENCES child (a), target_id int NOT NULL REFERENCES child (a))");
+    run("ROLLBACK");
+    assertThat(database.getSchema().getType("parent").getAllIndexes(false)).isEmpty();
+    assertThat(database.getSchema().getType("child").getAllIndexes(false)).hasSize(1);
+  }
+
+  @Test
+  void aNestedBuildCannotMissDuplicatesInItsCallersNewTable() {
+    database.begin();
+    run("CREATE TABLE p (x int)");
+    run("INSERT INTO p VALUES (1), (1)");
+    database.transaction(() -> assertState("CREATE UNIQUE INDEX i ON p (x)", "0A000"), false);
+    run("INSERT INTO p VALUES (2)");
+    database.commit();
+    assertThat(database.countType("p", false)).isEqualTo(3);
+    assertThat(database.getSchema().getType("p").getAllIndexes(false)).isEmpty();
+  }
+
+  @Test
+  void aTableAndItsIndexCanBeCreatedAtDifferentTransactionLevels() {
+    database.begin();
+    run("CREATE TABLE p (x int)");
+    database.transaction(() -> run("CREATE UNIQUE INDEX i ON p (x)"), false);
+    run("INSERT INTO p VALUES (1)");
+    run("CREATE TABLE c (x int REFERENCES p (x))");
+    database.transaction(() -> run("CREATE TABLE q (x int)"), false);
+    run("CREATE UNIQUE INDEX j ON q (x)");
+    run("CREATE TABLE d (x int REFERENCES q (x))");
+    database.commit();
+    run("INSERT INTO c VALUES (1)");
+    assertState("INSERT INTO d VALUES (1)", "23503");
+  }
+
+  @Test
+  void anOuterSavepointTakesBackAnIndexCreatedAtANestedLevel() {
+    run("BEGIN");
+    run("CREATE TABLE p (x int)");
+    run("SAVEPOINT s");
+    database.transaction(() -> run("CREATE UNIQUE INDEX i ON p (x)"), false);
+    run("ROLLBACK TO s");
+    assertThat(database.getSchema().getType("p").getAllIndexes(false)).isEmpty();
+    run("ROLLBACK");
+  }
+
+  @Test
+  void reusingAnIndexNameDoesNotHideTheFirstPendingKey() {
+    run("CREATE TABLE t (a int, b int)");
+    run("BEGIN");
+    run("CREATE UNIQUE INDEX i ON t (a)");
+    run("ALTER INDEX i RENAME TO j");
+    run("CREATE UNIQUE INDEX i ON t (b)");
+    assertState("CREATE TABLE c (x int REFERENCES t (a))", "55P03");
+    run("ROLLBACK");
+    run("CREATE UNIQUE INDEX i ON t (a)");
+    run("CREATE UNIQUE INDEX j ON t (b)");
+  }
+
+  @Test
+  void aSurvivingTableCanOccupyTheOriginalIndexName() throws Exception {
+    run("CREATE TABLE t (a int)");
+    run("BEGIN");
+    run("CREATE UNIQUE INDEX i ON t (a)");
+    run("ALTER INDEX i RENAME TO j");
+    run("CREATE TABLE i (x int)");
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      other.submit(() -> run("INSERT INTO i VALUES (1)")).get(30, TimeUnit.SECONDS);
+    } finally {
+      run("ROLLBACK");
+    }
+    assertThat(rows("SELECT * FROM i")).hasSize(1);
+    run("INSERT INTO t VALUES (1), (1)");
+    run("CREATE INDEX j ON t (a)");
+  }
+
+  @Test
+  void renamesAndDroppedColumnsDoNotHideACommittedKey() {
+    run("CREATE TABLE t (id int PRIMARY KEY, a int)");
+    run("BEGIN");
+    run("CREATE UNIQUE INDEX i ON t (a)");
+    run("SAVEPOINT s");
+    run("ALTER INDEX i RENAME TO j");
+    run("ALTER TABLE t RENAME COLUMN a TO b");
+    run("CREATE TABLE c (x int REFERENCES t (id))");
+    assertState("CREATE TABLE d (x int REFERENCES t (b))", "55P03");
+    run("ROLLBACK TO s");
+    assertState("CREATE TABLE d (x int REFERENCES t (a))", "55P03");
+    run("ROLLBACK TO s");
+    run("ALTER TABLE t DROP COLUMN a");
+    run("CREATE UNIQUE INDEX i ON t (id)");
+    run("CREATE TABLE d (x int REFERENCES t (id))");
+    run("ROLLBACK");
+    run("CREATE INDEX i ON t (a)");
+  }
+
+  @Test
+  void aCommittedCompositeKeyCanSupplyAReferenceDespiteAPendingPermutation() throws Exception {
+    run("CREATE TABLE t (a int, b int, PRIMARY KEY (a, b))");
+    run("INSERT INTO t VALUES (1, 2)");
+    run("BEGIN");
+    run("CREATE UNIQUE INDEX i ON t (b, a)");
+    run("CREATE TABLE c (x int, y int, FOREIGN KEY (x, y) REFERENCES t (a, b))");
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      other.submit(() -> run("INSERT INTO c VALUES (1, 2)")).get(30, TimeUnit.SECONDS);
+    } finally {
+      run("ROLLBACK");
+    }
+    run("CREATE UNIQUE INDEX i ON t (b, a)");
+    assertState("INSERT INTO c VALUES (2, 1)", "23503");
+    run("INSERT INTO c VALUES (1, 2)");
+    assertState("DELETE FROM t", "23503");
+  }
+
+  @Test
+  void existingKeysAndTablesCreatedTogetherRemainUsable() {
+    run("CREATE TABLE t (id int PRIMARY KEY, b int)");
+    run("BEGIN");
+    run("CREATE UNIQUE INDEX b_key ON t (b)");
+    run("CREATE UNIQUE INDEX alias_i ON t (id)");
+    run("CREATE TABLE child (id int REFERENCES t (id))");
+    run("CREATE TABLE p (x int)");
+    run("CREATE UNIQUE INDEX p_x ON p (x)");
+    run("CREATE TABLE c (x int REFERENCES p (x))");
+    run("COMMIT");
+    assertState("INSERT INTO child VALUES (1)", "23503");
+    assertState("INSERT INTO c VALUES (1)", "23503");
+  }
+
+  @Test
+  void outerPendingKeysAreNotAvailableInNestedTransactions() {
+    run("CREATE TABLE t (a int)");
+    database.begin();
+    run("CREATE UNIQUE INDEX i ON t (a)");
+    database.transaction(() -> assertState("CREATE TABLE d (a int REFERENCES t (a))", "55P03"), false);
+    database.rollback();
+    assertThat(database.getSchema().existsType("d")).isFalse();
+  }
+
+  @Test
+  void anInheritedIndexCannotBeClaimedBeforeItsOwnerCommits() throws Exception {
+    database.command("sql", "CREATE VERTEX TYPE parent").close();
+    database.command("sql", "CREATE PROPERTY parent.a INTEGER").close();
+    database.command("sql", "CREATE VERTEX TYPE child EXTENDS parent").close();
+    run("BEGIN");
+    run("CREATE UNIQUE INDEX parent_i ON parent (a)");
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      other.submit(() -> assertState("CREATE UNIQUE INDEX child_i ON child (a)", "55P03")).get(30, TimeUnit.SECONDS);
+    } finally {
+      run("ROLLBACK");
+    }
+    run("CREATE UNIQUE INDEX child_i ON child (a)");
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = { true, false })
+  void aFailedSerialAlterDoesNotHoldTheTableOrAbortAnUnrelatedWrite(final boolean nested) throws Exception {
+    run("CREATE TABLE t (id serial, v int)");
+    run("INSERT INTO t (v) VALUES (-1)");
+    run("CREATE TABLE o (i int)");
+    database.begin();
+    run("INSERT INTO o VALUES (1)");
+    if (nested)
+      assertThatThrownBy(() -> database.transaction(() ->
+          run("ALTER TABLE t ALTER COLUMN id SET DEFAULT 5, ADD CHECK (v > 0)"), false))
+          .satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).isEqualTo("23514"));
+    else
+      assertState("ALTER TABLE t DROP COLUMN id, ADD CHECK (v > 0)", "23514");
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      other.submit(() -> run("CREATE INDEX i ON t (v)")).get(30, TimeUnit.SECONDS);
+    }
+    database.commit();
+    assertThat(database.countType("o", false)).isOne();
+    run("INSERT INTO t (v) VALUES (2)");
+    assertThat(database.countType("t", false)).isEqualTo(2);
+  }
+
+  @Test
+  void anUncommittedConstraintCannotSupplyAnotherSessionsIndex() throws Exception {
+    run("CREATE TABLE t (a int)");
+    run("BEGIN");
+    run("ALTER TABLE t ADD CONSTRAINT uk UNIQUE (a)");
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      other.submit(() -> {
+        run("BEGIN");
+        try {
+          assertState("CREATE UNIQUE INDEX i ON t (a)", "55P03");
+        } finally {
+          run("ROLLBACK");
+        }
+      }).get(30, TimeUnit.SECONDS);
+    } finally {
+      run("ROLLBACK");
+    }
+    run("CREATE UNIQUE INDEX i ON t (a)");
+    assertState("INSERT INTO t VALUES (1), (1)", "23505");
+  }
+
+  @Test
+  void rollingBackADroppedColumnCannotEraseAnotherSessionsIndexName() throws Exception {
+    run("CREATE TABLE t (a int, b int, c int)");
+    run("CREATE INDEX ib ON t (b)");
+    run("CREATE INDEX ic ON t (c)");
+    run("BEGIN");
+    run("SAVEPOINT s");
+    run("ALTER TABLE t DROP COLUMN b");
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      other.submit(() -> {
+        assertState("CREATE UNIQUE INDEX i ON t (a)", "55P03");
+        assertState("ALTER INDEX ic RENAME TO new_c", "55P03");
+      }).get(30, TimeUnit.SECONDS);
+      run("ROLLBACK TO s");
+      other.submit(() -> run("CREATE UNIQUE INDEX i ON t (a)")).get(30, TimeUnit.SECONDS);
+    } finally {
+      run("ROLLBACK");
+    }
+    assertThat(DeclaredIndexes.of(database.getSchema().getType("t"))).containsKeys("ib", "ic", "i");
+    assertState("INSERT INTO t VALUES (1, 1, 1), (1, 2, 2)", "23505");
+  }
+
+  @Test
+  void anAlterProtectsTheParentIndexWhileItScansTheChild() {
+    run("CREATE TABLE parent (id int)");
+    run("CREATE UNIQUE INDEX parent_key ON parent (id)");
+    run("CREATE TABLE child (pid int)");
+    run("INSERT INTO parent VALUES (1)");
+    run("INSERT INTO child VALUES (1)");
+    final var parent = database.getSchema().getType("parent");
+    final AtomicBoolean checked = new AtomicBoolean();
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      final AfterRecordReadListener listener = record -> {
+        if (record.asDocument().getTypeName().equals("child") && checked.compareAndSet(false, true))
+          try {
+            other.submit(() -> assertThatThrownBy(() -> {
+              try (final var writer = new PostgreSQLQueryEngine.IndexGuard(database)) {
+                writer.hold("parent", parent);
+              }
+            })
+                .satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).isEqualTo("55P03"))).get(10, TimeUnit.SECONDS);
+          } catch (final Exception failure) {
+            throw new AssertionError(failure);
+          }
+        return record;
+      };
+      database.getEvents().registerListener(listener);
+      try {
+        run("ALTER TABLE child ADD FOREIGN KEY (pid) REFERENCES parent (id)");
+      } finally {
+        database.getEvents().unregisterListener(listener);
+      }
+    }
+    assertThat(checked).isTrue();
+    assertState("DROP INDEX parent_key", "2BP01");
+    assertState("INSERT INTO child VALUES (2)", "23503");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = { "CREATE VIEW i AS SELECT 1 AS n", "COMMENT ON INDEX j IS 'new'" })
+  void aDeferredViewOrCommentIsUndoneBeforeAnIndexRename(final String change) throws Exception {
+    run("CREATE TABLE t (a int)");
+    run("CREATE TABLE x (a int)");
+    run("CREATE INDEX i ON t (a)");
+    run("COMMENT ON INDEX i IS 'old'");
+    run("BEGIN");
+    run("ALTER INDEX i RENAME TO j");
+    run(change);
+    run("DROP TABLE x");
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      other.submit(() -> run("CREATE TABLE x (n int)")).get(30, TimeUnit.SECONDS);
+      try {
+        run("ROLLBACK");
+      } finally {
+        other.submit(() -> run("DROP TABLE x")).get(30, TimeUnit.SECONDS);
+      }
+    }
+    // A schema change retries the postponed steps without waiting for the backoff.
+    run("CREATE INDEX restored ON x (a)");
+    assertThat(lines("SELECT obj_description('public.i'::regclass, 'pg_class') AS v")).containsExactly("old");
+    run("DROP INDEX i");
+  }
+
+  @Test
+  void aDeferredConstraintOnAnotherTableCanStillReleaseTheOriginalIndexName() throws Exception {
+    run("CREATE TABLE t (a int)");
+    run("CREATE INDEX i ON t (a)");
+    run("CREATE TABLE u (b int, c int, CONSTRAINT k UNIQUE (c))");
+    run("INSERT INTO u VALUES (1, 1)");
+    run("BEGIN");
+    run("ALTER INDEX i RENAME TO j");
+    run("ALTER TABLE u ADD CONSTRAINT i UNIQUE (b)");
+    run("ALTER TABLE u DROP CONSTRAINT k");
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      // The duplicate keeps k from coming back and postpones the removal of constraint i.
+      other.submit(() -> run("INSERT INTO u VALUES (2, 1)")).get(30, TimeUnit.SECONDS);
+      try {
+        run("ROLLBACK");
+      } finally {
+        other.submit(() -> run("DELETE FROM u WHERE b = 2")).get(30, TimeUnit.SECONDS);
+      }
+    }
+    run("CREATE TABLE recovered (z int)");
+    run("DROP INDEX i");
+    assertState("INSERT INTO u VALUES (2, 1)", "23505");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = { "", "CREATE VIEW v AS SELECT 1 AS n", "COMMENT ON TABLE t IS 'new'", "CREATE TABLE i (n int)" })
+  void anUnrelatedTableAwaitingRestoreDoesNotDelayIndexRollback(final String change) throws Exception {
+    run("CREATE TABLE t (a int)");
+    run("CREATE TABLE x (a int)");
+    run("BEGIN");
+    run("CREATE UNIQUE INDEX i ON t (a)");
+    run("ALTER INDEX i RENAME TO j");
+    if (!change.isEmpty())
+      run(change);
+    run("DROP TABLE x");
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      if (change.startsWith("CREATE TABLE"))
+        other.submit(() -> run("INSERT INTO i VALUES (1)")).get(30, TimeUnit.SECONDS);
+      other.submit(() -> run("CREATE TABLE x (n int)")).get(30, TimeUnit.SECONDS);
+      run("ROLLBACK");
+      try {
+        run("INSERT INTO t VALUES (1), (1)");
+        other.submit(() -> run("CREATE INDEX j ON t (a)")).get(30, TimeUnit.SECONDS);
+      } finally {
+        other.submit(() -> run("DROP TABLE x")).get(30, TimeUnit.SECONDS);
+      }
+    }
+    // Schema changes retry the restore immediately. SELECT alone may observe the retry backoff.
+    run("CREATE INDEX restored ON x (a)");
+    run("SELECT a FROM x");
+    // A delayed undo must never rename the other session's committed index.
+    run("DROP INDEX j");
+  }
+
+  @Test
+  void independentChildrenShareTheParentButCannotDropItsIndex() {
+    run("CREATE TABLE parent (id int)");
+    run("CREATE UNIQUE INDEX i ON parent (id)");
+    try (final var first = new PostgreSQLQueryEngine.IndexGuard(database)) {
+      first.reference("parent", database.getSchema().getType("parent"));
+      run("CREATE TABLE child (pid int REFERENCES parent (id))");
+      assertState("DROP INDEX i", "55P03");
+    }
+    assertState("DROP INDEX i", "2BP01");
+  }
+
+  @Test
+  void aSecondSchemaStatementCannotDropOrRenameAnIndexBeingChanged() {
+    run("CREATE TABLE t (a int)");
+    run("CREATE UNIQUE INDEX i ON t (a)");
+    try (final var guard = new PostgreSQLQueryEngine.IndexGuard(database)) {
+      guard.hold("t", database.getSchema().getType("t"));
+      run("CREATE INDEX IF NOT EXISTS i ON t (a)");
+      assertState("DROP INDEX i", "55P03");
+      assertState("ALTER INDEX i RENAME TO j", "55P03");
+    }
+    run("ALTER INDEX i RENAME TO j");
+    run("DROP INDEX j");
+    run("INSERT INTO t VALUES (1), (1)");
+  }
+
+  @Test
+  void aPrimaryKeyScanExcludesAConcurrentBuildBeforeTheConstraintIsDeclared() {
+    run("CREATE TABLE t (a int)");
+    run("INSERT INTO t VALUES (1)");
+    final Thread owner = Thread.currentThread();
+    final AtomicBoolean checked = new AtomicBoolean();
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      final AfterRecordReadListener listener = record -> {
+        if (Thread.currentThread() == owner && record.asDocument().getTypeName().equals("t") && checked.compareAndSet(false, true))
+          try {
+            other.submit(() -> assertState("CREATE UNIQUE INDEX i ON t (a)", "55P03")).get(10, TimeUnit.SECONDS);
+          } catch (final Exception failure) {
+            throw new AssertionError(failure);
+          }
+        return record;
+      };
+      database.getEvents().registerListener(listener);
+      try {
+        run("ALTER TABLE t ADD PRIMARY KEY (a)");
+      } finally {
+        database.getEvents().unregisterListener(listener);
+      }
+    }
+    assertThat(checked).isTrue();
+    assertState("INSERT INTO t VALUES (1)", "23505");
+  }
+
+  @Test
+  void anUncommittedIndexCannotSupplyAnotherSessionsKeyOrIndex() throws Exception {
+    run("CREATE TABLE t (a int)");
+    run("CREATE TABLE u (a int)");
+    run("BEGIN");
+    run("CREATE UNIQUE INDEX i ON t (a)");
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      other.submit(() -> {
+        assertState("ALTER TABLE t ADD CONSTRAINT uk UNIQUE (a)", "55P03");
+        assertState("ALTER TABLE t RENAME COLUMN a TO c", "55P03");
+        assertState("CREATE TABLE child (a int REFERENCES t (a))", "55P03");
+        assertState("CREATE INDEX b ON t (a)", "55P03");
+        assertState("CREATE INDEX IF NOT EXISTS i ON t (a)", "55P03");
+        assertState("CREATE INDEX IF NOT EXISTS i ON u (a)", "55P03");
+        assertState("DROP TABLE t", "55P03");
+        run("CREATE INDEX u_a ON u (a)");
+      }).get(30, TimeUnit.SECONDS);
+    } finally {
+      run("ROLLBACK");
+    }
+    run("INSERT INTO t VALUES (1), (1)");
+    run("DROP INDEX u_a");
+  }
+
+  @Test
+  void rollbackCannotLeaveAnUndeclaredUniqueIndexAfterAnAliasIsAdded() throws Exception {
+    run("CREATE TABLE t (a int)");
+    run("CREATE UNIQUE INDEX original ON t (a)");
+    run("BEGIN");
+    run("CREATE INDEX alias_i ON t (a)");
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      other.submit(() -> assertState("DROP INDEX original", "55P03")).get(30, TimeUnit.SECONDS);
+    } finally {
+      run("ROLLBACK");
+    }
+    run("DROP INDEX original");
+    run("INSERT INTO t VALUES (1), (1)");
+  }
+
+  @Test
+  void aSecondSessionCannotReplaceAnIndexWhileRollbackStillOwnsItsName() throws Exception {
+    run("CREATE TABLE old (a int, b int)");
+    database.begin();
+    ((DatabaseInternal) database).getTransaction().setImplicit(true);
+    run("CREATE INDEX old_i ON old (a)");
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      other.submit(() -> {
+        assertState("DROP INDEX old_i", "55P03");
+        final String physical = database.getSchema().getType("old").getPolymorphicIndexByProperties("a").getName();
+        assertThatThrownBy(() -> run("DROP INDEX \"" + physical + "\"")).hasMessageNotContaining("old_i")
+            .satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).isEqualTo("55P03"));
+        assertState("ALTER INDEX old_i RENAME TO new_i", "55P03");
+      }).get(30, TimeUnit.SECONDS);
+    } finally {
+      database.rollback();
+    }
+    run("SELECT 1");
+    run("CREATE INDEX old_i ON old (b)");
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      other.submit(() -> run("ALTER INDEX old_i RENAME TO reused")).get(30, TimeUnit.SECONDS);
+    }
+    run("ALTER INDEX reused RENAME TO old_i");
+    final DocumentType old = database.getSchema().getType("old");
+    assertThat(DeclaredIndexes.of(old)).containsKey("old_i");
+    assertThat(DeclaredIndexes.of(old).get("old_i").columns()).containsExactly("b");
+    assertThat(old.getPolymorphicIndexByProperties("b")).isNotNull();
+    assertThat(old.getPolymorphicIndexByProperties("a")).isNull();
+  }
+
+  @Test
+  void settingATableAsideDoesNotBlockAnotherTablesIndexOfTheSameName() throws Exception {
+    run("CREATE TABLE b (x int)");
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      run("BEGIN");
+      run("CREATE TABLE a (x int)");
+      run("CREATE INDEX i ON a (x)");
+      run("DROP TABLE a");
+      other.submit(() -> {
+        run("CREATE INDEX i ON b (x)");
+        run("ALTER INDEX i RENAME TO j");
+        run("ALTER INDEX j RENAME TO i");
+        run("DROP INDEX i");
+      }).get(30, TimeUnit.SECONDS);
+      run("ROLLBACK");
+    }
+    assertThat(database.getSchema().existsType("a")).isFalse();
+    assertThat(database.getSchema().getType("b").getPolymorphicIndexByProperties("x")).isNull();
   }
 
   @Test

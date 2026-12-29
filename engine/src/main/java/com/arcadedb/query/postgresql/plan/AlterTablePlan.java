@@ -143,6 +143,7 @@ public final class AlterTablePlan {
   private final AlterTableStatement statement;
   private final Parameters          parameters;
   private final CreateTablePlan     declarations;
+  private final PostgreSQLQueryEngine.IndexGuard indexes;
   /** how to take back each change of the schema, the last one first */
   private final Deque<Runnable>     undo             = new ArrayDeque<>();
   /** the counters of serial columns whose default the statement replaced, dropped once the change is final */
@@ -162,6 +163,7 @@ public final class AlterTablePlan {
     this.statement = statement;
     this.parameters = parameters;
     this.declarations = new CreateTablePlan(database, catalog, null);
+    this.indexes = new PostgreSQLQueryEngine.IndexGuard(database);
   }
 
   /** Changes the table; the answer has no column and no row. */
@@ -180,10 +182,28 @@ public final class AlterTablePlan {
     }
     // a user who may not read the table is not told what is wrong with the change (fork issue #361)
     return ReadPermission.withoutDescribing(database, table.name(),
-        statement.table().get(statement.table().size() - 1).value(), "", () -> change(table));
+        statement.table().get(statement.table().size() - 1).value(), "",
+        () -> {
+          try (indexes) {
+            indexes.hold(table.name(), table.documentType());
+            return guardedChange(table);
+          }
+        });
+  }
+
+  private PostgreSQLResultSet guardedChange(final Table table) {
+    try {
+      return change(table);
+    } finally {
+      // Keep other sessions out until rollback has restored the old indexes and declarations, even
+      // if the statement failed and its undo has to wait for the end of the transaction.
+      if (changedSchema())
+        PostgreSQLQueryEngine.holdPendingAlter(database, table.documentType());
+    }
   }
 
   private PostgreSQLResultSet change(final Table table) {
+    PostgreSQLQueryEngine.requireSettledIndexes(database, table.documentType());
     if (TableDefinition.of(table.documentType()) == null)
       throw madeAnotherWay(table);
     this.table = table.documentType();
@@ -1168,6 +1188,8 @@ public final class AlterTablePlan {
       undo.peek().run();
       undo.remove();
     }
+    // A fully undone statement no longer owns any serial counters to retire at commit.
+    replacedCounters.clear();
   }
 
   /** Once the change is final, because it was made outside a transaction or its transaction committed. */
@@ -1476,8 +1498,15 @@ public final class AlterTablePlan {
       drop(typeName, index);
     }
     // as in PostgreSQL, a partial index whose condition reads the column goes with it (fork issue #380)
-    if (declared.values().removeIf(index -> index.columns().contains(property)
-        || index.predicate() != null && CheckExpression.reads(index.predicate(), property)))
+    if (declared.entrySet().removeIf(entry -> {
+      final DeclaredIndexes.Index index = entry.getValue();
+      if (!index.columns().contains(property)
+          && (index.predicate() == null || !CheckExpression.reads(index.predicate(), property)))
+        return false;
+      // The released name can now be an alias of a different, committed key.
+      undo.push(PostgreSQLQueryEngine.trackIndexRename(database, type, entry.getKey(), null));
+      return true;
+    }))
       declare(typeName, declared);
 
     final Map<String, String> defaults = new LinkedHashMap<>(definition.defaults());
@@ -2382,7 +2411,7 @@ public final class AlterTablePlan {
     final String name = constraintName(table, constraint, table.name() + "_" + String.join("_", properties) + "_fkey");
     final CreateTablePlan keys = new CreateTablePlan(database, current, null);
     final ForeignKey key = keys.checkedKey(table.name(), referring, List.of(),
-        new CreateTablePlan.ForeignKey(properties, name, constraint.reference()), name);
+        new CreateTablePlan.ForeignKey(properties, name, constraint.reference()), name, this.indexes);
     CreateTablePlan.requireNoGeneratedAction(key, GeneratedColumn.of(type));
 
     final Object before = type.getCustomValue(ForeignKey.CUSTOM_KEY);

@@ -20,6 +20,7 @@ package com.arcadedb.query.postgresql;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
@@ -65,6 +66,20 @@ class CatalogCacheTest extends TestHelper {
     assertThat(engine().catalog()).isSameAs(first);
     database.transaction(() -> database.newVertex("c1").set("a", 1L).save());
     assertThat(engine().catalog()).isSameAs(first);
+  }
+
+  @Test
+  void anIndexUsesTheTypesPublishedByAFullSchemaReload() throws Exception {
+    database.command("postgresql", "CREATE TABLE t (a int)").close();
+    // A follower can serve a query after the schema file changed but before the new types are published.
+    rows("SELECT a FROM t");
+    final var previous = engine().catalog().table("t").documentType();
+    database.getSchema().getEmbedded().load(ComponentFile.MODE.READ_WRITE, true);
+    final var current = database.getSchema().getType("t");
+    assertThat(current).isNotSameAs(previous);
+
+    database.command("postgresql", "CREATE INDEX i ON t (a)").close();
+    assertThat(engine().catalog().table("t").documentType()).isSameAs(current);
   }
 
   @Test

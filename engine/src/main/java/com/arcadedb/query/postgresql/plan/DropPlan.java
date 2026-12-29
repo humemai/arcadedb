@@ -178,6 +178,12 @@ public final class DropPlan {
     if (dropped.isEmpty())
       return answer("DROP TABLE: no such table, nothing to do");
 
+    return PostgreSQLQueryEngine.withIndexGuard(database, dropped, () -> dropTables(dropped));
+  }
+
+  private PostgreSQLResultSet dropTables(final Map<String, DocumentType> dropped) {
+    for (final DocumentType type : dropped.values())
+      PostgreSQLQueryEngine.requireSettledIndexes(database, type);
     final List<Dependency> keys = dependencies(dropped);
     if (aside)
       return setAside(dropped, keys);
@@ -461,6 +467,20 @@ public final class DropPlan {
     if (found.isEmpty())
       return answer("DROP INDEX: no such index, nothing to do");
 
+    final Map<String, DocumentType> tables = new LinkedHashMap<>();
+    for (final Found each : found)
+      tables.put(each.type().getName(), each.type());
+    return PostgreSQLQueryEngine.withIndexGuard(database, tables, () -> dropIndexes(found));
+  }
+
+  private PostgreSQLResultSet dropIndexes(final List<Found> found) {
+    for (final Found each : found) {
+      PostgreSQLQueryEngine.requireSettledIndexes(database, each.type());
+      final Found now = findIndex(each.name());
+      if (!each.equals(now) || each.type() != now.type())
+        throw new PostgreSQLEvaluationException("55P03", "the index changed during schema lookup");
+    }
+
     // by type: the names of CREATE INDEX that go, and the indexes of the engine that go with them
     final Map<DocumentType, Set<String>> names = new LinkedHashMap<>();
     for (final Found each : found)
@@ -473,9 +493,7 @@ public final class DropPlan {
       if (each.declared() == null)
         index = type.getAllIndexes(false).stream().filter(one -> one.getName().equals(each.name())).findFirst().orElse(null);
       else
-        index = !each.declared().engine() ? null : each.declared().partial()
-            ? DeclaredIndexes.partialIndexOf(type, each.declared().columns(), each.declared().predicate())
-            : CreateIndexPlan.treeIndexOf(type, each.declared().columns().toArray(new String[0]));
+        index = backingIndex(type, each.declared());
       // an index that a supertype passes down stays with it: only the name goes
       if (index == null || !index.getTypeName().equals(type.getName()) || engine.contains(index.getName()))
         continue;
@@ -541,6 +559,13 @@ public final class DropPlan {
     return answer("DROP INDEX " + String.join(", ", found.stream().map(Found::name).toList()));
   }
 
+  private static TypeIndex backingIndex(final DocumentType type, final DeclaredIndexes.Index declared) {
+    if (!declared.engine())
+      return null;
+    return declared.partial() ? DeclaredIndexes.partialIndexOf(type, declared.columns(), declared.predicate())
+        : CreateIndexPlan.treeIndexOf(type, declared.columns().toArray(new String[0]));
+  }
+
   /** The index of the name: one that {@code CREATE INDEX} named, else one of the engine on a table; {@code null} for neither. */
   private Found findIndex(final String name) {
     for (final DocumentType type : database.getSchema().getTypes()) {
@@ -597,7 +622,7 @@ public final class DropPlan {
           "A rollback or a failure of a later statement would not bring back what it drops: send the DROP on its own, in autocommit");
   }
 
-  private static List<ForeignKey> declaredKeys(final DocumentType type) {
+  static List<ForeignKey> declaredKeys(final DocumentType type) {
     final Object value = type.getCustomValue(ForeignKey.CUSTOM_KEY);
     return value == null ? List.of() : ForeignKey.fromJson(value.toString());
   }

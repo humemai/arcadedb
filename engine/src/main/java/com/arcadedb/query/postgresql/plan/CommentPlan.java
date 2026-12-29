@@ -48,6 +48,12 @@ public final class CommentPlan {
   private final RelationalCatalog catalog;
   private final CommentStatement  statement;
   private       Runnable          takeBack;
+  private       DocumentType      indexedTable;
+
+  /** The table whose index carries this comment, so rollback can move it with a rename. */
+  public DocumentType indexedTable() {
+    return indexedTable;
+  }
 
   public CommentPlan(final Database database, final RelationalCatalog catalog, final CommentStatement statement) {
     this.database = database;
@@ -185,6 +191,7 @@ public final class CommentPlan {
     for (final Table table : catalog.tables())
       for (final String index : DeclaredIndexes.of(table.documentType()).keySet())
         if (name.quoted() ? index.equals(name.text()) : index.equalsIgnoreCase(name.text())) {
+          indexedTable = table.documentType();
           final String before = Comments.ofIndex(table.documentType(), index);
           final String type = table.documentType().getName();
           takeBack = () -> withType(type, now -> {

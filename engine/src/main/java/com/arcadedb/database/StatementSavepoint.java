@@ -93,6 +93,7 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
   private static final byte OP_IMMEDIATE_WRITE = 14;
   private static final byte OP_SNAPSHOT        = 15;
   private static final byte OP_UPDATE_USER     = 16;
+  private static final byte OP_FIRST_WRITE     = 17;
 
   /** Larger log buffers are not kept for the next statement. */
   static final         int  MAX_RETAINED_JOURNAL = 4096;
@@ -421,6 +422,10 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
     add(OP_IMMEDIATE_WRITE, rid, null, null, 0, 0);
   }
 
+  void firstBucketWrite(final int bucketId) {
+    add(OP_FIRST_WRITE, null, null, null, bucketId, 0);
+  }
+
   void bucketDelta(final int bucketId, final int delta) {
     add(OP_BUCKET_DELTA, null, null, null, bucketId, delta);
   }
@@ -590,6 +595,7 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
         deleted.add((RID) a[i]);
       }
       case OP_BUCKET_DELTA -> tx.updateBucketRecordDelta((int) n[i], -(int) m[i]);
+      case OP_FIRST_WRITE -> tx.undoFirstBucketWrite((int) n[i]);
       case OP_LIGHT_EDGE -> tx.restoreLightEdgeCounter((TransactionContext.LightEdgeEntry) a[i], (int) n[i], (int) m[i]);
       case OP_INDEX_SNAPSHOT -> tx.restoreIndexSnapshot((RID) a[i], (Document) b[i]);
       case OP_UPDATE_USER -> tx.restoreUpdateUser((RID) a[i], (SecurityDatabaseUser) b[i]);

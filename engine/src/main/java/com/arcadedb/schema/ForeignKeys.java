@@ -119,24 +119,28 @@ public final class ForeignKeys {
       return;
     }
     TypeIndex referencedIndex = null;
+    TypeIndex referringIndex = null;
+    List<String> columns = null;
     for (final TypeIndex index : referenced.getAllIndexes(false))
       if (answersEquality(index) && index.isUnique() && index.getPropertyNames().size() == key.referencedColumns().size() && index.getPropertyNames()
           .containsAll(key.referencedColumns()) && Set.copyOf(key.referencedColumns()).size() == key.referencedColumns().size()) {
         referencedIndex = index;
-        break;
+        // Several unique indexes can cover the same columns in different orders. Keep looking
+        // until both sides support the same order, independent of schema iteration order.
+        columns = key.columnsInKeyOrder(index.getPropertyNames());
+        for (final TypeIndex candidate : type.getAllIndexes(false))
+          if (answersEquality(candidate) && candidate.getPropertyNames().equals(columns)) {
+            referringIndex = candidate;
+            break;
+          }
+        if (referringIndex != null)
+          break;
       }
     if (referencedIndex == null) {
       broken.add(new Broken(type.getName(), referenced.getName(), what + "the type '" + referenced.getName()
           + "' has no unique index over " + key.referencedColumns() + ": create it again"));
       return;
     }
-    final List<String> columns = key.columnsInKeyOrder(referencedIndex.getPropertyNames());
-    TypeIndex referringIndex = null;
-    for (final TypeIndex index : type.getAllIndexes(false))
-      if (answersEquality(index) && index.getPropertyNames().equals(columns)) {
-        referringIndex = index;
-        break;
-      }
     if (referringIndex == null) {
       broken.add(new Broken(type.getName(), referenced.getName(),
           what + "the type '" + type.getName() + "' has no index over " + columns + ": create it again"));

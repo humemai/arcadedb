@@ -19,8 +19,13 @@
 package com.arcadedb.query.postgresql;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.ErrorCategory;
+import com.arcadedb.query.postgresql.ast.CreateIndexStatement;
+import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
+import com.arcadedb.query.postgresql.parser.StatementParser;
+import com.arcadedb.query.postgresql.plan.CreateIndexPlan;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Schema;
@@ -48,6 +53,79 @@ class CreateIndexTest extends TestHelper {
     run("CREATE TABLE memory (id int PRIMARY KEY, body text, embedding vector(3))");
     run("CREATE TABLE link (source_id text NOT NULL REFERENCES memory (rid) ON DELETE CASCADE,"
         + " target_id text NOT NULL REFERENCES memory (rid) ON DELETE CASCADE, weight int)");
+  }
+
+  @Test
+  void anOldCatalogCannotBuildAnUnnamedIndexOnAReplacementTable() {
+    run("CREATE TABLE t (a int)");
+    final CreateIndexPlan stale = new CreateIndexPlan(database, RelationalCatalog.of(database),
+        (CreateIndexStatement) StatementParser.parse("CREATE UNIQUE INDEX i ON t (a)"));
+    run("DROP TABLE t");
+    run("CREATE TABLE t (a int)");
+    database.begin();
+    try {
+      assertThatThrownBy(() -> stale.execute(type -> { }, type -> { }).close())
+          .satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).isEqualTo("55P03"));
+    } finally {
+      database.rollback();
+    }
+    assertThat(database.getSchema().getType("t").getAllIndexes(false)).isEmpty();
+    run("INSERT INTO t VALUES (1), (1)");
+  }
+
+  @Test
+  void aClusterKeepsIndexChangesOnExistingTablesOutsideExplicitBlocks(@org.junit.jupiter.api.io.TempDir final java.nio.file.Path dir) {
+    try (var factory = new DatabaseFactory(dir.resolve("ha").toString()).setReplicatedNode(true); var node = factory.create()) {
+      node.command("postgresql", "CREATE TABLE t (a int, b int, CONSTRAINT t_a_key UNIQUE (a))").close();
+      node.command("postgresql", "CREATE INDEX i ON t (a)").close();
+      for (final String change : List.of("CREATE UNIQUE INDEX j ON t (b)", "CREATE INDEX alias_i ON t (a)")) {
+        node.command("postgresql", "BEGIN").close();
+        try {
+          node.command("postgresql", "CREATE INDEX IF NOT EXISTS i ON t (a)").close();
+          node.command("postgresql", "CREATE INDEX IF NOT EXISTS t_a_key ON t (a)").close();
+          node.command("postgresql", "CREATE INDEX IF NOT EXISTS t ON t (b)").close();
+          assertThatThrownBy(() -> node.command("postgresql", change).close())
+              .satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).isEqualTo("0A000"));
+        } finally {
+          node.command("postgresql", "ROLLBACK").close();
+        }
+      }
+      node.command("postgresql", "INSERT INTO t VALUES (1, 1), (2, 1)").close();
+      node.command("postgresql", "CREATE INDEX alias_i ON t (a)").close();
+    }
+  }
+
+  @Test
+  void aWorkerOfAnotherDatabaseCanBuildAnIndex(@org.junit.jupiter.api.io.TempDir final java.nio.file.Path dir) {
+    run("CREATE TABLE t (a int)");
+    try (var factory = new DatabaseFactory(dir.resolve("other").toString()); var other = factory.create()) {
+      final var failures = new java.util.concurrent.CopyOnWriteArrayList<Throwable>();
+      other.async().transaction(() -> run("CREATE UNIQUE INDEX i ON t (a)"), 0, null, failures::add);
+      assertThat(other.async().waitCompletion(30_000)).isTrue();
+      assertThat(failures).isEmpty();
+    }
+    run("INSERT INTO t VALUES (1)");
+    assertState("INSERT INTO t VALUES (1)", "23505");
+  }
+
+  @Test
+  void anAsyncWorkerCanNameAnExistingIndexButCannotWaitForItselfToBuildOne() {
+    final var failures = new java.util.concurrent.CopyOnWriteArrayList<Throwable>();
+    final var attempts = new java.util.concurrent.atomic.AtomicInteger();
+    database.async().transaction(() -> {
+      attempts.incrementAndGet();
+      run("CREATE INDEX i ON person (id)");
+    }, 2, null, failures::add);
+    assertThat(database.async().waitCompletion(30_000)).isTrue();
+    assertThat(attempts).hasValue(1);
+    assertThat(failures).singleElement().satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).isEqualTo("0A000"));
+
+    run("CREATE INDEX i ON person (id)");
+    failures.clear();
+    database.async().transaction(() -> run("CREATE INDEX alias_i ON person (id)"), 0, null, failures::add);
+    assertThat(database.async().waitCompletion(30_000)).isTrue();
+    assertThat(failures).isEmpty();
+    run("DROP INDEX alias_i");
   }
 
   @Test
@@ -174,11 +252,142 @@ class CreateIndexTest extends TestHelper {
   }
 
   @Test
-  void aTransactionBlockRefusesIt() {
+  void aMigrationCanRollBackAndRetryAnIndexOnAnExistingTable() {
+    run("INSERT INTO person (id) VALUES (1)");
     run("BEGIN");
-    assertState("CREATE INDEX ON person (id)", "0A000");
+    run("CREATE UNIQUE INDEX person_id ON person (id)");
+    assertThat(database.getSchema().getType("person").getPolymorphicIndexByProperties("id").isUnique()).isTrue();
     run("ROLLBACK");
     assertThat(database.getSchema().getType("person").getPolymorphicIndexByProperties("id")).isNull();
+    run("BEGIN");
+    run("CREATE UNIQUE INDEX person_id ON person (id)");
+    run("COMMIT");
+    assertState("INSERT INTO person (id) VALUES (1)", "23505");
+  }
+
+  @Test
+  void aFailedNestedBuildLeavesTheCallerFreeToCommit() {
+    run("CREATE TABLE t (id int, j json)");
+    database.begin();
+    run("INSERT INTO t (id) VALUES (17)");
+    assertThatThrownBy(() -> database.transaction(() -> run("CREATE INDEX i ON t (j)"), false))
+        .hasMessageContaining("json");
+    database.commit();
+    assertThat(values("SELECT id FROM t", "id")).hasSize(1);
+  }
+
+  @Test
+  void anAliasNeedsNoUniqueBuildAfterAnInsert() {
+    run("BEGIN");
+    run("INSERT INTO memory (id) VALUES (5)");
+    run("CREATE UNIQUE INDEX alias_i ON memory (id)");
+    run("COMMIT");
+    assertState("INSERT INTO memory (id) VALUES (5)", "23505");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = { "CREATE INDEX i ON t (a)", "CREATE UNIQUE INDEX i ON t (a)" })
+  void aWriteUndoneBeforeTheBuildDoesNotConflictWithALaterUpdate(final String statement) {
+    run("CREATE TABLE t (id int PRIMARY KEY, a int)");
+    run("INSERT INTO t VALUES (1, 1)");
+    run("BEGIN");
+    run("SAVEPOINT s");
+    run("UPDATE t SET a = 2 WHERE id = 1");
+    run("ROLLBACK TO s");
+    run(statement);
+    run("UPDATE t SET a = 3 WHERE id = 1");
+    run("COMMIT");
+    assertThat(values("SELECT id FROM t WHERE a = 3", "id")).hasSize(1);
+    assertThat(values("SELECT id FROM t WHERE a IN (1, 2)", "id")).isEmpty();
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = { "CREATE UNIQUE INDEX i ON person (id)", "CREATE INDEX i ON person (id)" })
+  void aNestedBuildAlsoChecksWritesOfItsCaller(final String statement) {
+    database.begin();
+    run("INSERT INTO person (id) VALUES (1)");
+    database.transaction(() -> assertState(statement, "0A000"), false);
+    run("INSERT INTO person (id) VALUES (2)");
+    database.commit();
+    assertThat(values("SELECT id FROM person", "id")).hasSize(2);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = { "CREATE UNIQUE INDEX i ON person (id)", "CREATE INDEX i ON person (id)",
+      "CREATE INDEX i ON memory USING hnsw (embedding vector_l2_ops)" })
+  void aRefusedBuildDoesNotInvalidateTheSavepointOfAnUnrelatedWrite(final String statement) {
+    run("BEGIN");
+    run("INSERT INTO memory (id) VALUES (5)");
+    run("SAVEPOINT s");
+    assertState(statement, "0A000");
+    run("ROLLBACK TO s");
+    run("COMMIT");
+    assertThat(values("SELECT id FROM memory", "id")).hasSize(1);
+  }
+
+  @Test
+  void aNestedCommitKeepsAnAliasWithoutPreventingRollbackToASavepoint() {
+    run("BEGIN");
+    run("INSERT INTO memory (id) VALUES (5)");
+    run("SAVEPOINT s");
+    run("CREATE UNIQUE INDEX alias_i ON memory (id)");
+    database.transaction(() -> run("INSERT INTO memory (id) VALUES (6)"), false);
+    run("ROLLBACK TO s");
+    run("COMMIT");
+    assertThat(values("SELECT id FROM memory", "id")).hasSize(2);
+    run("DROP INDEX alias_i");
+    assertState("INSERT INTO memory (id) VALUES (5)", "23505");
+  }
+
+  @Test
+  void undoingAnIndexAliasAtASavepointKeepsTheEarlierInsert() {
+    run("BEGIN");
+    run("INSERT INTO memory (id) VALUES (5)");
+    run("SAVEPOINT s");
+    run("CREATE UNIQUE INDEX alias_i ON memory (id)");
+    run("ROLLBACK TO s");
+    run("COMMIT");
+    assertThat(values("SELECT id FROM memory", "id")).hasSize(1);
+    assertState("DROP INDEX alias_i", "42704");
+    assertState("INSERT INTO memory (id) VALUES (5)", "23505");
+  }
+
+  @Test
+  void aSavepointCanRecoverWhenTheTableHasPendingRowsButNoIndexEntriesYet() {
+    run("BEGIN");
+    run("INSERT INTO person (id) VALUES (9)");
+    run("SAVEPOINT s");
+    assertState("CREATE INDEX i ON person (id)", "0A000");
+    run("ROLLBACK TO s");
+    run("COMMIT");
+    assertThat(values("SELECT id FROM person", "id")).hasSize(1);
+  }
+
+  @Test
+  void aUniqueBuildCannotJudgePendingRowsByTheCommittedSnapshot() {
+    run("INSERT INTO person (id) VALUES (1)");
+    run("BEGIN");
+    run("INSERT INTO person (id) VALUES (1)");
+    assertState("CREATE UNIQUE INDEX i ON person (id)", "0A000");
+    run("ROLLBACK");
+    run("INSERT INTO person (id) VALUES (1)");
+    run("BEGIN");
+    run("DELETE FROM person WHERE id = 1");
+    assertState("CREATE UNIQUE INDEX i ON person (id)", "0A000");
+    run("ROLLBACK");
+    assertThat(database.getSchema().getType("person").getPolymorphicIndexByProperties("id")).isNull();
+  }
+
+  @Test
+  void rollingBackToASavepointRemovesTheUniqueIndexButKeepsEarlierRows() {
+    run("INSERT INTO person (id) VALUES (1)");
+    run("BEGIN");
+    run("SAVEPOINT before_index");
+    run("CREATE UNIQUE INDEX person_id ON person (id)");
+    run("ROLLBACK TO before_index");
+    run("INSERT INTO person (id) VALUES (1)");
+    run("COMMIT");
+    assertThat(values("SELECT id FROM person", "id")).hasSize(2);
   }
 
   private void run(final String statement) {
