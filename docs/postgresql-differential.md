@@ -54,10 +54,10 @@ A regression: a statement that the baseline has as `SAME` and that now differs, 
 
 | tier | groups | statements | when |
 | --- | ---: | ---: | --- |
-| fast | 21 | 474 | every pull request into `feat/postgresql-prototype` |
-| all | 23 | 627 | every push to `feat/postgresql-prototype` (after each merge), and a run by hand (`tier` input) |
+| fast | 21 | 602 | every pull request into `feat/postgresql-prototype` |
+| all | 23 | 760 | every push to `feat/postgresql-prototype` (after each merge), and a run by hand (`tier` input) |
 
-The two slow groups are `windows` and `agent-fit` (139 statements that models wrote, 14 of window functions). The first full run of the job took 3 min 49 s in all, 3 min 15 s of it for the statements (CI run 47769189443), so the fast tier is far under the 15 minutes of a pull request check. GitHub starts a `schedule` only from the default branch, and this file is on the prototype branch, so "everything, every night" is the run after each merge. A failed run after a merge opens or comments on the issue "slow CI: PostgreSQL prototype - differential failed" (`.github/actions/pg-slow-ci-report`).
+The slow groups are `windows` (19 statements) and `agent-fit` (139 distinct statements written by models). Count the `--@` entries in the files from `index.txt`, excluding setup. The first full run of the job took 3 min 49 s in all, 3 min 15 s of it for the statements (CI run 47769189443). The [compatibility guide](postgresql-compatibility.md) shows how the suites fit together. A failed run after a merge opens or comments on the issue "slow CI: PostgreSQL prototype - differential failed" (`.github/actions/pg-slow-ci-report`).
 
 A pull request judges only the statements of the tier it ran; the baseline lines of the other groups stay as they are.
 

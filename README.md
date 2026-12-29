@@ -287,6 +287,8 @@ queries - use the `shaded` classifier.
 
 ### Building and Testing
 
+For the PostgreSQL prototype in this fork, the [compatibility guide](docs/postgresql-compatibility.md) lists the checks for each change and compares results from the same commit.
+
 Build the entire project (skipping tests):
 
 ```bash
