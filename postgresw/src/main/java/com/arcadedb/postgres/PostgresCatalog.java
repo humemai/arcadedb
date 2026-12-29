@@ -1761,7 +1761,7 @@ public class PostgresCatalog {
    */
   private static boolean shadowedByUserType(final List<FromEntry> from, final Context context) {
     for (final FromEntry entry : from)
-      if (entry.derived == null && JOINED_RELATIONS.contains(entry.relation) && (context.database().getSchema()
+      if (entry.derived == null && entry.function == null && JOINED_RELATIONS.contains(entry.relation) && (context.database().getSchema()
           .existsType(entry.relation) || entry.writtenAs != null && context.database().getSchema().existsType(entry.writtenAs)))
         return true;
     return false;
@@ -2043,7 +2043,7 @@ public class PostgresCatalog {
     if (entry.columnAliases != null) {
       final Set<String> aliases = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
       for (final String name : names)
-        if (!aliases.add(announcedName(name)))
+        if (!aliases.add(name))
           return null;
     }
     entry.derivedFiltersExactly = inner.filtersExactly;

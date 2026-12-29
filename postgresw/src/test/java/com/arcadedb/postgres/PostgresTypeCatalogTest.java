@@ -1135,6 +1135,14 @@ class PostgresTypeCatalogTest {
     }
 
     @Test
+    void partialAliasesPreserveUnreferencedDuplicateColumnsAndTableFunctionsKeepTheirOwnNamespace() {
+      assertThat(rowsOf("select s.a from (select oid, datname, datname from pg_database) s(a) "
+          + "join pg_database d on d.oid = s.a")).hasSize(1);
+      database.transaction(() -> database.getSchema().createDocumentType("generate_series"));
+      assertThat(rowsOf("select d.datname from pg_database d, generate_series(1, 2) as pg_index")).hasSize(2);
+    }
+
+    @Test
     void subscriptInputsMustBeUnambiguousAndTyped() {
       assertThat(resolve("select s.x from (select oid as x, datname as x, datdba as x from pg_database) s(a) "
           + "join pg_database d on d.oid = s.a")).isSameAs(PostgresCatalog.DECLINED);
