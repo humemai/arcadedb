@@ -181,7 +181,7 @@ public final class AlterTablePlan {
     // a user who may not read the table is not told what is wrong with the change (fork issue #361)
     return ReadPermission.withoutDescribing(database, table.name(),
         statement.table().get(statement.table().size() - 1).value(), "",
-        () -> PostgreSQLQueryEngine.buildingIndex(database, table.documentType(), () -> guardedChange(table)));
+        () -> PostgreSQLQueryEngine.withIndexGuard(database, Map.of(table.name(), table.documentType()), () -> guardedChange(table)));
   }
 
   private PostgreSQLResultSet guardedChange(final Table table) {

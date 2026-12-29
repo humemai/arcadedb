@@ -228,7 +228,7 @@ public final class CreateIndexPlan {
     // a user who may not read the table is not told what is wrong with the index (fork issue #361)
     return ReadPermission.withoutDescribing(database, table.name(),
         statement.table().get(statement.table().size() - 1).value(), "",
-        () -> create(table, permitted));
+        () -> PostgreSQLQueryEngine.withIndexGuard(database, Map.of(table.name(), table.documentType()), () -> create(table, permitted)));
   }
 
   private PostgreSQLResultSet create(final Table table, final Consumer<DocumentType> permitted) {
@@ -237,7 +237,7 @@ public final class CreateIndexPlan {
       PostgreSQLQueryEngine.requireSettledIndex(database, table.documentType(), given);
       return answer("CREATE INDEX " + given + ": the relation exists, nothing to do");
     }
-    return PostgreSQLQueryEngine.buildingIndex(database, table.documentType(), () -> build(table, permitted, given));
+    return build(table, permitted, given);
   }
 
   private PostgreSQLResultSet build(final Table table, final Consumer<DocumentType> permitted, final String given) {
@@ -411,7 +411,7 @@ public final class CreateIndexPlan {
             + "\" does not accept data type " + PgType.of(type).displayName());
     }
 
-    final DocumentType type = database.getSchema().getType(table.name());
+    final DocumentType type = table.documentType();
     if (columns.stream().anyMatch(Column::isSynthetic)) {
       // a record id is unique by itself, and the two ends of a unique edge type are unique together
       final boolean uniqueAlready = columns.size() == 1 && columns.get(0).kind() == Column.Kind.IDENTITY
@@ -577,7 +577,7 @@ public final class CreateIndexPlan {
       throw unsupported("The operator class " + element.operatorClass().value(), element.operatorClass().position());
 
     final Map<String, Long> parameters = parameters();
-    final DocumentType type = database.getSchema().getType(table.name());
+    final DocumentType type = table.documentType();
     final Property property = type.getPolymorphicPropertyIfExists(column.property());
     if (property == null || property.getMin() == null || !property.getMin().equals(property.getMax()))
       throw unsupported("An hnsw index over a column without a number of dimensions (declare it vector(n) in CREATE TABLE)",
@@ -591,7 +591,7 @@ public final class CreateIndexPlan {
     permitted.accept(type);
     database.transaction(() -> {
       final TypeLSMVectorIndexBuilder builder = database.getSchema()
-          .buildTypeIndex(table.name(), new String[] { column.property() }).withLSMVectorType().withDimensions(dimensions)
+          .buildTypeIndex(type.getName(), new String[] { column.property() }).withLSMVectorType().withDimensions(dimensions)
           .withSimilarity(similarity);
       if (parameters.containsKey("m"))
         builder.withMaxConnections((int) (2 * parameters.get("m")));

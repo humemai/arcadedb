@@ -1622,20 +1622,27 @@ public class PostgreSQLQueryEngine implements QueryEngine {
 
   // Register before looking up an existing index. In particular, two builders must not both see it absent
   // and have the losing builder drop the winner's index during error cleanup.
-  public static PostgreSQLResultSet buildingIndex(final Database database, final DocumentType table,
+  public static PostgreSQLResultSet withIndexGuard(final Database database, final Map<String, DocumentType> tables,
       final Supplier<PostgreSQLResultSet> build) {
     final PostgreSQLQueryEngine engine = (PostgreSQLQueryEngine) ((DatabaseInternal) database).getQueryEngine(ENGINE_NAME);
     synchronized (engine.building) {
-      for (final DocumentType busy : engine.building.keySet())
-        if (sharesIndexes(busy, table))
-          throw new PostgreSQLEvaluationException("55P03", "an index is being built on the table");
-      engine.building.put(table, Thread.currentThread());
+      for (final DocumentType table : tables.values())
+        for (final DocumentType busy : engine.building.keySet())
+          if (sharesIndexes(busy, table))
+            throw new PostgreSQLEvaluationException("55P03", "an index is being changed on the table");
+      for (final DocumentType table : tables.values())
+        engine.building.put(table, Thread.currentThread());
     }
     try {
+      // A catalog snapshot can predate a DROP followed by CREATE under the same name.
+      // Check after registering so a competing DROP cannot replace the table between check and build.
+      for (final var entry : tables.entrySet())
+        if (database.getSchema().getTypeOrNull(entry.getKey()) != entry.getValue())
+          throw new PostgreSQLEvaluationException("55P03", "the table changed during schema lookup");
       return build.get();
     } finally {
       synchronized (engine.building) {
-        engine.building.remove(table);
+        tables.values().forEach(engine.building::remove);
       }
     }
   }
@@ -2055,6 +2062,10 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   // Unique builds inspect committed rows before applying the caller's changes. On a populated table that can
   // both reject a key that the migration just removed and miss a conflict until commit.
   private void checkIndexBuild(final DocumentType table, final CreateIndexStatement create) {
+    // Physical builds wait for all async workers to finish. A worker cannot wait for itself.
+    if (Thread.currentThread() instanceof DatabaseAsyncExecutorImpl.AsyncThread)
+      throw new PostgreSQLFeatureNotSupportedException("CREATE INDEX in an asynchronous transaction is not supported by the"
+          + " postgresql language (" + create.position() + ")", "Build the index synchronously outside the asynchronous transaction");
     if (!database.isTransactionActive())
       return;
     final IntHashSet buckets = new IntHashSet();

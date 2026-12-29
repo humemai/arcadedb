@@ -173,12 +173,17 @@ public final class DropPlan {
         throw refused("DROP TABLE on a type that CREATE TABLE of this language did not make",
             "Delete its rows with DELETE FROM " + table.name() + ", then drop it in the sql language: {sql}DROP TYPE `"
                 + type.getName() + "`");
-      PostgreSQLQueryEngine.requireSettledIndexes(database, type);
       dropped.put(type.getName(), type);
     }
     if (dropped.isEmpty())
       return answer("DROP TABLE: no such table, nothing to do");
 
+    return PostgreSQLQueryEngine.withIndexGuard(database, dropped, () -> dropTables(dropped));
+  }
+
+  private PostgreSQLResultSet dropTables(final Map<String, DocumentType> dropped) {
+    for (final DocumentType type : dropped.values())
+      PostgreSQLQueryEngine.requireSettledIndexes(database, type);
     final List<Dependency> keys = dependencies(dropped);
     if (aside)
       return setAside(dropped, keys);

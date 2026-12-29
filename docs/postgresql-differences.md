@@ -493,6 +493,8 @@ While an index build runs, even in autocommit, a competing build or schema chang
 
 The same restriction applies during `ALTER TABLE` and until its schema changes commit or roll back. An index created by another session could otherwise disappear when the first session restores the old constraints or index names.
 
+A physical index build waits for the asynchronous workers to finish. Run it synchronously. An asynchronous worker can assign another name to an existing index, but a build that would wait for that same worker returns `0A000` without retrying.
+
 If a failed `ALTER TABLE` needs to restore an index after a Java transaction ends, even that transaction and its nested transactions must wait to build another index on the table. Finish the transaction first, then retry the build.
 
 A new unique index on an existing table checks committed rows first. Commit changes to that table before building the index. Under a savepoint, a physical build also requires that there are no pending writes on the table and no pending index entries on other tables. Both refusals return `0A000`. Another name for an existing unique index needs no build.

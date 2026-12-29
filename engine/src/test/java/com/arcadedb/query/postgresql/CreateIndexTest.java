@@ -21,6 +21,10 @@ package com.arcadedb.query.postgresql;
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.ErrorCategory;
+import com.arcadedb.query.postgresql.ast.CreateIndexStatement;
+import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
+import com.arcadedb.query.postgresql.parser.StatementParser;
+import com.arcadedb.query.postgresql.plan.CreateIndexPlan;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Schema;
@@ -48,6 +52,44 @@ class CreateIndexTest extends TestHelper {
     run("CREATE TABLE memory (id int PRIMARY KEY, body text, embedding vector(3))");
     run("CREATE TABLE link (source_id text NOT NULL REFERENCES memory (rid) ON DELETE CASCADE,"
         + " target_id text NOT NULL REFERENCES memory (rid) ON DELETE CASCADE, weight int)");
+  }
+
+  @Test
+  void anOldCatalogCannotBuildAnUnnamedIndexOnAReplacementTable() {
+    run("CREATE TABLE t (a int)");
+    final CreateIndexPlan stale = new CreateIndexPlan(database, RelationalCatalog.of(database),
+        (CreateIndexStatement) StatementParser.parse("CREATE UNIQUE INDEX i ON t (a)"));
+    run("DROP TABLE t");
+    run("CREATE TABLE t (a int)");
+    database.begin();
+    try {
+      assertThatThrownBy(() -> stale.execute(type -> { }).close())
+          .satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).isEqualTo("55P03"));
+    } finally {
+      database.rollback();
+    }
+    assertThat(database.getSchema().getType("t").getAllIndexes(false)).isEmpty();
+    run("INSERT INTO t VALUES (1), (1)");
+  }
+
+  @Test
+  void anAsyncWorkerCanNameAnExistingIndexButCannotWaitForItselfToBuildOne() {
+    final var failures = new java.util.concurrent.CopyOnWriteArrayList<Throwable>();
+    final var attempts = new java.util.concurrent.atomic.AtomicInteger();
+    database.async().transaction(() -> {
+      attempts.incrementAndGet();
+      run("CREATE INDEX i ON person (id)");
+    }, 2, null, failures::add);
+    assertThat(database.async().waitCompletion(30_000)).isTrue();
+    assertThat(attempts).hasValue(1);
+    assertThat(failures).singleElement().satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).isEqualTo("0A000"));
+
+    run("CREATE INDEX i ON person (id)");
+    failures.clear();
+    database.async().transaction(() -> run("CREATE INDEX alias_i ON person (id)"), 0, null, failures::add);
+    assertThat(database.async().waitCompletion(30_000)).isTrue();
+    assertThat(failures).isEmpty();
+    run("DROP INDEX alias_i");
   }
 
   @Test
