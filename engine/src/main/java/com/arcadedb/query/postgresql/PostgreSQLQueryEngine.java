@@ -1620,6 +1620,26 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     }
   }
 
+  /**
+   * A new table can survive rollback when another session writes to it. Its foreign keys and link
+   * endpoints must not depend on a unique index that the same rollback would remove (fork issue #1007).
+   * Only a physical build on an existing table has its own UndoIndex. A new table owns its indexes.
+   */
+  public static void requireCommittedKey(final Database database, final DocumentType table, final List<String> columns) {
+    if (!database.isTransactionActive())
+      return;
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContext(database.getDatabasePath());
+    for (int level = 0; level < context.getTransactionDepth(); level++) {
+      final TransactionContext transaction = context.getTransactionAt(level);
+      if (transaction.isActive() && transaction.getAttachment(OWED) instanceof Owed owed)
+        for (final Change change : owed.changes)
+          if (change.back() instanceof UndoIndex undo && (change.table() == table || inheritsFrom(table, change.table()))
+              && undo.plan().builtUniqueKey(columns))
+            throw new PostgreSQLEvaluationException("55P03",
+                "cannot reference an uncommitted unique index on an existing table. Hint: Commit the index before adding the reference");
+    }
+  }
+
   public static void requireSettledIndex(final Database database, final DocumentType table, final String name) {
     if (heldByAnother(database, new PendingIndex(table, name)))
       // A caller who supplied a physical name need not have permission to read the declaration.

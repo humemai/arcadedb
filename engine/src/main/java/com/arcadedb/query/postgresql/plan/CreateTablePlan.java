@@ -430,6 +430,7 @@ public final class CreateTablePlan {
       if (database.getSchema().getType(target).getAllIndexes(false).stream()
           .noneMatch(index -> index.isUnique() && sameColumns(index.getPropertyNames(), properties)))
         throw noUniqueKey(target);
+      PostgreSQLQueryEngine.requireCommittedKey(database, referenced.documentType(), properties);
     }
     if (properties.size() != key.columns().size())
       throw new PostgreSQLEvaluationException("42830", "number of referencing and referenced columns for foreign key disagree");
@@ -841,6 +842,7 @@ public final class CreateTablePlan {
     }
     if (column.kind() != Column.Kind.PROPERTY || !RelationalCatalog.hasUniqueKey(referenced.documentType(), column.property()))
       throw noUniqueKey(referenced.name());
+    PostgreSQLQueryEngine.requireCommittedKey(database, referenced.documentType(), List.of(column.property()));
     // its value changes with the columns it reads, which the rules of the ends do not watch
     if (column.isGenerated())
       throw new PostgreSQLFeatureNotSupportedException("A link table that refers to a generated column is not supported by the"

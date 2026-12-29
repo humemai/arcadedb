@@ -280,9 +280,15 @@ class PostgreSQLCreateTableInBlockTest extends PostgreSQLSideBySideTestBase {
         for (final Connection connection : new Connection[] { postgres, arcade })
           connection.setAutoCommit(false);
         both(postgres, arcade, "CREATE UNIQUE INDEX t2_v ON t2 (v)");
+        run(postgres, "CREATE TABLE t2_child (v text REFERENCES t2 (v))");
+        assertThat(state(arcade, "CREATE TABLE t2_child (v text REFERENCES t2 (v))")).isEqualTo("55P03");
         postgres.rollback();
         arcade.rollback();
         both(postgres, arcade, "CREATE UNIQUE INDEX t2_v ON t2 (v)");
+        postgres.commit();
+        arcade.commit();
+        both(postgres, arcade, "CREATE TABLE t2_child (v text REFERENCES t2 (v))");
+        both(postgres, arcade, "INSERT INTO t2_child VALUES ('a')");
         postgres.commit();
         arcade.commit();
         sameError(postgres, arcade, "INSERT INTO t2 (v) VALUES ('a')", "23505");

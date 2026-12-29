@@ -4,6 +4,8 @@ Use the `postgresql` language in the HumemAI fork on `feat/postgresql-prototype`
 
 A migration can also run `CREATE INDEX` inside a transaction on an existing table. If the migration rolls back, ArcadeDB removes the new index. Other sessions can see it before commit, so a unique index can reject a concurrent insert even if the migration later rolls back. Keep `CREATE INDEX CONCURRENTLY` outside the transaction. See [PostgreSQL differences](postgresql-differences.md#create-index).
 
+If a foreign key or link endpoint depends on a new unique index on an existing table, commit the index first. Adding the reference sooner returns `55P03`. You can still create both tables and the index together when the parent table is new.
+
 ## Start with the constraints
 
 A primary key or a unique constraint already gives you a unique index. ArcadeDB also indexes the referring columns of a foreign key when no key covers them. PostgreSQL does not automatically add that last index.

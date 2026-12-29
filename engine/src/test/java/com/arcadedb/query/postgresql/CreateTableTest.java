@@ -486,20 +486,13 @@ class CreateTableTest extends TestHelper {
   }
 
   @Test
-  void aSurvivingCompositeReferenceNeedsAMatchingIndexOrder() throws Exception {
-    run("CREATE TABLE t (a int, b int, PRIMARY KEY (a, b))");
-    run("INSERT INTO t VALUES (1, 2)");
+  void aCompositeForeignKeyChecksTheWholeKeyInEitherOrder() {
+    run("CREATE TABLE t (a int, b int)");
     run("BEGIN");
     run("CREATE UNIQUE INDEX i ON t (b, a)");
-    run("CREATE TABLE c (x int, y int, FOREIGN KEY (x, y) REFERENCES t (a, b))");
-    try (final var other = Executors.newSingleThreadExecutor()) {
-      other.submit(() -> run("INSERT INTO c VALUES (1, 2)")).get(30, TimeUnit.SECONDS);
-    } finally {
-      run("ROLLBACK");
-    }
-    run("INSERT INTO t VALUES (3, 4)");
-    run("INSERT INTO c VALUES (3, 4)");
-    assertState("INSERT INTO c VALUES (4, 3)", "23503");
+    assertState("CREATE TABLE c (x int, y int, FOREIGN KEY (x, y) REFERENCES t (a, b))", "55P03");
+    run("ROLLBACK");
+    run("INSERT INTO t VALUES (1, 2), (1, 2)");
   }
 
   @Test
@@ -554,19 +547,33 @@ class CreateTableTest extends TestHelper {
   }
 
   @Test
-  void aSurvivingEdgeKeepsTheUniqueIndexOfItsEndpoints() throws Exception {
+  void anEdgeCanUseTheNewUniqueKeyAfterCommit() {
     run("CREATE TABLE t (a int)");
     run("INSERT INTO t VALUES (1)");
+    final String edge = "CREATE TABLE e (source_id int NOT NULL REFERENCES t (a), target_id int NOT NULL REFERENCES t (a))";
     run("BEGIN");
     run("CREATE UNIQUE INDEX i ON t (a)");
-    run("CREATE TABLE e (source_id int NOT NULL REFERENCES t (a), target_id int NOT NULL REFERENCES t (a))");
-    try (final var other = Executors.newSingleThreadExecutor()) {
-      other.submit(() -> run("INSERT INTO e VALUES (1, 1)")).get(30, TimeUnit.SECONDS);
-    } finally {
-      run("ROLLBACK");
-    }
+    run("SAVEPOINT s");
+    assertState(edge, "55P03");
+    run("ROLLBACK TO s");
+    run("COMMIT");
+    run(edge);
+    run("INSERT INTO e VALUES (1, 1)");
     assertThat(rows("SELECT * FROM e")).hasSize(1);
-    assertState("INSERT INTO t VALUES (1)", "23505");
+  }
+
+  @Test
+  void anEdgeCannotDependOnAPendingKeyOfASupertype() {
+    database.command("sql", "CREATE VERTEX TYPE parent").close();
+    database.command("sql", "CREATE PROPERTY parent.a INTEGER").close();
+    database.command("sql", "CREATE VERTEX TYPE child EXTENDS parent").close();
+    run("INSERT INTO child (a) VALUES (1)");
+    run("BEGIN");
+    run("CREATE UNIQUE INDEX i ON parent (a)");
+    assertState("CREATE TABLE e (source_id int NOT NULL REFERENCES child (a), target_id int NOT NULL REFERENCES child (a))", "55P03");
+    run("ROLLBACK");
+    assertThat(database.getSchema().existsType("e")).isFalse();
+    run("INSERT INTO child (a) VALUES (1)");
   }
 
   @Test
@@ -595,21 +602,70 @@ class CreateTableTest extends TestHelper {
   }
 
   @Test
-  void aForeignKeyOfASurvivingTableKeepsItsUniqueIndex() throws Exception {
+  void anExistingTableNeedsACommittedUniqueIndexBeforeAReference() {
+    run("CREATE TABLE p (id int PRIMARY KEY)");
+    run("CREATE TABLE c (a int, b int)");
+    run("INSERT INTO c (b) VALUES (1)");
+    run("BEGIN");
+    run("ALTER TABLE c ADD FOREIGN KEY (a) REFERENCES p (id)");
+    run("CREATE UNIQUE INDEX j ON c (b)");
+    assertState("CREATE TABLE d (x int REFERENCES c (b))", "55P03");
+    run("ROLLBACK");
+    assertThat(database.getSchema().existsType("d")).isFalse();
+    run("BEGIN");
+    run("CREATE UNIQUE INDEX j ON c (b)");
+    run("COMMIT");
+    run("CREATE TABLE d (x int REFERENCES c (b))");
+    run("INSERT INTO d VALUES (1)");
+    assertState("INSERT INTO d VALUES (2)", "23503");
+  }
+
+  @Test
+  void aReferenceCannotKeepAnAddedColumnAfterRollback() {
+    run("CREATE TABLE t (id int)");
+    run("BEGIN");
+    run("ALTER TABLE t ADD COLUMN b int");
+    run("CREATE UNIQUE INDEX i ON t (b)");
+    assertState("CREATE TABLE d (x int REFERENCES t (b))", "55P03");
+    run("ROLLBACK");
+    run("ALTER TABLE t ADD COLUMN b int");
+  }
+
+  @Test
+  void aReferenceAddedByAlterTableAlsoRequiresACommittedKey() {
     run("CREATE TABLE t (a int)");
-    run("INSERT INTO t VALUES (1)");
+    run("CREATE TABLE c (x int)");
     run("BEGIN");
     run("CREATE UNIQUE INDEX i ON t (a)");
-    run("CREATE TABLE c (a int REFERENCES t (a))");
-    try (final var other = Executors.newSingleThreadExecutor()) {
-      other.submit(() -> run("INSERT INTO c VALUES (1)")).get(30, TimeUnit.SECONDS);
-    } finally {
-      run("ROLLBACK");
-    }
-    run("INSERT INTO t VALUES (2)");
-    run("INSERT INTO c VALUES (2)");
-    assertState("INSERT INTO t VALUES (1)", "23505");
-    assertState("INSERT INTO c VALUES (3)", "23503");
+    run("ALTER INDEX i RENAME TO j");
+    assertState("ALTER TABLE c ADD FOREIGN KEY (x) REFERENCES t (a)", "55P03");
+    run("ROLLBACK");
+    run("INSERT INTO c VALUES (3)");
+  }
+
+  @Test
+  void existingKeysAndTablesCreatedTogetherRemainUsable() {
+    run("CREATE TABLE t (id int PRIMARY KEY, b int)");
+    run("BEGIN");
+    run("CREATE UNIQUE INDEX b_key ON t (b)");
+    run("CREATE UNIQUE INDEX alias_i ON t (id)");
+    run("CREATE TABLE child (id int REFERENCES t (id))");
+    run("CREATE TABLE p (x int)");
+    run("CREATE UNIQUE INDEX p_x ON p (x)");
+    run("CREATE TABLE c (x int REFERENCES p (x))");
+    run("COMMIT");
+    assertState("INSERT INTO child VALUES (1)", "23503");
+    assertState("INSERT INTO c VALUES (1)", "23503");
+  }
+
+  @Test
+  void outerPendingKeysAreNotAvailableInNestedTransactions() {
+    run("CREATE TABLE t (a int)");
+    database.begin();
+    run("CREATE UNIQUE INDEX i ON t (a)");
+    database.transaction(() -> assertState("CREATE TABLE d (a int REFERENCES t (a))", "55P03"), false);
+    database.rollback();
+    assertThat(database.getSchema().existsType("d")).isFalse();
   }
 
   @Test

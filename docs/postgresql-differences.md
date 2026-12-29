@@ -493,7 +493,7 @@ While an index build runs, even in autocommit, a competing build or schema chang
 
 A new unique index on an existing table checks committed rows first. Commit changes to that table before building the index. Under a savepoint, a physical build also requires that there are no pending writes on the table and no pending index entries on other tables. Both refusals return `0A000`. Another name for an existing unique index needs no build.
 
-A table created in the transaction can survive rollback if a second session has written to it. If that table has a foreign key that depends on a new unique index, ArcadeDB keeps the index to enforce the key. An independent nested Java transaction that commits rows to a table also keeps the schema changes those rows were committed under, including new indexes.
+Commit a new unique index on an existing table before using it as the target of a foreign key or a link endpoint. Until then, `CREATE TABLE` and `ALTER TABLE` reject that dependency with `55P03`. Another session can insert into a new table before commit. If that table survives rollback, its references must still work. You can still create the parent table, its index, and the child table in one transaction. An independent nested Java transaction that commits rows to a table also keeps the schema changes those rows were committed under, including new indexes.
 
 A unique index with a `WHERE` (fork issue [#978](https://github.com/humemai/arcadedb/issues/978), `PostgreSQLUniquePartialTest`) is kept by writes of every language, and `ON CONFLICT (columns) WHERE condition` finds it. It differs from PostgreSQL in these ways:
 

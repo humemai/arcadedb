@@ -130,6 +130,16 @@ public final class CreateIndexPlan {
     return built != null || builtPartial != null;
   }
 
+  /** A second name for an existing key and a partial index do not supply a new referenced key. */
+  public boolean builtUniqueKey(final List<String> columns) {
+    if (built == null || !statement.unique() || built.length != columns.size())
+      return false;
+    // RENAME COLUMN rewrites the declaration, while RENAME INDEX leaves the physical columns alone.
+    final DeclaredIndexes.Index index = DeclaredIndexes.of(changed).get(recorded);
+    final List<String> current = index == null ? List.of(built) : index.columns();
+    return current.containsAll(columns) || index == null && treeIndexOf(changed, built) == null;
+  }
+
   /**
    * Takes back what the statement made, when the transaction that ran it does not commit (fork issue #293): the name it recorded,
    * and the index it built. An index that holds a name which another statement recorded meanwhile stays, and a table that is not
