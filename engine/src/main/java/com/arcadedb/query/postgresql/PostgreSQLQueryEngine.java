@@ -1066,14 +1066,17 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       RuntimeException failure = null;
       for (final Iterator<Step> steps = left.iterator(); steps.hasNext(); ) {
         final Step step = steps.next();
-        if (failed.stream().anyMatch(step::waitsFor)) {
-          // A deferred parent undo still blocks changes to that parent. A view or comment can also
-          // need the old name of an index on any table. Releasing a reservation changes no schema.
-          if (step.work() instanceof UndoIndex || (step.table() == null && !(step.work() instanceof Release)))
-            failed.add(step);
-          continue;
-        }
         try {
+          // A postponed change on another table might still free the name. Once all later changes
+          // have been undone, a surviving relation keeps the name as usual.
+          if (failed.stream().anyMatch(step::waitsFor) || (!failed.isEmpty()
+              && step.work() instanceof AlterRenamePlan.UndoIndexRename rename && rename.originalNameTaken())) {
+            // Keep dependent changes and releases behind the postponed step. Releasing a name changes no schema.
+            if (step.work() instanceof UndoIndex || step.work() instanceof AlterRenamePlan.UndoIndexRename
+                || (step.table() == null && !(step.work() instanceof Release)))
+              failed.add(step);
+            continue;
+          }
           StatementGuard.unstopped(step.work());
           steps.remove();
           // the next one has all its tries
@@ -1277,7 +1280,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         final AlterRenamePlan plan = new AlterRenamePlan(database, catalog(), rename);
         final PostgreSQLResultSet renamed = plan.execute();
         if (database.isTransactionActive() && plan.takeBack() != null)
-          owed().add(Change.takenBackBy(plan.indexedTable(), plan.takeBack()));
+          owed().add(Change.takenBackBy(plan.takeBack() instanceof AlterRenamePlan.UndoIndexRename index ? index.table() : null,
+              plan.takeBack()));
         return renamed;
       }
       if (statement instanceof CreateTypeStatement || statement instanceof AlterTypeStatement) {

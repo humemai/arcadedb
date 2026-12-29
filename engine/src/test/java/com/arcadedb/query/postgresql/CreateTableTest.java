@@ -994,6 +994,30 @@ class CreateTableTest extends TestHelper {
   }
 
   @Test
+  void aDeferredConstraintOnAnotherTableCanStillReleaseTheOriginalIndexName() throws Exception {
+    run("CREATE TABLE t (a int)");
+    run("CREATE INDEX i ON t (a)");
+    run("CREATE TABLE u (b int, c int, CONSTRAINT k UNIQUE (c))");
+    run("INSERT INTO u VALUES (1, 1)");
+    run("BEGIN");
+    run("ALTER INDEX i RENAME TO j");
+    run("ALTER TABLE u ADD CONSTRAINT i UNIQUE (b)");
+    run("ALTER TABLE u DROP CONSTRAINT k");
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      // The duplicate keeps k from coming back and postpones the removal of constraint i.
+      other.submit(() -> run("INSERT INTO u VALUES (2, 1)")).get(30, TimeUnit.SECONDS);
+      try {
+        run("ROLLBACK");
+      } finally {
+        other.submit(() -> run("DELETE FROM u WHERE b = 2")).get(30, TimeUnit.SECONDS);
+      }
+    }
+    run("CREATE TABLE recovered (z int)");
+    run("DROP INDEX i");
+    assertState("INSERT INTO u VALUES (2, 1)", "23505");
+  }
+
+  @Test
   void anUnrelatedTableAwaitingRestoreDoesNotDelayIndexRollback() throws Exception {
     run("CREATE TABLE t (a int)");
     run("CREATE TABLE x (a int)");

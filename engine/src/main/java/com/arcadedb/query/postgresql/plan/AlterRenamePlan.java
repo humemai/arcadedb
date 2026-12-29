@@ -51,7 +51,6 @@ public final class AlterRenamePlan {
   private final RelationalCatalog    catalog;
   private final AlterRenameStatement statement;
   private       Runnable             takeBack;
-  private       DocumentType         indexedTable;
 
   public AlterRenamePlan(final Database database, final RelationalCatalog catalog, final AlterRenameStatement statement) {
     this.database = database;
@@ -96,9 +95,16 @@ public final class AlterRenamePlan {
     return takeBack;
   }
 
-  /** Keep index rename undo ordered with the other changes on its table. A view has no such table. */
-  public DocumentType indexedTable() {
-    return indexedTable;
+  /** Another table, view, or constraint created in the same transaction may still have the original name. */
+  public record UndoIndexRename(Database database, DocumentType table, String from, Runnable back) implements Runnable {
+    public boolean originalNameTaken() {
+      return AlterTablePlan.relationThere(database, from);
+    }
+
+    @Override
+    public void run() {
+      back.run();
+    }
   }
 
   public PostgreSQLResultSet execute() {
@@ -182,14 +188,13 @@ public final class AlterRenamePlan {
   }
 
   private void renameIndex(final DocumentType type, final String from, final String to) {
-    indexedTable = type;
     final String table = type.getName();
     // Rollback needs both the old name free and the new name still attached to this index.
     PostgreSQLQueryEngine.holdName(database, from);
     PostgreSQLQueryEngine.holdPendingIndex(database, type, to);
     move(type, from, to);
     final Runnable undoTracking = PostgreSQLQueryEngine.trackIndexRename(database, type, from, to);
-    takeBack = () -> {
+    takeBack = new UndoIndexRename(database, type, from, () -> {
       if (database.getSchema().existsType(table)) {
         final DocumentType now = database.getSchema().getType(table);
         if (DeclaredIndexes.of(now).containsKey(to) && !AlterTablePlan.relationThere(database, from)) {
@@ -197,7 +202,7 @@ public final class AlterRenamePlan {
           undoTracking.run();
         }
       }
-    };
+    });
   }
 
   /** The names stay in their order, and the comment goes with its index. */
