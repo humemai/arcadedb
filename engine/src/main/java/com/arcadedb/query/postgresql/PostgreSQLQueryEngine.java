@@ -816,6 +816,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         // null for what stays beside rows that a nested level committed
         if (since.get(i).back() != null)
           StatementGuard.unstopped(since.get(i).back());
+        created.remove(since.get(i).table(), since.get(i));
         changes.remove(from + i);
       }
     }
@@ -951,6 +952,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
           }
         }
         changes.forEach(change -> outer.add(committed ? change.ofCommittedLevel() : change));
+        if (committed)
+          outer.created.putAll(created);
         return;
       }
       final Deque<Step> left = owedSteps();
@@ -1262,7 +1265,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
           if (!createdByTransaction(plan.changed()))
             // Like ALTER TABLE, a nested commit of rows can make this change permanent (fork issue #899).
             owed().add(new Change(new UndoIndex(plan), null, plan.changed(), true, false));
-          else if (database.getTransaction().hasSavepoints())
+          else if (hasIndexSavepoint())
             // the table may be older than the savepoint, and then stays without the index
             owed().add(new Change(new ToSavepoint(new UndoIndex(plan)), null, plan.changed(), true, false));
         }
@@ -2018,9 +2021,22 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     }
   }
 
-  /** Whether {@code CREATE TABLE} made the table in the current transaction. */
+  /** The current level may be building an index on a table made in an enclosing level. */
   private boolean createdByTransaction(final DocumentType table) {
-    return database.getTransaction().getAttachment(OWED) instanceof Owed owed && owed.created.containsKey(table);
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContext(database.getDatabasePath());
+    for (int level = context.getTransactionDepth() - 1; level >= 0; level--) {
+      final TransactionContext transaction = context.getTransactionAt(level);
+      if (transaction.isActive() && transaction.getAttachment(OWED) instanceof Owed owed && owed.created.containsKey(table))
+        return true;
+    }
+    return false;
+  }
+
+  private boolean hasIndexSavepoint() {
+    for (Owed level = owed(); level != null; level = level.outer)
+      if (level.transaction.hasSavepoints())
+        return true;
+    return false;
   }
 
   private static boolean writes(final Statement statement) {

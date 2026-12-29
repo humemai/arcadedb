@@ -109,6 +109,8 @@ public final class CreateIndexPlan {
   /** The comment of a dropped index of the same name, which comes back with that index. */
   private String       commentBefore;
   private String[]     built;
+  private boolean      constraintBefore;
+  private boolean      referenceBefore;
   /** The name in the engine of the partial index built, and its condition. */
   private String       builtPartial;
   private String       builtCondition;
@@ -163,7 +165,7 @@ public final class CreateIndexPlan {
         return null;
       // A child table can survive rollback when another session has written to it. Its foreign key must
       // retain the supporting unique index and a visible declaration for as long as it remains in use.
-      if (built != null && statement.unique() && neededByReference(schema, table))
+      if (built != null && statement.unique() && !referenceBefore && neededByReference(schema, changed, built))
         return null;
       DeclaredIndexes.remove(changed, List.of(recorded));
       Comments.setIndex(changed, recorded, commentBefore);
@@ -174,9 +176,7 @@ public final class CreateIndexPlan {
       if (built != null && DeclaredIndexes.of(changed).values().stream()
           .noneMatch(index -> index.engine() && !index.partial() && index.columns().equals(List.of(built)))) {
         final TypeIndex index = treeIndexOf(changed, built);
-        final TableDefinition definition = TableDefinition.of(changed);
-        if (definition != null && (definition.primaryKey() != null && definition.primaryKey().columns().equals(List.of(built))
-            || definition.uniqueKeys().stream().anyMatch(key -> key.columns().equals(List.of(built)))))
+        if (!constraintBefore && backsConstraint(changed, built))
           return null;
         if (index != null)
           schema.dropIndex(index.getName());
@@ -185,7 +185,14 @@ public final class CreateIndexPlan {
     });
   }
 
-  private boolean neededByReference(final Schema schema, final String table) {
+  private static boolean backsConstraint(final DocumentType type, final String[] properties) {
+    final TableDefinition definition = TableDefinition.of(type);
+    return definition != null && (definition.primaryKey() != null && definition.primaryKey().columns().equals(List.of(properties))
+        || definition.uniqueKeys().stream().anyMatch(key -> key.columns().equals(List.of(properties))));
+  }
+
+  private static boolean neededByReference(final Schema schema, final DocumentType changed, final String[] built) {
+    final String table = changed.getName();
     final Set<String> columns = Set.copyOf(List.of(built));
     final List<TypeIndex> alternatives = changed.getAllIndexes(false).stream()
         .filter(index -> (index.getType() == Schema.INDEX_TYPE.LSM_TREE || index.getType() == Schema.INDEX_TYPE.HASH)
@@ -437,6 +444,12 @@ public final class CreateIndexPlan {
       return true;
     }
     permitted.accept(type);
+    if (database.isTransactionActive()) {
+      // A raw SQL DROP INDEX can leave a key without its physical index. Rolling back a repair
+      // must restore that exact state so the same migration can be retried.
+      constraintBefore = backsConstraint(type, properties);
+      referenceBefore = statement.unique() && neededByReference(database.getSchema(), type, properties);
+    }
     try {
       treeIndex(database, type.getName(), statement.unique(), properties);
     } catch (final RuntimeException e) {

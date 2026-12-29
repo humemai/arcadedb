@@ -644,6 +644,59 @@ class CreateTableTest extends TestHelper {
   }
 
   @Test
+  void rollingBackARepairDoesNotKeepAnIndexForAnOlderBrokenReference() {
+    run("CREATE TABLE p (a int UNIQUE)");
+    run("CREATE TABLE c (x int REFERENCES p (a))");
+    database.command("sql", "DROP INDEX `p[a]`").close();
+    run("BEGIN");
+    run("SAVEPOINT s");
+    run("CREATE UNIQUE INDEX i ON p (a)");
+    run("ROLLBACK TO s");
+    assertThat(database.getSchema().getType("p").getAllIndexes(false)).isEmpty();
+    run("CREATE UNIQUE INDEX i ON p (a)");
+    run("ROLLBACK");
+    run("CREATE UNIQUE INDEX i ON p (a)");
+    assertState("INSERT INTO c VALUES (1)", "23503");
+  }
+
+  @Test
+  void anOlderBrokenConstraintDoesNotKeepANonUniqueIndexOnRollback() {
+    run("CREATE TABLE p (a int UNIQUE)");
+    database.command("sql", "DROP INDEX `p[a]`").close();
+    run("BEGIN");
+    run("CREATE INDEX i ON p (a)");
+    run("ROLLBACK");
+    assertThat(database.getSchema().getType("p").getAllIndexes(false)).isEmpty();
+    run("CREATE UNIQUE INDEX i ON p (a)");
+  }
+
+  @Test
+  void aTableAndItsIndexCanBeCreatedAtDifferentTransactionLevels() {
+    database.begin();
+    run("CREATE TABLE p (x int)");
+    run("INSERT INTO p VALUES (1)");
+    database.transaction(() -> run("CREATE UNIQUE INDEX i ON p (x)"), false);
+    run("CREATE TABLE c (x int REFERENCES p (x))");
+    database.transaction(() -> run("CREATE TABLE q (x int)"), false);
+    run("CREATE UNIQUE INDEX j ON q (x)");
+    run("CREATE TABLE d (x int REFERENCES q (x))");
+    database.commit();
+    run("INSERT INTO c VALUES (1)");
+    assertState("INSERT INTO d VALUES (1)", "23503");
+  }
+
+  @Test
+  void anOuterSavepointTakesBackAnIndexCreatedAtANestedLevel() {
+    run("BEGIN");
+    run("CREATE TABLE p (x int)");
+    run("SAVEPOINT s");
+    database.transaction(() -> run("CREATE UNIQUE INDEX i ON p (x)"), false);
+    run("ROLLBACK TO s");
+    assertThat(database.getSchema().getType("p").getAllIndexes(false)).isEmpty();
+    run("ROLLBACK");
+  }
+
+  @Test
   void reusingAnIndexNameDoesNotHideTheFirstPendingKey() {
     run("CREATE TABLE t (a int, b int)");
     run("BEGIN");
