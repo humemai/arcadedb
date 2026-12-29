@@ -229,6 +229,19 @@ class CreateIndexTest extends TestHelper {
   }
 
   @Test
+  void undoingAnIndexAliasAtASavepointKeepsTheEarlierInsert() {
+    run("BEGIN");
+    run("INSERT INTO memory (id) VALUES (5)");
+    run("SAVEPOINT s");
+    run("CREATE UNIQUE INDEX alias_i ON memory (id)");
+    run("ROLLBACK TO s");
+    run("COMMIT");
+    assertThat(values("SELECT id FROM memory", "id")).hasSize(1);
+    assertState("DROP INDEX alias_i", "42704");
+    assertState("INSERT INTO memory (id) VALUES (5)", "23505");
+  }
+
+  @Test
   void aSavepointCanRecoverWhenTheTableHasPendingRowsButNoIndexEntriesYet() {
     run("BEGIN");
     run("INSERT INTO person (id) VALUES (9)");

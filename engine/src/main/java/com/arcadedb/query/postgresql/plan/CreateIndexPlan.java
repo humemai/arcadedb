@@ -125,6 +125,11 @@ public final class CreateIndexPlan {
     return changed;
   }
 
+  /** A name for an existing index or a catalog-only index requires no physical cleanup. */
+  public boolean builtIndex() {
+    return built != null || builtPartial != null;
+  }
+
   /**
    * Takes back what the statement made, when the transaction that ran it does not commit (fork issue #293): the name it recorded,
    * and the index it built. An index that holds a name which another statement recorded meanwhile stays, and a table that is not

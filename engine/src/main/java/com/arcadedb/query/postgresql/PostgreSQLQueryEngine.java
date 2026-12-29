@@ -665,6 +665,13 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     }
   }
 
+  private record UndoIndex(CreateIndexPlan plan) implements Runnable {
+    @Override
+    public void run() {
+      plan.takeBack();
+    }
+  }
+
   /** A take-back for a rollback to a savepoint only: a rollback of the transaction has no use for it. */
   private record ToSavepoint(Runnable back) implements Runnable {
     @Override
@@ -678,10 +685,15 @@ public class PostgreSQLQueryEngine implements QueryEngine {
    * nothing.
    *
    * @param table    the only table that the change is about, {@code null} when it may be about more
-   * @param alters   whether it is an {@code ALTER TABLE}
+   * @param alters   whether a nested commit of rows should keep the table or index change
    * @param withRows whether rows changed with it, so that the schema has to stay beside them once they are committed
    */
   private record Change(Runnable back, Runnable finish, DocumentType table, boolean alters, boolean withRows) {
+    private boolean declarationOnly() {
+      final Runnable undo = back instanceof ToSavepoint savepoint ? savepoint.back() : back;
+      return undo instanceof UndoIndex index && !index.plan().builtIndex();
+    }
+
     static Change takenBackBy(final DocumentType table, final Runnable back) {
       return new Change(back, null, table, false, false);
     }
@@ -796,7 +808,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       // a copy, as a take-back may note a change of its own
       final List<Change> since = new ArrayList<>(changes.subList(from, changes.size()));
       for (final Change change : since)
-        if (change.alters() && !since.contains(created.get(change.table())) && change.hasRowsOf(transaction))
+        if (change.alters() && !since.contains(created.get(change.table())) && !change.declarationOnly()
+            && change.hasRowsOf(transaction))
           throw new TransactionException("the table " + change.table().getName() + " was changed after it, and holds rows that"
               + " the transaction wrote before");
       for (int i = since.size() - 1; i >= 0; i--) {
@@ -880,7 +893,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
             left.addLast(new Step(change.table(), work));
           else
             // the last change first
-            left.addFirst(new Step(change.table(), work));
+            // Index rollback checks dependencies across tables. A child drop awaiting retry must run first.
+            left.addFirst(new Step(work instanceof UndoIndex ? null : change.table(), work));
       }
       if (witness != null) {
         final RID told = witness;
@@ -1247,10 +1261,10 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         if (plan.changed() != null && database.isTransactionActive()) {
           if (!createdByTransaction(plan.changed()))
             // Like ALTER TABLE, a nested commit of rows can make this change permanent (fork issue #899).
-            owed().add(new Change(plan::takeBack, null, plan.changed(), true, false));
+            owed().add(new Change(new UndoIndex(plan), null, plan.changed(), true, false));
           else if (database.getTransaction().hasSavepoints())
             // the table may be older than the savepoint, and then stays without the index
-            owed().add(new Change(new ToSavepoint(plan::takeBack), null, plan.changed(), true, false));
+            owed().add(new Change(new ToSavepoint(new UndoIndex(plan)), null, plan.changed(), true, false));
         }
         return made;
       }
