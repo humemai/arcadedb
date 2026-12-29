@@ -486,6 +486,64 @@ class CreateTableTest extends TestHelper {
   }
 
   @Test
+  void aSurvivingCompositeReferenceNeedsAMatchingIndexOrder() throws Exception {
+    run("CREATE TABLE t (a int, b int, PRIMARY KEY (a, b))");
+    run("INSERT INTO t VALUES (1, 2)");
+    run("BEGIN");
+    run("CREATE UNIQUE INDEX i ON t (b, a)");
+    run("CREATE TABLE c (x int, y int, FOREIGN KEY (x, y) REFERENCES t (a, b))");
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      other.submit(() -> run("INSERT INTO c VALUES (1, 2)")).get(30, TimeUnit.SECONDS);
+    } finally {
+      run("ROLLBACK");
+    }
+    run("INSERT INTO t VALUES (3, 4)");
+    run("INSERT INTO c VALUES (3, 4)");
+    assertState("INSERT INTO c VALUES (4, 3)", "23503");
+  }
+
+  @Test
+  void aCommittedNestedWriteKeepsTheIndexBehindItsForeignKey() {
+    run("CREATE TABLE p (id int PRIMARY KEY)");
+    run("INSERT INTO p VALUES (1)");
+    run("CREATE TABLE c (a int)");
+    database.begin();
+    run("CREATE INDEX i ON c (a)");
+    run("ALTER TABLE c ADD FOREIGN KEY (a) REFERENCES p (id)");
+    database.transaction(() -> run("INSERT INTO c VALUES (1)"), false);
+    database.rollback();
+    run("INSERT INTO p VALUES (2)");
+    run("INSERT INTO c VALUES (2)");
+    assertState("INSERT INTO c VALUES (3)", "23503");
+  }
+
+  @Test
+  void aNestedWriteKeepsTheDeclarationOfTheRenamedColumnIndex() {
+    run("CREATE TABLE t (a int)");
+    database.begin();
+    run("CREATE UNIQUE INDEX i ON t (a)");
+    run("ALTER TABLE t RENAME COLUMN a TO b");
+    database.transaction(() -> run("INSERT INTO t VALUES (1)"), false);
+    database.rollback();
+    assertState("INSERT INTO t VALUES (1)", "23505");
+    run("DROP INDEX i");
+    run("INSERT INTO t VALUES (1)");
+  }
+
+  @Test
+  void aSettledIndexNeedsNoBuildWhileADifferentOneIsPending() throws Exception {
+    run("CREATE TABLE t (a int, b int)");
+    run("CREATE INDEX original ON t (a)");
+    run("BEGIN");
+    run("CREATE INDEX other_i ON t (b)");
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      other.submit(() -> run("CREATE INDEX IF NOT EXISTS original ON t (a)")).get(30, TimeUnit.SECONDS);
+    } finally {
+      run("ROLLBACK");
+    }
+  }
+
+  @Test
   void anOlderForeignKeyDoesNotKeepARolledBackIndexWithReversedColumns() {
     run("CREATE TABLE t (a int, b int, PRIMARY KEY (a, b))");
     run("CREATE TABLE c (x int, y int, FOREIGN KEY (x, y) REFERENCES t (a, b))");

@@ -1246,7 +1246,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         // (fork issues #1007 and #293). A new table takes its indexes with it on rollback.
         if (plan.changed() != null && database.isTransactionActive()) {
           if (!createdByTransaction(plan.changed()))
-            takenBackBy(plan::takeBack);
+            // Like ALTER TABLE, a nested commit of rows can make this change permanent (fork issue #899).
+            owed().add(new Change(plan::takeBack, null, plan.changed(), true, false));
           else if (database.getTransaction().hasSavepoints())
             // the table may be older than the savepoint, and then stays without the index
             owed().add(new Change(new ToSavepoint(plan::takeBack), null, plan.changed(), true, false));
@@ -1959,8 +1960,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
             + " same transaction is not supported by the postgresql language (" + create.position() + ")",
             "Commit the row changes before creating the unique index");
       // Removing files after a failed build invalidates the statement journal if any index entries are queued.
-      if (transaction.hasSavepoints() && !transaction.getIndexChanges().isEmpty())
-        throw new PostgreSQLFeatureNotSupportedException("CREATE INDEX with pending index entries under a savepoint"
+      if (transaction.hasSavepoints() && (!transaction.getIndexChanges().isEmpty() || transaction.hasChangesInFiles(buckets)))
+        throw new PostgreSQLFeatureNotSupportedException("CREATE INDEX with pending writes that can affect a savepoint"
             + " is not supported by the postgresql language (" + create.position() + ")",
             "Commit the row changes before building the index");
     }

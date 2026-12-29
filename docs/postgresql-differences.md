@@ -491,9 +491,9 @@ Every refusal below is `0A000`.
 
 While a new index or index rename can still roll back, a second PostgreSQL session cannot change the table or its indexes, or add a foreign key that references the table. These statements fail immediately with `55P03` because they can reuse or replace the same physical index. This includes `CREATE INDEX IF NOT EXISTS` with a pending name. Rolling back to a savepoint releases the names acquired after it.
 
-A new unique index on an existing table checks committed rows first. Commit changes to that table before building the index. A build also needs a clean savepoint journal, so commit pending writes to indexed tables before building under a savepoint. Both refusals return `0A000`. Another name for an existing unique index needs no build.
+A new unique index on an existing table checks committed rows first. Commit changes to that table before building the index. Under a savepoint, a physical build also requires that there are no pending writes on the table and no pending index entries on other tables. Both refusals return `0A000`. Another name for an existing unique index needs no build.
 
-A table created in the transaction can survive rollback if a second session has written to it. If that table has a foreign key that depends on a new unique index, ArcadeDB keeps the index to enforce the key.
+A table created in the transaction can survive rollback if a second session has written to it. If that table has a foreign key that depends on a new unique index, ArcadeDB keeps the index to enforce the key. An independent nested Java transaction that commits rows to a table also keeps the schema changes those rows were committed under, including new indexes.
 
 A unique index with a `WHERE` (fork issue [#978](https://github.com/humemai/arcadedb/issues/978), `PostgreSQLUniquePartialTest`) is kept by writes of every language, and `ON CONFLICT (columns) WHERE condition` finds it. It differs from PostgreSQL in these ways:
 

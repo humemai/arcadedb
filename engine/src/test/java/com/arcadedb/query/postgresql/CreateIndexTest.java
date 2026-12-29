@@ -229,6 +229,17 @@ class CreateIndexTest extends TestHelper {
   }
 
   @Test
+  void aSavepointCanRecoverWhenTheTableHasPendingRowsButNoIndexEntriesYet() {
+    run("BEGIN");
+    run("INSERT INTO person (id) VALUES (9)");
+    run("SAVEPOINT s");
+    assertState("CREATE INDEX i ON person (id)", "0A000");
+    run("ROLLBACK TO s");
+    run("COMMIT");
+    assertThat(values("SELECT id FROM person", "id")).hasSize(1);
+  }
+
+  @Test
   void aUniqueBuildCannotJudgePendingRowsByTheCommittedSnapshot() {
     run("INSERT INTO person (id) VALUES (1)");
     run("BEGIN");

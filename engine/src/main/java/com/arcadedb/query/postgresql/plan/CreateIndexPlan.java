@@ -163,17 +163,26 @@ public final class CreateIndexPlan {
 
   private boolean neededByReference(final Schema schema, final String table) {
     final Set<String> columns = Set.copyOf(List.of(built));
-    if (changed.getAllIndexes(false).stream().filter(index -> index.isUnique()
-        && Set.copyOf(index.getPropertyNames()).equals(columns)).count() > 1)
-      return false;
+    final TypeIndex alternative = changed.getAllIndexes(false).stream()
+        .filter(index -> (index.getType() == Schema.INDEX_TYPE.LSM_TREE || index.getType() == Schema.INDEX_TYPE.HASH)
+            && index.isUnique() && !index.getPropertyNames().equals(List.of(built)) && Set.copyOf(index.getPropertyNames()).equals(columns))
+        .findFirst().orElse(null);
     for (final DocumentType type : schema.getTypes()) {
       if (type instanceof EdgeType edge && built.length == 1
           && (table.equals(EdgeEndpoints.sourceTable(edge)) && built[0].equals(edge.getCustomValue(EdgeEndpoints.SOURCE_COLUMN_KEY))
           || table.equals(EdgeEndpoints.targetTable(edge)) && built[0].equals(edge.getCustomValue(EdgeEndpoints.TARGET_COLUMN_KEY))))
         return true;
       for (final var key : DropPlan.declaredKeys(type))
-        if (key.referencedType().equals(table) && Set.copyOf(key.referencedColumns()).equals(columns))
-          return true;
+        if (key.referencedType().equals(table) && Set.copyOf(key.referencedColumns()).equals(columns)) {
+          // ForeignKeys.resolve takes the first matching unique index. A different column order only
+          // serves the key if the referring table has an index in the corresponding order as well.
+          if (alternative == null)
+            return true;
+          final List<String> order = key.columnsInKeyOrder(alternative.getPropertyNames());
+          if (type.getAllIndexes(false).stream().noneMatch(index -> (index.getType() == Schema.INDEX_TYPE.LSM_TREE
+              || index.getType() == Schema.INDEX_TYPE.HASH) && index.getPropertyNames().equals(order)))
+            return true;
+        }
     }
     return false;
   }
@@ -191,12 +200,20 @@ public final class CreateIndexPlan {
     // a user who may not read the table is not told what is wrong with the index (fork issue #361)
     return ReadPermission.withoutDescribing(database, table.name(),
         statement.table().get(statement.table().size() - 1).value(), "",
-        () -> PostgreSQLQueryEngine.buildingIndex(database, table.documentType(), () -> create(table, permitted)));
+        () -> create(table, permitted));
   }
 
   private PostgreSQLResultSet create(final Table table, final Consumer<DocumentType> permitted) {
-    PostgreSQLQueryEngine.requireSettledIndexes(database, table.documentType());
     final String given = statement.name() == null ? null : statement.name().value();
+    if (statement.ifNotExists() && given != null && DeclaredIndexes.of(table.documentType()).containsKey(given)) {
+      PostgreSQLQueryEngine.requireSettledIndex(database, table.documentType(), given);
+      return answer("CREATE INDEX " + given + ": the relation exists, nothing to do");
+    }
+    return PostgreSQLQueryEngine.buildingIndex(database, table.documentType(), () -> build(table, permitted, given));
+  }
+
+  private PostgreSQLResultSet build(final Table table, final Consumer<DocumentType> permitted, final String given) {
+    PostgreSQLQueryEngine.requireSettledIndexes(database, table.documentType());
     // a dropped type does not hold the name of an index: PostgreSQL gives no row type to an index
     if (given != null && PostgreSQLQueryEngine.isRelationNameHeld(database, given))
       throw PostgreSQLEvaluationException.heldName(given);
