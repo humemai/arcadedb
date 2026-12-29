@@ -1277,14 +1277,17 @@ public final class ExpressionCompiler {
     }
     if (base.type() == PgType.ARRAY) {
       // arr[i]: the element at a position counted from 1, NULL outside the array or for a NULL position (fork issue #488)
-      final PgType element = ValueInput.elementType(base.typeName());
+      // Like unnest, keep an enum label as a value of its declared type so comparisons use declaration order.
+      final boolean labels = ValueInput.isEnumArray(base.typeName());
+      final PgType element = labels ? PgType.ENUM : ValueInput.elementType(base.typeName());
       if (element == null)
         throw new PostgreSQLFeatureNotSupportedException("A subscript of this array is not supported by the postgresql language ("
             + e.position() + ")", "Select the whole array and read the element in your program, or use unnest");
       final Evaluable position = implicit(compile(e.index()), PgType.INT4);
       if (position == null)
         throw new PostgreSQLEvaluationException("42804", "array subscript must have type integer");
-      return new Evaluable.Node(element, element.typeName(), row -> {
+      final String elementName = labels ? ValueInput.enumElement(base.typeName()) : element.typeName();
+      return new Evaluable.Node(element, elementName, row -> {
         final Object array = base.eval(row);
         final Object at = position.eval(row);
         if (array == null || at == null)

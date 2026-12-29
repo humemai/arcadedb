@@ -246,6 +246,8 @@ class PgRegressSelfIT {
     // the hidden types that hold the enum types and the views are no table of the language (fork issue #553)
     assertThat(line(result, "CREATE TYPE mood_kind").verdict()).as(RegressReport.line(line(result, "CREATE TYPE mood_kind")))
         .isEqualTo(RegressJudge.Verdict.PASSED);
+    assertThat(line(result, "enum_labels").verdict()).as(RegressReport.line(line(result, "enum_labels")))
+        .isEqualTo(RegressJudge.Verdict.PASSED);
     assertThat(line(result, "CREATE VIEW mood_view").verdict()).as(RegressReport.line(line(result, "CREATE VIEW mood_view")))
         .isEqualTo(RegressJudge.Verdict.PASSED);
     // Only json still holds serialized text. A jsonb string is already the value, even if it looks like JSON.

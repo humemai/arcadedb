@@ -62,6 +62,16 @@ class EnumArrayEmbeddedTest extends TestHelper {
   }
 
   @Test
+  void aSubscriptKeepsTheEnumTypeAndItsDeclaredOrder() {
+    command("CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')");
+    assertThat(column("SELECT ('{sad,ok}'::mood[])[1] < ('{sad,ok}'::mood[])[2] AS a")).containsExactly(true);
+    assertThat(column("SELECT pg_typeof(('{sad}'::mood[])[2])::text AS a")).containsExactly("mood");
+    assertThat(column("SELECT ('{NULL,ok}'::mood[])[1] AS a")).containsOnlyNulls();
+    assertThat(column("SELECT ('{sad,ok}'::mood[])[2] AS a")).containsExactly("ok");
+    fails("SELECT ('{sad}'::mood[])[1] = 'missing'", "22P02");
+  }
+
+  @Test
   void anEnumArrayIsToldFromOtherArraysByItsType() {
     command("CREATE TYPE mood AS ENUM ('sad', 'ok')");
     command("CREATE TYPE color AS ENUM ('red')");

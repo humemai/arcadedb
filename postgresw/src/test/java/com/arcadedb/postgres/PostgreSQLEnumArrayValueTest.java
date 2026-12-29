@@ -136,10 +136,13 @@ class PostgreSQLEnumArrayValueTest extends PostgreSQLSideBySideTestBase {
             "SELECT id FROM t WHERE m <> ALL('{sad}'::mood[]) ORDER BY id",
             "SELECT id FROM t WHERE m <> ALL(ARRAY['sad','ok']::public.mood[]) ORDER BY id", "SELECT 'sad' = ANY('{sad}'::mood[])",
             "SELECT cardinality('{sad,ok}'::mood[])", "SELECT unnest('{happy,sad}'::mood[]) ORDER BY 1",
+            "SELECT ('{sad,ok}'::mood[])[1] < ('{sad,ok}'::mood[])[2]", "SELECT pg_typeof(('{sad}'::mood[])[2])::text",
+            "SELECT ('{NULL,ok}'::mood[])[1]", "SELECT ('{sad,ok}'::mood[])[2]",
             "SELECT '{sad,ok}'::mood[]", "SELECT CAST(ARRAY[]::mood[] AS text)" })
           sameValues(postgres, arcade, query);
         for (final String query : new String[] { "SELECT id FROM t WHERE m = ANY('{sad,nope}'::mood[])",
-            "SELECT id FROM t WHERE m = ANY('{nope}')", "SELECT ARRAY['nope']::mood[]", "SELECT 'nope' = ANY('{sad}'::mood[])" })
+            "SELECT id FROM t WHERE m = ANY('{nope}')", "SELECT ARRAY['nope']::mood[]", "SELECT 'nope' = ANY('{sad}'::mood[])",
+            "SELECT ('{sad}'::mood[])[1] = 'missing'" })
           sameError(postgres, arcade, query, "22P02");
         sameError(postgres, arcade, "SELECT id FROM t WHERE id::text = ANY('{sad}'::mood[])", "42883");
         refused(arcade, "SELECT '{sad}'::mood[] < '{ok}'::mood[]", "= ANY");

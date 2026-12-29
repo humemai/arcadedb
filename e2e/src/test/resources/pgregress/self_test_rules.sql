@@ -60,6 +60,7 @@ CREATE TABLE owner_ok (id int PRIMARY KEY);
 CREATE TABLE owned_ok (o int REFERENCES owner_ok);
 DROP TABLE owner_ok;
 CREATE TYPE mood_kind AS ENUM ('a', 'b');
+SELECT '{a,b}'::mood_kind[] AS enum_labels, ('{a,b}'::mood_kind[])[2] AS enum_label;
 CREATE VIEW mood_view AS SELECT 1 AS one;
 SELECT ARRAY[ARRAY['hello'], ARRAY['wor,ld']] AS nested;
 SELECT '""'::jsonb AS empty_json;
