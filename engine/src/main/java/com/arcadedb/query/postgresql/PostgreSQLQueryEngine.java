@@ -1620,24 +1620,41 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     }
   }
 
+  /** Track an index rename or a declaration removed by DROP COLUMN (null), and restore it on rollback. */
+  public static Runnable trackIndexRename(final Database database, final DocumentType table, final String from, final String to) {
+    for (final CreateIndexPlan plan : pendingIndexes(database, table, true))
+      if (plan.rename(from, to))
+        return () -> plan.rename(to, from);
+    return () -> { };
+  }
+
   /**
    * A new table can survive rollback when another session writes to it. Its foreign keys and link
    * endpoints must not depend on a unique index that the same rollback would remove (fork issue #1007).
-   * Only a physical build on an existing table has its own UndoIndex. A new table owns its indexes.
+   * A new table owns its indexes, so only a physical build on an existing table counts here.
    */
-  public static void requireCommittedKey(final Database database, final DocumentType table, final List<String> columns) {
+  public static boolean pendingKey(final Database database, final DocumentType table, final List<String> order) {
+    for (final CreateIndexPlan plan : pendingIndexes(database, table, false))
+      if (plan.builtUniqueKey(order))
+        return true;
+    return false;
+  }
+
+  private static List<CreateIndexPlan> pendingIndexes(final Database database, final DocumentType table, final boolean rename) {
     if (!database.isTransactionActive())
-      return;
+      return List.of();
+    final List<CreateIndexPlan> plans = new ArrayList<>();
     final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContext(database.getDatabasePath());
-    for (int level = 0; level < context.getTransactionDepth(); level++) {
+    for (int level = context.getTransactionDepth() - 1; level >= 0; level--) {
       final TransactionContext transaction = context.getTransactionAt(level);
       if (transaction.isActive() && transaction.getAttachment(OWED) instanceof Owed owed)
-        for (final Change change : owed.changes)
-          if (change.back() instanceof UndoIndex undo && (change.table() == table || inheritsFrom(table, change.table()))
-              && undo.plan().builtUniqueKey(columns))
-            throw new PostgreSQLEvaluationException("55P03",
-                "cannot reference an uncommitted unique index on an existing table. Hint: Commit the index before adding the reference");
+        for (final Change change : owed.changes.reversed()) {
+          final Runnable back = rename && change.back() instanceof ToSavepoint savepoint ? savepoint.back() : change.back();
+          if (back instanceof UndoIndex undo && (change.table() == table || !rename && inheritsFrom(table, change.table())))
+            plans.add(undo.plan());
+        }
     }
+    return plans;
   }
 
   public static void requireSettledIndex(final Database database, final DocumentType table, final String name) {

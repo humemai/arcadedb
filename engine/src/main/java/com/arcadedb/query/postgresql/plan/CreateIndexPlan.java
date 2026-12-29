@@ -130,14 +130,21 @@ public final class CreateIndexPlan {
     return built != null || builtPartial != null;
   }
 
-  /** A second name for an existing key and a partial index do not supply a new referenced key. */
-  public boolean builtUniqueKey(final List<String> columns) {
-    if (built == null || !statement.unique() || built.length != columns.size())
+  /** The old name can immediately be used again for another index, even on this same table. */
+  public boolean rename(final String from, final String to) {
+    if (!java.util.Objects.equals(recorded, from))
       return false;
-    // RENAME COLUMN rewrites the declaration, while RENAME INDEX leaves the physical columns alone.
+    recorded = to;
+    return true;
+  }
+
+  /** A second name for an existing key and a partial index do not supply a new referenced key. */
+  public boolean builtUniqueKey(final List<String> order) {
+    if (recorded == null || built == null || !statement.unique() || built.length != order.size())
+      return false;
+    // RENAME COLUMN rewrites the declaration. DROP COLUMN removes it.
     final DeclaredIndexes.Index index = DeclaredIndexes.of(changed).get(recorded);
-    final List<String> current = index == null ? List.of(built) : index.columns();
-    return current.containsAll(columns) || index == null && treeIndexOf(changed, built) == null;
+    return index != null && index.columns().equals(order);
   }
 
   /**
@@ -146,6 +153,8 @@ public final class CreateIndexPlan {
    * there any more is left alone.
    */
   public void takeBack() {
+    if (recorded == null)
+      return;
     final String table = changed.getName();
     // no other schema change comes between the look and the drop
     database.executeInWriteLock(() -> {
@@ -178,10 +187,10 @@ public final class CreateIndexPlan {
 
   private boolean neededByReference(final Schema schema, final String table) {
     final Set<String> columns = Set.copyOf(List.of(built));
-    final TypeIndex alternative = changed.getAllIndexes(false).stream()
+    final List<TypeIndex> alternatives = changed.getAllIndexes(false).stream()
         .filter(index -> (index.getType() == Schema.INDEX_TYPE.LSM_TREE || index.getType() == Schema.INDEX_TYPE.HASH)
             && index.isUnique() && !index.getPropertyNames().equals(List.of(built)) && Set.copyOf(index.getPropertyNames()).equals(columns))
-        .findFirst().orElse(null);
+        .toList();
     for (final DocumentType type : schema.getTypes()) {
       if (type instanceof EdgeType edge && built.length == 1
           && (table.equals(EdgeEndpoints.sourceTable(edge)) && built[0].equals(edge.getCustomValue(EdgeEndpoints.SOURCE_COLUMN_KEY))
@@ -189,13 +198,10 @@ public final class CreateIndexPlan {
         return true;
       for (final var key : DropPlan.declaredKeys(type))
         if (key.referencedType().equals(table) && Set.copyOf(key.referencedColumns()).equals(columns)) {
-          // ForeignKeys.resolve takes the first matching unique index. A different column order only
-          // serves the key if the referring table has an index in the corresponding order as well.
-          if (alternative == null)
-            return true;
-          final List<String> order = key.columnsInKeyOrder(alternative.getPropertyNames());
-          if (type.getAllIndexes(false).stream().noneMatch(index -> (index.getType() == Schema.INDEX_TYPE.LSM_TREE
-              || index.getType() == Schema.INDEX_TYPE.HASH) && index.getPropertyNames().equals(order)))
+          // An alternative must have a matching index on the referring side, just as in ForeignKeys.resolve.
+          if (alternatives.stream().noneMatch(candidate -> type.getAllIndexes(false).stream()
+              .anyMatch(index -> (index.getType() == Schema.INDEX_TYPE.LSM_TREE || index.getType() == Schema.INDEX_TYPE.HASH)
+                  && index.getPropertyNames().equals(key.columnsInKeyOrder(candidate.getPropertyNames())))))
             return true;
         }
     }

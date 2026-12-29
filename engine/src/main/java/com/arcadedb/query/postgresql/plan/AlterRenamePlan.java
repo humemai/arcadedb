@@ -171,11 +171,14 @@ public final class AlterRenamePlan {
     PostgreSQLQueryEngine.holdName(database, from);
     PostgreSQLQueryEngine.holdPendingIndex(database, type, to);
     move(type, from, to);
+    final Runnable undoTracking = PostgreSQLQueryEngine.trackIndexRename(database, type, from, to);
     takeBack = () -> {
       if (database.getSchema().existsType(table)) {
         final DocumentType now = database.getSchema().getType(table);
-        if (DeclaredIndexes.of(now).containsKey(to) && !AlterTablePlan.relationThere(database, from))
+        if (DeclaredIndexes.of(now).containsKey(to) && !AlterTablePlan.relationThere(database, from)) {
           move(now, to, from);
+          undoTracking.run();
+        }
       }
     };
   }

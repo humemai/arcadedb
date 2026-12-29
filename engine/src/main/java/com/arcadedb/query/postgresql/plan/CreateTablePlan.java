@@ -427,10 +427,7 @@ public final class CreateTablePlan {
         properties.add(column.property());
         types.add(column.type());
       }
-      if (database.getSchema().getType(target).getAllIndexes(false).stream()
-          .noneMatch(index -> index.isUnique() && sameColumns(index.getPropertyNames(), properties)))
-        throw noUniqueKey(target);
-      PostgreSQLQueryEngine.requireCommittedKey(database, referenced.documentType(), properties);
+      keyOrder(referenced.documentType(), properties);
     }
     if (properties.size() != key.columns().size())
       throw new PostgreSQLEvaluationException("42830", "number of referencing and referenced columns for foreign key disagree");
@@ -451,6 +448,26 @@ public final class CreateTablePlan {
   private void requireRead(final Table referenced, final CreateTableStatement.Reference reference) {
     SecurityHelper.requireReadOfTable((DatabaseInternal) database, referenced.documentType(), true,
         reference.table().get(reference.table().size() - 1).value());
+  }
+
+  /** Use an already committed key even if a pending index has the same columns in another order. */
+  private List<String> keyOrder(final DocumentType target, final List<String> properties) {
+    boolean pending = false;
+    for (final var index : target.getAllIndexes(false)) {
+      if (!index.isUnique() || !sameColumns(index.getPropertyNames(), properties))
+        continue;
+      if (!PostgreSQLQueryEngine.pendingKey(database, target, index.getPropertyNames()))
+        return index.getPropertyNames();
+      pending = true;
+    }
+    if (pending)
+      throw uncommittedKey();
+    throw noUniqueKey(target.getName());
+  }
+
+  private static PostgreSQLEvaluationException uncommittedKey() {
+    return new PostgreSQLEvaluationException("55P03",
+        "cannot reference an uncommitted unique index on an existing table. Hint: Commit the index before adding the reference");
   }
 
   private static boolean sameColumns(final List<String> key, final List<String> columns) {
@@ -498,9 +515,7 @@ public final class CreateTablePlan {
     if (checked.isEmpty())
       return;
     for (final com.arcadedb.schema.ForeignKey key : checked) {
-      final List<String> keyOrder = database.getSchema().getType(key.referencedType()).getAllIndexes(false).stream()
-          .filter(index -> index.isUnique() && sameColumns(index.getPropertyNames(), key.referencedColumns()))
-          .findFirst().orElseThrow(() -> noUniqueKey(key.referencedType())).getPropertyNames();
+      final List<String> keyOrder = keyOrder(database.getSchema().getType(key.referencedType()), key.referencedColumns());
       final List<String> properties = key.columnsInKeyOrder(keyOrder);
       if (type.getAllIndexes(false).stream().noneMatch(index -> index.getPropertyNames().equals(properties)))
         CreateIndexPlan.treeIndex(database, type.getName(), false, properties.toArray(new String[0]));
@@ -842,7 +857,8 @@ public final class CreateTablePlan {
     }
     if (column.kind() != Column.Kind.PROPERTY || !RelationalCatalog.hasUniqueKey(referenced.documentType(), column.property()))
       throw noUniqueKey(referenced.name());
-    PostgreSQLQueryEngine.requireCommittedKey(database, referenced.documentType(), List.of(column.property()));
+    if (PostgreSQLQueryEngine.pendingKey(database, referenced.documentType(), List.of(column.property())))
+      throw uncommittedKey();
     // its value changes with the columns it reads, which the rules of the ends do not watch
     if (column.isGenerated())
       throw new PostgreSQLFeatureNotSupportedException("A link table that refers to a generated column is not supported by the"

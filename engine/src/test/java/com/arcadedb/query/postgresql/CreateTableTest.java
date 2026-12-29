@@ -644,6 +644,74 @@ class CreateTableTest extends TestHelper {
   }
 
   @Test
+  void reusingAnIndexNameDoesNotHideTheFirstPendingKey() {
+    run("CREATE TABLE t (a int, b int)");
+    run("BEGIN");
+    run("CREATE UNIQUE INDEX i ON t (a)");
+    run("ALTER INDEX i RENAME TO j");
+    run("CREATE UNIQUE INDEX i ON t (b)");
+    assertState("CREATE TABLE c (x int REFERENCES t (a))", "55P03");
+    run("ROLLBACK");
+    run("CREATE UNIQUE INDEX i ON t (a)");
+    run("CREATE UNIQUE INDEX j ON t (b)");
+  }
+
+  @Test
+  void aSurvivingTableCanOccupyTheOriginalIndexName() throws Exception {
+    run("CREATE TABLE t (a int)");
+    run("BEGIN");
+    run("CREATE UNIQUE INDEX i ON t (a)");
+    run("ALTER INDEX i RENAME TO j");
+    run("CREATE TABLE i (x int)");
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      other.submit(() -> run("INSERT INTO i VALUES (1)")).get(30, TimeUnit.SECONDS);
+    } finally {
+      run("ROLLBACK");
+    }
+    assertThat(rows("SELECT * FROM i")).hasSize(1);
+    run("INSERT INTO t VALUES (1), (1)");
+    run("CREATE INDEX j ON t (a)");
+  }
+
+  @Test
+  void renamesAndDroppedColumnsDoNotHideACommittedKey() {
+    run("CREATE TABLE t (id int PRIMARY KEY, a int)");
+    run("BEGIN");
+    run("CREATE UNIQUE INDEX i ON t (a)");
+    run("SAVEPOINT s");
+    run("ALTER INDEX i RENAME TO j");
+    run("ALTER TABLE t RENAME COLUMN a TO b");
+    run("CREATE TABLE c (x int REFERENCES t (id))");
+    assertState("CREATE TABLE d (x int REFERENCES t (b))", "55P03");
+    run("ROLLBACK TO s");
+    assertState("CREATE TABLE d (x int REFERENCES t (a))", "55P03");
+    run("ROLLBACK TO s");
+    run("ALTER TABLE t DROP COLUMN a");
+    run("CREATE UNIQUE INDEX i ON t (id)");
+    run("CREATE TABLE d (x int REFERENCES t (id))");
+    run("ROLLBACK");
+    run("CREATE INDEX i ON t (a)");
+  }
+
+  @Test
+  void aCommittedCompositeKeyCanSupplyAReferenceDespiteAPendingPermutation() throws Exception {
+    run("CREATE TABLE t (a int, b int, PRIMARY KEY (a, b))");
+    run("INSERT INTO t VALUES (1, 2)");
+    run("BEGIN");
+    run("CREATE UNIQUE INDEX i ON t (b, a)");
+    run("CREATE TABLE c (x int, y int, FOREIGN KEY (x, y) REFERENCES t (a, b))");
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      other.submit(() -> run("INSERT INTO c VALUES (1, 2)")).get(30, TimeUnit.SECONDS);
+    } finally {
+      run("ROLLBACK");
+    }
+    run("CREATE UNIQUE INDEX i ON t (b, a)");
+    assertState("INSERT INTO c VALUES (2, 1)", "23503");
+    run("INSERT INTO c VALUES (1, 2)");
+    assertState("DELETE FROM t", "23503");
+  }
+
+  @Test
   void existingKeysAndTablesCreatedTogetherRemainUsable() {
     run("CREATE TABLE t (id int PRIMARY KEY, b int)");
     run("BEGIN");

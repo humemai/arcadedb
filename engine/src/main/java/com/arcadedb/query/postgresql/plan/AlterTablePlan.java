@@ -1477,8 +1477,15 @@ public final class AlterTablePlan {
       drop(typeName, index);
     }
     // as in PostgreSQL, a partial index whose condition reads the column goes with it (fork issue #380)
-    if (declared.values().removeIf(index -> index.columns().contains(property)
-        || index.predicate() != null && CheckExpression.reads(index.predicate(), property)))
+    if (declared.entrySet().removeIf(entry -> {
+      final DeclaredIndexes.Index index = entry.getValue();
+      if (!index.columns().contains(property)
+          && (index.predicate() == null || !CheckExpression.reads(index.predicate(), property)))
+        return false;
+      // The released name can now be an alias of a different, committed key.
+      undo.push(PostgreSQLQueryEngine.trackIndexRename(database, type, entry.getKey(), null));
+      return true;
+    }))
       declare(typeName, declared);
 
     final Map<String, String> defaults = new LinkedHashMap<>(definition.defaults());
