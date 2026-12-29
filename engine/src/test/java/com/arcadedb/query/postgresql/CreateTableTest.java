@@ -1017,13 +1017,16 @@ class CreateTableTest extends TestHelper {
     assertState("INSERT INTO u VALUES (2, 1)", "23505");
   }
 
-  @Test
-  void anUnrelatedTableAwaitingRestoreDoesNotDelayIndexRollback() throws Exception {
+  @ParameterizedTest
+  @ValueSource(strings = { "", "CREATE VIEW v AS SELECT 1 AS n", "COMMENT ON TABLE t IS 'new'" })
+  void anUnrelatedTableAwaitingRestoreDoesNotDelayIndexRollback(final String change) throws Exception {
     run("CREATE TABLE t (a int)");
     run("CREATE TABLE x (a int)");
     run("BEGIN");
     run("CREATE UNIQUE INDEX i ON t (a)");
     run("ALTER INDEX i RENAME TO j");
+    if (!change.isEmpty())
+      run(change);
     run("DROP TABLE x");
     try (final var other = Executors.newSingleThreadExecutor()) {
       other.submit(() -> run("CREATE TABLE x (n int)")).get(30, TimeUnit.SECONDS);

@@ -1071,9 +1071,9 @@ public class PostgreSQLQueryEngine implements QueryEngine {
           // have been undone, a surviving relation keeps the name as usual.
           if (failed.stream().anyMatch(step::waitsFor) || (!failed.isEmpty()
               && step.work() instanceof AlterRenamePlan.UndoIndexRename rename && rename.originalNameTaken())) {
-            // Keep dependent changes and releases behind the postponed step. Releasing a name changes no schema.
-            if (step.work() instanceof UndoIndex || step.work() instanceof AlterRenamePlan.UndoIndexRename
-                || (step.table() == null && !(step.work() instanceof Release)))
+            // Keep the index's changes and releases in order. A waiting view or comment
+            // must not turn a failure on one table into a barrier for every other table.
+            if (step.work() instanceof UndoIndex || step.work() instanceof AlterRenamePlan.UndoIndexRename)
               failed.add(step);
             continue;
           }
@@ -1407,7 +1407,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         final CommentPlan plan = new CommentPlan(database, catalog(), comment);
         final PostgreSQLResultSet kept = plan.execute();
         if (database.isTransactionActive())
-          takenBackBy(plan::takeBack);
+          owed().add(Change.takenBackBy(plan.indexedTable(), plan::takeBack));
         return kept;
       }
       if (statement instanceof TruncateStatement truncate) {
