@@ -646,6 +646,7 @@ public class PostgresCatalog {
     final boolean filtersExactly;
     // Index vectors travel as text and all-NULL expressions can have no sample. Preserve their SQL shape separately.
     final Set<String> arrayColumns = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+    final Map<String, String> arrayOrigins = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
     final Set<String> untypedNulls = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
 
     private Answer(final LinkedHashMap<String, PostgresType> columns, final List<Map<String, Object>> rows,
@@ -2508,22 +2509,33 @@ public class PostgresCatalog {
       rows = new ArrayList<>(rows.subList(0, operation.limit));
 
     final Answer result = new Answer(unionColumns(keys, answers, rows), rows, filtersExactly);
-    // A set operation matches columns by position. Its later arms need not use the first arm's aliases.
+    // Match by position. Two leading untyped NULLs resolve to text, so a later array cannot type them.
+    // Only combine multiple array arms when they read the same catalog column. Otherwise element-type
+    // coercion would be needed, which the catalog evaluator does not implement.
     final boolean[] array = new boolean[keys.size()];
-    final boolean[] scalar = new boolean[keys.size()];
-    for (final Answer answer : answers) {
+    final boolean[] incompatible = new boolean[keys.size()];
+    final String[] origins = new String[keys.size()];
+    for (int arm = 0; arm < answers.size(); arm++) {
+      final Answer answer = answers.get(arm);
       int i = 0;
       for (final String key : answer.columns.keySet()) {
-        if (answer.arrayColumns.contains(key))
+        if (answer.arrayColumns.contains(key)) {
+          final String origin = answer.arrayOrigins.get(key);
+          if (array[i] && (origin == null || !origin.equals(origins[i])))
+            incompatible[i] = true;
           array[i] = true;
-        else if (!answer.untypedNulls.contains(key))
-          scalar[i] = true;
+          origins[i] = origin;
+        } else if (!answer.untypedNulls.contains(key) || arm > 0 && !array[i])
+          incompatible[i] = true;
         i++;
       }
     }
     for (int i = 0; i < keys.size(); i++)
-      if (!scalar[i])
-        (array[i] ? result.arrayColumns : result.untypedNulls).add(keys.get(i));
+      if (array[i] && !incompatible[i]) {
+        result.arrayColumns.add(keys.get(i));
+        if (origins[i] != null)
+          result.arrayOrigins.put(keys.get(i), origins[i]);
+      }
     return result;
   }
 
@@ -4790,8 +4802,15 @@ public class PostgresCatalog {
         final FromEntry source = sourceOf(ref, from, columnsByRelation);
         return source != null ? acceptsColumn(source, ref.name, kind)
             : outer != null && outer.acceptsColumnArgument(ref, kind);
-      }))
+      })) {
         answer.arrayColumns.add(item.alias);
+        final var reference = PostgresCatalogExpression.columnOf(item.expression);
+        if (reference != null && item.expression.isUncast()) {
+          final FromEntry source = sourceOf(reference, from, columnsByRelation);
+          if (source != null && source.derived == null && source.function == null)
+            answer.arrayOrigins.put(item.alias, source.relation + "." + reference.name);
+        }
+      }
     return answer;
   }
 

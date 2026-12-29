@@ -1210,6 +1210,12 @@ class PostgresTypeCatalogTest {
 
     @Test
     void emptyAggregateAndUnionRetainTheirArrayShape() {
+      assertThat(resolve("select k from pg_constraint c, generate_subscripts(coalesce(c.conkey, current_schemas(false)), 1) k"))
+          .isSameAs(PostgresCatalog.DECLINED);
+      for (final String arms : List.of("select conkey as a from pg_constraint union all select current_schemas(false)",
+          "select null as a union all select null union all select array[1,2] from pg_database"))
+        assertThat(resolve("select k from (" + arms + ") s, generate_subscripts(s.a, 1) k")).as(arms)
+            .isSameAs(PostgresCatalog.DECLINED);
       assertThat(rowsOf("select k from (select array_agg(attnum) as a from pg_attribute where attrelid = 0) s, "
           + "generate_subscripts(s.a,1) k")).isEmpty();
       assertThat(rowsOf("select k from (select indkey from pg_index where indrelid = 0 union all "

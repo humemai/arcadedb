@@ -363,6 +363,10 @@ abstract class PostgresCatalogExpression {
     }
   }
 
+  final boolean isUncast() {
+    return castType == null;
+  }
+
   final boolean isUntypedNull() {
     return this instanceof Literal literal && literal.value == null && castType == null;
   }
@@ -384,15 +388,19 @@ abstract class PostgresCatalogExpression {
     if (this instanceof FunctionCall function && "current_schemas".equals(function.name))
       return true;
     if (this instanceof FunctionCall call && "coalesce".equals(call.name)) {
-      boolean array = false;
+      // Two arbitrary arrays need not have compatible element types. Only a repeated reference
+      // (possibly with untyped NULLs) proves the same input without doing SQL coercion.
+      ColumnReference first = null;
       for (final PostgresCatalogExpression argument : call.arguments) {
         if (argument.isUntypedNull())
           continue;
-        if (!argument.projectsArray(column))
+        if (!(argument instanceof ColumnReference ref) || !argument.isUncast() || !argument.projectsArray(column))
           return false;
-        array = true;
+        if (first != null && (!first.name.equals(ref.name) || !java.util.Objects.equals(first.qualifier, ref.qualifier)))
+          return false;
+        first = ref;
       }
-      return array;
+      return first != null;
     }
     return this instanceof ArrayConstructor array && (!array.elements.isEmpty() || "[]".equals(castType))
         && array.elements.stream().allMatch(element -> element.knownScalarElement(column));
