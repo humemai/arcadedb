@@ -1551,7 +1551,23 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   }
 
   private static boolean sharesIndexes(final DocumentType a, final DocumentType b) {
-    return a == b || a.isSubTypeOf(b.getName()) || b.isSubTypeOf(a.getName());
+    return a == b || inheritsFrom(a, b) || inheritsFrom(b, a);
+  }
+
+  // isSubTypeOf(String) also matches aliases and names that differ only by case.
+  private static boolean inheritsFrom(final DocumentType child, final DocumentType parent) {
+    if (child.getSuperTypes().isEmpty())
+      return false;
+    final Set<DocumentType> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+    final Deque<DocumentType> todo = new ArrayDeque<>(child.getSuperTypes());
+    while (!todo.isEmpty()) {
+      final DocumentType next = todo.removeFirst();
+      if (next == parent)
+        return true;
+      if (seen.add(next))
+        todo.addAll(next.getSuperTypes());
+    }
+    return false;
   }
 
   // Register before looking up an existing index. In particular, two builders must not both see it absent
@@ -1929,7 +1945,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   // Unique builds inspect committed rows before applying the caller's changes. On a populated table that can
   // both reject a key that the migration just removed and miss a conflict until commit.
   private void checkIndexBuild(final DocumentType table, final CreateIndexStatement create) {
-    if (!create.unique() || !database.isTransactionActive() || createdByTransaction(table))
+    if (!database.isTransactionActive() || createdByTransaction(table))
       return;
     final IntHashSet buckets = new IntHashSet();
     table.getBucketIds(true).forEach(buckets::add);
@@ -1938,15 +1954,15 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       final TransactionContext transaction = context.getTransactionAt(level);
       if (!transaction.isActive())
         continue;
-      if (transaction.hasChangesInFiles(buckets))
+      if (create.unique() && transaction.hasChangesInFiles(buckets))
         throw new PostgreSQLFeatureNotSupportedException("CREATE UNIQUE INDEX after changing rows of an existing table in the"
             + " same transaction is not supported by the postgresql language (" + create.position() + ")",
             "Commit the row changes before creating the unique index");
       // Removing files after a failed build invalidates the statement journal if any index entries are queued.
       if (transaction.hasSavepoints() && !transaction.getIndexChanges().isEmpty())
-        throw new PostgreSQLFeatureNotSupportedException("CREATE UNIQUE INDEX with pending index entries under a savepoint"
+        throw new PostgreSQLFeatureNotSupportedException("CREATE INDEX with pending index entries under a savepoint"
             + " is not supported by the postgresql language (" + create.position() + ")",
-            "Commit the row changes before creating the unique index");
+            "Commit the row changes before building the index");
     }
   }
 

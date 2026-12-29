@@ -215,12 +215,14 @@ class CreateIndexTest extends TestHelper {
     database.rollback();
   }
 
-  @Test
-  void aRefusedBuildDoesNotInvalidateTheSavepointOfAnUnrelatedWrite() {
+  @ParameterizedTest
+  @ValueSource(strings = { "CREATE UNIQUE INDEX i ON person (id)", "CREATE INDEX i ON person (id)",
+      "CREATE INDEX i ON memory USING hnsw (embedding vector_l2_ops)" })
+  void aRefusedBuildDoesNotInvalidateTheSavepointOfAnUnrelatedWrite(final String statement) {
     run("BEGIN");
     run("INSERT INTO memory (id) VALUES (5)");
     run("SAVEPOINT s");
-    assertState("CREATE UNIQUE INDEX i ON person (id)", "0A000");
+    assertState(statement, "0A000");
     run("ROLLBACK TO s");
     run("COMMIT");
     assertThat(values("SELECT id FROM memory", "id")).hasSize(1);

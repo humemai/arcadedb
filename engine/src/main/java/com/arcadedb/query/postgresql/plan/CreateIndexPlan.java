@@ -33,6 +33,7 @@ import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.ColumnType;
 import com.arcadedb.query.postgresql.catalog.Comments;
 import com.arcadedb.query.postgresql.catalog.DeclaredIndexes;
+import com.arcadedb.query.postgresql.catalog.EdgeEndpoints;
 import com.arcadedb.query.postgresql.catalog.TablesSetAside;
 import com.arcadedb.query.postgresql.catalog.Identifier;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
@@ -138,12 +139,8 @@ public final class CreateIndexPlan {
         return null;
       // A child table can survive rollback when another session has written to it. Its foreign key must
       // retain the supporting unique index and a visible declaration for as long as it remains in use.
-      if (built != null && statement.unique())
-        for (final DocumentType type : schema.getTypes())
-          for (final var key : DropPlan.declaredKeys(type))
-            if (key.referencedType().equals(table) && key.referencedColumns().size() == built.length
-                && key.referencedColumns().containsAll(List.of(built)))
-              return null;
+      if (built != null && statement.unique() && neededByReference(schema, table))
+        return null;
       DeclaredIndexes.remove(changed, List.of(recorded));
       Comments.setIndex(changed, recorded, commentBefore);
       // a partial index stays while another name stands for its key and condition
@@ -153,6 +150,10 @@ public final class CreateIndexPlan {
       if (built != null && DeclaredIndexes.of(changed).values().stream()
           .noneMatch(index -> index.engine() && !index.partial() && index.columns().equals(List.of(built)))) {
         final TypeIndex index = treeIndexOf(changed, built);
+        final TableDefinition definition = TableDefinition.of(changed);
+        if (definition != null && (definition.primaryKey() != null && definition.primaryKey().columns().equals(List.of(built))
+            || definition.uniqueKeys().stream().anyMatch(key -> key.columns().equals(List.of(built)))))
+          return null;
         if (index != null)
           schema.dropIndex(index.getName());
       }
@@ -160,10 +161,27 @@ public final class CreateIndexPlan {
     });
   }
 
+  private boolean neededByReference(final Schema schema, final String table) {
+    final Set<String> columns = Set.copyOf(List.of(built));
+    if (changed.getAllIndexes(false).stream().filter(index -> index.isUnique()
+        && Set.copyOf(index.getPropertyNames()).equals(columns)).count() > 1)
+      return false;
+    for (final DocumentType type : schema.getTypes()) {
+      if (type instanceof EdgeType edge && built.length == 1
+          && (table.equals(EdgeEndpoints.sourceTable(edge)) && built[0].equals(edge.getCustomValue(EdgeEndpoints.SOURCE_COLUMN_KEY))
+          || table.equals(EdgeEndpoints.targetTable(edge)) && built[0].equals(edge.getCustomValue(EdgeEndpoints.TARGET_COLUMN_KEY))))
+        return true;
+      for (final var key : DropPlan.declaredKeys(type))
+        if (key.referencedType().equals(table) && Set.copyOf(key.referencedColumns()).equals(columns))
+          return true;
+    }
+    return false;
+  }
+
   /**
    * Makes the index; the answer has no column and no row.
    *
-   * @param permitted checks the table before building a physical tree index. A second name for an existing index skips it.
+   * @param permitted checks the table before a physical build. A second name for an existing index skips it.
    */
   public PostgreSQLResultSet execute(final Consumer<DocumentType> permitted) {
     // asked before anything is looked up, as by AlterTablePlan: the answers below say which tables, columns, and indexes there
@@ -235,8 +253,9 @@ public final class CreateIndexPlan {
     }
 
     final DocumentType type = table.documentType();
+    final boolean engine = vector ? vectorIndex(table, columns.get(0), permitted)
+        : gin ? ginIndex(columns) : treeIndex(table, columns, permitted);
     final String name = given != null ? given : freeName(table.name(), names);
-    final boolean engine = vector ? vectorIndex(table, columns.get(0)) : gin ? ginIndex(columns) : treeIndex(table, columns, permitted);
     PostgreSQLQueryEngine.holdPendingIndex(database, type, name);
     commentBefore = Comments.ofIndex(type, name);
     Comments.setIndex(type, name, null);
@@ -491,7 +510,7 @@ public final class CreateIndexPlan {
 
   // ------------------------------------------------------------------------------------------------ the vector index
 
-  private boolean vectorIndex(final Table table, final Column column) {
+  private boolean vectorIndex(final Table table, final Column column, final Consumer<DocumentType> permitted) {
     final CreateIndexStatement.Element element = statement.elements().get(0);
     if (statement.unique())
       throw unsupported("A unique hnsw index", statement.position());
@@ -518,6 +537,7 @@ public final class CreateIndexPlan {
       // the engine keeps one index over a property, and nothing here could say that it is the one this statement asks for
       throw unsupported("A second index over the column " + column.name(), element.position());
 
+    permitted.accept(type);
     database.transaction(() -> {
       final TypeLSMVectorIndexBuilder builder = database.getSchema()
           .buildTypeIndex(table.name(), new String[] { column.property() }).withLSMVectorType().withDimensions(dimensions)

@@ -486,6 +486,57 @@ class CreateTableTest extends TestHelper {
   }
 
   @Test
+  void anOlderForeignKeyDoesNotKeepARolledBackIndexWithReversedColumns() {
+    run("CREATE TABLE t (a int, b int, PRIMARY KEY (a, b))");
+    run("CREATE TABLE c (x int, y int, FOREIGN KEY (x, y) REFERENCES t (a, b))");
+    run("BEGIN");
+    run("CREATE UNIQUE INDEX i ON t (b, a)");
+    run("ROLLBACK");
+    run("CREATE UNIQUE INDEX i ON t (b, a)");
+  }
+
+  @Test
+  void aSurvivingEdgeKeepsTheUniqueIndexOfItsEndpoints() throws Exception {
+    run("CREATE TABLE t (a int)");
+    run("INSERT INTO t VALUES (1)");
+    run("BEGIN");
+    run("CREATE UNIQUE INDEX i ON t (a)");
+    run("CREATE TABLE e (source_id int NOT NULL REFERENCES t (a), target_id int NOT NULL REFERENCES t (a))");
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      other.submit(() -> run("INSERT INTO e VALUES (1, 1)")).get(30, TimeUnit.SECONDS);
+    } finally {
+      run("ROLLBACK");
+    }
+    assertThat(rows("SELECT * FROM e")).hasSize(1);
+    assertState("INSERT INTO t VALUES (1)", "23505");
+  }
+
+  @Test
+  void aCommittedNestedWriteKeepsTheIndexBehindItsUniqueConstraint() {
+    run("CREATE TABLE t (a int)");
+    database.begin();
+    run("CREATE UNIQUE INDEX i ON t (a)");
+    run("ALTER TABLE t ADD CONSTRAINT uk UNIQUE (a)");
+    database.transaction(() -> run("INSERT INTO t VALUES (1)"), false);
+    database.rollback();
+    assertState("INSERT INTO t VALUES (1)", "23505");
+  }
+
+  @Test
+  void similarlyNamedTablesDoNotShareIndexes() throws Exception {
+    run("CREATE TABLE foo (a int)");
+    run("CREATE TABLE \"Foo\" (a int)");
+    run("BEGIN");
+    run("CREATE INDEX i ON foo (a)");
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      other.submit(() -> run("CREATE INDEX j ON \"Foo\" (a)")).get(30, TimeUnit.SECONDS);
+    } finally {
+      run("ROLLBACK");
+    }
+    run("DROP INDEX j");
+  }
+
+  @Test
   void aForeignKeyOfASurvivingTableKeepsItsUniqueIndex() throws Exception {
     run("CREATE TABLE t (a int)");
     run("INSERT INTO t VALUES (1)");
