@@ -493,6 +493,8 @@ While an index build runs, even in autocommit, a competing build or schema chang
 
 The same restriction applies during `ALTER TABLE` and until its schema changes commit or roll back. An index created by another session could otherwise disappear when the first session restores the old constraints or index names.
 
+On a high availability cluster, run `CREATE INDEX` on an existing table outside the transaction on the leader. A leader change can replace the schema objects needed for rollback, so an explicit transaction still gets `0A000` for a new index or an additional name. `IF NOT EXISTS` can still skip an index already committed on that table.
+
 Like `ALTER TABLE`, the index change is written to the schema immediately. Its undo lives in memory. A server crash or a sweep of an abandoned Java transaction can leave the index in place. Check the index definition before retrying the migration. An ordinary `ROLLBACK` and `ROLLBACK TO` run the undo.
 
 A physical index build waits for the asynchronous workers to finish. Run it synchronously. An asynchronous worker can assign another name to an existing index, but a build that would wait for that same worker returns `0A000` without retrying.

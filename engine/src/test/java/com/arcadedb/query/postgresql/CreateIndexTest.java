@@ -64,13 +64,33 @@ class CreateIndexTest extends TestHelper {
     run("CREATE TABLE t (a int)");
     database.begin();
     try {
-      assertThatThrownBy(() -> stale.execute(type -> { }).close())
+      assertThatThrownBy(() -> stale.execute(type -> { }, type -> { }).close())
           .satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).isEqualTo("55P03"));
     } finally {
       database.rollback();
     }
     assertThat(database.getSchema().getType("t").getAllIndexes(false)).isEmpty();
     run("INSERT INTO t VALUES (1), (1)");
+  }
+
+  @Test
+  void aClusterKeepsIndexChangesOnExistingTablesOutsideExplicitBlocks(@org.junit.jupiter.api.io.TempDir final java.nio.file.Path dir) {
+    try (var factory = new DatabaseFactory(dir.resolve("ha").toString()).setReplicatedNode(true); var node = factory.create()) {
+      node.command("postgresql", "CREATE TABLE t (a int, b int)").close();
+      node.command("postgresql", "CREATE INDEX i ON t (a)").close();
+      for (final String change : List.of("CREATE UNIQUE INDEX j ON t (b)", "CREATE INDEX alias_i ON t (a)")) {
+        node.command("postgresql", "BEGIN").close();
+        try {
+          node.command("postgresql", "CREATE INDEX IF NOT EXISTS i ON t (a)").close();
+          assertThatThrownBy(() -> node.command("postgresql", change).close())
+              .satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).isEqualTo("0A000"));
+        } finally {
+          node.command("postgresql", "ROLLBACK").close();
+        }
+      }
+      node.command("postgresql", "INSERT INTO t VALUES (1, 1), (2, 1)").close();
+      node.command("postgresql", "CREATE INDEX alias_i ON t (a)").close();
+    }
   }
 
   @Test

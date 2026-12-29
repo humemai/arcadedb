@@ -228,9 +228,10 @@ public final class CreateIndexPlan {
   /**
    * Makes the index; the answer has no column and no row.
    *
+   * @param scope checks the transaction before changing even just an index name.
    * @param permitted checks the table before a physical build. A second name for an existing index skips it.
    */
-  public PostgreSQLResultSet execute(final Consumer<DocumentType> permitted) {
+  public PostgreSQLResultSet execute(final Consumer<DocumentType> scope, final Consumer<DocumentType> permitted) {
     // asked before anything is looked up, as by AlterTablePlan: the answers below say which tables, columns, and indexes there
     // are, and IF NOT EXISTS would answer for a name that is taken (fork issue #357)
     ((DatabaseInternal) database).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
@@ -238,10 +239,11 @@ public final class CreateIndexPlan {
     // a user who may not read the table is not told what is wrong with the index (fork issue #361)
     return ReadPermission.withoutDescribing(database, table.name(),
         statement.table().get(statement.table().size() - 1).value(), "",
-        () -> create(table, permitted));
+        () -> create(table, scope, permitted));
   }
 
-  private PostgreSQLResultSet create(final Table table, final Consumer<DocumentType> permitted) {
+  private PostgreSQLResultSet create(final Table table, final Consumer<DocumentType> scope,
+      final Consumer<DocumentType> permitted) {
     final String given = statement.name() == null ? null : statement.name().value();
     // A settled name needs no build, even while another index on the table is being built.
     if (database.getSchema().getTypeOrNull(table.name()) != table.documentType())
@@ -250,6 +252,7 @@ public final class CreateIndexPlan {
       PostgreSQLQueryEngine.requireSettledIndex(database, table.documentType(), given);
       return answer("CREATE INDEX " + given + ": the relation exists, nothing to do");
     }
+    scope.accept(table.documentType());
     return PostgreSQLQueryEngine.withIndexGuard(database, Map.of(table.name(), table.documentType()),
         () -> build(table, permitted, given));
   }

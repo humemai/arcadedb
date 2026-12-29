@@ -1298,7 +1298,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
           requireOutsideBlock(state);
         TransactionClock.now(database);
         final CreateIndexPlan plan = new CreateIndexPlan(database, catalog(), create);
-        final PostgreSQLResultSet made = plan.execute(table -> checkIndexBuild(table, create));
+        final PostgreSQLResultSet made = plan.execute(table -> checkIndexScope(state, table, create),
+            table -> checkIndexBuild(table, create));
         // On a pre-existing table, both an explicit block and a server request must undo just the index
         // (fork issues #1007 and #293). A new table takes its indexes with it on rollback.
         if (plan.changed() != null && database.isTransactionActive()) {
@@ -2108,6 +2109,16 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     if (state.open || !transaction.isImplicit() || transaction.hasChanges()
         || Boolean.TRUE.equals(transaction.getAttachment(FOLLOWED)))
       throw new PostgreSQLEvaluationException("25001", "CREATE INDEX CONCURRENTLY cannot run inside a transaction block");
+  }
+
+  private void checkIndexScope(final Block state, final DocumentType table, final CreateIndexStatement create) {
+    // A leader change can reload the schema, replacing the type that owns the pending index.
+    // Keep the old restriction on clusters until the undo can follow that change safely.
+    if (database.isTransactionActive() && (state.open || !database.getTransaction().isImplicit())
+        && database.getSchema().getEmbedded().isReplicatedNode() && !createdByTransaction(table))
+      throw new PostgreSQLFeatureNotSupportedException("CREATE INDEX on an existing table inside a transaction block is not"
+          + " supported by the postgresql language on a high availability cluster (" + create.position() + ")",
+          "Create the index outside the transaction on the leader");
   }
 
   // Unique builds inspect committed rows before applying the caller's changes. On a populated table that can
