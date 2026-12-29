@@ -1808,6 +1808,9 @@ abstract class PostgresCatalogExpression {
       final Object position = index.evaluate(resolver);
       if (value == UNKNOWN || position == UNKNOWN)
         return UNKNOWN;
+      // A NULL operand or an empty probe row still requires a valid integer subscript.
+      if ((value == null || position == null) && !index.canBind(ArgumentKind.DIMENSION, resolver::acceptsColumnArgument))
+        return UNKNOWN;
       if (value == null) {
         final boolean array = operand.projectsArray(resolver::acceptsColumnArgument);
         return array ? null : UNKNOWN;

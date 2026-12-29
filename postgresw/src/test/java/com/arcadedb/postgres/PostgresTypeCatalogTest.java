@@ -1160,6 +1160,10 @@ class PostgresTypeCatalogTest {
 
     @Test
     void wrappedNullArraysAreNotScalarElements() {
+      for (final String query : List.of("select c.confkey[c.conname] from pg_constraint c where c.contype = 'p'",
+          "select c.conkey[c.conname] from pg_constraint c where false"))
+        assertThat(PostgresCatalog.resolveForStatement(query, database, USER, null, true))
+            .as(query).isSameAs(PostgresCatalog.DECLINED);
       assertThat(PostgresCatalog.resolveForStatement("select conname from pg_constraint where contype = 'p'",
           database, USER, null, true).rows).isNotEmpty();
       for (final String element : List.of("(select c.confkey)", "nullif(c.confkey, c.confkey)",
@@ -1210,6 +1214,13 @@ class PostgresTypeCatalogTest {
 
     @Test
     void emptyAggregateAndUnionRetainTheirArrayShape() {
+      for (final String arms : List.of("select a from (select conkey as a from pg_constraint) s "
+              + "union all select a from (select current_schemas(false) as a from pg_database) s",
+          "select array[1] as a from pg_database union all select null intersect select null",
+          "select array[1] as x, array[2] as a from pg_database union all "
+              + "select null as z, 1 as \"Z\" from pg_database where false"))
+        assertThat(resolve("select k from (" + arms + ") s, generate_subscripts(s.a, 1) k")).as(arms)
+            .isSameAs(PostgresCatalog.DECLINED);
       assertThat(resolve("select k from pg_constraint c, generate_subscripts(coalesce(c.conkey, current_schemas(false)), 1) k"))
           .isSameAs(PostgresCatalog.DECLINED);
       for (final String arms : List.of("select conkey as a from pg_constraint union all select current_schemas(false)",

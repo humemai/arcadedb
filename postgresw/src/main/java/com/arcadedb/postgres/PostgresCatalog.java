@@ -645,9 +645,9 @@ public class PostgresCatalog {
      */
     final boolean filtersExactly;
     // Index vectors travel as text and all-NULL expressions can have no sample. Preserve their SQL shape separately.
-    final Set<String> arrayColumns = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
-    final Map<String, String> arrayOrigins = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
-    final Set<String> untypedNulls = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+    final Set<String> arrayColumns = new HashSet<>();
+    final Map<String, String> arrayOrigins = new HashMap<>();
+    final Set<String> untypedNulls = new HashSet<>();
 
     private Answer(final LinkedHashMap<String, PostgresType> columns, final List<Map<String, Object>> rows,
         final boolean filtersExactly) {
@@ -1533,7 +1533,8 @@ public class PostgresCatalog {
         rows.add(new Row().withAll(name, innerRow));
       columnsByRelation.put(name, inner.columns.keySet());
       final FromEntry derived = new FromEntry(name, null, from.get(0).alias, null, Join.FIRST);
-      derived.derivedArrays = inner.arrayColumns;
+      derived.derivedArrays = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+      derived.derivedArrays.addAll(inner.arrayColumns);
       from.set(0, derived);
     } else {
       Family family = null;
@@ -2509,33 +2510,21 @@ public class PostgresCatalog {
       rows = new ArrayList<>(rows.subList(0, operation.limit));
 
     final Answer result = new Answer(unionColumns(keys, answers, rows), rows, filtersExactly);
-    // Match by position. Two leading untyped NULLs resolve to text, so a later array cannot type them.
-    // Only combine multiple array arms when they read the same catalog column. Otherwise element-type
-    // coercion would be needed, which the catalog evaluator does not implement.
-    final boolean[] array = new boolean[keys.size()];
-    final boolean[] incompatible = new boolean[keys.size()];
-    final String[] origins = new String[keys.size()];
-    for (int arm = 0; arm < answers.size(); arm++) {
-      final Answer answer = answers.get(arm);
+    // A longer chain needs PostgreSQL type resolution in set-operation precedence order. Do not
+    // infer a subscriptable array from it. For one pair, match by position, using the exact output keys.
+    if (answers.size() == 2) {
+      final Answer left = answers.getFirst();
+      final Answer right = answers.getLast();
       int i = 0;
-      for (final String key : answer.columns.keySet()) {
-        if (answer.arrayColumns.contains(key)) {
-          final String origin = answer.arrayOrigins.get(key);
-          if (array[i] && (origin == null || !origin.equals(origins[i])))
-            incompatible[i] = true;
-          array[i] = true;
-          origins[i] = origin;
-        } else if (!answer.untypedNulls.contains(key) || arm > 0 && !array[i])
-          incompatible[i] = true;
-        i++;
+      for (final String other : right.columns.keySet()) {
+        final String key = keys.get(i++);
+        final String origin = left.arrayOrigins.get(key);
+        if (left.arrayColumns.contains(key) && right.untypedNulls.contains(other)
+            || left.untypedNulls.contains(key) && right.arrayColumns.contains(other)
+            || origin != null && origin.equals(right.arrayOrigins.get(other)))
+          result.arrayColumns.add(key);
       }
     }
-    for (int i = 0; i < keys.size(); i++)
-      if (array[i] && !incompatible[i]) {
-        result.arrayColumns.add(keys.get(i));
-        if (origins[i] != null)
-          result.arrayOrigins.put(keys.get(i), origins[i]);
-      }
     return result;
   }
 
@@ -4807,7 +4796,7 @@ public class PostgresCatalog {
         final var reference = PostgresCatalogExpression.columnOf(item.expression);
         if (reference != null && item.expression.isUncast()) {
           final FromEntry source = sourceOf(reference, from, columnsByRelation);
-          if (source != null && source.derived == null && source.function == null)
+          if (source != null && source.derivedArrays == null && source.derived == null && source.function == null)
             answer.arrayOrigins.put(item.alias, source.relation + "." + reference.name);
         }
       }
