@@ -1571,6 +1571,11 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     hold(database, new PendingIndex(table, name));
   }
 
+  /** ALTER TABLE can restore the entire index declaration on rollback. No SQL name contains NUL. */
+  public static void holdPendingAlter(final Database database, final DocumentType table) {
+    holdPendingIndex(database, table, TYPE_HELD);
+  }
+
   private static boolean sharesIndexes(final DocumentType a, final DocumentType b) {
     return a == b || inheritsFrom(a, b) || inheritsFrom(b, a);
   }

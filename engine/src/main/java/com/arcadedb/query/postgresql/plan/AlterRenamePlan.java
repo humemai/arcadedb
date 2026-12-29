@@ -120,7 +120,7 @@ public final class AlterRenamePlan {
       throw new PostgreSQLEvaluationException("42809", "\"" + name + "\" is not a view");
     final String from = indexed == null ? null : indexName(indexed, name);
     if (indexed != null)
-      PostgreSQLQueryEngine.requireSettledIndex(database, indexed, from);
+      PostgreSQLQueryEngine.requireSettledIndexes(database, indexed);
     PostgreSQLQueryEngine.requireNameNotHeld(database, to);
     if (AlterTablePlan.relationNamed(database, to))
       throw PostgreSQLEvaluationException.duplicateRelation(AlterTablePlan.holderOf(database, to), to);

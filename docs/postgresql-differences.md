@@ -491,6 +491,8 @@ Every refusal below is `0A000`.
 
 While an index build runs, even in autocommit, a competing build or schema change that could reuse the physical index fails immediately with `55P03`. This includes builds on an ancestor or descendant table. After a successful build or rename in a transaction, the restriction lasts until the transaction settles. It covers changing the table or its indexes and adding a foreign key that references the table. `CREATE INDEX IF NOT EXISTS` skips an already committed name on the table but refuses a pending name. Rolling back to a savepoint releases the names acquired after it.
 
+The same restriction applies during `ALTER TABLE` and until its schema changes commit or roll back. An index created by another session could otherwise disappear when the first session restores the old constraints or index names.
+
 A new unique index on an existing table checks committed rows first. Commit changes to that table before building the index. Under a savepoint, a physical build also requires that there are no pending writes on the table and no pending index entries on other tables. Both refusals return `0A000`. Another name for an existing unique index needs no build.
 
 A nested Java transaction cannot build an index on a table with uncommitted writes in an enclosing transaction. This returns `0A000` even for a newly created table because the nested build cannot see those rows. Build the index before writing rows or after committing them.

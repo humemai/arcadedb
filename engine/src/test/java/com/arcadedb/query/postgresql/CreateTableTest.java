@@ -20,6 +20,7 @@ package com.arcadedb.query.postgresql;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.ErrorCategory;
 import com.arcadedb.query.OperationType;
@@ -44,6 +45,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -862,6 +864,76 @@ class CreateTableTest extends TestHelper {
       run("ROLLBACK");
     }
     run("CREATE UNIQUE INDEX child_i ON child (a)");
+  }
+
+  @Test
+  void anUncommittedConstraintCannotSupplyAnotherSessionsIndex() throws Exception {
+    run("CREATE TABLE t (a int)");
+    run("BEGIN");
+    run("ALTER TABLE t ADD CONSTRAINT uk UNIQUE (a)");
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      other.submit(() -> {
+        run("BEGIN");
+        try {
+          assertState("CREATE UNIQUE INDEX i ON t (a)", "55P03");
+        } finally {
+          run("ROLLBACK");
+        }
+      }).get(30, TimeUnit.SECONDS);
+    } finally {
+      run("ROLLBACK");
+    }
+    run("CREATE UNIQUE INDEX i ON t (a)");
+    assertState("INSERT INTO t VALUES (1), (1)", "23505");
+  }
+
+  @Test
+  void rollingBackADroppedColumnCannotEraseAnotherSessionsIndexName() throws Exception {
+    run("CREATE TABLE t (a int, b int, c int)");
+    run("CREATE INDEX ib ON t (b)");
+    run("CREATE INDEX ic ON t (c)");
+    run("BEGIN");
+    run("SAVEPOINT s");
+    run("ALTER TABLE t DROP COLUMN b");
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      other.submit(() -> {
+        assertState("CREATE UNIQUE INDEX i ON t (a)", "55P03");
+        assertState("ALTER INDEX ic RENAME TO new_c", "55P03");
+      }).get(30, TimeUnit.SECONDS);
+      run("ROLLBACK TO s");
+      other.submit(() -> run("CREATE UNIQUE INDEX i ON t (a)")).get(30, TimeUnit.SECONDS);
+    } finally {
+      run("ROLLBACK");
+    }
+    assertThat(DeclaredIndexes.of(database.getSchema().getType("t"))).containsKeys("ib", "ic", "i");
+    assertState("INSERT INTO t VALUES (1, 1, 1), (1, 2, 2)", "23505");
+  }
+
+  @Test
+  void aPrimaryKeyScanExcludesAConcurrentBuildBeforeTheConstraintIsDeclared() {
+    run("CREATE TABLE t (a int)");
+    run("INSERT INTO t VALUES (1)");
+    final Thread owner = Thread.currentThread();
+    final AtomicBoolean checked = new AtomicBoolean();
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      final AfterRecordReadListener listener = record -> {
+        if (Thread.currentThread() == owner && record.asDocument().getTypeName().equals("t") && checked.compareAndSet(false, true))
+          try {
+            other.submit(() -> assertState("CREATE UNIQUE INDEX i ON t (a)", "55P03")).get(10, TimeUnit.SECONDS);
+          } catch (final Exception failure) {
+            throw new AssertionError(failure);
+          }
+        return record;
+      };
+      database.getEvents().registerListener(listener);
+      try {
+        run("ALTER TABLE t ADD PRIMARY KEY (a)");
+      } finally {
+        database.getEvents().unregisterListener(listener);
+      }
+    }
+    assertThat(checked).isTrue();
+    assertState("INSERT INTO t VALUES (1)", "23505");
   }
 
   @Test

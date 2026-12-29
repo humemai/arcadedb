@@ -180,7 +180,19 @@ public final class AlterTablePlan {
     }
     // a user who may not read the table is not told what is wrong with the change (fork issue #361)
     return ReadPermission.withoutDescribing(database, table.name(),
-        statement.table().get(statement.table().size() - 1).value(), "", () -> change(table));
+        statement.table().get(statement.table().size() - 1).value(), "",
+        () -> PostgreSQLQueryEngine.buildingIndex(database, table.documentType(), () -> guardedChange(table)));
+  }
+
+  private PostgreSQLResultSet guardedChange(final Table table) {
+    try {
+      return change(table);
+    } finally {
+      // Keep other sessions out until rollback has restored the old indexes and declarations, even
+      // if the statement failed and its undo has to wait for the end of the transaction.
+      if (changedSchema())
+        PostgreSQLQueryEngine.holdPendingAlter(database, table.documentType());
+    }
   }
 
   private PostgreSQLResultSet change(final Table table) {
