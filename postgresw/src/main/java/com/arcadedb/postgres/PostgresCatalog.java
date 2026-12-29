@@ -82,6 +82,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.logging.Level;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -643,6 +644,9 @@ public class PostgresCatalog {
      * the strictness exists to close.
      */
     final boolean filtersExactly;
+    // Index vectors travel as text and all-NULL expressions can have no sample. Preserve their SQL shape separately.
+    final Set<String> arrayColumns = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+    final Set<String> untypedNulls = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
 
     private Answer(final LinkedHashMap<String, PostgresType> columns, final List<Map<String, Object>> rows,
         final boolean filtersExactly) {
@@ -1527,7 +1531,9 @@ public class PostgresCatalog {
       for (final Map<String, Object> innerRow : inner.rows)
         rows.add(new Row().withAll(name, innerRow));
       columnsByRelation.put(name, inner.columns.keySet());
-      from.set(0, new FromEntry(name, null, from.get(0).alias, null, Join.FIRST));
+      final FromEntry derived = new FromEntry(name, null, from.get(0).alias, null, Join.FIRST);
+      derived.derivedArrays = inner.arrayColumns;
+      from.set(0, derived);
     } else {
       Family family = null;
       for (final FromEntry entry : from) {
@@ -1766,7 +1772,7 @@ public class PostgresCatalog {
    * is one this catalog models. It is, when it reads:
    * <ul>
    * <li>a relation of {@link #JOINED_RELATIONS};</li>
-   * <li>a table function ({@code generate_series}, {@code unnest}), or a derived table that is joined to something else or has an
+   * <li>a table function ({@code generate_series}, {@code unnest}, {@code generate_subscripts}), or a derived table that is joined to something else or has an
    * alias list for its columns - the shapes a driver's type lookup is written with (issue #10495);</li>
    * <li>one relation through two aliases, read or not, which the one-row-per-entity model cannot represent:
    * {@code pg_type t LEFT JOIN pg_type arr ON arr.oid = t.typarray} (see {@link #readsOneRelationTwice}).</li>
@@ -1798,7 +1804,10 @@ public class PostgresCatalog {
       joined = readsOneRelationTwice(from);
     if (!joined)
       joined = typesLeftJoinedToClasses(from);
-    return joined && (modelled || nested);
+    // A subscript generator may read the only catalog relation through a derived table.
+    // Leave ordinary queries over a single derived table on their original resolution path.
+    return joined && (modelled || nested || from.stream().anyMatch(e -> "generate_subscripts".equals(e.function))
+        && from.stream().anyMatch(e -> e.derived != null && namesAnEmulatedRelation(e.derived, true)));
   }
 
   /**
@@ -1850,6 +1859,7 @@ public class PostgresCatalog {
     for (int i = 0; i < size; i++) {
       final FromEntry entry = from.get(i);
       columnsByRelation.put(entry.relation, entries[i].columns());
+      tolerant &= !entry.derivedFiltersExactly;
       if (entry.derived == null && entry.function == null) {
         tolerant &= FAMILIES.get(entry.relation) != Family.TYPES;
         neverHasRows |= NEVER_HAVE_ROWS.containsKey(entry.relation) && entry.join != Join.LEFT;
@@ -2029,6 +2039,14 @@ public class PostgresCatalog {
         names.set(i, entry.columnAliases.get(i));
     }
 
+    // Keep repeated outputs separate until a reference actually needs to choose between them.
+    final ColumnKeys keys = new ColumnKeys();
+    names.replaceAll(name -> keys.unique(announcedName(name)));
+    entry.derivedFiltersExactly = inner.filtersExactly;
+    entry.derivedArrays = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+    for (int i = 0; i < names.size(); i++)
+      if (inner.arrayColumns.contains(announced.get(i)))
+        entry.derivedArrays.add(names.get(i));
     final List<Map<String, Object>> rows = new ArrayList<>(inner.rows.size());
     for (final Map<String, Object> innerRow : inner.rows) {
       final Map<String, Object> row = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
@@ -2042,9 +2060,30 @@ public class PostgresCatalog {
   // The wire type alone does not distinguish an always-NULL array from a varchar. Index vectors are
   // also rendered as text on the wire, while expressions see their elements.
   private static boolean acceptsColumn(final FromEntry source, final String name, final ArgumentKind kind) {
-    if (source.function != null || source.derived != null)
-      return kind == ArgumentKind.INTEGER && "generate_series".equals(source.function);
+    if (source.derivedArrays != null)
+      return kind.isArray() && source.derivedArrays.contains(name);
+    if (source.function != null) {
+      if (kind == ArgumentKind.DIMENSION) {
+        final String valueColumn = source.columnAliases == null ? source.alias : source.columnAliases.getFirst();
+        return "generate_subscripts".equals(source.function) && valueColumn.equalsIgnoreCase(name);
+      }
+      return kind == ArgumentKind.INTEGER && ("generate_series".equals(source.function)
+          || "generate_subscripts".equals(source.function));
+    }
     final PostgresType type = declaredType(source.relation, name);
+    // The catalog's INTEGER wire type also carries OIDs. A dimension accepts only SQL int2 and int4.
+    if (kind == ArgumentKind.DIMENSION)
+      return switch (source.relation) {
+        case "pg_type" -> Set.of("typlen", "typtypmod", "typndims").contains(name);
+        case "pg_class" -> Set.of("relpages", "relnatts", "relchecks").contains(name);
+        case "pg_attribute" -> Set.of("attstattarget", "attlen", "attnum", "attndims", "atttypmod", "attinhcount").contains(name);
+        case "pg_index" -> Set.of("indnatts", "indnkeyatts").contains(name);
+        case "pg_constraint" -> "coninhcount".equals(name);
+        case "pg_database" -> Set.of("encoding", "datconnlimit").contains(name);
+        case "pg_roles" -> "rolconnlimit".equals(name);
+        case "pg_attrdef" -> "adnum".equals(name);
+        default -> false;
+      };
     if (kind == ArgumentKind.INTEGER)
       return type == PostgresType.INTEGER || type == PostgresType.SMALLINT || type == PostgresType.LONG
           || "pg_sequence".equals(source.relation) && !"seqcycle".equals(name);
@@ -2054,7 +2093,8 @@ public class PostgresCatalog {
       case "pg_attribute" -> Set.of("attacl", "attoptions", "attfdwoptions").contains(name);
       case "pg_proc" -> Set.of("proargtypes", "proallargtypes", "proargmodes", "proargnames", "protrftypes", "proconfig",
           "proacl").contains(name);
-      case "pg_constraint" -> Set.of("conpfeqop", "conppeqop", "conffeqop", "confdelsetcols", "conexclop").contains(name);
+      case "pg_constraint" -> Set.of("confdelsetcols", "conexclop").contains(name)
+          || kind == ArgumentKind.ARRAY && Set.of("conpfeqop", "conppeqop", "conffeqop").contains(name);
       case "pg_trigger" -> "tgattr".equals(name);
       case "pg_policy" -> "polroles".equals(name);
       default -> false;
@@ -2068,7 +2108,12 @@ public class PostgresCatalog {
     if (tokens == null || tokens.isEmpty())
       return null;
     final boolean unnest = "unnest".equals(entry.function);
-    if (!unnest && (!"generate_series".equals(entry.function) || tokens.size() < 2 || tokens.size() > 3))
+    final boolean subscripts = "generate_subscripts".equals(entry.function);
+    if (!entry.writtenAs.equals(entry.function) && !entry.writtenAs.equalsIgnoreCase(context.catalog() + ".pg_catalog." + entry.function))
+      return null;
+    if (subscripts && tokens.size() != 2)
+      return null;
+    if (!subscripts && !unnest && (!"generate_series".equals(entry.function) || tokens.size() < 2 || tokens.size() > 3))
       return null;
 
     final List<PostgresCatalogExpression> arguments = new ArrayList<>(tokens.size());
@@ -2122,8 +2167,11 @@ public class PostgresCatalog {
       boolean accepts(final PostgresCatalogExpression.ColumnReference ref, final ArgumentKind kind) {
         final int index = owner(ref.qualifier, ref.name);
         if (index < 0)
-          return outer != null && kind.accepts(outer.column(ref.qualifier, ref.name));
-        return entries[index].nullRow().containsKey(ref.name) && acceptsColumn(left.get(index), ref.name, kind);
+          return outer != null && (subscripts ? outer.acceptsColumnArgument(ref, kind)
+              : kind.accepts(outer.column(ref.qualifier, ref.name)));
+        final Map<String, Object> columns = entries[index].nullRow();
+        return columns.containsKey(ref.name) && !columns.containsKey(ref.name + "\0" + 2)
+            && acceptsColumn(left.get(index), ref.name, kind);
       }
 
       @Override
@@ -2134,11 +2182,17 @@ public class PostgresCatalog {
       }
     }
     final Inputs inputs = new Inputs();
-    final ArgumentKind kind = unnest ? ArgumentKind.ARRAY : ArgumentKind.INTEGER;
+    final ArgumentKind[] kinds = new ArgumentKind[arguments.size()];
     final Object[] constants = new Object[arguments.size()];
     final List<Integer> dependent = new ArrayList<>();
     for (int i = 0; i < arguments.size(); i++) {
       final PostgresCatalogExpression argument = arguments.get(i);
+      final ArgumentKind kind = unnest ? ArgumentKind.ARRAY : !subscripts ? ArgumentKind.INTEGER
+          : i == 0 ? ArgumentKind.SUBSCRIPT_ARRAY : ArgumentKind.DIMENSION;
+      if (subscripts && !(kind == ArgumentKind.DIMENSION ? argument.canBind(kind, inputs::accepts)
+          : argument.projectsArray(ref -> inputs.accepts(ref, kind))))
+        return null;
+      kinds[i] = kind;
       try {
         constants[i] = argument.evaluateCharged(inputs);
         if (!kind.accepts(constants[i]))
@@ -2147,7 +2201,7 @@ public class PostgresCatalog {
         // A nested query can bind its own table functions as well.
         if (lookup != needsBinding)
           throw lookup;
-        if (!argument.canBind(kind, inputs::accepts))
+        if (kind != ArgumentKind.DIMENSION && !argument.canBind(kind, inputs::accepts))
           return null;
         dependent.add(i);
       }
@@ -2169,7 +2223,7 @@ public class PostgresCatalog {
       final List<Object> values = Arrays.asList(constants.clone());
       for (final int i : dependent) {
         final Object value = arguments.get(i).evaluateCharged(resolver);
-        if (!kind.accepts(value))
+        if (!kinds[i].accepts(value))
           throw new PostgresCatalogJoin.Declined();
         values.set(i, value);
       }
@@ -2177,6 +2231,20 @@ public class PostgresCatalog {
       if (unnest) {
         for (final Object value : values) {
           arrays.add(value == null ? List.of() : (List<?>) value);
+        }
+      } else if (subscripts) {
+        final List<?> array = (List<?>) values.getFirst();
+        final Number dimension = (Number) values.get(1);
+        // All catalog arrays have one dimension. A missing dimension or a NULL argument yields no rows.
+        if (array == null || dimension == null || dimension.longValue() != 1)
+          arrays.add(List.of());
+        else {
+          final int first = PostgresCatalogExpression.GenerateSubscripts.firstSubscript(array);
+          context.charge(array.size());
+          final List<Integer> positions = new ArrayList<>(array.size());
+          for (int i = 0; i < array.size(); ++i)
+            positions.add(first + i);
+          arrays.add(positions);
         }
       } else {
         final List<Object> series = generateSeries(values, context);
@@ -2188,7 +2256,7 @@ public class PostgresCatalog {
       int count = 0;
       for (final List<?> array : arrays)
         count = Math.max(count, array.size());
-      // generateSeries has already charged for the series itself before allocating it.
+      // generateSeries has already charged for the series or subscripts before allocating them.
       context.charge(unitsOf((long) count * (columns.size() - (unnest ? 0 : 1))));
       final List<Map<String, Object>> rows = new ArrayList<>(count);
       for (int i = 0; i < count; i++) {
@@ -2435,7 +2503,24 @@ public class PostgresCatalog {
     if (operation.limit != null && rows.size() > operation.limit)
       rows = new ArrayList<>(rows.subList(0, operation.limit));
 
-    return new Answer(unionColumns(keys, answers, rows), rows, filtersExactly);
+    final Answer result = new Answer(unionColumns(keys, answers, rows), rows, filtersExactly);
+    // A set operation matches columns by position. Its later arms need not use the first arm's aliases.
+    final boolean[] array = new boolean[keys.size()];
+    final boolean[] scalar = new boolean[keys.size()];
+    for (final Answer answer : answers) {
+      int i = 0;
+      for (final String key : answer.columns.keySet()) {
+        if (answer.arrayColumns.contains(key))
+          array[i] = true;
+        else if (!answer.untypedNulls.contains(key))
+          scalar[i] = true;
+        i++;
+      }
+    }
+    for (int i = 0; i < keys.size(); i++)
+      if (!scalar[i])
+        (array[i] ? result.arrayColumns : result.untypedNulls).add(keys.get(i));
+    return result;
   }
 
   /**
@@ -4693,7 +4778,17 @@ public class PostgresCatalog {
     if (statement.limit != null && result.size() > statement.limit)
       result = new ArrayList<>(result.subList(0, statement.limit));
 
-    return new Answer(columnsOf(projection, from, columnsByRelation, result), result, !toleratesUnreadableFilter);
+    final Answer answer = new Answer(columnsOf(projection, from, columnsByRelation, result), result, !toleratesUnreadableFilter);
+    for (final ProjectionItem item : projection.items)
+      if (item.expression.isUntypedNull())
+        answer.untypedNulls.add(item.alias);
+      else if (item.expression.projectsArray(ref -> {
+        final FromEntry source = sourceOf(ref, from, columnsByRelation);
+        return source != null ? acceptsColumn(source, ref.name, ArgumentKind.SUBSCRIPT_ARRAY)
+            : outer != null && outer.acceptsColumnArgument(ref, ArgumentKind.SUBSCRIPT_ARRAY);
+      }))
+        answer.arrayColumns.add(item.alias);
+    return answer;
   }
 
   /**
@@ -5022,24 +5117,26 @@ public class PostgresCatalog {
    */
   private static String relationOf(final PostgresCatalogExpression.ColumnReference reference, final List<FromEntry> from,
       final Map<String, Collection<String>> columnsByRelation) {
-    FromEntry owner = null;
-    if (reference.qualifier != null)
-      owner = entryFor(from, reference.qualifier);
-    else
-      for (final FromEntry entry : from) {
-        final Collection<String> columns = columnsByRelation.get(entry.relation);
-        if (columns != null && columns.contains(reference.name)) {
-          owner = entry;
-          break;
-        }
-      }
-
+    final FromEntry owner = sourceOf(reference, from, columnsByRelation);
     if (owner == null || owner.derived != null || owner.function != null)
       return null;
     final Collection<String> declared = columnsByRelation.get(owner.relation);
     // a relation of this catalog, or one that only a statement of the language reads
     return declared != null && (declared == RELATIONS.get(owner.relation) || declared == LANGUAGE_RELATIONS.get(owner.relation))
         && declared.contains(reference.name) ? owner.relation : null;
+  }
+
+  private static FromEntry sourceOf(final PostgresCatalogExpression.ColumnReference reference, final List<FromEntry> from,
+      final Map<String, Collection<String>> columnsByRelation) {
+    if (reference.qualifier != null)
+      return entryFor(from, reference.qualifier);
+    for (final FromEntry entry : from) {
+      final Collection<String> columns = columnsByRelation.get(entry.relation);
+      if (columns != null && (columns.contains(reference.name)
+          || entry.derivedArrays != null && entry.derivedArrays.contains(reference.name)))
+        return entry;
+    }
+    return null;
   }
 
   /** Sample the first non-null value, widening integral columns before the binary writer commits to a width. */
@@ -5491,6 +5588,19 @@ public class PostgresCatalog {
       if (values == null || rowIndex >= values.length)
         return PostgresCatalogExpression.UNKNOWN;
       return values[rowIndex];
+    }
+
+    @Override
+    public boolean acceptsColumnArgument(final PostgresCatalogExpression.ColumnReference reference, final ArgumentKind kind) {
+      final int qualified = reference.qualifier == null ? -1 : entryIndex(from, reference.qualifier);
+      for (int i = 0; i < from.size(); ++i) {
+        if (reference.qualifier != null && qualified != i)
+          continue;
+        final Map<String, Object> columns = row.columnsOf(from, i);
+        if (columns != null && columns.containsKey(reference.name))
+          return !columns.containsKey(reference.name + "\0" + 2) && acceptsColumn(from.get(i), reference.name, kind);
+      }
+      return outer != null && outer.acceptsColumnArgument(reference, kind);
     }
 
     @Override

@@ -1100,6 +1100,114 @@ class PostgresTypeCatalogTest {
     }
 
     @Test
+    void subscriptsOfOrdinaryArraysStartAtOneAndCanBeFiltered() {
+      assertThat(rowsOf("select s.k, t.oid from pg_type t, pg_catalog.generate_subscripts(array[t.oid, 1], 1) as s(k) "
+          + "where t.oid = 23 and s.k > 1")).containsExactly(List.of(2, 23));
+      assertThat(rowsOf("select generate_subscripts from pg_database, generate_subscripts(current_schemas(true), 1)"))
+          .containsExactly(List.of(1), List.of(2));
+    }
+
+    @Test
+    void subscriptsOfMissingDimensionsAndNullsHaveNoRows() {
+      for (final String arguments : List.of("NULL::int[], 1", "ARRAY[1], 2", "ARRAY[1], NULL"))
+        assertThat(rowsOf("select s.k from pg_database, generate_subscripts(" + arguments + ") as s(k)")).isEmpty();
+    }
+
+    @Test
+    void invalidSubscriptArgumentsAreDeclinedBeforeFiltering() {
+      assertThat(resolve("select s.k from pg_database, nosuchschema.generate_subscripts(array[1], 1) as s(k)"))
+          .isSameAs(PostgresCatalog.DECLINED);
+      for (final String arguments : List.of("t.oid, 1", "ARRAY[1], t.typname", "ARRAY[1]", "ARRAY[ARRAY[1]], 1",
+          "NULL, 1", "(NULL), 1", "NULL::int, 1", "ARRAY[1], 2147483648", "ARRAY[1], 1::bigint", "ARRAY[1], t.oid"))
+        assertThat(resolve("select s.k from pg_type t, generate_subscripts(" + arguments + ") as s(k) where t.oid = 0"))
+            .as(arguments).isSameAs(PostgresCatalog.DECLINED);
+    }
+
+    @Test
+    void derivedSubscriptsKeepStrictFiltersAndRejectAmbiguousKeys() {
+      for (final String sql : List.of(
+          "select * from (select oid, typname from pg_type) as s(a, b) where b similar to 'hstore'",
+          "select k from (select typname, array[1] as key from pg_type) s, generate_subscripts(s.key,1) k "
+              + "where s.typname = lookup_something(s.key)",
+          "select k from (select array[1], array[2] from pg_type) s(x,x), generate_subscripts(s.x,1) k",
+          "select k from (select conkey::varchar as a from pg_constraint) s, generate_subscripts(s.a,1) k"))
+        assertThat(resolve(sql)).as(sql).isSameAs(PostgresCatalog.DECLINED);
+    }
+
+    @Test
+    void correlatedUnmodelledArraysAreNotEmptyArrays() {
+      for (final String argument : List.of("coalesce(c.conpfeqop, c.conffeqop)", "(select c.conpfeqop)",
+          "coalesce(c.conbin, c.conbin)", "array[c.confkey]"))
+        assertThat(resolve("select array(select k from generate_subscripts(" + argument + ", 1) k) from pg_constraint c"))
+            .as(argument).isSameAs(PostgresCatalog.DECLINED);
+    }
+
+    @Test
+    void derivedArraysCanHaveNullArmsAndUnrelatedDuplicateColumns() {
+      assertThat(rowsOf("select k from (select null as a union all select array[1,2] from pg_database) s, "
+          + "generate_subscripts(s.a, 1) k order by k")).containsExactly(List.of(1), List.of(2));
+      assertThat(rowsOf("select k from (select \"Keys\" as a from (select array[1] as \"Keys\" from pg_database) x) s, "
+          + "generate_subscripts(s.a, 1) k")).containsExactly(List.of(1));
+      assertThat(rowsOf("select s.datname from (select oid, datname, oid from pg_database) s "
+          + "join pg_database d on d.datname = s.datname")).hasSize(1);
+      assertThat(rowsOf("select s.* from (select oid, datname, oid from pg_database) s "
+          + "join pg_database d on d.datname = s.datname")).singleElement().satisfies(row -> {
+            assertThat(row).hasSize(3);
+            assertThat(row.getFirst()).isEqualTo(row.getLast());
+          });
+    }
+
+    @Test
+    void emptyAggregateAndUnionRetainTheirArrayShape() {
+      assertThat(rowsOf("select k from (select array_agg(attnum) as a from pg_attribute where attrelid = 0) s, "
+          + "generate_subscripts(s.a,1) k")).isEmpty();
+      assertThat(rowsOf("select k from (select indkey from pg_index where indrelid = 0 union all "
+          + "select indkey as b from pg_index where indrelid = 0) s, generate_subscripts(s.indkey,1) k")).isEmpty();
+    }
+
+    @Test
+    void wrappedDimensionsCannotHideBigintOrOid() {
+      final String bound = "select g.j from pg_database d, generate_subscripts(array[7,8], 1) with ordinality s(k, n), "
+          + "generate_subscripts(array[1], %s) g(j)";
+      for (final String dimension : List.of("-s.n", "coalesce(1::bigint, 1)", "coalesce(1, s.n)", "-(1::bigint)"))
+        assertThat(resolve(bound.formatted(dimension))).as(dimension).isSameAs(PostgresCatalog.DECLINED);
+      assertThat(resolve("select array(select k from generate_subscripts(array[1], -t.oid) k) from pg_type t"))
+          .isSameAs(PostgresCatalog.DECLINED);
+      assertThat(rowsOf(bound.formatted("coalesce(s.k, 1)"))).containsExactly(List.of(1));
+    }
+
+    @Test
+    void subscriptDimensionsRespectCatalogTypesAcrossScopes() {
+      assertThat(resolve("select s.k from pg_type t, generate_subscripts(array[1], t.typelem) s(k)"))
+          .isSameAs(PostgresCatalog.DECLINED);
+      assertThat(resolve("select array(select k from generate_subscripts(array[1], t.oid) k) from pg_type t"))
+          .isSameAs(PostgresCatalog.DECLINED);
+      final String bound = "select g.j from pg_database d, generate_subscripts(array[7,8], 1) with ordinality s(k, n), "
+          + "generate_subscripts(array[1], s.%s) g(j)";
+      assertThat(resolve(bound.formatted("n"))).isSameAs(PostgresCatalog.DECLINED);
+      assertThat(rowsOf(bound.formatted("k"))).containsExactly(List.of(1));
+      assertThat(rowsOf("select g.j from pg_type t, generate_subscripts(array[1], t.typlen) g(j) where t.oid = 16"))
+          .containsExactly(List.of(1));
+    }
+
+    @Test
+    void subscriptsRequireAnArrayEvenOnEmptyResults() {
+      assertThat(resolve("select c.oid[1] from pg_class c where c.relname = 'missing'")).isSameAs(PostgresCatalog.DECLINED);
+      assertThat(resolve("select c.oid[NULL] from pg_class c")).isSameAs(PostgresCatalog.DECLINED);
+      assertThat(resolve("select c.conpfeqop[1] from pg_constraint c")).isSameAs(PostgresCatalog.DECLINED);
+      assertThat(resolve("select s.k from pg_constraint c, generate_subscripts(c.conpfeqop, 1) s(k)"))
+          .isSameAs(PostgresCatalog.DECLINED);
+      assertThat(rowsOf("select array[1][NULL] from pg_database")).containsExactly(Collections.singletonList(null));
+    }
+
+    @Test
+    void tableFunctionNamesMayIncludeTheCurrentDatabaseAndPgCatalog() {
+      final String query = "select g.n from pg_database d, %s.pg_catalog.generate_series(1, 2) as g(n)";
+      assertThat(rowsOf(query.formatted("\"" + database.getName() + "\""))).containsExactly(List.of(1L), List.of(2L));
+      assertThat(resolve(query.formatted("other_database"))).isSameAs(PostgresCatalog.DECLINED);
+    }
+
+    @Test
     void constantSeriesOnTheRightUsesTheJoinIndex() {
       assertThat(rowsOf("select t.typname, g.n from pg_type t join generate_series(1, 100000) g(n) on g.n = t.oid"))
           .contains(List.of("int4", 23L));
