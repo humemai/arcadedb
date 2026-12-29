@@ -205,7 +205,7 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("query/postgresql/plan/AlterTablePlan#columnSequenceNamed",
           "finds the serial or identity column whose sequence has the name that a statement wants to give: a name is taken whether the caller can"
               + " read its table or not, and the refusal says only that the name exists"),
-      Map.entry("query/postgresql/plan/CreateIndexPlan#build",
+      Map.entry("query/postgresql/plan/CreateIndexPlan#skipExisting",
           "checks whether an existing name in CREATE INDEX IF NOT EXISTS belongs to an unsettled index. The refusal names no owner"),
       Map.entry("query/postgresql/plan/CreateIndexPlan#neededByReference",
           "rollback must preserve indexes required by foreign keys and link endpoints on every type, including those hidden from the caller"),
