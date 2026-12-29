@@ -1649,6 +1649,18 @@ public class PostgreSQLQueryEngine implements QueryEngine {
           if (entry.getValue() != Thread.currentThread() && sharesIndexes(entry.getKey(), table))
             throw new PostgreSQLEvaluationException("55P03", "an index is being built on the table");
       }
+      // Even the session that issued a failed ALTER must wait when its undo was deferred.
+      // It will restore the old index declarations at either commit or rollback.
+      if (database.isTransactionActive()) {
+        final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContext(database.getDatabasePath());
+        for (int level = context.getTransactionDepth() - 1; level >= 0; level--) {
+          final TransactionContext transaction = context.getTransactionAt(level);
+          if (transaction.isActive() && transaction.getAttachment(OWED) instanceof Owed owed)
+            for (final Change change : owed.changes)
+              if (change.finish() instanceof UndoFailedAlter && sharesIndexes(change.table(), table))
+                throw new PostgreSQLEvaluationException("55P03", "the table awaits rollback of a failed ALTER TABLE");
+        }
+      }
       for (final Object key : engine.heldNames.keySet())
         if (key instanceof PendingIndex pending && sharesIndexes(pending.table(), table))
           requireSettledIndex(database, pending.table(), pending.name());

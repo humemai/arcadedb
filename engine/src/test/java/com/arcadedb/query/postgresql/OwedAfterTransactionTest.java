@@ -181,6 +181,11 @@ class OwedAfterTransactionTest extends TestHelper {
         rows("CREATE TABLE x (i int)");
         assertThatThrownBy(() -> rows("ALTER TABLE t DROP COLUMN b, ADD CHECK (a > 0)"))
             .satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).isEqualTo("23514"));
+        assertThatThrownBy(() -> rows("CREATE UNIQUE INDEX i ON t (a)"))
+            .satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).isEqualTo("55P03"));
+        database.transaction(() -> assertThatThrownBy(() -> rows("CREATE INDEX ib ON t (a)"))
+            .satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).isEqualTo("55P03")), false);
+        rows("CREATE INDEX x_i ON x (i)");
         final var type = database.getSchema().getType("t");
         // After the transaction has ended but before it can restore the old index declarations.
         ((DatabaseInternal) database).getTransaction().addAfterCompletionCallbackIfAbsent("test", () -> {
