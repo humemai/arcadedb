@@ -1621,30 +1621,47 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     return false;
   }
 
-  // Register before looking up an existing index. In particular, two builders must not both see it absent
-  // and have the losing builder drop the winner's index during error cleanup.
+  // Register before looking up an index. A foreign key must protect its parent from the first lookup
+  // until the declaration is installed, even while the child builds its own index or scans its rows.
+  public static final class IndexGuard implements AutoCloseable {
+    private final Database database;
+    private final Set<DocumentType> held = Collections.newSetFromMap(new IdentityHashMap<>());
+    private PostgreSQLQueryEngine engine;
+
+    public IndexGuard(final Database database) {
+      this.database = database;
+    }
+
+    public void hold(final String name, final DocumentType table) {
+      if (engine == null)
+        engine = (PostgreSQLQueryEngine) ((DatabaseInternal) database).getQueryEngine(ENGINE_NAME);
+      synchronized (engine.building) {
+        for (final DocumentType busy : engine.building.keySet())
+          if (!held.contains(busy) && sharesIndexes(busy, table))
+            throw new PostgreSQLEvaluationException("55P03", "an index is being changed on the table");
+        held.add(table);
+        engine.building.put(table, Thread.currentThread());
+      }
+      // A catalog snapshot can predate a DROP followed by CREATE under the same name.
+      if (database.getSchema().getTypeOrNull(name) != table)
+        throw new PostgreSQLEvaluationException("55P03", "the table changed during schema lookup");
+    }
+
+    @Override
+    public void close() {
+      if (engine != null)
+        synchronized (engine.building) {
+          held.forEach(engine.building::remove);
+          held.clear();
+        }
+    }
+  }
+
   public static PostgreSQLResultSet withIndexGuard(final Database database, final Map<String, DocumentType> tables,
       final Supplier<PostgreSQLResultSet> build) {
-    final PostgreSQLQueryEngine engine = (PostgreSQLQueryEngine) ((DatabaseInternal) database).getQueryEngine(ENGINE_NAME);
-    synchronized (engine.building) {
-      for (final DocumentType table : tables.values())
-        for (final DocumentType busy : engine.building.keySet())
-          if (sharesIndexes(busy, table))
-            throw new PostgreSQLEvaluationException("55P03", "an index is being changed on the table");
-      for (final DocumentType table : tables.values())
-        engine.building.put(table, Thread.currentThread());
-    }
-    try {
-      // A catalog snapshot can predate a DROP followed by CREATE under the same name.
-      // Check after registering so a competing DROP cannot replace the table between check and build.
-      for (final var entry : tables.entrySet())
-        if (database.getSchema().getTypeOrNull(entry.getKey()) != entry.getValue())
-          throw new PostgreSQLEvaluationException("55P03", "the table changed during schema lookup");
+    try (final IndexGuard indexes = new IndexGuard(database)) {
+      tables.forEach(indexes::hold);
       return build.get();
-    } finally {
-      synchronized (engine.building) {
-        tables.values().forEach(engine.building::remove);
-      }
     }
   }
 

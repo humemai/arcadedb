@@ -118,7 +118,17 @@ public final class AlterRenamePlan {
     }
     if (!statement.index() && view == null)
       throw new PostgreSQLEvaluationException("42809", "\"" + name + "\" is not a view");
+    if (indexed != null)
+      return PostgreSQLQueryEngine.withIndexGuard(database, Map.of(indexed.getName(), indexed),
+          () -> rename(kind, name, to, indexed, view));
+    return rename(kind, name, to, null, view);
+  }
+
+  private PostgreSQLResultSet rename(final String kind, final String name, final String to, final DocumentType indexed,
+      final Views view) {
     final String from = indexed == null ? null : indexName(indexed, name);
+    if (indexed != null && from == null)
+      throw new PostgreSQLEvaluationException("55P03", "the index changed during schema lookup");
     if (indexed != null)
       PostgreSQLQueryEngine.requireSettledIndexes(database, indexed);
     PostgreSQLQueryEngine.requireNameNotHeld(database, to);

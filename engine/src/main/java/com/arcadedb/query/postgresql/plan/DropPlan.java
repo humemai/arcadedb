@@ -460,13 +460,26 @@ public final class DropPlan {
           continue;
         throw missing("42704", "index", name);
       }
-      PostgreSQLQueryEngine.requireSettledIndexes(database, index.type());
       found.add(index);
     }
     if (dependedOn != null)
       throw dependedOn;
     if (found.isEmpty())
       return answer("DROP INDEX: no such index, nothing to do");
+
+    final Map<String, DocumentType> tables = new LinkedHashMap<>();
+    for (final Found each : found)
+      tables.put(each.type().getName(), each.type());
+    return PostgreSQLQueryEngine.withIndexGuard(database, tables, () -> dropIndexes(found));
+  }
+
+  private PostgreSQLResultSet dropIndexes(final List<Found> found) {
+    for (final Found each : found) {
+      PostgreSQLQueryEngine.requireSettledIndexes(database, each.type());
+      final Found now = findIndex(each.name());
+      if (!each.equals(now) || each.type() != now.type())
+        throw new PostgreSQLEvaluationException("55P03", "the index changed during schema lookup");
+    }
 
     // by type: the names of CREATE INDEX that go, and the indexes of the engine that go with them
     final Map<DocumentType, Set<String>> names = new LinkedHashMap<>();

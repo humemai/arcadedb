@@ -933,6 +933,52 @@ class CreateTableTest extends TestHelper {
   }
 
   @Test
+  void anAlterProtectsTheParentIndexWhileItScansTheChild() {
+    run("CREATE TABLE parent (id int)");
+    run("CREATE UNIQUE INDEX parent_key ON parent (id)");
+    run("CREATE TABLE child (pid int)");
+    run("INSERT INTO parent VALUES (1)");
+    run("INSERT INTO child VALUES (1)");
+    final var parent = database.getSchema().getType("parent");
+    final AtomicBoolean checked = new AtomicBoolean();
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      final AfterRecordReadListener listener = record -> {
+        if (record.asDocument().getTypeName().equals("child") && checked.compareAndSet(false, true))
+          try {
+            other.submit(() -> assertThatThrownBy(() -> PostgreSQLQueryEngine.requireSettledIndexes(database, parent))
+                .satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).isEqualTo("55P03"))).get(10, TimeUnit.SECONDS);
+          } catch (final Exception failure) {
+            throw new AssertionError(failure);
+          }
+        return record;
+      };
+      database.getEvents().registerListener(listener);
+      try {
+        run("ALTER TABLE child ADD FOREIGN KEY (pid) REFERENCES parent (id)");
+      } finally {
+        database.getEvents().unregisterListener(listener);
+      }
+    }
+    assertThat(checked).isTrue();
+    assertState("DROP INDEX parent_key", "2BP01");
+    assertState("INSERT INTO child VALUES (2)", "23503");
+  }
+
+  @Test
+  void aSecondSchemaStatementCannotDropOrRenameAnIndexBeingChanged() {
+    run("CREATE TABLE t (a int)");
+    run("CREATE UNIQUE INDEX i ON t (a)");
+    try (final var guard = new PostgreSQLQueryEngine.IndexGuard(database)) {
+      guard.hold("t", database.getSchema().getType("t"));
+      assertState("DROP INDEX i", "55P03");
+      assertState("ALTER INDEX i RENAME TO j", "55P03");
+    }
+    run("ALTER INDEX i RENAME TO j");
+    run("DROP INDEX j");
+    run("INSERT INTO t VALUES (1), (1)");
+  }
+
+  @Test
   void aPrimaryKeyScanExcludesAConcurrentBuildBeforeTheConstraintIsDeclared() {
     run("CREATE TABLE t (a int)");
     run("INSERT INTO t VALUES (1)");

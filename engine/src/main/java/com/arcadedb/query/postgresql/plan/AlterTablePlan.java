@@ -143,6 +143,7 @@ public final class AlterTablePlan {
   private final AlterTableStatement statement;
   private final Parameters          parameters;
   private final CreateTablePlan     declarations;
+  private final PostgreSQLQueryEngine.IndexGuard indexes;
   /** how to take back each change of the schema, the last one first */
   private final Deque<Runnable>     undo             = new ArrayDeque<>();
   /** the counters of serial columns whose default the statement replaced, dropped once the change is final */
@@ -162,6 +163,7 @@ public final class AlterTablePlan {
     this.statement = statement;
     this.parameters = parameters;
     this.declarations = new CreateTablePlan(database, catalog, null);
+    this.indexes = new PostgreSQLQueryEngine.IndexGuard(database);
   }
 
   /** Changes the table; the answer has no column and no row. */
@@ -181,7 +183,12 @@ public final class AlterTablePlan {
     // a user who may not read the table is not told what is wrong with the change (fork issue #361)
     return ReadPermission.withoutDescribing(database, table.name(),
         statement.table().get(statement.table().size() - 1).value(), "",
-        () -> PostgreSQLQueryEngine.withIndexGuard(database, Map.of(table.name(), table.documentType()), () -> guardedChange(table)));
+        () -> {
+          try (indexes) {
+            indexes.hold(table.name(), table.documentType());
+            return guardedChange(table);
+          }
+        });
   }
 
   private PostgreSQLResultSet guardedChange(final Table table) {
@@ -2404,7 +2411,7 @@ public final class AlterTablePlan {
     final String name = constraintName(table, constraint, table.name() + "_" + String.join("_", properties) + "_fkey");
     final CreateTablePlan keys = new CreateTablePlan(database, current, null);
     final ForeignKey key = keys.checkedKey(table.name(), referring, List.of(),
-        new CreateTablePlan.ForeignKey(properties, name, constraint.reference()), name);
+        new CreateTablePlan.ForeignKey(properties, name, constraint.reference()), name, this.indexes);
     CreateTablePlan.requireNoGeneratedAction(key, GeneratedColumn.of(type));
 
     final Object before = type.getCustomValue(ForeignKey.CUSTOM_KEY);
