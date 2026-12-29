@@ -719,11 +719,23 @@ class CreateTableTest extends TestHelper {
   }
 
   @Test
+  void aNestedBuildCannotMissDuplicatesInItsCallersNewTable() {
+    database.begin();
+    run("CREATE TABLE p (x int)");
+    run("INSERT INTO p VALUES (1), (1)");
+    database.transaction(() -> assertState("CREATE UNIQUE INDEX i ON p (x)", "0A000"), false);
+    run("INSERT INTO p VALUES (2)");
+    database.commit();
+    assertThat(database.countType("p", false)).isEqualTo(3);
+    assertThat(database.getSchema().getType("p").getAllIndexes(false)).isEmpty();
+  }
+
+  @Test
   void aTableAndItsIndexCanBeCreatedAtDifferentTransactionLevels() {
     database.begin();
     run("CREATE TABLE p (x int)");
-    run("INSERT INTO p VALUES (1)");
     database.transaction(() -> run("CREATE UNIQUE INDEX i ON p (x)"), false);
+    run("INSERT INTO p VALUES (1)");
     run("CREATE TABLE c (x int REFERENCES p (x))");
     database.transaction(() -> run("CREATE TABLE q (x int)"), false);
     run("CREATE UNIQUE INDEX j ON q (x)");

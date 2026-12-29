@@ -2014,14 +2014,23 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   // Unique builds inspect committed rows before applying the caller's changes. On a populated table that can
   // both reject a key that the migration just removed and miss a conflict until commit.
   private void checkIndexBuild(final DocumentType table, final CreateIndexStatement create) {
-    if (!database.isTransactionActive() || createdByTransaction(table))
+    if (!database.isTransactionActive())
       return;
     final IntHashSet buckets = new IntHashSet();
     table.getBucketIds(true).forEach(buckets::add);
     final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContext(database.getDatabasePath());
+    final boolean newTable = createdByTransaction(table);
     for (int level = 0; level < context.getTransactionDepth(); level++) {
       final TransactionContext transaction = context.getTransactionAt(level);
       if (!transaction.isActive())
+        continue;
+      // A nested build cannot see an enclosing level's pending rows. A later write there can also
+      // make the same commit fail on every retry when the engine reconciles the newly registered index.
+      if (level < context.getTransactionDepth() - 1 && transaction.hasChangesInFiles(buckets))
+        throw new PostgreSQLFeatureNotSupportedException("CREATE INDEX after changing rows of the table in an enclosing"
+            + " transaction is not supported by the postgresql language (" + create.position() + ")",
+            "Build the index in the transaction that changed the rows or commit the changes first");
+      if (newTable)
         continue;
       if (create.unique() && transaction.hasChangesInFiles(buckets))
         throw new PostgreSQLFeatureNotSupportedException("CREATE UNIQUE INDEX after changing rows of an existing table in the"

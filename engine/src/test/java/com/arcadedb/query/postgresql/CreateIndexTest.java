@@ -207,12 +207,15 @@ class CreateIndexTest extends TestHelper {
     assertState("INSERT INTO memory (id) VALUES (5)", "23505");
   }
 
-  @Test
-  void aNestedBuildAlsoChecksWritesOfItsCaller() {
+  @ParameterizedTest
+  @ValueSource(strings = { "CREATE UNIQUE INDEX i ON person (id)", "CREATE INDEX i ON person (id)" })
+  void aNestedBuildAlsoChecksWritesOfItsCaller(final String statement) {
     database.begin();
     run("INSERT INTO person (id) VALUES (1)");
-    database.transaction(() -> assertState("CREATE UNIQUE INDEX i ON person (id)", "0A000"), false);
-    database.rollback();
+    database.transaction(() -> assertState(statement, "0A000"), false);
+    run("INSERT INTO person (id) VALUES (2)");
+    database.commit();
+    assertThat(values("SELECT id FROM person", "id")).hasSize(2);
   }
 
   @ParameterizedTest
