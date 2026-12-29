@@ -663,7 +663,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     /** Whether {@code other}, which failed, has to be done first. */
     boolean waitsFor(final Step other) {
       return table == null || other.table == null || table == other.table
-          || work instanceof UndoIndex undo && undo.plan().maySupportReferenceFrom(other.table);
+          || work instanceof UndoIndex undo && undo.plan().maySupportReferenceFrom(other.table)
+          || work instanceof AlterRenamePlan.UndoIndexRename rename && rename.mayRecoverNameAfter(other.table);
     }
   }
 
@@ -1068,10 +1069,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       for (final Iterator<Step> steps = left.iterator(); steps.hasNext(); ) {
         final Step step = steps.next();
         try {
-          // A postponed change on another table might still free the name. Once all later changes
-          // have been undone, a surviving relation keeps the name as usual.
-          if (failed.stream().anyMatch(step::waitsFor) || (!failed.isEmpty()
-              && step.work() instanceof AlterRenamePlan.UndoIndexRename rename && rename.originalNameTaken())) {
+          if (failed.stream().anyMatch(step::waitsFor)) {
             // Keep the index's changes and releases in order. A waiting view or comment
             // must not turn a failure on one table into a barrier for every other table.
             if (step.work() instanceof UndoIndex || step.work() instanceof AlterRenamePlan.UndoIndexRename)

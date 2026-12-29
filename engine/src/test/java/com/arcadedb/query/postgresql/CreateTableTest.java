@@ -1022,7 +1022,7 @@ class CreateTableTest extends TestHelper {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = { "", "CREATE VIEW v AS SELECT 1 AS n", "COMMENT ON TABLE t IS 'new'" })
+  @ValueSource(strings = { "", "CREATE VIEW v AS SELECT 1 AS n", "COMMENT ON TABLE t IS 'new'", "CREATE TABLE i (n int)" })
   void anUnrelatedTableAwaitingRestoreDoesNotDelayIndexRollback(final String change) throws Exception {
     run("CREATE TABLE t (a int)");
     run("CREATE TABLE x (a int)");
@@ -1033,6 +1033,8 @@ class CreateTableTest extends TestHelper {
       run(change);
     run("DROP TABLE x");
     try (final var other = Executors.newSingleThreadExecutor()) {
+      if (change.startsWith("CREATE TABLE"))
+        other.submit(() -> run("INSERT INTO i VALUES (1)")).get(30, TimeUnit.SECONDS);
       other.submit(() -> run("CREATE TABLE x (n int)")).get(30, TimeUnit.SECONDS);
       run("ROLLBACK");
       try {

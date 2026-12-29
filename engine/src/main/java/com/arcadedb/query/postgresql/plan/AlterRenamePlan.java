@@ -97,8 +97,11 @@ public final class AlterRenamePlan {
 
   /** Another table, view, or constraint created in the same transaction may still have the original name. */
   public record UndoIndexRename(Database database, DocumentType table, String from, Runnable back) implements Runnable {
-    public boolean originalNameTaken() {
-      return AlterTablePlan.relationThere(database, from);
+    public boolean mayRecoverNameAfter(final DocumentType pending) {
+      // A table that survived its own rollback keeps the name. An unrelated restore cannot release it.
+      // For a view, sequence, or constraint the owner may be unknown, so wait while the name is taken.
+      final DocumentType holder = database.getSchema().getTypeOrNull(from);
+      return holder != null ? holder == pending : AlterTablePlan.relationThere(database, from);
     }
 
     @Override
