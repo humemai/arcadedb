@@ -665,6 +665,13 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     }
   }
 
+  private record UndoFailedAlter(AlterTablePlan plan) implements Runnable {
+    @Override
+    public void run() {
+      plan.takeBack();
+    }
+  }
+
   private record UndoIndex(CreateIndexPlan plan) implements Runnable {
     @Override
     public void run() {
@@ -884,11 +891,26 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     /** What is to do for the changes, now that it is known whether the outermost transaction committed. */
     private Deque<Step> owedSteps() {
       final Deque<Step> left = new ArrayDeque<>();
+      Set<DocumentType> restoring = null;
+      if (committed)
+        for (final Change change : changes)
+          if (change.finish() instanceof UndoFailedAlter) {
+            if (restoring == null)
+              restoring = Collections.newSetFromMap(new IdentityHashMap<>());
+            restoring.add(change.table());
+          }
+      Deque<Step> afterRestore = null;
       for (final Change change : changes) {
         final Runnable work = committed ? change.finish() : change.back() instanceof ToSavepoint ? null : change.back();
-        if (committed && work instanceof Release release && release.name() instanceof PendingIndex) {
-          // A committed index needs no take-back. It must not wait behind unrelated schema work.
-          release.run();
+        if (committed && work instanceof Release release && release.name() instanceof PendingIndex pending) {
+          // A committed index needs no take-back. Only a failed ALTER can still restore this table's
+          // declarations on commit. Release its holds after the last such undo, including on a retry.
+          if (restoring != null && restoring.contains(pending.table())) {
+            if (afterRestore == null)
+              afterRestore = new ArrayDeque<>();
+            afterRestore.addLast(new Step(pending.table(), release));
+          } else
+            release.run();
           continue;
         }
         if (work != null)
@@ -899,6 +921,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
             // Index rollback checks dependencies across tables. A child drop awaiting retry must run first.
             left.addFirst(new Step(work instanceof UndoIndex ? null : change.table(), work));
       }
+      if (afterRestore != null)
+        left.addAll(afterRestore);
       if (witness != null) {
         final RID told = witness;
         left.addLast(new Step(null, () -> CommitWitnesses.delete(database.getWrappedDatabaseInstance(), told)));
@@ -1284,7 +1308,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
           // failed statement changed: it then happens after a rollback, and after a commit of the caller too
           if (plan.takeBackPending() && database.isTransactionActive())
             // as the change itself, not over rows that the transaction still has pending
-            owed().add(new Change(plan::takeBack, plan::takeBack, plan.table(), true, false));
+            owed().add(new Change(plan::takeBack, new UndoFailedAlter(plan), plan.table(), true, false));
           else if (plan.takeBackPending())
             complete(plan::takeBack);
           throw e;

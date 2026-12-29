@@ -1181,6 +1181,8 @@ public final class AlterTablePlan {
       undo.peek().run();
       undo.remove();
     }
+    // A fully undone statement no longer owns any serial counters to retire at commit.
+    replacedCounters.clear();
   }
 
   /** Once the change is final, because it was made outside a transaction or its transaction committed. */

@@ -866,6 +866,29 @@ class CreateTableTest extends TestHelper {
     run("CREATE UNIQUE INDEX child_i ON child (a)");
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = { true, false })
+  void aFailedSerialAlterDoesNotHoldTheTableOrAbortAnUnrelatedWrite(final boolean nested) throws Exception {
+    run("CREATE TABLE t (id serial, v int)");
+    run("INSERT INTO t (v) VALUES (-1)");
+    run("CREATE TABLE o (i int)");
+    database.begin();
+    run("INSERT INTO o VALUES (1)");
+    if (nested)
+      assertThatThrownBy(() -> database.transaction(() ->
+          run("ALTER TABLE t ALTER COLUMN id SET DEFAULT 5, ADD CHECK (v > 0)"), false))
+          .satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).isEqualTo("23514"));
+    else
+      assertState("ALTER TABLE t DROP COLUMN id, ADD CHECK (v > 0)", "23514");
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      other.submit(() -> run("CREATE INDEX i ON t (v)")).get(30, TimeUnit.SECONDS);
+    }
+    database.commit();
+    assertThat(database.countType("o", false)).isOne();
+    run("INSERT INTO t (v) VALUES (2)");
+    assertThat(database.countType("t", false)).isEqualTo(2);
+  }
+
   @Test
   void anUncommittedConstraintCannotSupplyAnotherSessionsIndex() throws Exception {
     run("CREATE TABLE t (a int)");

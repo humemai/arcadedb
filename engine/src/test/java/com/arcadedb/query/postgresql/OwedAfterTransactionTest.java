@@ -169,6 +169,45 @@ class OwedAfterTransactionTest extends TestHelper {
   }
 
   @Test
+  void anAlterThatStillOwesAnIndexRestoreKeepsTheHoldThroughCommit() throws Exception {
+    rows("CREATE TABLE t (a int, b int)");
+    rows("CREATE INDEX ib ON t (b)");
+    rows("INSERT INTO t VALUES (-1, 1)");
+    final AtomicBoolean held = new AtomicBoolean();
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      other.submit(() -> rows("BEGIN")).get(10, TimeUnit.SECONDS);
+      try {
+        database.begin();
+        rows("CREATE TABLE x (i int)");
+        assertThatThrownBy(() -> rows("ALTER TABLE t DROP COLUMN b, ADD CHECK (a > 0)"))
+            .satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).isEqualTo("23514"));
+        final var type = database.getSchema().getType("t");
+        // After the transaction has ended but before it can restore the old index declarations.
+        ((DatabaseInternal) database).getTransaction().addAfterCompletionCallbackIfAbsent("test", () -> {
+          try {
+            held.set(other.submit(() -> {
+              try {
+                PostgreSQLQueryEngine.requireSettledIndexes(database, type);
+                return false;
+              } catch (final RuntimeException failure) {
+                return "55P03".equals(PostgreSQLErrors.sqlState(failure));
+              }
+            }).get(10, TimeUnit.SECONDS));
+          } catch (final Exception failure) {
+            throw new AssertionError(failure);
+          }
+        });
+        database.commit();
+        assertThat(held).isTrue();
+        other.submit(() -> rows("CREATE UNIQUE INDEX i ON t (a)")).get(10, TimeUnit.SECONDS);
+      } finally {
+        other.submit(() -> rows("ROLLBACK")).get(10, TimeUnit.SECONDS);
+      }
+    }
+    rows("DROP INDEX ib");
+  }
+
+  @Test
   void aCommittedIndexDoesNotWaitForTheNextAutocommitStatement() throws Exception {
     rows("CREATE TABLE t (id integer)");
     rows("CREATE INDEX i ON t (id)");
