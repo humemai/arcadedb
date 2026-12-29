@@ -117,6 +117,15 @@ abstract class PostgresCatalogExpression {
    * tree, and a chain a statement makes as long as it likes is not walked either.
    */
   private int nodes = 1;
+  /** A cast can leave a value unchanged but still determine whether it is an array or an integer. */
+  private String castType;
+  private boolean chainedCast;
+
+  private void recordCast(final String type) {
+    // The evaluator does not perform intermediate conversions. A final cast cannot prove the original shape.
+    chainedCast |= castType != null;
+    castType = type;
+  }
 
   /** Supplies the column values of the row being evaluated, and the session values around it. */
   interface Resolver {
@@ -126,6 +135,11 @@ abstract class PostgresCatalogExpression {
      * @return the column's value, or {@link #UNKNOWN} when no relation in this query has such a column
      */
     Object column(String qualifier, String name);
+
+    /** A NULL column value alone cannot tell an array from an unmodelled column or a scalar. */
+    default boolean acceptsColumnArgument(final ColumnReference reference, final ArgumentKind kind) {
+      return false;
+    }
 
     /**
      * @return the value of a niladic session function ({@code current_schema}, {@code current_user}, ...),
@@ -327,7 +341,11 @@ abstract class PostgresCatalogExpression {
 
   /** The shapes a table function can check before there is a row to evaluate its arguments against. */
   enum ArgumentKind {
-    ARRAY, INTEGER;
+    ARRAY, SUBSCRIPT_ARRAY, INTEGER, DIMENSION;
+
+    boolean isArray() {
+      return this == ARRAY || this == SUBSCRIPT_ARRAY;
+    }
 
     boolean accepts(final Object value) {
       if (value == UNKNOWN)
@@ -336,14 +354,71 @@ abstract class PostgresCatalogExpression {
         return true;
       // PostgreSQL flattens every dimension. This evaluator only expands one, so reject
       // nested values whether they came from a literal, a subquery, or a bound row.
-      if (this == ARRAY)
+      if (isArray())
         return value instanceof List<?> elements && elements.stream().noneMatch(List.class::isInstance);
-      return value instanceof Long || value instanceof Integer || value instanceof Short || value instanceof Byte;
+      if (!(value instanceof Long || value instanceof Integer || value instanceof Short || value instanceof Byte))
+        return false;
+      final Number number = (Number) value;
+      return this != DIMENSION || number.longValue() == number.intValue();
     }
   }
 
-  /** For arguments reading a preceding FROM entry only. Independent expressions use the ordinary evaluator once. */
+  final boolean isUncast() {
+    return castType == null;
+  }
+
+  final boolean isUntypedNull() {
+    return this instanceof Literal literal && literal.value == null && castType == null;
+  }
+
+  /** Keep array shape when a derived SELECT has no non-null sample, independently of its wire representation. */
+  final boolean projectsArray(final BiPredicate<ColumnReference, ArgumentKind> column) {
+    // A cast can type a NULL literal, but it cannot supply an unmodelled column or flatten nested arrays.
+    if (chainedCast || castType != null && !"[]".equals(castType))
+      return false;
+    if (this instanceof Literal literal)
+      return literal.value == null && "[]".equals(castType);
+    if (this instanceof ColumnReference reference)
+      return column.test(reference, ArgumentKind.SUBSCRIPT_ARRAY);
+    if (this instanceof AggregateCall aggregate)
+      return "array_agg".equals(aggregate.name) && aggregate.argument != null && aggregate.argument.knownScalarElement(column);
+    // ARRAY(SELECT ...) can accumulate arrays. Its output values alone cannot establish one dimension.
+    if (this instanceof Subquery)
+      return false;
+    if (this instanceof FunctionCall function && "current_schemas".equals(function.name))
+      return true;
+    if (this instanceof FunctionCall call && "coalesce".equals(call.name)) {
+      // Two arbitrary arrays need not have compatible element types. Only a repeated reference
+      // (possibly with untyped NULLs) proves the same input without doing SQL coercion.
+      ColumnReference first = null;
+      for (final PostgresCatalogExpression argument : call.arguments) {
+        if (argument.isUntypedNull())
+          continue;
+        if (!(argument instanceof ColumnReference ref) || !argument.isUncast() || !argument.projectsArray(column))
+          return false;
+        if (first != null && (!first.name.equals(ref.name) || !java.util.Objects.equals(first.qualifier, ref.qualifier)))
+          return false;
+        first = ref;
+      }
+      return first != null;
+    }
+    return this instanceof ArrayConstructor array && (!array.elements.isEmpty() || "[]".equals(castType))
+        && array.elements.stream().allMatch(element -> element.knownScalarElement(column));
+  }
+
+  // A scalar subquery or CASE may produce a NULL array. Seeing a null value does not prove a scalar element.
+  private boolean knownScalarElement(final BiPredicate<ColumnReference, ArgumentKind> column) {
+    // Only integer constructors are modelled. Mixed types need PostgreSQL's coercion rules.
+    if (chainedCast || castType != null && !Set.of("int", "int4", "integer", "int2", "smallint", "int8", "bigint", "oid").contains(castType))
+      return false;
+    return this instanceof Literal literal && ArgumentKind.INTEGER.accepts(literal.value)
+        || this instanceof ColumnReference ref && column.test(ref, ArgumentKind.INTEGER);
+  }
+
+  /** Check bound columns and all branches of a dimension, even those skipped by short-circuit evaluation. */
   final boolean canBind(final ArgumentKind kind, final BiPredicate<ColumnReference, ArgumentKind> column) {
+    if (kind == ArgumentKind.DIMENSION && (chainedCast || castType != null && !Set.of("int", "int4", "integer", "int2", "smallint").contains(castType)))
+      return false;
     if (this instanceof ColumnReference reference)
       return column.test(reference, kind);
     if (this instanceof Literal literal)
@@ -351,9 +426,9 @@ abstract class PostgresCatalogExpression {
     if (this instanceof ArrayConstructor array)
       // Only bind one-dimensional integer constructors. An array-valued element would require
       // multidimensional flattening and mixed element types would require SQL coercion.
-      return kind == ArgumentKind.ARRAY && array.elements.stream().allMatch(e -> e.canBind(ArgumentKind.INTEGER, column));
+      return kind.isArray() && array.elements.stream().allMatch(e -> e.canBind(ArgumentKind.INTEGER, column));
     if (this instanceof Negate negate)
-      return kind != ArgumentKind.ARRAY && negate.operand.canBind(ArgumentKind.INTEGER, column);
+      return !kind.isArray() && negate.operand.canBind(kind, column);
     if (this instanceof FunctionCall call && "coalesce".equals(call.name))
       return !call.arguments.isEmpty() && call.arguments.stream().allMatch(e -> e.canBind(kind, column));
     return false;
@@ -990,7 +1065,7 @@ abstract class PostgresCatalogExpression {
    * {@code generate_subscripts(array, 1)}: the subscripts of the array, which start at 1 for an array and at 0 for an
    * {@code int2vector} or {@code oidvector} such as {@code pg_index.indkey}, as in PostgreSQL.
    */
-  private static final class GenerateSubscripts extends SetReturning {
+  static final class GenerateSubscripts extends SetReturning {
     private final PostgresCatalogExpression dimension;
 
     GenerateSubscripts(final PostgresCatalogExpression array, final PostgresCatalogExpression dimension) {
@@ -1013,7 +1088,11 @@ abstract class PostgresCatalogExpression {
 
     @Override
     Object element(final List<?> list, final int position) {
-      return list instanceof PostgresCatalogIndexes.Vector ? position : position + 1;
+      return firstSubscript(list) + position;
+    }
+
+    static int firstSubscript(final List<?> list) {
+      return list instanceof PostgresCatalogIndexes.Vector ? 0 : 1;
     }
   }
 
@@ -1729,12 +1808,23 @@ abstract class PostgresCatalogExpression {
       final Object position = index.evaluate(resolver);
       if (value == UNKNOWN || position == UNKNOWN)
         return UNKNOWN;
-      if (!(value instanceof List<?> list) || !(position instanceof Number n))
+      // A NULL operand or an empty probe row still requires a valid integer subscript.
+      if ((value == null || position == null) && !index.canBind(ArgumentKind.DIMENSION, resolver::acceptsColumnArgument))
+        return UNKNOWN;
+      if (value == null) {
+        final boolean array = operand.projectsArray(resolver::acceptsColumnArgument);
+        return array ? null : UNKNOWN;
+      }
+      if (!(value instanceof List<?> list))
+        return UNKNOWN;
+      if (position == null)
+        return null;
+      if (!(position instanceof Number n))
         return UNKNOWN;
 
       // PostgreSQL arrays are 1-based by default, which is the base a catalog query uses - but for int2vector and oidvector, the
       // arrays an index keeps its key columns in, which start at 0: psqlodbc subscripts indkey[attnum - 1]
-      final int i = n.intValue() - (list instanceof PostgresCatalogIndexes.Vector ? 0 : 1);
+      final int i = n.intValue() - GenerateSubscripts.firstSubscript(list);
       return i < 0 || i >= list.size() ? null : list.get(i);
     }
   }
@@ -2077,6 +2167,8 @@ abstract class PostgresCatalogExpression {
             operand = new FunctionCall(castType, List.of(operand));
           else if (isKeyArray(castType, operand))
             operand = new FunctionCall(KEYS_AS_TEXT, List.of(operand));
+          else
+            operand.recordCast(castType);
         } else if (token != null && token.isSymbol("[")) {
           ++position;
           final PostgresCatalogExpression index = parseExpression();
@@ -2097,7 +2189,7 @@ abstract class PostgresCatalogExpression {
      * Consumes a type name after {@code ::}, including {@code varchar(10)} and {@code text[]}.
      *
      * @return the bare type name in lower case, {@link #COMPOUND_CAST_TYPE} when it carried a length
-     * modifier, an array suffix or more than one word - none of which an OID-alias type ever does - or null
+     * modifier or more than one word, {@code []} for an array suffix, or null
      * when what follows the {@code ::} is not a type name at all
      */
     private String skipCastType() {
@@ -2141,7 +2233,7 @@ abstract class PostgresCatalogExpression {
         ++position;
         if (!skipSymbol("]"))
           return null;
-        name = COMPOUND_CAST_TYPE;
+        name = "[]";
       }
 
       return name;
@@ -2255,8 +2347,12 @@ abstract class PostgresCatalogExpression {
       final String castType = skipCastType();
       if (castType == null || !skipSymbol(")"))
         return null;
-      return LOOKUP_CASTS.contains(castType) ? new FunctionCall(castType, List.of(operand))
-          : isKeyArray(castType, operand) ? new FunctionCall(KEYS_AS_TEXT, List.of(operand)) : operand;
+      if (LOOKUP_CASTS.contains(castType))
+        return new FunctionCall(castType, List.of(operand));
+      if (isKeyArray(castType, operand))
+        return new FunctionCall(KEYS_AS_TEXT, List.of(operand));
+      operand.recordCast(castType);
+      return operand;
     }
 
     /**
