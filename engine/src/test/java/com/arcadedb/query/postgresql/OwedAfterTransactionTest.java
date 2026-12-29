@@ -145,17 +145,25 @@ class OwedAfterTransactionTest extends TestHelper {
   }
 
   @Test
-  void aTransactionStartedByACompletionCallbackRecognizesItsOwnIndex() {
+  void aTransactionStartedByACompletionCallbackRecognizesItsOwnIndex() throws Exception {
     rows("CREATE TABLE t (id integer)");
     rows("CREATE INDEX i ON t (id)");
+    final FutureTask<Void> rename = new FutureTask<>(() -> {
+      database.transaction(() -> {
+        rows("ALTER INDEX i RENAME TO j");
+        rows("ALTER INDEX j RENAME TO k");
+      });
+      return null;
+    });
     database.begin();
-    ((DatabaseInternal) database).getTransaction().addAfterCompletionCallbackIfAbsent("rename", () ->
-        database.transaction(() -> {
-          rows("ALTER INDEX i RENAME TO j");
-          rows("ALTER INDEX j RENAME TO k");
-        }));
-    database.commit();
-    // Exceptions in callbacks are logged, so check the committed result outside the callback.
+    ((DatabaseInternal) database).getTransaction().addAfterCompletionCallbackIfAbsent("rename", rename);
+    // Commit runs callbacks under the read lock. Take the write lock first so the two renames can reenter it.
+    database.executeInWriteLock(() -> {
+      database.commit();
+      return null;
+    });
+    // Surface the original exception if the synchronous callback failed.
+    rename.get(0, TimeUnit.SECONDS);
     rows("DROP INDEX k");
     assertThat(database.getSchema().getType("t").getPolymorphicIndexByProperties("id")).isNull();
   }
