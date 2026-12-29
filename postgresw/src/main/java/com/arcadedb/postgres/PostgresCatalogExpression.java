@@ -119,6 +119,13 @@ abstract class PostgresCatalogExpression {
   private int nodes = 1;
   /** A cast can leave a value unchanged but still determine whether it is an array or an integer. */
   private String castType;
+  private boolean chainedCast;
+
+  private void recordCast(final String type) {
+    // The evaluator does not perform intermediate conversions. A final cast cannot prove the original shape.
+    chainedCast |= castType != null;
+    castType = type;
+  }
 
   /** Supplies the column values of the row being evaluated, and the session values around it. */
   interface Resolver {
@@ -363,7 +370,7 @@ abstract class PostgresCatalogExpression {
   /** Keep array shape when a derived SELECT has no non-null sample, independently of its wire representation. */
   final boolean projectsArray(final BiPredicate<ColumnReference, ArgumentKind> column) {
     // A cast can type a NULL literal, but it cannot supply an unmodelled column or flatten nested arrays.
-    if (castType != null && !"[]".equals(castType))
+    if (chainedCast || castType != null && !"[]".equals(castType))
       return false;
     if (this instanceof Literal literal)
       return literal.value == null && "[]".equals(castType);
@@ -387,19 +394,20 @@ abstract class PostgresCatalogExpression {
       }
       return array;
     }
-    return this instanceof ArrayConstructor array && array.elements.stream().allMatch(element -> element.knownScalarElement(column));
+    return this instanceof ArrayConstructor array && (!array.elements.isEmpty() || "[]".equals(castType))
+        && array.elements.stream().allMatch(element -> element.knownScalarElement(column));
   }
 
   // A scalar subquery or CASE may produce a NULL array. Seeing a null value does not prove a scalar element.
   private boolean knownScalarElement(final BiPredicate<ColumnReference, ArgumentKind> column) {
-    if ("[]".equals(castType))
+    if (chainedCast || "[]".equals(castType))
       return false;
     return this instanceof Literal || this instanceof ColumnReference ref && column.test(ref, ArgumentKind.INTEGER);
   }
 
   /** Check bound columns and all branches of a dimension, even those skipped by short-circuit evaluation. */
   final boolean canBind(final ArgumentKind kind, final BiPredicate<ColumnReference, ArgumentKind> column) {
-    if (kind == ArgumentKind.DIMENSION && castType != null && !Set.of("int", "int4", "integer", "int2", "smallint").contains(castType))
+    if (kind == ArgumentKind.DIMENSION && (chainedCast || castType != null && !Set.of("int", "int4", "integer", "int2", "smallint").contains(castType)))
       return false;
     if (this instanceof ColumnReference reference)
       return column.test(reference, kind);
@@ -2147,7 +2155,7 @@ abstract class PostgresCatalogExpression {
           else if (isKeyArray(castType, operand))
             operand = new FunctionCall(KEYS_AS_TEXT, List.of(operand));
           else
-            operand.castType = castType;
+            operand.recordCast(castType);
         } else if (token != null && token.isSymbol("[")) {
           ++position;
           final PostgresCatalogExpression index = parseExpression();
@@ -2330,7 +2338,7 @@ abstract class PostgresCatalogExpression {
         return new FunctionCall(castType, List.of(operand));
       if (isKeyArray(castType, operand))
         return new FunctionCall(KEYS_AS_TEXT, List.of(operand));
-      operand.castType = castType;
+      operand.recordCast(castType);
       return operand;
     }
 

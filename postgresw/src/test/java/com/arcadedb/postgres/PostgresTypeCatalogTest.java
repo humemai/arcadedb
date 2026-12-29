@@ -1135,6 +1135,20 @@ class PostgresTypeCatalogTest {
     }
 
     @Test
+    void subscriptInputsMustBeUnambiguousAndTyped() {
+      assertThat(resolve("select s.x from (select oid as x, datname as x, datdba as x from pg_database) s(a) "
+          + "join pg_database d on d.oid = s.a")).isSameAs(PostgresCatalog.DECLINED);
+      for (final String argument : List.of("array[]", "null::int::int[]", "cast(cast(null as int) as int[])",
+          "d.indkey::text::int2[]")) {
+        assertThat(resolve("select k from pg_index d, generate_subscripts(" + argument + ", 1) k"))
+            .as(argument).isSameAs(PostgresCatalog.DECLINED);
+        assertThat(resolve("select k from (select " + argument + " as keys from pg_index d) s, "
+            + "generate_subscripts(s.keys, 1) k")).as(argument).isSameAs(PostgresCatalog.DECLINED);
+      }
+      assertThat(rowsOf("select k from pg_database, generate_subscripts(array[]::int[], 1) k")).isEmpty();
+    }
+
+    @Test
     void wrappedNullArraysAreNotScalarElements() {
       assertThat(PostgresCatalog.resolveForStatement("select conname from pg_constraint where contype = 'p'",
           database, USER, null, true).rows).isNotEmpty();
