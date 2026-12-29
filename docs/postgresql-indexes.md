@@ -1,6 +1,8 @@
 # Choosing indexes for PostgreSQL queries in ArcadeDB
 
-Use the `postgresql` language in the HumemAI fork on `feat/postgresql-prototype`. Run these statements in order in a fresh database with autocommit on. An index on an existing table must be created outside a transaction block.
+Use the `postgresql` language in the HumemAI fork on `feat/postgresql-prototype`. Run these statements in order in a fresh database with autocommit on.
+
+A migration can also run `CREATE INDEX` inside a transaction on an existing table. If the migration rolls back, ArcadeDB removes the new index. Other sessions can see it before commit, so a unique index can reject a concurrent insert even if the migration later rolls back. Keep `CREATE INDEX CONCURRENTLY` outside the transaction. See [PostgreSQL differences](postgresql-differences.md#create-index).
 
 ## Start with the constraints
 

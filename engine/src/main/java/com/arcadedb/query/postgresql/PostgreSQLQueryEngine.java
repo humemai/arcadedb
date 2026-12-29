@@ -1239,7 +1239,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
           requireOutsideBlock(state);
         TransactionClock.now(database);
         final CreateIndexPlan plan = new CreateIndexPlan(database, catalog(), create);
-        final PostgreSQLResultSet made = plan.execute();
+        final PostgreSQLResultSet made = plan.execute(table -> checkIndexBuild(table, create));
         // On a pre-existing table, both an explicit block and a server request must undo just the index
         // (fork issues #1007 and #293). A new table takes its indexes with it on rollback.
         if (plan.changed() != null && database.isTransactionActive()) {
@@ -1546,6 +1546,15 @@ public class PostgreSQLQueryEngine implements QueryEngine {
 
   public static void holdPendingIndex(final Database database, final DocumentType table, final String name) {
     hold(database, new PendingIndex(table, name));
+  }
+
+  /** A constraint, column change, or second index name can also reuse or replace the same physical index. */
+  public static void requireSettledIndexes(final Database database, final DocumentType table) {
+    if (database instanceof DatabaseInternal internal
+        && internal.getQueryEngine(ENGINE_NAME) instanceof PostgreSQLQueryEngine engine)
+      for (final Object key : engine.heldNames.keySet())
+        if (key instanceof PendingIndex pending && pending.table() == table)
+          requireSettledIndex(database, table, pending.name());
   }
 
   public static void requireSettledIndex(final Database database, final DocumentType table, final String name) {
@@ -1883,6 +1892,19 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     if (state.open || !transaction.isImplicit() || transaction.hasChanges()
         || Boolean.TRUE.equals(transaction.getAttachment(FOLLOWED)))
       throw new PostgreSQLEvaluationException("25001", "CREATE INDEX CONCURRENTLY cannot run inside a transaction block");
+  }
+
+  // Unique builds inspect committed rows before applying the caller's changes. On a populated table that can
+  // both reject a key that the migration just removed and miss a conflict until commit.
+  private void checkIndexBuild(final DocumentType table, final CreateIndexStatement create) {
+    if (!create.unique() || !database.isTransactionActive() || createdByTransaction(table))
+      return;
+    final IntHashSet buckets = new IntHashSet();
+    table.getBucketIds(true).forEach(buckets::add);
+    if (database.getTransaction().hasChangesInFiles(buckets))
+      throw new PostgreSQLFeatureNotSupportedException("CREATE UNIQUE INDEX after changing rows of an existing table in the"
+          + " same transaction is not supported by the postgresql language (" + create.position() + ")",
+          "Commit the row changes before creating the unique index");
   }
 
   /** Whether {@code CREATE TABLE} made the table in the current transaction. */

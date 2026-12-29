@@ -486,6 +486,45 @@ class CreateTableTest extends TestHelper {
   }
 
   @Test
+  void anUncommittedIndexCannotSupplyAnotherSessionsKeyOrIndex() throws Exception {
+    run("CREATE TABLE t (a int)");
+    run("CREATE TABLE u (a int)");
+    run("BEGIN");
+    run("CREATE UNIQUE INDEX i ON t (a)");
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      other.submit(() -> {
+        assertState("ALTER TABLE t ADD CONSTRAINT uk UNIQUE (a)", "55P03");
+        assertState("ALTER TABLE t RENAME COLUMN a TO c", "55P03");
+        assertState("CREATE TABLE child (a int REFERENCES t (a))", "55P03");
+        assertState("CREATE INDEX b ON t (a)", "55P03");
+        assertState("CREATE INDEX IF NOT EXISTS i ON t (a)", "55P03");
+        assertState("CREATE INDEX IF NOT EXISTS i ON u (a)", "55P03");
+        assertState("DROP TABLE t", "55P03");
+        run("CREATE INDEX u_a ON u (a)");
+      }).get(30, TimeUnit.SECONDS);
+    } finally {
+      run("ROLLBACK");
+    }
+    run("INSERT INTO t VALUES (1), (1)");
+    run("DROP INDEX u_a");
+  }
+
+  @Test
+  void rollbackCannotLeaveAnUndeclaredUniqueIndexAfterAnAliasIsAdded() throws Exception {
+    run("CREATE TABLE t (a int)");
+    run("CREATE UNIQUE INDEX original ON t (a)");
+    run("BEGIN");
+    run("CREATE INDEX alias_i ON t (a)");
+    try (final var other = Executors.newSingleThreadExecutor()) {
+      other.submit(() -> assertState("DROP INDEX original", "55P03")).get(30, TimeUnit.SECONDS);
+    } finally {
+      run("ROLLBACK");
+    }
+    run("DROP INDEX original");
+    run("INSERT INTO t VALUES (1), (1)");
+  }
+
+  @Test
   void aSecondSessionCannotReplaceAnIndexWhileRollbackStillOwnsItsName() throws Exception {
     run("CREATE TABLE old (a int, b int)");
     database.begin();

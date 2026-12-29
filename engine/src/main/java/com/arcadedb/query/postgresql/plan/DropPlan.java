@@ -173,6 +173,7 @@ public final class DropPlan {
         throw refused("DROP TABLE on a type that CREATE TABLE of this language did not make",
             "Delete its rows with DELETE FROM " + table.name() + ", then drop it in the sql language: {sql}DROP TYPE `"
                 + type.getName() + "`");
+      PostgreSQLQueryEngine.requireSettledIndexes(database, type);
       dropped.put(type.getName(), type);
     }
     if (dropped.isEmpty())
@@ -454,7 +455,7 @@ public final class DropPlan {
           continue;
         throw missing("42704", "index", name);
       }
-      PostgreSQLQueryEngine.requireSettledIndex(database, index.type(), name);
+      PostgreSQLQueryEngine.requireSettledIndexes(database, index.type());
       found.add(index);
     }
     if (dependedOn != null)
@@ -486,12 +487,6 @@ public final class DropPlan {
           && definition.primaryKey().columns().equals(properties)
           || definition.uniqueKeys().stream().anyMatch(key -> key.columns().equals(properties)));
       if (each.declared() == null) {
-        // A caller can also address the physical index directly, bypassing its PostgreSQL name.
-        for (final var entry : DeclaredIndexes.of(type).entrySet()) {
-          final TypeIndex backing = backingIndex(type, entry.getValue());
-          if (backing != null && backing.getName().equals(index.getName()))
-            PostgreSQLQueryEngine.requireSettledIndex(database, type, entry.getKey());
-        }
         if (definition == null)
           throw refused("DROP INDEX of an index of a type that CREATE TABLE of this language did not make",
               "Drop it in the sql language: {sql}DROP INDEX `" + index.getName() + "`");

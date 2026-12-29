@@ -184,6 +184,7 @@ public final class AlterTablePlan {
   }
 
   private PostgreSQLResultSet change(final Table table) {
+    PostgreSQLQueryEngine.requireSettledIndexes(database, table.documentType());
     if (TableDefinition.of(table.documentType()) == null)
       throw madeAnotherWay(table);
     this.table = table.documentType();

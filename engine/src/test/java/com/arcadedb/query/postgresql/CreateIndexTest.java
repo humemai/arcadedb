@@ -188,6 +188,21 @@ class CreateIndexTest extends TestHelper {
   }
 
   @Test
+  void aUniqueBuildCannotJudgePendingRowsByTheCommittedSnapshot() {
+    run("INSERT INTO person (id) VALUES (1)");
+    run("BEGIN");
+    run("INSERT INTO person (id) VALUES (1)");
+    assertState("CREATE UNIQUE INDEX i ON person (id)", "0A000");
+    run("ROLLBACK");
+    run("INSERT INTO person (id) VALUES (1)");
+    run("BEGIN");
+    run("DELETE FROM person WHERE id = 1");
+    assertState("CREATE UNIQUE INDEX i ON person (id)", "0A000");
+    run("ROLLBACK");
+    assertThat(database.getSchema().getType("person").getPolymorphicIndexByProperties("id")).isNull();
+  }
+
+  @Test
   void rollingBackToASavepointRemovesTheUniqueIndexButKeepsEarlierRows() {
     run("INSERT INTO person (id) VALUES (1)");
     run("BEGIN");
