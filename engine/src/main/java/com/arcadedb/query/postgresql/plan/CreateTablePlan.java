@@ -465,7 +465,7 @@ public final class CreateTablePlan {
     for (final var index : target.getAllIndexes(false)) {
       if (!index.isUnique() || !sameColumns(index.getPropertyNames(), properties))
         continue;
-      if (!PostgreSQLQueryEngine.pendingKey(database, target, index.getPropertyNames()))
+      if (!PostgreSQLQueryEngine.pendingKeyOwners(database, target, index.getPropertyNames()).contains(target))
         return index.getPropertyNames();
       pending = true;
     }
@@ -868,7 +868,9 @@ public final class CreateTablePlan {
     }
     if (column.kind() != Column.Kind.PROPERTY || !RelationalCatalog.hasUniqueKey(referenced.documentType(), column.property()))
       throw noUniqueKey(referenced.name());
-    if (PostgreSQLQueryEngine.pendingKey(database, referenced.documentType(), List.of(column.property())))
+    final Set<DocumentType> pending = PostgreSQLQueryEngine.pendingKeyOwners(database, referenced.documentType(),
+        List.of(column.property()));
+    if (!pending.isEmpty() && !RelationalCatalog.hasUniqueKey(referenced.documentType(), column.property(), pending))
       throw uncommittedKey();
     // its value changes with the columns it reads, which the rules of the ends do not watch
     if (column.isGenerated())

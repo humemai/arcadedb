@@ -583,6 +583,39 @@ class CreateTableTest extends TestHelper {
   }
 
   @Test
+  void anEdgeCanUseACommittedKeyOfAnotherSupertype() {
+    createParents();
+    run("CREATE UNIQUE INDEX second_key ON otherparent (k)");
+    database.command("sql", "CREATE VERTEX TYPE child EXTENDS firstparent, otherparent").close();
+    run("BEGIN");
+    run("CREATE UNIQUE INDEX first_key ON firstparent (k)");
+    run("CREATE TABLE e (source_id int NOT NULL REFERENCES child (k), target_id int NOT NULL REFERENCES child (k))");
+    run("COMMIT");
+    run("INSERT INTO child (k) VALUES (1)");
+    run("INSERT INTO e VALUES (1, 1)");
+    assertThat(rows("SELECT * FROM e")).hasSize(1);
+  }
+
+  @Test
+  void anEdgeCannotDependOnTwoPendingInheritedKeys() {
+    createParents();
+    database.command("sql", "CREATE VERTEX TYPE child EXTENDS firstparent, otherparent").close();
+    run("BEGIN");
+    run("CREATE UNIQUE INDEX first_key ON firstparent (k)");
+    run("CREATE UNIQUE INDEX second_key ON otherparent (k)");
+    assertState("CREATE TABLE e (source_id int NOT NULL REFERENCES child (k), target_id int NOT NULL REFERENCES child (k))", "55P03");
+    run("ROLLBACK");
+    assertThat(database.getSchema().existsType("e")).isFalse();
+  }
+
+  private void createParents() {
+    for (final String parent : List.of("firstparent", "otherparent")) {
+      database.command("sql", "CREATE VERTEX TYPE " + parent).close();
+      database.command("sql", "CREATE PROPERTY " + parent + ".k INTEGER").close();
+    }
+  }
+
+  @Test
   void aCommittedNestedWriteKeepsTheIndexBehindItsUniqueConstraint() {
     run("CREATE TABLE t (a int)");
     database.begin();

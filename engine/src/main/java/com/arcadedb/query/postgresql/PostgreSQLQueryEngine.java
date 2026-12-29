@@ -1737,13 +1737,12 @@ public class PostgreSQLQueryEngine implements QueryEngine {
    * endpoints must not depend on a unique index that the same rollback would remove (fork issue #1007).
    * A new table owns its indexes, so only a physical build on an existing table counts here.
    */
-  public static boolean pendingKey(final Database database, final DocumentType table, final List<String> order) {
+  public static Set<DocumentType> pendingKeyOwners(final Database database, final DocumentType table, final List<String> order) {
+    final Set<DocumentType> owners = new HashSet<>();
     for (final CreateIndexPlan plan : pendingIndexes(database, table, false))
-      // An inherited key matters only when the child lacks a unique index of its own for this order.
-      if (plan.builtUniqueKey(order) && (plan.changed() == table || table.getAllIndexes(false).stream()
-          .noneMatch(index -> index.isUniqueIfPresent() && index.getPropertyNames().equals(order))))
-        return true;
-    return false;
+      if (plan.builtUniqueKey(order))
+        owners.add(plan.changed());
+    return owners;
   }
 
   private static List<CreateIndexPlan> pendingIndexes(final Database database, final DocumentType table, final boolean rename) {

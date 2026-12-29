@@ -196,8 +196,15 @@ public final class RelationalCatalog {
    * over exactly this property. Only such a column can be what an end of a link table refers to (fork issue #213).
    */
   public static boolean hasUniqueKey(final DocumentType type, final String property) {
+    return hasUniqueKey(type, property, Set.of());
+  }
+
+  /** A link can use any qualifying key that survives rollback, including one inherited from another parent. */
+  public static boolean hasUniqueKey(final DocumentType type, final String property, final Set<DocumentType> pendingOwners) {
     for (final TypeIndex index : type.getAllIndexes(true)) {
       try {
+        if (pendingOwners.contains(index.getDocumentType()))
+          continue;
         final Schema.INDEX_TYPE indexType = index.getType();
         if ((indexType == Schema.INDEX_TYPE.LSM_TREE || indexType == Schema.INDEX_TYPE.HASH) && index.isUniqueIfPresent()
             && index.getPropertyNames().equals(List.of(property)))
