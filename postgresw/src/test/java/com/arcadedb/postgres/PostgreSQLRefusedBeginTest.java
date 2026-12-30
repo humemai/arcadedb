@@ -154,6 +154,20 @@ class PostgreSQLRefusedBeginTest extends PostgreSQLSessionAgainstPostgresTestBas
   }
 
   @Test
+  void aSavepointKeepsTheWireModeWhenTheEngineTransactionChanges() throws Exception {
+    compare((postgres, arcade) -> {
+      try (final Connection own = arcade.connect(false)) {
+        for (final String sql : List.of("CREATE SEQUENCE switched", "BEGIN READ ONLY", "{cypher}COMMIT",
+            "{cypher}START TRANSACTION", "SAVEPOINT a", "RELEASE a"))
+          assertThat(answer(own, sql)).as(sql).doesNotStartWith("error");
+        assertThat(answer(own, "SHOW transaction_read_only")).isEqualTo("rows [on]");
+        assertThat(answer(own, "SELECT nextval('switched')")).isEqualTo("error 25006");
+        assertThat(answer(own, "ROLLBACK")).isEqualTo("count 0");
+      }
+    });
+  }
+
+  @Test
   void theReadOnlyModeOfTheJdbcDriverRefusesWrites() throws Exception {
     compare((postgres, arcade) -> {
       try (final Connection pg = postgres.connect(false); final Connection own = arcade.connect(false)) {

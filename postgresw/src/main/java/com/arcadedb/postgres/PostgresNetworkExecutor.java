@@ -8291,6 +8291,10 @@ public class PostgresNetworkExecutor extends Thread {
         : control == PostgresPortal.TransactionControl.RELEASE ? "RELEASE SAVEPOINT" : "SAVEPOINT";
     if (!explicitTransactionStarted)
       throw new PostgreSQLEvaluationException("25P01", keywords + " can only be used in transaction blocks");
+    // Another language can replace the engine transaction without ending the client's wire block.
+    // Restore its mode before the new savepoint can narrow the scope of the marker.
+    if (sessionSettings.transactionReadOnly && database.isTransactionActive())
+      PostgreSQLQueryEngine.markTransactionReadOnly(database);
     switch (control) {
     case SAVEPOINT -> {
       Savepoints.set(database, name);
@@ -8477,6 +8481,8 @@ public class PostgresNetworkExecutor extends Thread {
   private void checkReadOnlyBlock(final String language, final String text) {
     if (!sessionSettings.transactionReadOnly)
       return;
+    if (database.isTransactionActive())
+      PostgreSQLQueryEngine.markTransactionReadOnly(database);
     final QueryEngine engine = database.getQueryEngine(language);
     final String engineText = toEngineText(language, text);
     final QueryEngine.AnalyzedQuery analyzed = engine.analyze(engineText);
