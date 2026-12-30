@@ -758,7 +758,7 @@ public final class ExpressionCompiler {
 
   private List<Evaluable> coerceAll(final List<Evaluable> items, final PgType type, final String what) {
     final PgType element = type == PgType.ARRAY ? elementOfArrays(items, what) : null;
-    final EnumTypes arrayLabels = type != PgType.ARRAY ? null : items.stream()
+    final EnumTypes arrayLabels = type != PgType.ARRAY || scope.legacyEnumSubscripts() ? null : items.stream()
         .filter(item -> item.type() == PgType.ARRAY && ValueInput.isEnumArray(item.typeName())).findFirst()
         .map(item -> scope.enumType(ValueInput.enumElement(item.typeName()))).orElse(null);
     // an untyped literal beside an enum is a label of that enum
@@ -831,14 +831,14 @@ public final class ExpressionCompiler {
   }
 
   /** The name of the type of a {@code CASE} or {@code COALESCE}, which for an array says the element type. */
-  private static String branchTypeName(final PgType type, final List<Evaluable> branches) {
+  private String branchTypeName(final PgType type, final List<Evaluable> branches) {
     final String kind = sharedObjectKind(branches);
     if (kind != null)
       return kind;
     final PgType element = type == PgType.ARRAY ? elementOfArrays(branches, "CASE") : null;
     if (type == PgType.ENUM)
       return branches.stream().filter(branch -> branch.type() == PgType.ENUM && !isUnnamedEnum(branch)).map(Evaluable::typeName).findFirst().orElse("enum");
-    if (type == PgType.ARRAY)
+    if (type == PgType.ARRAY && !scope.legacyEnumSubscripts())
       for (final Evaluable branch : branches)
         if (branch.type() == PgType.ARRAY && ValueInput.isEnumArray(branch.typeName()))
           return branch.typeName();
@@ -1669,21 +1669,29 @@ public final class ExpressionCompiler {
    * elements that differ decide, a {@code NULL} element is equal to a {@code NULL} element and above every value, and of two arrays
    * that agree as far as the shorter one goes, that one is first.
    */
-  private static Evaluable arrayComparison(final Expression.BinaryOperator operator, final Evaluable left, final Evaluable right) {
+  private Evaluable arrayComparison(final Expression.BinaryOperator operator, final Evaluable left, final Evaluable right) {
     final boolean distinctness = operator == Expression.BinaryOperator.IS_DISTINCT_FROM
         || operator == Expression.BinaryOperator.IS_NOT_DISTINCT_FROM;
-    // as texts the labels would compare by their spelling, and an unknown one would be taken (fork issue #999)
-    if (ValueInput.isEnumArray(left.typeName()) || ValueInput.isEnumArray(right.typeName()))
-      throw PostgreSQLEvaluationException.unsupported(
-          "A comparison of arrays of an enum type is not supported by the postgresql"
-              + " language. Hint: Compare one value with the array, as in value = ANY (array)");
-    final ArrayPair pair = arrayPair(operator.symbol(), left, right);
+    final ArrayPair pair;
+    if (ValueInput.isEnumArray(left.typeName()) || ValueInput.isEnumArray(right.typeName())) {
+      final String name = ValueInput.isEnumArray(left.typeName()) ? left.typeName() : right.typeName();
+      final EnumTypes labels = scope.enumType(ValueInput.enumElement(name));
+      if (labels == null || left.type() != PgType.UNKNOWN && !name.equals(left.typeName())
+          || right.type() != PgType.UNKNOWN && !name.equals(right.typeName()))
+        throw PostgreSQLEvaluationException.noOperator(operator.symbol(), ValueInput.shownType(left.typeName()),
+            ValueInput.shownType(right.typeName()));
+      pair = new ArrayPair(PgType.ENUM, left.type() == PgType.UNKNOWN ? enumArrayCast(left, labels) : left,
+          right.type() == PgType.UNKNOWN ? enumArrayCast(right, labels) : right);
+    } else
+      pair = arrayPair(operator.symbol(), left, right);
     return new Evaluable.Node(PgType.BOOL, row -> {
       final List<Object> x = elements(pair.left().eval(row), pair.element());
       final List<Object> y = elements(pair.right().eval(row), pair.element());
       if (x == null || y == null)
         return distinctness ? (Object) ((x == null && y == null) == (operator == Expression.BinaryOperator.IS_NOT_DISTINCT_FROM))
             : null;
+      if (pair.element() == PgType.ENUM && (x.stream().anyMatch(List.class::isInstance) || y.stream().anyMatch(List.class::isInstance)))
+        throw PostgreSQLEvaluationException.unsupported("Comparison of multidimensional enum arrays is not supported");
       final int order = order(x, y, pair.element());
       return switch (operator) {
         case EQUAL, IS_NOT_DISTINCT_FROM -> order == 0;
@@ -1790,7 +1798,7 @@ public final class ExpressionCompiler {
     if (a == PgType.ARRAY && b == PgType.ARRAY && differentEnumArrays(left.typeName(), right.typeName()))
       throw PostgreSQLEvaluationException.noOperator("||", ValueInput.shownType(left.typeName()),
           ValueInput.shownType(right.typeName()));
-    if (leftArray && rightArray && (ValueInput.isEnumArray(left.typeName()) || ValueInput.isEnumArray(right.typeName())))
+    if (!scope.legacyEnumSubscripts() && leftArray && rightArray && (ValueInput.isEnumArray(left.typeName()) || ValueInput.isEnumArray(right.typeName())))
       return arrayFunction("array_cat", new Evaluable[] { left, right });
     final PgType first = leftArray ? declaredElement(left) : a;
     final PgType second = rightArray ? declaredElement(right) : b;
@@ -1960,7 +1968,8 @@ public final class ExpressionCompiler {
       final int itemAt = arrayAt == 0 ? 1 : 0;
       if (args.length != 2 && !(name.equals("array_position") && args.length == 3))
         throw PostgreSQLEvaluationException.noFunction(name, types(args));
-      final EnumTypes labels = ValueInput.isEnumArray(array.typeName()) ? scope.enumType(ValueInput.enumElement(array.typeName())) : null;
+      final EnumTypes labels = !scope.legacyEnumSubscripts() && ValueInput.isEnumArray(array.typeName())
+          ? scope.enumType(ValueInput.enumElement(array.typeName())) : null;
       final Evaluable item;
       if (labels != null) {
         final Evaluable value = args[itemAt];
@@ -2007,7 +2016,7 @@ public final class ExpressionCompiler {
     case "array_cat": {
       if (args.length != 2)
         throw PostgreSQLEvaluationException.noFunction(name, types(args));
-      final boolean labels = ValueInput.isEnumArray(array.typeName());
+      final boolean labels = !scope.legacyEnumSubscripts() && ValueInput.isEnumArray(array.typeName());
       final Evaluable other = args[1].type() != PgType.UNKNOWN ? args[1] : labels
           ? enumArrayCast(args[1], scope.enumType(ValueInput.enumElement(array.typeName()))) : arrayOfUntyped(args[1], element);
       final PgType added = other.type() == PgType.ARRAY ? ValueInput.elementType(other.typeName()) : null;
@@ -3449,10 +3458,12 @@ public final class ExpressionCompiler {
     if (declared == null || !ValueInput.isElementType(declared))
       throw PostgreSQLEvaluationException.unsupported("An array of arrays of this element type is not supported");
     final Evaluable[] arrays = items.toArray(new Evaluable[0]);
-    return new Evaluable.Node(PgType.ARRAY, "_" + declared.typeName(), row -> {
+    final String typeName = branchTypeName(PgType.ARRAY, items);
+    final EnumTypes labels = ValueInput.isEnumArray(typeName) ? scope.enumType(ValueInput.enumElement(typeName)) : null;
+    return new Evaluable.Node(PgType.ARRAY, typeName, row -> {
       final List<Object> out = new ArrayList<>(arrays.length);
       for (final Evaluable array : arrays)
-        out.add(ValueInput.toArray(array.eval(row), declared));
+        out.add(labels == null ? ValueInput.toArray(array.eval(row), declared) : enumLabels(array.eval(row), labels));
       return ValueInput.matchingArrays(out);
     }, arrays);
   }

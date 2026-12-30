@@ -83,6 +83,7 @@ class EnumArrayEmbeddedTest extends TestHelper {
     assertThat(column("SELECT 'ok' = ANY(v) AS a FROM (SELECT ARRAY[('{sad}'::mood[])[1]] AS v UNION ALL SELECT '{ok}') s"))
         .containsExactlyInAnyOrder(false, true);
     assertThat(column("SELECT array_agg(('{sad,ok}'::mood[])[1:2]) AS a")).containsExactly(List.of(List.of("sad", "ok")));
+    assertThat(column("SELECT pg_typeof(ARRAY[ARRAY['sad'::mood]])::text AS a")).containsExactly("mood[]");
     assertThat(column("SELECT to_jsonb(('{sad}'::mood[])[1]) AS a")).containsExactly("sad");
     assertThat(column("SELECT json_build_array(('{sad}'::mood[])[1]) AS a")).containsExactly("[\"sad\"]");
   }
@@ -116,6 +117,9 @@ class EnumArrayEmbeddedTest extends TestHelper {
     assertThat(old.isViolatedBy(database.newVertex("t").set("name", "ok"))).isFalse();
     final CheckExpression mixed = CheckExpression.of(table, table, "m >= 'ok' AND name <> ('{sad}'::mood[])[1]");
     assertThat(mixed.isViolatedBy(database.newVertex("t").set("name", "ok").set("m", "sad"))).isTrue();
+    final CheckExpression joined = CheckExpression.of(table, table, "name = ANY('{sad}'::mood[] || '{ok}'::mood[])");
+    assertThat(joined.isViolatedBy(database.newVertex("t").set("name", "ok"))).isFalse();
+    assertThat(joined.isViolatedBy(database.newVertex("t").set("name", "other"))).isTrue();
     final CheckExpression generated = CheckExpression.ofColumn(table, table,
         new GeneratedColumn("name", "upper(('{sad,ok}'::mood[])[1])"));
     assertThat(generated.valueFor(database.newVertex("t"))).isEqualTo("SAD");
@@ -128,7 +132,11 @@ class EnumArrayEmbeddedTest extends TestHelper {
     assertThat(column("SELECT pg_typeof('{sad}'::mood[])::text AS a")).containsExactly("mood[]");
     fails("SELECT '{sad}'::mood[] UNION SELECT '{red}'::color[]", "42846");
     fails("SELECT '{sad}'::mood[] UNION SELECT '{1}'::int4[]", "42846");
-    fails("SELECT '{sad}'::mood[] = '{sad}'::mood[]", "0A000");
+    assertThat(column("SELECT '{sad}'::mood[] = '{sad}'::mood[] AS a")).containsExactly(true);
+    assertThat(column("SELECT '{sad}'::mood[] < '{ok}'::mood[] AS a")).containsExactly(true);
+    assertThat(column("SELECT array_remove('{sad,ok}'::mood[], 'sad') = '{ok}' AS a")).containsExactly(true);
+    fails("SELECT '{sad}'::mood[] = '{red}'::color[]", "42883");
+    fails("SELECT '{sad}'::mood[] = '{missing}'", "22P02");
     // two arrays of which one is of enum labels are of one type, or they are not put together
     fails("SELECT CASE WHEN true THEN '{sad}'::mood[] ELSE '{red}'::color[] END", "42804");
     fails("SELECT COALESCE('{sad}'::mood[], '{x}'::text[])", "42804");

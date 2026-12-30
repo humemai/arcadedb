@@ -148,7 +148,9 @@ class PostgreSQLEnumArrayValueTest extends PostgreSQLSideBySideTestBase {
             "SELECT ('{sad}'::mood[])[1] = 'missing'" })
           sameError(postgres, arcade, query, "22P02");
         sameError(postgres, arcade, "SELECT id FROM t WHERE id::text = ANY('{sad}'::mood[])", "42883");
-        refused(arcade, "SELECT '{sad}'::mood[] < '{ok}'::mood[]", "= ANY");
+        sameValues(postgres, arcade, "SELECT '{sad}'::mood[] < '{ok}'::mood[]");
+        sameValues(postgres, arcade, "SELECT array_remove('{sad,ok}'::mood[], 'sad') = '{ok}'");
+        sameError(postgres, arcade, "SELECT '{sad}'::mood[] = '{missing}'", "22P02");
       }
       assertThat(failures).as(String.join("\n", failures)).isEmpty();
     }

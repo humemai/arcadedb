@@ -289,7 +289,8 @@ public final class PostgreSQLResultSet extends InternalResultSet {
       case Json.Value json -> json.text();
       case EnumValue label -> label.label();
       // the array of an enum type holds its values (fork issue #999)
-      case List<?> items when items.stream().anyMatch(x -> x instanceof EnumValue || x instanceof List<?>) ->
+      case List<?> items when items.stream().anyMatch(x -> x instanceof EnumValue
+          || x instanceof List<?> nested && nested.stream().anyMatch(EnumValue.class::isInstance)) ->
           items.stream().map(PostgreSQLResultSet::plain).toList();
       case Jsonb.Scalar scalar -> scalar.value() == JSONObject.NULL ? null : scalar.value();
       case null, default -> value;

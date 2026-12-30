@@ -642,7 +642,8 @@ The value that a scan returns is read with its position in the type as the type 
 | A label that the type has not as the operand (`m = 'angry'`) | `22P02` | the same |
 | An enum column and a number, `text`, or another enum type (`m = 1`, `m = 'ok'::text`) | `42883` | the same |
 | A bare string as the branch of `coalesce` or `CASE` next to an enum column | read as the type | `0A000` with a hint: write `'ok'::mood` |
-| An array of labels as a value: a parameter declared `mood[]`, `'{sad,ok}'::mood[]`, `ARRAY['sad','ok']::mood[]` | allowed | the same with `= ANY`, `<> ALL`, `cardinality`, `array_length`, `unnest`, and a cast to `text` or `text[]` (fork issue [#999](https://github.com/humemai/arcadedb/issues/999)); a result column of one is `text[]` on the wire, and two of them are not compared (`0A000`) |
+| An array of labels, such as `'{sad,ok}'::mood[]` | allowed | Supports subscripts, `= ANY`, `<> ALL`, `cardinality`, `array_length`, `unnest`, and casts to `text` or `text[]`. A result column is `text[]` on the wire. |
+| Comparing elements or arrays of the same enum type | declaration order | The same for individual labels and one-dimensional arrays. Multidimensional enum array comparisons are refused (`0A000`). |
 | An array made from values of the type (`ARRAY[m]`, `array_agg(m)`) | allowed | `0A000` with a hint: use `jsonb_agg` or a column of `text[]` |
 | `UNIQUE` and `PRIMARY KEY` over an enum column | allowed | the same |
 | `FOREIGN KEY` over an enum column | allowed | `0A000` with a hint: use a text column |
