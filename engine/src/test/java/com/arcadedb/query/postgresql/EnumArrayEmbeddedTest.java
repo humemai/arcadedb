@@ -186,6 +186,31 @@ class EnumArrayEmbeddedTest extends TestHelper {
   }
 
   @Test
+  void describeKeepsTheEnumNameWhenAnArrayFunctionTypesARepeatedParameter() {
+    command("CREATE TYPE mood AS ENUM ('sad', 'ok')");
+    final PostgreSQLQueryEngine engine = (PostgreSQLQueryEngine) ((DatabaseInternal) database).getQueryEngine("postgresql");
+    for (final String query : List.of(
+        "SELECT array_position('{sad,ok}'::mood[], $1) = 1 AND ('{sad,ok}'::mood[])[1] = $1",
+        "SELECT array_position('{sad,ok}'::mood[], $1), $1 = 'ok'",
+        "SELECT ('{sad,ok}'::mood[])[1] = $1 AND array_position('{sad,ok}'::mood[], $1) = 1")) {
+      final var description = engine.describeStatement(query);
+      assertThat(description.parameterTypes()).as(query).containsExactly(PgType.ENUM);
+      assertThat(description.parameterTypeNames()).as(query).containsExactly("mood");
+    }
+  }
+
+  @Test
+  void explicitlyCastEmbeddedTextParametersToTheArrayElementType() {
+    command("CREATE TYPE mood AS ENUM ('sad', 'ok')");
+    try (final ResultSet rows = database.query("postgresql",
+        "SELECT ('{sad}'::mood[])[1] = $1::mood AS same_label, '{sad}'::mood[] @> $2::mood[] AS has_labels", "sad", List.of("sad"))) {
+      final var row = rows.next();
+      assertThat((Object) row.getProperty("same_label")).isEqualTo(true);
+      assertThat((Object) row.getProperty("has_labels")).isEqualTo(true);
+    }
+  }
+
+  @Test
   void aParameterWithoutAnEnumNameCannotTypeAnArrayLiteral() {
     final PostgreSQLQueryEngine engine = (PostgreSQLQueryEngine) ((DatabaseInternal) database).getQueryEngine("postgresql");
     for (final String query : List.of("SELECT ARRAY[$1] || '{ok}'", "SELECT '{ok}' || ARRAY[$1]",

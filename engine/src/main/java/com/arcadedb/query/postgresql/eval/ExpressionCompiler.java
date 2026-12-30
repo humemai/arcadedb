@@ -2038,7 +2038,8 @@ public final class ExpressionCompiler {
         else if (value.type() == PgType.ENUM && labels.name().equals(value.typeName()))
           item = value;
         else if (value.type() == PgType.UNKNOWN && value instanceof Evaluable.Constant constant) {
-          inferParameter(constant, PgType.ENUM);
+          if (constant.parameter() != null)
+            constant.parameter().inferObject(PgType.ENUM, labels.name());
           item = enumOf(value, labels);
         } else
           item = null;
