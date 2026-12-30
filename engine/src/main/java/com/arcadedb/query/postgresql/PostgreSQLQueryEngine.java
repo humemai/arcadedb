@@ -2194,7 +2194,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
 
   /** The wire protocol handles BEGIN itself. Keep its mode on the same transaction as an embedded BEGIN. */
   public static void markTransactionReadOnly(final Database database) {
-    outermostTransaction(database).setAttachment(READ_ONLY, Boolean.TRUE);
+    // The mode belongs to the whole block. Repeating BEGIN must leave an open savepoint restorable.
+    outermostTransaction(database).setAttachmentOutsideStatements(READ_ONLY, Boolean.TRUE);
   }
 
   /** A SELECT can also write, for example when it evaluates nextval(). */

@@ -52,6 +52,8 @@ class PostgreSQLRefusedBeginTest extends PostgreSQLSessionAgainstPostgresTestBas
           "INSERT INTO acc (id, amount) VALUES (2, 5)", "SELECT amount FROM acc", "ROLLBACK", "SHOW transaction_read_only",
           "SELECT count(*) FROM acc"),
       List.of("BEGIN READ ONLY", "SELECT nextval('ro_seq')", "ROLLBACK", "SELECT nextval('ro_seq')"),
+      List.of("BEGIN READ ONLY", "SAVEPOINT a", "BEGIN READ ONLY", "ROLLBACK TO a", "SHOW transaction_read_only",
+          "SELECT nextval('ro_seq')", "ROLLBACK"),
       List.of("START TRANSACTION READ ONLY", "SELECT setval('ro_seq', 1)", "ROLLBACK"),
       List.of("BEGIN READ ONLY", "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", "SELECT setval('ro_seq', 30)", "ROLLBACK"),
       List.of("BEGIN TRANSACTION READ ONLY", "UPDATE acc SET amount = 0 WHERE id = 1", "COMMIT", "SELECT amount FROM acc"),
