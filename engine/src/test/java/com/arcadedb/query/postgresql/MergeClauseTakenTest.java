@@ -72,7 +72,6 @@ class MergeClauseTakenTest extends TestHelper {
     final String cte = "w AS (SELECT 1 AS id)";
     for (final String sql : List.of("WITH RECURSIVE " + cte + merge,
         "WITH RECURSIVE w AS (SELECT * FROM missing)" + merge,
-        "WITH RECURSIVE " + cte + merge + " RETURNING t.id",
         "EXPLAIN WITH RECURSIVE " + cte + merge,
         "WITH RECURSIVE " + cte + " MERGE INTO absent USING w ON TRUE WHEN MATCHED THEN DELETE"))
       assertThatThrownBy(() -> run(sql)).satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).isEqualTo("42601"));

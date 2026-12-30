@@ -158,7 +158,7 @@ The setting works as in PostgreSQL with `SET`, `SET LOCAL`, `RESET`, `set_config
 
 ## MERGE
 
-A plain `WITH` can precede `MERGE`. As in PostgreSQL 18, `WITH RECURSIVE` before `MERGE` raises `42601` even when no query refers to itself ([#1047](https://github.com/humemai/arcadedb/issues/1047)).
+A plain `WITH` can precede `MERGE`. The planner rejects `WITH RECURSIVE` before `MERGE` with `42601` even when no query refers to itself ([#1047](https://github.com/humemai/arcadedb/issues/1047)). Unsupported syntax such as `MERGE ... RETURNING` and errors resolving the session search path can fail earlier.
 
 `MERGE` runs as PostgreSQL 18 runs it, with these differences (`PostgreSQLMergeTest`, fork issue [#391](https://github.com/humemai/arcadedb/issues/391)).
 
