@@ -786,13 +786,15 @@ Limits:
 
 ### Session functions
 
+Older prototype views can declare `current_schemas()` as `text[]` or its elements as `text`. Recreate affected views to adopt `name[]` and `name`. `CREATE OR REPLACE VIEW` rejects a change of column type.
+
 `current_user`, `session_user`, `user`, `current_role`, `current_database()`, `current_catalog`, and `version()` run inside a query too (fork issue [#242](https://github.com/humemai/arcadedb/issues/242), `PostgreSQLSessionFunctionTest`), with the values that the wire answers for them alone.
 
 | topic | PostgreSQL 18 | `postgresql` |
 | --- | --- | --- |
 | The values | the role, the database, the server | the user of the connection (`root` in the tests), the name of the ArcadeDB database, and `PostgreSQL 18.7 (ArcadeDB ...)` |
 | The type | `name` (`text` for `version()`) | `text` |
-| `current_database()`, `current_catalog`, `current_schema()`, and `current_schemas()` (`name[]`) | the name of the database, which `pg_database.datname` and the `*_catalog` columns of `information_schema` hold, and the schemas of the `search_path` | the same, so `WHERE datname = current_database()` and `WHERE table_catalog = current_database()` find their rows (`PostgreSQLCatalogNameFilterTest`, fork issue [#851](https://github.com/humemai/arcadedb/issues/851)) |
+| `current_database()`, `current_catalog`, `current_schema()`, and `current_schemas()` (`name[]`, stored as `text[]` by `CREATE TABLE AS`) | the name of the database, which `pg_database.datname` and the `*_catalog` columns of `information_schema` hold, and the schemas of the `search_path` | the same, so `WHERE datname = current_database()` and `WHERE table_catalog = current_database()` find their rows (`PostgreSQLCatalogNameFilterTest`, fork issue [#851](https://github.com/humemai/arcadedb/issues/851)) |
 | `system_user` | the authentication method and identity | `0A000`: write `current_user` |
 | `current_setting(name)` and `current_setting(name, missing_ok)` (fork issue [#247](https://github.com/humemai/arcadedb/issues/247), `PostgreSQLCurrentSettingTest`) | the setting of the session | the same: the value that `SHOW` answers on the connection, read when the statement runs, NULL or `42704` for a name that no setting has. `server_version_num` is `120000` (see Server version). Outside a connection over the PostgreSQL protocol `0A000` |
 | `inet_server_addr()` (fork issue [#242](https://github.com/humemai/arcadedb/issues/242), `PostgreSQLInetServerAddrTest`) | the address of the server on the connection, of type `inet` | the same address, written as `inet` writes one host (`127.0.0.1`, `::1`), of type `text`: the language has no `inet` type, so a cast to `text` has no `/32`. NULL outside a connection over the PostgreSQL protocol |

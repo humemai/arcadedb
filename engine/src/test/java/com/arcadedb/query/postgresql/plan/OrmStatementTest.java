@@ -86,6 +86,18 @@ class OrmStatementTest extends TestHelper {
     assertThat(rows("SELECT pg_typeof(s), s FROM unnest(current_schemas(false)) AS u(s)")).containsExactly("name|public");
   }
 
+  @Test
+  void schemaNamesStillWorkInQueriesAndStoredResults() {
+    assertThat(rows("SELECT * FROM (SELECT current_schemas(false) AS s) q WHERE 'public' = ANY (q.s)"))
+        .containsExactly("[\"public\"]");
+    database.command("postgresql", "CREATE TABLE saved AS SELECT current_schemas(false) AS names, (current_schemas(false))[1] AS first_name")
+        .close();
+    assertThat(rows("SELECT names, first_name FROM saved")).containsExactly("[\"public\"]|public");
+    assertThat(rows("WITH RECURSIVE r(s, n) AS (SELECT (SELECT current_schemas(false)), 1 UNION ALL"
+        + " SELECT s || 'x'::text, n + 1 FROM r WHERE n < 3) SELECT cardinality(s) FROM r ORDER BY n"))
+        .containsExactly("1", "2", "3");
+  }
+
   private List<String> rows(final String sql) {
     return Answers.rows(database, sql);
   }
