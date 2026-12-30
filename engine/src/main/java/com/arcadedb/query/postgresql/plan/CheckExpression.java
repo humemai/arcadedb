@@ -183,7 +183,7 @@ public final class CheckExpression {
     // the expression may name its table, which for an inherited column is the one that declares it
     final Set<String> generated = GeneratedColumn.of(type).stream().map(GeneratedColumn::property).collect(Collectors.toSet());
     try {
-      return generation(declaring.getName(), projection.expression(), declared(declaring, type), target, generated, type.getSchema());
+      return generation(declaring.getName(), projection.expression(), declared(declaring, type), target, generated, type.getSchema(), false);
     } catch (final PostgreSQLEvaluationException asEnum) {
       // The old expression may spell its array type as either mood[] or mood ARRAY.
       return generation(declaring.getName(), projection.expression(), declared(declaring, type), target, generated, type.getSchema(), true);
@@ -197,15 +197,65 @@ public final class CheckExpression {
    */
   static CheckExpression generation(final String table, final Expression expression, final Function<String, Column> declared,
       final Column target, final Set<String> generated, final Schema schema) {
+    // Only check new declarations. When an existing expression is recompiled, a dropped property is missing,
+    // even if its old name happens to be the name of the table.
+    final List<Expression> inputs = nullTestInputs(expression);
+    if (inputs.stream().anyMatch(input -> bareName(input, table)) && !SYSTEM_COLUMNS.contains(table)
+        && !"rid".equals(table) && declared.apply(table) == null) {
+      // Bind all arguments before reporting the first forbidden dependency in expression order.
+      // PostgreSQL permits tableoid in a generation expression.
+      final List<String> reads = new ArrayList<>();
+      for (final Expression input : inputs)
+        if (bareName(input, table))
+          reads.add(table);
+        else if (input instanceof Expression.ColumnRef ref && "tableoid".equals(ref.column().value()))
+          checkQualifier(table, ref);
+        else
+          reads.addAll(compile(table, input, declared, Purpose.GENERATED, schema).columnNames());
+      for (final String name : reads) {
+        if (name.equals(table))
+          throw new PostgreSQLEvaluationException("42P17", "cannot use whole-row variable in column generation expression");
+        rejectGenerated(name, generated);
+      }
+    }
     return generation(table, expression, declared, target, generated, schema, false);
+  }
+
+  private static void checkQualifier(final String table, final Expression.ColumnRef reference) {
+    final List<Name> qualifier = reference.qualifier();
+    if (!qualifier.isEmpty() && (!qualifier.get(qualifier.size() - 1).value().equals(table)
+        || qualifier.size() > 1 && !RelationalCatalog.SCHEMA.equals(qualifier.get(0).value())))
+      throw new PostgreSQLUndefinedTableException(qualifier.get(qualifier.size() - 1).value());
+  }
+
+  private static boolean bareName(final Expression input, final String name) {
+    return input instanceof Expression.ColumnRef ref && ref.qualifier().isEmpty() && ref.column().value().equals(name);
+  }
+
+  // A bare row or a null test accepts the row without resolving a function or operator overload on its type.
+  // Leave casts, arithmetic and other calls to the compiler, including errors elsewhere in a larger expression.
+  private static List<Expression> nullTestInputs(final Expression expression) {
+    if (expression instanceof Expression.IsNull test)
+      return List.of(test.operand());
+    if (expression instanceof Expression.FunctionCall call && !call.distinct() && !call.star() && call.over() == null
+        && call.orderBy().isEmpty() && call.filter() == null
+        && (call.name().size() == 1 || call.name().size() == 2 && "pg_catalog".equals(call.name().getFirst().value()))
+        && ("num_nulls".equals(call.name().getLast().value()) || "num_nonnulls".equals(call.name().getLast().value()))
+        && call.args().stream().allMatch(Expression.ColumnRef.class::isInstance))
+      return call.args();
+    return List.of(expression);
+  }
+
+  private static void rejectGenerated(final String name, final Set<String> generated) {
+    if (generated.contains(name))
+      throw new PostgreSQLEvaluationException("42P17",
+          "cannot use generated column \"" + name + "\" in column generation expression");
   }
 
   private static CheckExpression generation(final String table, final Expression expression, final Function<String, Column> declared,
       final Column target, final Set<String> generated, final Schema schema, final boolean legacyEnumSubscripts) {
     final CheckExpression compiled = compile(table, expression, name -> {
-      if (generated.contains(name))
-        throw new PostgreSQLEvaluationException("42P17",
-            "cannot use generated column \"" + name + "\" in column generation expression");
+      rejectGenerated(name, generated);
       return declared.apply(name);
     }, Purpose.GENERATED, schema, legacyEnumSubscripts);
     final Evaluable value = compiled.condition;
@@ -531,10 +581,7 @@ public final class CheckExpression {
     final List<Column> columns = new ArrayList<>();
     final Function<Expression.ColumnRef, Evaluable> read = reference -> {
       final String name = reference.column().value();
-      final List<Name> qualifier = reference.qualifier();
-      if (!qualifier.isEmpty() && (!qualifier.get(qualifier.size() - 1).value().equals(table)
-          || qualifier.size() > 1 && !RelationalCatalog.SCHEMA.equals(qualifier.get(0).value())))
-        throw new PostgreSQLUndefinedTableException(qualifier.get(qualifier.size() - 1).value());
+      checkQualifier(table, reference);
       Integer slot = slots.get(name);
       if (slot == null) {
         final Column column = declared.apply(name);
