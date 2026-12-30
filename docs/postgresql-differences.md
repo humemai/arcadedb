@@ -158,6 +158,8 @@ The setting works as in PostgreSQL with `SET`, `SET LOCAL`, `RESET`, `set_config
 
 ## MERGE
 
+A plain `WITH` can precede `MERGE`. As in PostgreSQL 18, `WITH RECURSIVE` before `MERGE` raises `42601` even when no query refers to itself ([#1047](https://github.com/humemai/arcadedb/issues/1047)).
+
 `MERGE` runs as PostgreSQL 18 runs it, with these differences (`PostgreSQLMergeTest`, fork issue [#391](https://github.com/humemai/arcadedb/issues/391)).
 
 | case | PostgreSQL 18 | `postgresql` |
