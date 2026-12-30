@@ -2206,8 +2206,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   }
 
   /** Both RELEASE and ROLLBACK TO end the target subtransaction. Only the latter starts it again. */
-  static void restoreTransactionMode(final Database database, final boolean rollback) {
-    final TransactionContext transaction = outermostTransaction(database);
+  static void restoreTransactionMode(final TransactionContext transaction, final boolean rollback) {
     if (transaction.getAttachment(READ_ONLY) instanceof Integer depth
         && depth > transaction.getSavepointDepth() - (rollback ? 1 : 0))
       transaction.setAttachmentOutsideStatements(READ_ONLY, null);

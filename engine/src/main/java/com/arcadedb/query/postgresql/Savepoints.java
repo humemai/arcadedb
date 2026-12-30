@@ -37,8 +37,9 @@ public final class Savepoints {
   }
 
   public static void release(final Database database, final String name) {
-    existing(database, name).releaseSavepoint(name);
-    PostgreSQLQueryEngine.restoreTransactionMode(database, false);
+    final TransactionContext transaction = existing(database, name);
+    transaction.releaseSavepoint(name);
+    PostgreSQLQueryEngine.restoreTransactionMode(transaction, false);
   }
 
   /**
@@ -66,7 +67,7 @@ public final class Savepoints {
       transaction.reportSchemaChange();
       throw refused(reason);
     }
-    PostgreSQLQueryEngine.restoreTransactionMode(database, true);
+    PostgreSQLQueryEngine.restoreTransactionMode(transaction, true);
   }
 
   private static PostgreSQLFeatureNotSupportedException refused(final String reason) {

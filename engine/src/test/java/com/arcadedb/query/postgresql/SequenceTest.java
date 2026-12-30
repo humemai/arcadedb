@@ -59,6 +59,25 @@ class SequenceTest extends TestHelper {
   }
 
   @Test
+  void aNestedSavepointCannotClearTheOuterReadOnlyMode() {
+    run("CREATE SEQUENCE s");
+    run("BEGIN READ ONLY");
+    try {
+      database.begin();
+      try {
+        run("SAVEPOINT inner_point");
+        run("ROLLBACK TO inner_point");
+        assertState("SELECT nextval('s')", "25006");
+      } finally {
+        database.rollback();
+      }
+    } finally {
+      run("ROLLBACK");
+    }
+    assertThat(longs("SELECT nextval('s') AS v")).containsExactly(1L);
+  }
+
+  @Test
   void readOnlyDoesNotRejectAnUnevaluatedCall() {
     run("CREATE SEQUENCE s");
     run("BEGIN READ ONLY");
