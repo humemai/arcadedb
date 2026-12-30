@@ -496,7 +496,7 @@ final class RegressArcade implements RegressSubject {
       else
         data.add(key);
     if (wanted == 'T')
-      openBlock(readOnly);
+      openBlock(reference, readOnly);
     for (final String key : data)
       refresh(reference, key, wanted == 'T');
   }
@@ -757,13 +757,14 @@ final class RegressArcade implements RegressSubject {
   }
 
   /** An open block of the language that has not failed. */
-  private void openBlock(final boolean readOnly) {
+  private void openBlock(final RegressDatabase reference, final boolean readOnly) {
     if (database().isTransactionActive()) {
       if (!failed())
         return;
       database().rollback();
     }
-    command(readOnly ? "BEGIN READ ONLY" : "BEGIN");
+    // The failed statement itself may have switched the reference back to READ WRITE.
+    command(readOnly && reference.transactionReadOnly() ? "BEGIN READ ONLY" : "BEGIN");
   }
 
   /** A failed block of the language, as the reference has one. */
