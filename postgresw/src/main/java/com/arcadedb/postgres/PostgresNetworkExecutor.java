@@ -8305,6 +8305,7 @@ public class PostgresNetworkExecutor extends Thread {
     }
     default -> throw new IllegalStateException("Not a savepoint statement: " + control);
     }
+    sessionSettings.transactionReadOnly = PostgreSQLQueryEngine.isReadOnlyTransaction(database);
   }
 
   private static void recordSavepoint(final PostgresPortal portal, final PostgresTransactionStatement statement) {

@@ -2194,13 +2194,23 @@ public class PostgreSQLQueryEngine implements QueryEngine {
 
   /** The wire protocol handles BEGIN itself. Keep its mode on the same transaction as an embedded BEGIN. */
   public static void markTransactionReadOnly(final Database database) {
-    // The mode belongs to the whole block. Repeating BEGIN must leave an open savepoint restorable.
-    outermostTransaction(database).setAttachmentOutsideStatements(READ_ONLY, Boolean.TRUE);
+    final TransactionContext transaction = outermostTransaction(database);
+    // Repeating BEGIN READ ONLY must not narrow a mode already set in an enclosing block.
+    if (transaction.getAttachment(READ_ONLY) == null)
+      transaction.setAttachmentOutsideStatements(READ_ONLY, transaction.getSavepointDepth());
   }
 
   /** A SELECT can also write, for example when it evaluates nextval(). */
   public static boolean isReadOnlyTransaction(final Database database) {
-    return database.isTransactionActive() && Boolean.TRUE.equals(outermostTransaction(database).getAttachment(READ_ONLY));
+    return database.isTransactionActive() && outermostTransaction(database).getAttachment(READ_ONLY) != null;
+  }
+
+  /** Both RELEASE and ROLLBACK TO end the target subtransaction. Only the latter starts it again. */
+  static void restoreTransactionMode(final Database database, final boolean rollback) {
+    final TransactionContext transaction = outermostTransaction(database);
+    if (transaction.getAttachment(READ_ONLY) instanceof Integer depth
+        && depth > transaction.getSavepointDepth() - (rollback ? 1 : 0))
+      transaction.setAttachmentOutsideStatements(READ_ONLY, null);
   }
 
   /**

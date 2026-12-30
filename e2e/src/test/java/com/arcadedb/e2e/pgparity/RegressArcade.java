@@ -476,6 +476,9 @@ final class RegressArcade implements RegressSubject {
       work.addAll(reference.tables().keySet());
       everything = false;
     }
+    // A refused statement (for example a call on an unsupported temporary sequence) may force us to
+    // reopen the block. Keep the mode this side established, without copying it from PostgreSQL.
+    final boolean readOnly = wanted == 'T' && PostgreSQLQueryEngine.isReadOnlyTransaction(database());
     if (database().isTransactionActive()
         && (wanted == 'I' || failed() || work.stream().anyMatch(key -> needsSchemaChange(reference, key)))) {
       database().rollback();
@@ -493,7 +496,7 @@ final class RegressArcade implements RegressSubject {
       else
         data.add(key);
     if (wanted == 'T')
-      openBlock();
+      openBlock(readOnly);
     for (final String key : data)
       refresh(reference, key, wanted == 'T');
   }
@@ -754,13 +757,13 @@ final class RegressArcade implements RegressSubject {
   }
 
   /** An open block of the language that has not failed. */
-  private void openBlock() {
+  private void openBlock(final boolean readOnly) {
     if (database().isTransactionActive()) {
       if (!failed())
         return;
       database().rollback();
     }
-    command("BEGIN");
+    command(readOnly ? "BEGIN READ ONLY" : "BEGIN");
   }
 
   /** A failed block of the language, as the reference has one. */
