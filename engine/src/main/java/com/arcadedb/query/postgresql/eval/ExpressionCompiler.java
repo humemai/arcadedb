@@ -2083,7 +2083,8 @@ public final class ExpressionCompiler {
     if (e.base() instanceof Expression.Subscript)
       throw new PostgreSQLFeatureNotSupportedException("A subscript after a slice is not supported by the postgresql language ("
           + e.position() + ")", "Take the slice and the element in two steps, or use unnest");
-    final PgType element = ValueInput.isEnumArray(base.typeName()) ? PgType.ENUM : ValueInput.elementType(base.typeName());
+    final PgType element = ValueInput.isEnumArray(base.typeName()) && !scope.legacyEnumSubscripts()
+        ? PgType.ENUM : ValueInput.elementType(base.typeName());
     if (element == null)
       throw new PostgreSQLFeatureNotSupportedException("A slice of this array is not supported by the postgresql language ("
           + e.position() + ")", "Select the whole array and read the elements in your program, or use unnest");
@@ -2800,7 +2801,7 @@ public final class ExpressionCompiler {
     final Function<Object, Object> key = membership && array.isConstant() && (kind == null || "oid".equals(kind) || names)
         ? hashKey(operand.type(), elementType) : null;
     if (key != null) {
-      final List<Object> items = elements(array.eval(new Object[0]), elementType);
+      final List<Object> items = scalarElements(array.eval(new Object[0]), elementType);
       final Set<Object> keys = new HashSet<>();
       boolean hasNull = false;
       if (items != null)
@@ -2825,7 +2826,7 @@ public final class ExpressionCompiler {
     }
 
     return new Evaluable.Node(PgType.BOOL, row -> {
-      final List<Object> items = elements(array.eval(row), elementType);
+      final List<Object> items = scalarElements(array.eval(row), elementType);
       if (items == null)
         return null;
       if (items.isEmpty())
@@ -2889,6 +2890,17 @@ public final class ExpressionCompiler {
     for (final Object item : items)
       out.add(item == null || item == JSONObject.NULL ? null : Casts.fromEngine(item, element));
     return out;
+  }
+
+  /** ANY, ALL and unnest read scalar labels in storage order, even for an enum array with two dimensions. */
+  static List<Object> scalarElements(final Object array, final PgType element) {
+    final List<Object> items = elements(array, element);
+    if (element != PgType.ENUM || items == null || items.isEmpty() || !(items.getFirst() instanceof List))
+      return items;
+    final List<Object> flat = new ArrayList<>();
+    for (final Object row : items)
+      flat.addAll(oneDimension("unnest", row, element));
+    return flat;
   }
 
   /** The element type that the class of a Java array says, as {@code String[]} does, {@code null} for a class that says none. */
@@ -3016,8 +3028,8 @@ public final class ExpressionCompiler {
     final Evaluable right = compile(e.pattern());
     final Evaluable operand = implicit(shown(left), PgType.TEXT);
     final Evaluable patterns = textArray(right);
-    final boolean enumPatterns = ValueInput.isEnumArray(right.typeName());
-    if (operand == null || patterns == null || enumPatterns && !scope.legacyEnumSubscripts())
+    final boolean legacy = scope.legacyEnumSubscripts();
+    if (operand == null || patterns == null || ValueInput.isEnumArray(right.typeName()) && !legacy)
       throw PostgreSQLEvaluationException.noOperator(operator, left.type(), right.type());
     final boolean negated = e.negated();
     final boolean ignoreCase = e.ignoreCase();
@@ -3027,7 +3039,7 @@ public final class ExpressionCompiler {
       final Object array = patterns.eval(row);
       if (array == null)
         return null;
-      final List<?> items = enumPatterns ? elements(array, PgType.TEXT) : ValueInput.asList(array);
+      final List<?> items = legacy ? elements(array, PgType.TEXT) : ValueInput.asList(array);
       if (items.isEmpty())
         return all;
       if (text == null)

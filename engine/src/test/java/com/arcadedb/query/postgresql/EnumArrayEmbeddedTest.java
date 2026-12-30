@@ -87,6 +87,10 @@ class EnumArrayEmbeddedTest extends TestHelper {
         .containsExactlyInAnyOrder(false, true);
     assertThat(column("SELECT array_agg(('{sad,ok}'::mood[])[1:2]) AS a")).containsExactly(List.of(List.of("sad", "ok")));
     assertThat(column("SELECT pg_typeof(ARRAY[ARRAY['sad'::mood]])::text AS a")).containsExactly("mood[]");
+    assertThat(column("SELECT 'sad' = ANY(ARRAY['{sad,ok}'::mood[]]) AS a")).containsExactly(true);
+    assertThat(column("SELECT 'ok' <> ALL(ARRAY[ARRAY['sad'::mood], ARRAY['ok'::mood]]) AS a")).containsExactly(false);
+    assertThat(column("SELECT 'ok' = ANY(ARRAY['{sad,NULL}'::mood[]]) AS a")).containsOnlyNulls();
+    assertThat(column("SELECT unnest(ARRAY['{ok}'::mood[], '{sad}'::mood[]]) AS a ORDER BY 1")).containsExactly("sad", "ok");
     assertThat(column("SELECT to_jsonb(('{sad}'::mood[])[1]) AS a")).containsExactly("sad");
     assertThat(column("SELECT json_build_array(('{sad}'::mood[])[1]) AS a")).containsExactly("[\"sad\"]");
   }
@@ -129,6 +133,9 @@ class EnumArrayEmbeddedTest extends TestHelper {
     assertThat(column("SELECT 'sad' LIKE ANY ((" + slice + ")::text[]) AS a")).containsExactly(true);
     final var table = database.getSchema().getType("t");
     final CheckExpression old = CheckExpression.of(table, table, "name LIKE ANY (" + slice + ")");
+    final CheckExpression wrapped = CheckExpression.of(table, table, "name LIKE ANY (COALESCE(" + slice + ", '{}'))");
+    assertThat(wrapped.isViolatedBy(database.newVertex("t").set("name", "sad"))).isFalse();
+    assertThat(wrapped.isViolatedBy(database.newVertex("t").set("name", "ok"))).isTrue();
     assertThat(old.isViolatedBy(database.newVertex("t").set("name", "sad"))).isFalse();
     assertThat(old.isViolatedBy(database.newVertex("t").set("name", "ok"))).isTrue();
   }

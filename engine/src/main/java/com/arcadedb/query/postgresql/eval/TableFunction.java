@@ -313,7 +313,7 @@ public final class TableFunction {
       final List<List<Object>> values = new ArrayList<>(args.length);
       int longest = 0;
       for (int i = 0; i < args.length; i++) {
-        final List<Object> items = ExpressionCompiler.elements(args[i].eval(row), elements[i]);
+        final List<Object> items = ExpressionCompiler.scalarElements(args[i].eval(row), elements[i]);
         values.add(items);
         if (items != null)
           longest = Math.max(longest, items.size());
