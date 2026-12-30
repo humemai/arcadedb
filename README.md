@@ -287,7 +287,7 @@ queries - use the `shaded` classifier.
 
 ### Building and Testing
 
-For the PostgreSQL prototype in this fork, the [compatibility guide](docs/postgresql-compatibility.md) lists the checks for each change and compares results from the same commit.
+For the PostgreSQL prototype in this fork, the [compatibility guide](docs/postgresql-compatibility.md) lists the checks for each change and compares results from the same commit. See the [generated column rules](docs/postgresql-differences.md#generated-columns) for which references a stored expression can use.
 
 Build the entire project (skipping tests):
 

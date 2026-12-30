@@ -75,6 +75,8 @@ class PostgreSQLGeneratedColumnWireTest extends PostgreSQLSideBySideTestBase {
       sameError(postgres, arcade, "ALTER TABLE t ALTER COLUMN g DROP DEFAULT", "42601");
       sameError(postgres, arcade, "ALTER TABLE t ALTER COLUMN aa DROP EXPRESSION", "55000");
       sameError(postgres, arcade, "CREATE TABLE e (a integer, b integer GENERATED ALWAYS AS (random()) STORED)", "42P17");
+      sameError(postgres, arcade, "CREATE TABLE e (a int, b int GENERATED ALWAYS AS (num_nulls(e)) STORED)", "42P17");
+      sameError(postgres, arcade, "ALTER TABLE t ADD COLUMN bad int GENERATED ALWAYS AS (num_nulls(t)) STORED", "42P17");
       for (final String statement : List.of("ALTER TABLE t ALTER COLUMN h DROP EXPRESSION",
           "ALTER TABLE t ALTER COLUMN label DROP EXPRESSION", "UPDATE t SET h = 1 WHERE id = 1",
           "ALTER TABLE t DROP COLUMN aa CASCADE"))

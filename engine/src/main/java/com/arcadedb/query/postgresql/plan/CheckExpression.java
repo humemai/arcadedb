@@ -544,6 +544,9 @@ public final class CheckExpression {
                 "index creation on system columns is not supported") : new PostgreSQLEvaluationException("42P10",
                 purpose == Purpose.GENERATED ? "cannot use system column \"" + name + "\" in column generation expression"
                     : "system column \"" + name + "\" reference in check constraint is invalid");
+          // A bare table name denotes the current row only after ordinary column lookup fails.
+          if (purpose == Purpose.GENERATED && qualifier.isEmpty() && name.equals(table))
+            throw new PostgreSQLEvaluationException("42P17", "cannot use whole-row variable in column generation expression");
           if ("rid".equals(name))
             throw purpose == Purpose.GENERATED
                 ? refused("A generated column that reads the record id", "read a column of the table", reference.position())

@@ -122,6 +122,18 @@ class GeneratedColumnTest extends TestHelper {
   }
 
   @Test
+  void aGenerationExpressionCannotReadTheWholeRowButCanReadAColumnNamedAfterTheTable() {
+    final String error = "42P17 cannot use whole-row variable in column generation expression";
+    assertThat(refused("CREATE TABLE gtest_err_2c (a int PRIMARY KEY, b int GENERATED ALWAYS AS (num_nulls(gtest_err_2c)) STORED)"))
+        .startsWith(error);
+    assertThat(refused("CREATE TABLE g (a int, b int GENERATED ALWAYS AS (num_nulls(g.g)) STORED)")).startsWith("42703 ");
+    run("CREATE TABLE t (id int)");
+    assertThat(refused("ALTER TABLE t ADD COLUMN bad int GENERATED ALWAYS AS (num_nulls(t)) STORED")).startsWith(error);
+    run("CREATE TABLE g (g int, b int GENERATED ALWAYS AS (g + 1) STORED)", "INSERT INTO g VALUES (3)");
+    assertThat(rows("SELECT g, b FROM g")).containsExactly("[3, 4]");
+  }
+
+  @Test
   void theDeclarationIsHeldToTheRulesOfPostgreSql() {
     final String head = "CREATE TABLE e (a int, b int GENERATED ALWAYS AS (a) STORED, ";
     assertThat(refused(head + "c int GENERATED ALWAYS AS (b + 1) STORED)"))
