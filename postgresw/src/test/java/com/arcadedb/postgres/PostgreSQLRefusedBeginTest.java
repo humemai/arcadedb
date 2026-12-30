@@ -168,6 +168,19 @@ class PostgreSQLRefusedBeginTest extends PostgreSQLSessionAgainstPostgresTestBas
   }
 
   @Test
+  void aNewWireBlockDoesNotInheritTheModeOfANestedTransaction() throws Exception {
+    compare((postgres, arcade) -> {
+      try (final Connection own = arcade.connect(false)) {
+        for (final String sql : List.of("CREATE TABLE reopened (id int)", "BEGIN READ ONLY", "{cypher}START TRANSACTION",
+            "{cypher}START TRANSACTION", "ROLLBACK", "BEGIN"))
+          assertThat(answer(own, sql)).as(sql).doesNotStartWith("error");
+        assertThat(answer(own, "INSERT INTO reopened VALUES (1)")).isEqualTo("count 1");
+        assertThat(answer(own, "ROLLBACK")).isEqualTo("count 0");
+      }
+    });
+  }
+
+  @Test
   void theReadOnlyModeOfTheJdbcDriverRefusesWrites() throws Exception {
     compare((postgres, arcade) -> {
       try (final Connection pg = postgres.connect(false); final Connection own = arcade.connect(false)) {

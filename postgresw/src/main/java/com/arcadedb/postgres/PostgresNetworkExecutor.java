@@ -8535,6 +8535,8 @@ public class PostgresNetworkExecutor extends Thread {
    * to is over, so the statements the client sends next belong to a new one.
    */
   private void endTransactionBlockState() {
+    if (sessionSettings.transactionReadOnly)
+      PostgreSQLQueryEngine.endReadOnlyWireBlock(database);
     sessionSettings.transactionReadOnly = false;
     explicitTransactionStarted = false;
     errorInTransaction = false;

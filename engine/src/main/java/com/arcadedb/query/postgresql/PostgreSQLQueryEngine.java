@@ -2205,6 +2205,12 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     return database.isTransactionActive() && outermostTransaction(database).getAttachment(READ_ONLY) != null;
   }
 
+  /** The wire block has ended, but a transaction another language nested inside it can outlive it. */
+  public static void endReadOnlyWireBlock(final Database database) {
+    if (isReadOnlyTransaction(database))
+      outermostTransaction(database).setAttachmentOutsideStatements(READ_ONLY, null);
+  }
+
   /** Mode to restore when rebuilding the transaction without its savepoints. */
   public static boolean isOuterBlockReadOnly(final Database database) {
     return database.isTransactionActive() && Integer.valueOf(0).equals(outermostTransaction(database).getAttachment(READ_ONLY));
