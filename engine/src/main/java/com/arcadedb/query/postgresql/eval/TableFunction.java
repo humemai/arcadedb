@@ -307,7 +307,7 @@ public final class TableFunction {
         throw PostgreSQLEvaluationException.unsupported(
             "The element type of this array is not known to the language: cast it, as in x::text[]");
       elements[i] = element;
-      columns.add(new Column(name, element, labels ? ValueInput.enumElement(args[i].typeName()) : element.typeName()));
+      columns.add(new Column(name, element, ValueInput.elementTypeName(args[i].typeName(), element)));
     }
     return new TableFunction(columns, args.length == 1, row -> {
       final List<List<Object>> values = new ArrayList<>(args.length);

@@ -127,7 +127,12 @@ public final class CreateTableAsPlan {
     if (kind == PgType.ENUM)
       return new TypeName(position, List.of("public", name), List.of(), null, 0);
     // a string literal or NULL in the select list has no type until it meets one: PostgreSQL makes it text
-    final String type = "unknown".equals(name) ? "text" : name;
+    // A name returned by current_schema or current_schemas is stored as text, like other identifier strings.
+    final String type = switch (name) {
+    case "unknown", "name" -> "text";
+    case "_name" -> "_text";
+    default -> name;
+    };
     if (ValueInput.isEnumArray(type))
       return new TypeName(position, List.of(ValueInput.enumElement(type)), List.of(), null, 1);
     return type.startsWith("_") ? new TypeName(position, List.of(type.substring(1)), List.of(), null, 1)

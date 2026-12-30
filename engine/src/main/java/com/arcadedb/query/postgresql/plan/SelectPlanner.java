@@ -2811,8 +2811,12 @@ public class SelectPlanner {
       // the two terms are the operands of a UNION, and PostgreSQL refuses the query when their common type is not that of the first
       final CommonType common = untyped ? new CommonType(type, typeName) : commonType(anchor, recursive, i, "UNION");
       final boolean other = common.type() != type || type == PgType.ARRAY && !common.name().equals(typeName);
+      // name[] and text[] have the same representation. Their different result labels need no conversion of the rows.
+      final String producedName = recursive.columns().get(i).typeName();
+      final boolean sameStrings = "_name".equals(typeName) && "_text".equals(producedName)
+          || "_text".equals(typeName) && "_name".equals(producedName);
       final boolean converted = !untyped && !other && (recursive.outputTypes().get(i) != type
-          || type == PgType.ARRAY && !recursive.columns().get(i).typeName().equals(typeName));
+          || type == PgType.ARRAY && !sameStrings && !producedName.equals(typeName));
       // a column keeps its modifier only when both terms have it
       if (other || known && (converted || TypeModifiers.common(modified, recursive.columns().get(i).modified()) == null))
         throw new PostgreSQLEvaluationException("42804", "recursive query \"" + name + "\" column " + (i + 1) + " has type "
@@ -2838,7 +2842,6 @@ public class SelectPlanner {
         throw new PostgreSQLEvaluationException("42804", "recursive query \"" + name + "\" column " + (i + 1) + " has type "
             + type.displayName() + " in non-recursive term but type text overall. Hint: Cast the output of the"
             + " non-recursive term to the correct type.");
-      final String producedName = recursive.columns().get(i).typeName();
       final EnumTypes arrayEnum = converted && type == PgType.ARRAY && ValueInput.isEnumArray(typeName)
           ? EnumTypes.find(database, ValueInput.enumElement(typeName)) : null;
       conversions.add(converted ? value -> SetOperationPlan.convert(value, produced, producedName, type, typeName, arrayEnum) : null);

@@ -1318,7 +1318,7 @@ public final class ExpressionCompiler {
       final Evaluable position = implicit(compile(e.index()), PgType.INT4);
       if (position == null)
         throw new PostgreSQLEvaluationException("42804", "array subscript must have type integer");
-      final String elementName = labels ? ValueInput.enumElement(base.typeName()) : element.typeName();
+      final String elementName = ValueInput.elementTypeName(base.typeName(), element);
       final EnumTypes enumType = labels ? scope.enumType(elementName) : null;
       return new Evaluable.Node(element, elementName, row -> {
         final Object array = base.eval(row);
@@ -4207,7 +4207,7 @@ public final class ExpressionCompiler {
     case "current_schemas": {
       // the same schemas as current_schema reads, with the catalog that every session searches first if asked (fork issue #1004)
       final Evaluable[] a = arguments(name, args, PgType.BOOL);
-      return strictCall(PgType.ARRAY, "_text", a, v -> {
+      return strictCall(PgType.ARRAY, "_name", a, v -> {
         final List<String> schemas = new ArrayList<>(SessionSettings.currentSchemas(RelationalCatalog.SCHEMA));
         if ((Boolean) v[0] && !schemas.contains("pg_catalog"))
           schemas.addFirst("pg_catalog");
@@ -4597,6 +4597,8 @@ public final class ExpressionCompiler {
       if (given == PgType.ENUM)
         // quoted where it has to be, as regtype prints it
         typeName = Format.quoteIdent(args[0].typeName());
+      else if (given == PgType.ARRAY && "_name".equals(args[0].typeName()))
+        typeName = "name[]";
       else if (given == PgType.ARRAY) {
         final String element = args[0].typeName();
         final PgType elementType = element.startsWith("_") ? PgType.byName(List.of(element.substring(1))) : null;

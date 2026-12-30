@@ -180,7 +180,10 @@ public final class NeverFails {
   private static boolean isComparable(final Expression.Quantified any, final Function<Expression, Evaluable> compiled) {
     final PgType operand = compiled.apply(any.operand()).type();
     final String array = compiled.apply(any.array()).typeName();
-    final PgType element = array.startsWith("_") ? PgType.byName(List.of(array.substring(1))) : null;
+    final PgType element = ValueInput.elementType(array);
+    // An untyped array literal takes the operand's type. Only a value read from a column might need a conversion.
+    if (element == null)
+      return !readsColumn(any.array());
     return !(readsColumn(any.operand()) && canFailBeside(operand, element)) && !(readsColumn(any.array()) && canFailBeside(element, operand));
   }
 
