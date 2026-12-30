@@ -4934,6 +4934,8 @@ public class SelectPlanner {
       return keepsItsName(cast.operand());
     if (expression instanceof Expression.Case when)
       return keepsItsName(when.otherwise());
+    if (expression instanceof Expression.Subscript subscript)
+      return keepsItsName(subscript.base());
     return expression instanceof Expression.ScalarSubquery || expression != null && !"?column?".equals(outputName(expression));
   }
 }

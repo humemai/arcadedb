@@ -146,6 +146,7 @@ class PostgreSQLEnumArrayValueTest extends PostgreSQLSideBySideTestBase {
             "SELECT ('{sad,ok}'::mood[])[1] < ('{sad,ok}'::mood[])[2]", "SELECT pg_typeof(('{sad}'::mood[])[2])::text",
             "SELECT ('{NULL,ok}'::mood[])[1]", "SELECT ('{sad,ok}'::mood[])[2]",
             "SELECT (('{sad,ok}'::mood[])[1:2])[1]::text", "SELECT to_jsonb(('{sad}'::mood[])[1])",
+            "SELECT labels[1]::text FROM (SELECT '{sad}'::mood[] AS labels) s",
             "SELECT array_position('{sad,ok}'::mood[], ('{ok}'::mood[])[1])",
             "SELECT pg_typeof(array_agg(('{sad}'::mood[])[1]))::text", "SELECT '{sad}'::mood[] || ('{ok}'::mood[])[1]",
             "SELECT '{sad,ok}'::mood[]", "SELECT CAST(ARRAY[]::mood[] AS text)" })
