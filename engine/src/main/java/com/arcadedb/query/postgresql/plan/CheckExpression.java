@@ -208,7 +208,9 @@ public final class CheckExpression {
       for (final Expression input : inputs)
         if (bareName(input, table))
           reads.add(table);
-        else if (!bareName(input, "tableoid"))
+        else if (input instanceof Expression.ColumnRef ref && "tableoid".equals(ref.column().value()))
+          checkQualifier(table, ref);
+        else
           reads.addAll(compile(table, input, declared, Purpose.GENERATED, schema).columnNames());
       for (final String name : reads) {
         if (name.equals(table))
@@ -217,6 +219,13 @@ public final class CheckExpression {
       }
     }
     return generation(table, expression, declared, target, generated, schema, false);
+  }
+
+  private static void checkQualifier(final String table, final Expression.ColumnRef reference) {
+    final List<Name> qualifier = reference.qualifier();
+    if (!qualifier.isEmpty() && (!qualifier.get(qualifier.size() - 1).value().equals(table)
+        || qualifier.size() > 1 && !RelationalCatalog.SCHEMA.equals(qualifier.get(0).value())))
+      throw new PostgreSQLUndefinedTableException(qualifier.get(qualifier.size() - 1).value());
   }
 
   private static boolean bareName(final Expression input, final String name) {
@@ -231,7 +240,8 @@ public final class CheckExpression {
     if (expression instanceof Expression.FunctionCall call && !call.distinct() && !call.star() && call.over() == null
         && call.orderBy().isEmpty() && call.filter() == null
         && (call.name().size() == 1 || call.name().size() == 2 && "pg_catalog".equals(call.name().getFirst().value()))
-        && ("num_nulls".equals(functionName(call)) || "num_nonnulls".equals(functionName(call))))
+        && ("num_nulls".equals(call.name().getLast().value()) || "num_nonnulls".equals(call.name().getLast().value()))
+        && call.args().stream().allMatch(Expression.ColumnRef.class::isInstance))
       return call.args();
     return List.of(expression);
   }
@@ -571,10 +581,7 @@ public final class CheckExpression {
     final List<Column> columns = new ArrayList<>();
     final Function<Expression.ColumnRef, Evaluable> read = reference -> {
       final String name = reference.column().value();
-      final List<Name> qualifier = reference.qualifier();
-      if (!qualifier.isEmpty() && (!qualifier.get(qualifier.size() - 1).value().equals(table)
-          || qualifier.size() > 1 && !RelationalCatalog.SCHEMA.equals(qualifier.get(0).value())))
-        throw new PostgreSQLUndefinedTableException(qualifier.get(qualifier.size() - 1).value());
+      checkQualifier(table, reference);
       Integer slot = slots.get(name);
       if (slot == null) {
         final Column column = declared.apply(name);

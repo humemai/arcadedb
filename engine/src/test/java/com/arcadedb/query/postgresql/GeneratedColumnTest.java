@@ -144,6 +144,11 @@ class GeneratedColumnTest extends TestHelper {
     assertThat(refused(two + "num_nulls(b + 1, e)" + end)).startsWith("42P17 cannot use generated column \"b\"");
     assertThat(refused(two + "num_nulls(e, b)" + end)).startsWith("42P17 cannot use whole-row variable");
     assertThat(refused(two + "num_nulls(b, e, nosuch)" + end)).startsWith("42703 ").contains("nosuch");
+    assertThat(refused(two + "num_nulls(b, e.tableoid, e)" + end)).startsWith("42P17 cannot use generated column \"b\"");
+    assertThat(refused(two + "num_nulls(e, e.tableoid)" + end)).startsWith("42P17 cannot use whole-row variable");
+    assertThat(refused(two + "num_nulls(e, other.tableoid)" + end)).startsWith("42P01 ");
+    assertThat(refused("CREATE TABLE e (a text, b text GENERATED ALWAYS AS (upper(a)) STORED, "
+        + "c int GENERATED ALWAYS AS (num_nulls(md5(b), e)) STORED)")).startsWith("42P17 cannot use generated column \"b\"");
     assertThat(refused(head + "e IS NULL" + end)).startsWith("42P17 ");
     assertThat(refused(head + "num_nulls(e, xmin)" + end)).startsWith("42P10 ");
     assertThat(refused(head + "num_nulls(e, tableoid)" + end)).startsWith("42P17 ");
