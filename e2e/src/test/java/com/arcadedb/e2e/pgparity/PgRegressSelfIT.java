@@ -45,7 +45,7 @@ class PgRegressSelfIT {
   private static final String FILE       = "self_test";
   private static final int    STATEMENTS = 27;
   private static final String RULES      = "self_test_rules";
-  private static final int    RULE_STATEMENTS = 178;
+  private static final int    RULE_STATEMENTS = 179;
   private static final String SETUP = "self_test_setup";
 
   private static RegressServer first;

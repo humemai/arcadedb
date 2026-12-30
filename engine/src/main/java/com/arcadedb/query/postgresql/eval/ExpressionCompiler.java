@@ -1974,7 +1974,7 @@ public final class ExpressionCompiler {
         } else
           item = null;
         if (item == null)
-          throw PostgreSQLEvaluationException.noFunction(name, types(args));
+          throw PostgreSQLEvaluationException.noCommonTypeFunction(name, args);
       } else
         item = require(args[itemAt], element, name, args);
       final Evaluable start = args.length == 3 ? require(args[2], PgType.INT4, name, args) : null;

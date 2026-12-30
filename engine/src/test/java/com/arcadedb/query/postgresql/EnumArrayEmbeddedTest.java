@@ -112,13 +112,13 @@ class EnumArrayEmbeddedTest extends TestHelper {
     command("CREATE TABLE t (name text, m mood)");
     final var table = database.getSchema().getType("t");
     final CheckExpression old = CheckExpression.of(table, table, "name <> ('{sad}'::mood[])[1]");
-    assertThat(old.isViolatedBy(database.newDocument("t").set("name", "sad"))).isTrue();
-    assertThat(old.isViolatedBy(database.newDocument("t").set("name", "ok"))).isFalse();
+    assertThat(old.isViolatedBy(database.newVertex("t").set("name", "sad"))).isTrue();
+    assertThat(old.isViolatedBy(database.newVertex("t").set("name", "ok"))).isFalse();
     final CheckExpression mixed = CheckExpression.of(table, table, "m >= 'ok' AND name <> ('{sad}'::mood[])[1]");
-    assertThat(mixed.isViolatedBy(database.newDocument("t").set("name", "ok").set("m", "sad"))).isTrue();
+    assertThat(mixed.isViolatedBy(database.newVertex("t").set("name", "ok").set("m", "sad"))).isTrue();
     final CheckExpression generated = CheckExpression.ofColumn(table, table,
         new GeneratedColumn("name", "upper(('{sad,ok}'::mood[])[1])"));
-    assertThat(generated.valueFor(database.newDocument("t"))).isEqualTo("SAD");
+    assertThat(generated.valueFor(database.newVertex("t"))).isEqualTo("SAD");
   }
 
   @Test
