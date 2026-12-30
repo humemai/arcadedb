@@ -1334,7 +1334,7 @@ public final class ExpressionCompiler {
    * {@code ->} and {@code ->>} with the name of a member ({@code text}) or the index of an element ({@code integer}), and
    * {@code #>} and {@code #>>} with a path ({@code text[]}). The operators with the second {@code >} give text.
    */
-  private static Evaluable jsonbAccess(final Expression.BinaryOperator operator, final Evaluable left, final Evaluable right) {
+  private Evaluable jsonbAccess(final Expression.BinaryOperator operator, final Evaluable left, final Evaluable right) {
     final String symbol = operator.symbol();
     final PgType a = left.type();
     final PgType b = right.type();
@@ -1370,7 +1370,7 @@ public final class ExpressionCompiler {
   }
 
   /** {@code jsonb - text}, {@code jsonb - text[]} and {@code jsonb - integer}. */
-  private static Evaluable jsonbDelete(final Evaluable left, final Evaluable right) {
+  private Evaluable jsonbDelete(final Evaluable left, final Evaluable right) {
     final PgType b = right.type();
     if (b == PgType.INT2 || b == PgType.INT4)
       return strictCall(PgType.JSONB, new Evaluable[] { left, right },
@@ -1389,7 +1389,7 @@ public final class ExpressionCompiler {
   }
 
   /** {@code jsonb #- text[]}. */
-  private static Evaluable jsonbDeletePath(final Evaluable left, final Evaluable right) {
+  private Evaluable jsonbDeletePath(final Evaluable left, final Evaluable right) {
     final String symbol = Expression.BinaryOperator.JSON_DELETE_PATH.symbol();
     final Evaluable target = jsonbOperand(left, symbol, left, right);
     final Evaluable steps = textArray(right);
@@ -1403,7 +1403,7 @@ public final class ExpressionCompiler {
    * {@code jsonb ? text}, {@code jsonb ?| text[]} and {@code jsonb ?& text[]}, which PostgreSQL defines by {@code jsonb_exists},
    * {@code jsonb_exists_any} and {@code jsonb_exists_all}: a {@code NULL} among the names says nothing.
    */
-  private static Evaluable jsonbExists(final Expression.BinaryOperator operator, final Evaluable left, final Evaluable right) {
+  private Evaluable jsonbExists(final Expression.BinaryOperator operator, final Evaluable left, final Evaluable right) {
     final String symbol = operator.symbol();
     final PgType b = right.type();
     final Evaluable target = jsonbOperand(left, symbol, left, right);
@@ -1507,10 +1507,10 @@ public final class ExpressionCompiler {
   }
 
   /** The operand as a {@code text[]}, also one of no type, or {@code null} when it is something else. */
-  private static Evaluable textArray(final Evaluable operand) {
+  private Evaluable textArray(final Evaluable operand) {
     if (operand.type() == PgType.UNKNOWN)
       return arrayOfUntyped(operand, PgType.TEXT);
-    if (operand.type() != PgType.ARRAY || ValueInput.isEnumArray(operand.typeName()))
+    if (operand.type() != PgType.ARRAY || ValueInput.isEnumArray(operand.typeName()) && !scope.legacyEnumSubscripts())
       return null;
     final PgType element = declaredElement(operand);
     return element == null || element.isString() ? operand : null;
@@ -1645,6 +1645,10 @@ public final class ExpressionCompiler {
       return new ArrayPair(PgType.ENUM, left.type() == PgType.UNKNOWN ? enumArrayCast(left, labels) : left,
           right.type() == PgType.UNKNOWN ? enumArrayCast(right, labels) : right);
     }
+    return plainArrayPair(operator, left, right);
+  }
+
+  private static ArrayPair plainArrayPair(final String operator, final Evaluable left, final Evaluable right) {
     final PgType a = left.type();
     final PgType b = right.type();
     if (a != PgType.ARRAY && a != PgType.UNKNOWN || b != PgType.ARRAY && b != PgType.UNKNOWN)
@@ -1725,7 +1729,9 @@ public final class ExpressionCompiler {
    * equal to nothing, so an array that has one is contained in no array.
    */
   private Evaluable arrayContainment(final Expression.BinaryOperator operator, final Evaluable left, final Evaluable right) {
-    final ArrayPair pair = arrayPair(operator.symbol(), left, right);
+    // Older stored predicates compared the labels as text for containment, independently of enum ordering.
+    final ArrayPair pair = scope.legacyEnumSubscripts() ? plainArrayPair(operator.symbol(), left, right)
+        : arrayPair(operator.symbol(), left, right);
     return new Evaluable.Node(PgType.BOOL, row -> {
       final List<Object> x = scalarElements(pair.left().eval(row), pair.element());
       final List<Object> y = scalarElements(pair.right().eval(row), pair.element());
@@ -3043,7 +3049,7 @@ public final class ExpressionCompiler {
     final Evaluable right = compile(e.pattern());
     final Evaluable operand = implicit(shown(left), PgType.TEXT);
     final boolean legacy = scope.legacyEnumSubscripts();
-    final Evaluable patterns = legacy && ValueInput.isEnumArray(right.typeName()) ? right : textArray(right);
+    final Evaluable patterns = textArray(right);
     if (operand == null || patterns == null)
       throw PostgreSQLEvaluationException.noOperator(operator, left.type(), right.type());
     final boolean negated = e.negated();

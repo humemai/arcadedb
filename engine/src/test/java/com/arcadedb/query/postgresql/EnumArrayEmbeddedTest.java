@@ -178,6 +178,31 @@ class EnumArrayEmbeddedTest extends TestHelper {
   }
 
   @Test
+  void storedArrayPredicatesAndJsonPathsCanStillReadLabelsAsText() {
+    command("CREATE TYPE mood AS ENUM ('sad', 'ok')");
+    command("CREATE TABLE t (tags text[], b boolean, label text)");
+    final var table = database.getSchema().getType("t");
+    final var sad = database.newVertex("t").set("tags", List.of("sad"));
+    final var other = database.newVertex("t").set("tags", List.of("other"));
+    final CheckExpression allowed = CheckExpression.of(table, table, "tags <@ '{sad,ok}'::mood[]");
+    assertThat(allowed.isViolatedBy(sad)).isFalse();
+    assertThat(allowed.isViolatedBy(other)).isTrue();
+    final CheckExpression generated = CheckExpression.ofColumn(table, table,
+        new GeneratedColumn("b", "tags && '{sad}'::mood[]"));
+    assertThat(generated.valueFor(sad)).isEqualTo(true);
+    assertThat(generated.valueFor(other)).isEqualTo(false);
+    assertThat(CheckExpression.of(table, table, "NOT ('{sad}'::mood[] && '{typo}')").isViolatedBy(sad)).isFalse();
+    final String data = "'{\"sad\":1}'::jsonb";
+    assertThat(CheckExpression.of(table, table, data + " ?| '{sad,ok}'::mood[]").isViolatedBy(sad)).isFalse();
+    assertThat(CheckExpression.of(table, table, data + " ?| '{ok}'::mood[]").isViolatedBy(sad)).isTrue();
+    final CheckExpression path = CheckExpression.ofColumn(table, table,
+        new GeneratedColumn("label", data + " #>> '{sad}'::mood[]"));
+    assertThat(path.valueFor(sad)).isEqualTo("1");
+    fails("SELECT tags <@ '{sad,ok}'::mood[] FROM t", "42883");
+    fails("SELECT " + data + " #>> '{sad}'::mood[]", "42883");
+  }
+
+  @Test
   void aStoredCheckThatReadTheLabelAsTextCanStillBeEnforced() {
     command("CREATE TYPE mood AS ENUM ('sad', 'ok')");
     command("CREATE TABLE t (name text, m mood, b boolean)");
