@@ -139,6 +139,8 @@ class PostgreSQLEnumArrayValueTest extends PostgreSQLSideBySideTestBase {
             "SELECT 'sad' = ANY(ARRAY['{sad,ok}'::mood[]])", "SELECT 'ok' = ANY(ARRAY['{sad,NULL}'::mood[]])",
             "SELECT 'ok' <> ALL(ARRAY[ARRAY['sad'::mood], ARRAY['ok'::mood]])",
             "SELECT unnest(ARRAY['{ok}'::mood[], '{sad}'::mood[]]) ORDER BY 1",
+            "SELECT a = ARRAY['{sad,ok}'::mood[]], a < ARRAY['{sad}'::mood[], '{ok}'::mood[]], a > '{sad,ok}'::mood[] "
+                + "FROM (SELECT ARRAY[ARRAY['sad'::mood, 'ok'::mood]] AS a) s",
             "SELECT cardinality(a), array_ndims(a), array_dims(a), array_length(a, 2), array_to_string(a, ','), a @> '{ok}' "
                 + "FROM (SELECT ARRAY[ARRAY['sad'::mood, 'ok'::mood]] AS a) s",
             "SELECT ('{sad,ok}'::mood[])[1] < ('{sad,ok}'::mood[])[2]", "SELECT pg_typeof(('{sad}'::mood[])[2])::text",

@@ -125,10 +125,15 @@ class EnumArrayEmbeddedTest extends TestHelper {
     assertThat(column("SELECT array_length(" + a + ", 2) AS a")).containsExactly(2);
     assertThat(column("SELECT array_to_string(" + a + ", ',') AS a")).containsExactly("sad,ok");
     assertThat(column("SELECT " + a + " @> '{ok}' AS a")).containsExactly(true);
+    assertThat(column("SELECT " + a + " = ARRAY['{sad,ok}'::mood[]] AS a")).containsExactly(true);
+    assertThat(column("SELECT " + a + " < ARRAY['{sad}'::mood[], '{ok}'::mood[]] AS a")).containsExactly(true);
+    assertThat(column("SELECT " + a + " > '{sad,ok}'::mood[] AS a")).containsExactly(true);
+    assertThat(column("SELECT ARRAY['{sad,NULL}'::mood[]] < ARRAY['{ok,sad}'::mood[]] AS a")).containsExactly(true);
     fails("SELECT ARRAY['sad'::mood] && '{typo}'", "22P02");
     fails("SELECT ARRAY['sad'::mood] && ARRAY['sad'::colour]", "42883");
     fails("SELECT ARRAY['sad'::mood] @> ARRAY['sad']::text[]", "42883");
     fails("SELECT '{}'::jsonb ?| ARRAY['sad'::mood]", "42883");
+    assertThatThrownBy(() -> command("SELECT '{}'::jsonb ?& '{sad}'::mood[]")).hasMessageContaining("jsonb ?& mood[]");
   }
 
   @Test
@@ -185,6 +190,8 @@ class EnumArrayEmbeddedTest extends TestHelper {
     final var sad = database.newVertex("t").set("tags", List.of("sad"));
     final var other = database.newVertex("t").set("tags", List.of("other"));
     final CheckExpression allowed = CheckExpression.of(table, table, "tags <@ '{sad,ok}'::mood[]");
+    final CheckExpression nested = CheckExpression.of(table, table, "ARRAY['{sad}'::mood[]] = ARRAY['{sad}'::mood[]]");
+    assertThat(nested.isViolatedBy(sad)).isFalse();
     assertThat(allowed.isViolatedBy(sad)).isFalse();
     assertThat(allowed.isViolatedBy(other)).isTrue();
     final CheckExpression generated = CheckExpression.ofColumn(table, table,

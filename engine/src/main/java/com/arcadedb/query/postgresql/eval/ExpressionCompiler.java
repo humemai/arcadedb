@@ -1347,7 +1347,7 @@ public final class ExpressionCompiler {
         || operator == Expression.BinaryOperator.JSON_PATH_TEXT;
     final PgType result = text ? PgType.TEXT : PgType.JSONB;
     if (operator == Expression.BinaryOperator.JSON_PATH || operator == Expression.BinaryOperator.JSON_PATH_TEXT) {
-      final Evaluable steps = textArray(right);
+      final Evaluable steps = jsonbTextArray(symbol, right);
       if (steps == null)
         throw PostgreSQLEvaluationException.noOperator(symbol, a, b);
       return strictCall(result, new Evaluable[] { left, steps }, v -> {
@@ -1376,7 +1376,7 @@ public final class ExpressionCompiler {
       return strictCall(PgType.JSONB, new Evaluable[] { left, right },
           v -> Jsonb.deleteElement(v[0], ((Number) v[1]).longValue()));
     if (b == PgType.ARRAY) {
-      final Evaluable names = textArray(right);
+      final Evaluable names = jsonbTextArray("-", right);
       if (names != null)
         return strictCall(PgType.JSONB, new Evaluable[] { left, names },
             v -> Jsonb.delete(v[0], elements(v[1], PgType.TEXT)));
@@ -1392,7 +1392,7 @@ public final class ExpressionCompiler {
   private Evaluable jsonbDeletePath(final Evaluable left, final Evaluable right) {
     final String symbol = Expression.BinaryOperator.JSON_DELETE_PATH.symbol();
     final Evaluable target = jsonbOperand(left, symbol, left, right);
-    final Evaluable steps = textArray(right);
+    final Evaluable steps = jsonbTextArray(symbol, right);
     if (steps == null)
       throw PostgreSQLEvaluationException.noOperator(symbol, left.type(), right.type());
     return strictCall(PgType.JSONB, new Evaluable[] { target, steps },
@@ -1414,7 +1414,7 @@ public final class ExpressionCompiler {
         throw PostgreSQLEvaluationException.noOperator(symbol, left.type(), b);
       return strictCall(PgType.BOOL, new Evaluable[] { target, name }, v -> Jsonb.exists(v[0], (String) v[1]));
     }
-    final Evaluable names = textArray(right);
+    final Evaluable names = jsonbTextArray(symbol, right);
     if (names == null) {
       // an array of another element type is no text[]: 42883 by the names of the types, as jsonb ?& integer[]
       final PgType element = b == PgType.ARRAY ? declaredElement(right) : null;
@@ -1504,6 +1504,13 @@ public final class ExpressionCompiler {
       }
       return new Json.Value(out.append(object ? '}' : ']').toString());
     }, values);
+  }
+
+  private Evaluable jsonbTextArray(final String operator, final Evaluable right) {
+    final Evaluable names = textArray(right);
+    if (names == null && ValueInput.isEnumArray(right.typeName()))
+      throw PostgreSQLEvaluationException.noOperator(operator, PgType.JSONB.displayName(), ValueInput.shownType(right.typeName()));
+    return names;
   }
 
   /** The operand as a {@code text[]}, also one of no type, or {@code null} when it is something else. */
@@ -1698,9 +1705,7 @@ public final class ExpressionCompiler {
       if (x == null || y == null)
         return distinctness ? (Object) ((x == null && y == null) == (operator == Expression.BinaryOperator.IS_NOT_DISTINCT_FROM))
             : null;
-      if (pair.element() == PgType.ENUM && (x.stream().anyMatch(List.class::isInstance) || y.stream().anyMatch(List.class::isInstance)))
-        throw PostgreSQLEvaluationException.unsupported("Comparison of multidimensional enum arrays is not supported");
-      final int order = order(x, y, pair.element());
+      final int order = pair.element() == PgType.ENUM ? enumArrayOrder(x, y) : order(x, y, pair.element());
       return switch (operator) {
         case EQUAL, IS_NOT_DISTINCT_FROM -> order == 0;
         case NOT_EQUAL, IS_DISTINCT_FROM -> order != 0;
@@ -1711,6 +1716,17 @@ public final class ExpressionCompiler {
         default -> throw new IllegalStateException("Not a comparison: " + operator);
       };
     }, pair.left(), pair.right());
+  }
+
+  /** PostgreSQL compares elements in storage order, then the number of dimensions, then their lengths. */
+  private static int enumArrayOrder(final List<Object> x, final List<Object> y) {
+    final boolean xNested = !x.isEmpty() && x.getFirst() instanceof List;
+    final boolean yNested = !y.isEmpty() && y.getFirst() instanceof List;
+    final int labels = order(xNested ? flattenLabels(x) : x, yNested ? flattenLabels(y) : y, PgType.ENUM);
+    if (labels != 0)
+      return labels;
+    // At most two dimensions with lower bound one. Equal item counts and first lengths imply equal second lengths.
+    return xNested != yNested ? Boolean.compare(xNested, yNested) : Integer.compare(x.size(), y.size());
   }
 
   private static int order(final List<Object> x, final List<Object> y, final PgType element) {
@@ -2918,9 +2934,13 @@ public final class ExpressionCompiler {
     final List<Object> items = elements(array, element);
     if (element != PgType.ENUM || items == null || items.isEmpty() || !(items.getFirst() instanceof List))
       return items;
+    return flattenLabels(items);
+  }
+
+  private static List<Object> flattenLabels(final List<Object> items) {
     final List<Object> flat = new ArrayList<>();
     for (final Object row : items)
-      flat.addAll(oneDimension("unnest", row, element));
+      flat.addAll(oneDimension("unnest", row, PgType.ENUM));
     return flat;
   }
 

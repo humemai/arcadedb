@@ -645,7 +645,7 @@ The value that a scan returns is read with its position in the type as the type 
 | An enum column and a number, `text`, or another enum type (`m = 1`, `m = 'ok'::text`) | `42883` | the same |
 | A bare string as the branch of `coalesce` or `CASE` next to an enum column | read as the type | `0A000` with a hint: write `'ok'::mood` |
 | An array of labels, such as `'{sad,ok}'::mood[]` | allowed | Supports subscripts, `= ANY`, `<> ALL`, `cardinality`, `array_length`, `unnest`, and casts to `text` or `text[]`. A result column is `text[]` on the wire. |
-| Comparing elements or arrays of the same enum type | declaration order | The same for individual labels and one-dimensional arrays. Multidimensional enum array comparisons are refused (`0A000`). |
+| Comparing elements or arrays of the same enum type | declaration order | The same for labels and arrays of one or two dimensions. Equal sequences of labels are ordered by array shape. |
 | An array made from enum values (`ARRAY[m]`, `array_agg(m)`) | allowed | Keeps the enum type. For `CREATE TABLE AS`, cast the result to `text[]` because enum array columns are unsupported. |
 | `UNIQUE` and `PRIMARY KEY` over an enum column | allowed | the same |
 | `FOREIGN KEY` over an enum column | allowed | `0A000` with a hint: use a text column |
