@@ -1647,8 +1647,8 @@ public final class ExpressionCompiler {
       final EnumTypes labels = scope.enumType(ValueInput.enumElement(name));
       if (labels == null || left.type() != PgType.UNKNOWN && !name.equals(left.typeName())
           || right.type() != PgType.UNKNOWN && !name.equals(right.typeName()))
-        throw PostgreSQLEvaluationException.noOperator(operator, ValueInput.shownType(left.typeName()),
-            ValueInput.shownType(right.typeName()));
+        throw PostgreSQLEvaluationException.noOperator(operator, PostgreSQLEvaluationException.nameOf(left),
+            PostgreSQLEvaluationException.nameOf(right));
       return new ArrayPair(PgType.ENUM, left.type() == PgType.UNKNOWN ? enumArrayCast(left, labels) : left,
           right.type() == PgType.UNKNOWN ? enumArrayCast(right, labels) : right);
     }
@@ -1660,8 +1660,9 @@ public final class ExpressionCompiler {
     final PgType b = right.type();
     if (a != PgType.ARRAY && a != PgType.UNKNOWN || b != PgType.ARRAY && b != PgType.UNKNOWN)
       throw PostgreSQLEvaluationException.noOperator(operator, a, b);
-    final PgType first = declaredElement(left);
-    final PgType second = declaredElement(right);
+    // A stored expression has the DDL spelling text[]. Resolve it here without retyping the column for JSON or assignment.
+    final PgType first = a == PgType.ARRAY && "text[]".equals(left.typeName()) ? PgType.TEXT : declaredElement(left);
+    final PgType second = b == PgType.ARRAY && "text[]".equals(right.typeName()) ? PgType.TEXT : declaredElement(right);
     if (first != null && second != null && textual(first) != textual(second))
       throw PostgreSQLEvaluationException.noOperator(operator, first.displayName() + "[]", second.displayName() + "[]");
     PgType element = first != null ? textual(first) : second != null ? textual(second) : null;
@@ -1818,12 +1819,13 @@ public final class ExpressionCompiler {
       final Evaluable array = a == PgType.ARRAY ? left : right;
       final Evaluable item = a == PgType.ENUM ? left : right;
       if (!ValueInput.enumArrayType(item.typeName()).equals(array.typeName()))
-        throw PostgreSQLEvaluationException.noOperator("||", ValueInput.shownType(left.typeName()), ValueInput.shownType(right.typeName()));
+        throw PostgreSQLEvaluationException.noOperator("||", PostgreSQLEvaluationException.nameOf(left),
+            PostgreSQLEvaluationException.nameOf(right));
       return arrayFunction(a == PgType.ARRAY ? "array_append" : "array_prepend", new Evaluable[] { left, right });
     }
     if (a == PgType.ARRAY && b == PgType.ARRAY && differentEnumArrays(left.typeName(), right.typeName()))
-      throw PostgreSQLEvaluationException.noOperator("||", ValueInput.shownType(left.typeName()),
-          ValueInput.shownType(right.typeName()));
+      throw PostgreSQLEvaluationException.noOperator("||", PostgreSQLEvaluationException.nameOf(left),
+          PostgreSQLEvaluationException.nameOf(right));
     if (!scope.legacyEnumSubscripts() && leftArray && rightArray && (ValueInput.isEnumArray(left.typeName()) || ValueInput.isEnumArray(right.typeName())))
       return arrayFunction("array_cat", new Evaluable[] { left, right });
     final PgType first = leftArray ? declaredElement(left) : a;

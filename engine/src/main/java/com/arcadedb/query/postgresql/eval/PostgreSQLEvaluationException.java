@@ -214,9 +214,11 @@ public class PostgreSQLEvaluationException extends StatementErrorException imple
     return doesNotExist(call.append(')'));
   }
 
-  private static String nameOf(final Evaluable argument) {
+  static String nameOf(final Evaluable argument) {
     if (argument.type() == PgType.TEXT || argument.type() == PgType.ENUM)
       return argument.typeName();
+    if (argument.type() == PgType.ARRAY && ValueInput.isEnumArray(argument.typeName()))
+      return ValueInput.shownType(argument.typeName());
     final PgType element = argument.type() == PgType.ARRAY ? ValueInput.elementType(argument.typeName()) : null;
     return element != null ? element.displayName() + "[]" : argument.type().displayName();
   }

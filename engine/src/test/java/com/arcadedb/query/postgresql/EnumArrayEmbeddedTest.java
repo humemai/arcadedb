@@ -26,6 +26,7 @@ import com.arcadedb.query.postgresql.plan.CheckExpression;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.GeneratedColumn;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -111,6 +112,12 @@ class EnumArrayEmbeddedTest extends TestHelper {
       assertThat(column("SELECT pg_typeof(" + array + ")::text AS a")).as(array).containsExactly("mood[]");
     }
     fails("SELECT array_append('{red}'::colour[], " + item + ")", "42883");
+    assertThatThrownBy(() -> command("SELECT array_append('{red}'::colour[], " + item + ")"))
+        .hasMessageContaining("array_append(colour[], mood)");
+    assertThatThrownBy(() -> command("SELECT ARRAY['sad']::text[] @> ARRAY['sad'::mood]"))
+        .hasMessageContaining("text[] @> mood[]");
+    assertThatThrownBy(() -> command("SELECT '{sad}'::text[] || 'sad'::mood"))
+        .hasMessageContaining("text[] || mood");
     fails("SELECT '{red}'::colour[] || " + item, "42883");
   }
 
@@ -180,6 +187,19 @@ class EnumArrayEmbeddedTest extends TestHelper {
     command(upsert);
     assertThat(column("SELECT name AS a FROM t")).containsExactly("x");
     fails(insert + " AND k > 0 DO NOTHING", "42883");
+  }
+
+  @Test
+  void readingAnOldArrayExpressionKeepsItsAssignmentAndJsonSemantics() {
+    command("CREATE TABLE arrays (tags text[], nums int[])");
+    final var arrays = database.getSchema().getType("arrays");
+    final CheckExpression generated = CheckExpression.ofColumn(arrays, arrays, new GeneratedColumn("nums", "tags"));
+    assertThat(generated.valueFor(database.newVertex("arrays").set("tags", List.of("1", "2")))).isEqualTo(List.of(1, 2));
+    final var mixed = database.getSchema().createVertexType("mixed");
+    mixed.createProperty("items", Type.LIST);
+    final CheckExpression check = CheckExpression.of(mixed, mixed, "jsonb_typeof(to_jsonb(items) -> 0) = 'number'");
+    assertThat(check.isViolatedBy(database.newVertex("mixed").set("items", List.of(1)))).isFalse();
+    assertThat(check.isViolatedBy(database.newVertex("mixed").set("items", List.of("1")))).isTrue();
   }
 
   @Test
