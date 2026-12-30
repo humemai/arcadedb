@@ -2103,7 +2103,7 @@ public class PostgresNetworkExecutor extends Thread {
         checkSupported(query.language, transactionStatement);
         applyTransactionControl(transactionStatement.control, transactionStatement.isolation);
         if (transactionStatement.readOnly)
-          sessionSettings.transactionReadOnly = true;
+          markReadOnlyBlock();
         commandTag = transactionStatement.tag;
         answersNoRows = true;
         resultSet = new IteratorResultSet(Collections.emptyIterator());
@@ -6195,6 +6195,13 @@ public class PostgresNetworkExecutor extends Thread {
     database.rollback();
     beginBlock(level);
     declareClientsBlock();
+    if (sessionSettings.transactionReadOnly)
+      PostgreSQLQueryEngine.markTransactionReadOnly(database);
+  }
+
+  private void markReadOnlyBlock() {
+    sessionSettings.transactionReadOnly = true;
+    PostgreSQLQueryEngine.markTransactionReadOnly(database);
   }
 
   /** Begins the transaction of a block that the client opens and ends. */
@@ -8218,7 +8225,7 @@ public class PostgresNetworkExecutor extends Thread {
     else
       applyTransactionControl(portal.transactionControl, portal.isolationLevel);
     if (portal.transactionControl == PostgresPortal.TransactionControl.BEGIN && portal.transactionReadOnly)
-      sessionSettings.transactionReadOnly = true;
+      markReadOnlyBlock();
     portal.transactionControl = null;
     return true;
   }

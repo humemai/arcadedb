@@ -34,6 +34,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 class PostgreSQLRefusedBeginTest extends PostgreSQLSessionAgainstPostgresTestBase {
   private static final List<String> SETUP = List.of(
+      "CREATE SEQUENCE ro_seq MINVALUE 10 START WITH 10",
       "CREATE TABLE acc (id bigint PRIMARY KEY, amount int)",
       "INSERT INTO acc (id, amount) VALUES (1, 100)");
 
@@ -50,6 +51,9 @@ class PostgreSQLRefusedBeginTest extends PostgreSQLSessionAgainstPostgresTestBas
       List.of("BEGIN READ ONLY", "SHOW transaction_read_only", "SELECT amount FROM acc",
           "INSERT INTO acc (id, amount) VALUES (2, 5)", "SELECT amount FROM acc", "ROLLBACK", "SHOW transaction_read_only",
           "SELECT count(*) FROM acc"),
+      List.of("BEGIN READ ONLY", "SELECT nextval('ro_seq')", "ROLLBACK", "SELECT nextval('ro_seq')"),
+      List.of("START TRANSACTION READ ONLY", "SELECT setval('ro_seq', 1)", "ROLLBACK"),
+      List.of("BEGIN READ ONLY", "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", "SELECT setval('ro_seq', 30)", "ROLLBACK"),
       List.of("BEGIN TRANSACTION READ ONLY", "UPDATE acc SET amount = 0 WHERE id = 1", "COMMIT", "SELECT amount FROM acc"),
       List.of("START TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY", "DELETE FROM acc", "ROLLBACK",
           "SELECT count(*) FROM acc"),
