@@ -194,7 +194,7 @@ class EnumArrayEmbeddedTest extends TestHelper {
     command("CREATE TABLE arrays (tags text[], nums int[])");
     final var arrays = database.getSchema().getType("arrays");
     final CheckExpression generated = CheckExpression.ofColumn(arrays, arrays, new GeneratedColumn("nums", "tags"));
-    assertThat(generated.valueFor(database.newVertex("arrays").set("tags", List.of("1", "2")))).isEqualTo(List.of(1, 2));
+    assertThat(generated.valueFor(database.newVertex("arrays").set("tags", List.of("1", "2")))).isEqualTo(new int[] { 1, 2 });
     final var mixed = database.getSchema().createVertexType("mixed");
     mixed.createProperty("items", Type.LIST);
     final CheckExpression check = CheckExpression.of(mixed, mixed, "jsonb_typeof(to_jsonb(items) -> 0) = 'number'");
