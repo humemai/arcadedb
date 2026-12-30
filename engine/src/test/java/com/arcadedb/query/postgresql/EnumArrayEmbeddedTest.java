@@ -147,13 +147,16 @@ class EnumArrayEmbeddedTest extends TestHelper {
   void anEmptyOrAllNullListTakesTheEnumArrayTypeFromTheOtherOperand() {
     command("CREATE TYPE mood AS ENUM ('sad', 'ok')");
     final String query = "SELECT '{sad}'::mood[] @> $1 AS contains_list, $1 <@ '{sad}'::mood[] AS contained, "
-        + "'{sad}'::mood[] && $1 AS overlaps_list";
+        + "'{sad}'::mood[] && $1 AS overlaps_list, ('{sad}'::mood[])[1] = ANY($1) AS any_list, "
+        + "('{sad}'::mood[])[1] <> ALL($1) AS all_list";
     for (final List<?> list : List.of(List.of(), java.util.Collections.singletonList(null))) {
       try (final ResultSet rows = database.query("postgresql", query, list)) {
         final var row = rows.next();
         assertThat((Object) row.getProperty("contains_list")).isEqualTo(list.isEmpty());
         assertThat((Object) row.getProperty("contained")).isEqualTo(list.isEmpty());
         assertThat((Object) row.getProperty("overlaps_list")).isEqualTo(false);
+        assertThat((Object) row.getProperty("any_list")).isEqualTo(list.isEmpty() ? false : null);
+        assertThat((Object) row.getProperty("all_list")).isEqualTo(list.isEmpty() ? true : null);
       }
     }
     assertThatThrownBy(() -> command("SELECT '{sad}'::mood[] && '{}'::text[]"))
@@ -226,6 +229,15 @@ class EnumArrayEmbeddedTest extends TestHelper {
     final var table = database.getSchema().getType("t");
     final var sad = database.newVertex("t").set("tags", List.of("sad"));
     final var other = database.newVertex("t").set("tags", List.of("other"));
+    for (final String branch : List.of("COALESCE(tags, '{sad}'::mood[])",
+        "CASE WHEN tags IS NULL THEN '{sad}'::mood[] ELSE tags END")) {
+      final String check = "'sad' = ANY (" + branch + ")";
+      final CheckExpression stored = CheckExpression.of(table, table, check);
+      assertThat(stored.isViolatedBy(sad)).isFalse();
+      assertThat(stored.isViolatedBy(other)).isTrue();
+      assertThat(stored.isViolatedBy(database.newVertex("t"))).isFalse();
+      fails("SELECT " + check + " FROM t", "42804");
+    }
     final CheckExpression allowed = CheckExpression.of(table, table, "tags <@ '{sad,ok}'::mood[]");
     final CheckExpression nested = CheckExpression.of(table, table, "ARRAY['{sad}'::mood[]] = ARRAY['{sad}'::mood[]]");
     assertThat(nested.isViolatedBy(sad)).isFalse();
