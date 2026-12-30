@@ -185,9 +185,7 @@ public final class CheckExpression {
     try {
       return generation(declaring.getName(), projection.expression(), declared(declaring, type), target, generated, type.getSchema());
     } catch (final PostgreSQLEvaluationException asEnum) {
-      // Only a stored expression may have been written when a subscript of an enum array returned text.
-      if (!column.expression().contains("["))
-        throw asEnum;
+      // The old expression may spell its array type as either mood[] or mood ARRAY.
       return generation(declaring.getName(), projection.expression(), declared(declaring, type), target, generated, type.getSchema(), true);
     }
   }
@@ -513,6 +511,11 @@ public final class CheckExpression {
   static void checkIndexCondition(final String table, final Expression expression, final Function<String, Column> declared,
       final Schema schema) {
     compile(table, expression, declared, Purpose.INDEX, schema);
+  }
+
+  static void checkLegacyIndexCondition(final String table, final Expression expression, final Function<String, Column> declared,
+      final Schema schema) {
+    compile(table, expression, declared, Purpose.INDEX, schema, true);
   }
 
   private static CheckExpression compile(final String table, final Expression expression,

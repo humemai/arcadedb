@@ -25,6 +25,7 @@ import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.plan.CheckExpression;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.GeneratedColumn;
+import com.arcadedb.schema.Schema;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -118,9 +119,40 @@ class EnumArrayEmbeddedTest extends TestHelper {
   }
 
   @Test
-  void aStoredCheckThatReadTheLabelAsTextCanStillBeEnforced() {
+  void patternsRequireTextButAStoredSliceStillMatchesLabels() {
     command("CREATE TYPE mood AS ENUM ('sad', 'ok')");
     command("CREATE TABLE t (name text, m mood)");
+    final String slice = "('{sad,ok}'::mood[])[1:1]";
+    fails("SELECT 'sad' LIKE ANY (" + slice + ")", "42883");
+    fails("SELECT 'sad' ILIKE ALL ('{sad}'::mood[] || '{ok}'::mood[])", "42883");
+    fails("SELECT name LIKE ANY (ARRAY[m]) FROM t", "42883");
+    assertThat(column("SELECT 'sad' LIKE ANY ((" + slice + ")::text[]) AS a")).containsExactly(true);
+    final var table = database.getSchema().getType("t");
+    final CheckExpression old = CheckExpression.of(table, table, "name LIKE ANY (" + slice + ")");
+    assertThat(old.isViolatedBy(database.newVertex("t").set("name", "sad"))).isFalse();
+    assertThat(old.isViolatedBy(database.newVertex("t").set("name", "ok"))).isTrue();
+  }
+
+  @Test
+  void anUpsertCanRepeatTheExactPredicateOfAnOlderPartialIndex() {
+    command("CREATE TYPE mood AS ENUM ('sad', 'ok')");
+    command("CREATE TABLE t (k int, name text)");
+    final String predicate = "name <> ('{sad}'::mood[])[1]";
+    fails("CREATE UNIQUE INDEX bad ON t (k) WHERE " + predicate, "42883");
+    database.getSchema().buildTypeIndex("t", new String[] { "k" }).withCondition(predicate)
+        .withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(true).withIndexName("old_partial").create();
+    final String insert = "INSERT INTO t (k, name) VALUES (1, 'ok') ON CONFLICT (k) WHERE " + predicate;
+    final String upsert = insert + " DO UPDATE SET name = 'x'";
+    command(upsert);
+    command(upsert);
+    assertThat(column("SELECT name AS a FROM t")).containsExactly("x");
+    fails(insert + " AND k > 0 DO NOTHING", "42883");
+  }
+
+  @Test
+  void aStoredCheckThatReadTheLabelAsTextCanStillBeEnforced() {
+    command("CREATE TYPE mood AS ENUM ('sad', 'ok')");
+    command("CREATE TABLE t (name text, m mood, b boolean)");
     final var table = database.getSchema().getType("t");
     final CheckExpression old = CheckExpression.of(table, table, "name <> ('{sad}'::mood[])[1]");
     assertThat(old.isViolatedBy(database.newVertex("t").set("name", "sad"))).isTrue();
@@ -133,6 +165,10 @@ class EnumArrayEmbeddedTest extends TestHelper {
     final CheckExpression generated = CheckExpression.ofColumn(table, table,
         new GeneratedColumn("name", "upper(('{sad,ok}'::mood[])[1])"));
     assertThat(generated.valueFor(database.newVertex("t"))).isEqualTo("SAD");
+    final CheckExpression generatedArray = CheckExpression.ofColumn(table, table,
+        new GeneratedColumn("b", "name = ANY (CAST('{sad}' AS mood ARRAY) || CAST('{ok}' AS mood ARRAY))"));
+    assertThat(generatedArray.valueFor(database.newVertex("t").set("name", "ok"))).isEqualTo(true);
+    assertThat(generatedArray.valueFor(database.newVertex("t").set("name", "other"))).isEqualTo(false);
   }
 
   @Test

@@ -3016,7 +3016,8 @@ public final class ExpressionCompiler {
     final Evaluable right = compile(e.pattern());
     final Evaluable operand = implicit(shown(left), PgType.TEXT);
     final Evaluable patterns = textArray(right);
-    if (operand == null || patterns == null)
+    final boolean enumPatterns = ValueInput.isEnumArray(right.typeName());
+    if (operand == null || patterns == null || enumPatterns && !scope.legacyEnumSubscripts())
       throw PostgreSQLEvaluationException.noOperator(operator, left.type(), right.type());
     final boolean negated = e.negated();
     final boolean ignoreCase = e.ignoreCase();
@@ -3026,7 +3027,7 @@ public final class ExpressionCompiler {
       final Object array = patterns.eval(row);
       if (array == null)
         return null;
-      final List<?> items = ValueInput.asList(array);
+      final List<?> items = enumPatterns ? elements(array, PgType.TEXT) : ValueInput.asList(array);
       if (items.isEmpty())
         return all;
       if (text == null)
