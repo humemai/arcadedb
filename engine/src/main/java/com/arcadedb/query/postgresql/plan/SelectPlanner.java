@@ -2839,7 +2839,9 @@ public class SelectPlanner {
             + type.displayName() + " in non-recursive term but type text overall. Hint: Cast the output of the"
             + " non-recursive term to the correct type.");
       final String producedName = recursive.columns().get(i).typeName();
-      conversions.add(converted ? value -> SetOperationPlan.convert(value, produced, producedName, type, typeName, null) : null);
+      final EnumTypes arrayEnum = converted && type == PgType.ARRAY && ValueInput.isEnumArray(typeName)
+          ? EnumTypes.find(database, ValueInput.enumElement(typeName)) : null;
+      conversions.add(converted ? value -> SetOperationPlan.convert(value, produced, producedName, type, typeName, arrayEnum) : null);
     }
     final RecursiveCtePlan plan = new RecursiveCtePlan(name, set.all(), anchor, recursive, conversions, working, dependents, joinMemoryCap);
     final MaterializedSource.Materialization kept = materialization(plan, "a common table expression");

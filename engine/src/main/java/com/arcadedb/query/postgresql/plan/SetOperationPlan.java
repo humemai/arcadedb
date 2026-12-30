@@ -333,7 +333,10 @@ final class SetOperationPlan implements QueryPlan {
     // a literal beside an array is an array of the same elements
     if (from == PgType.UNKNOWN)
       return enumType == null ? ValueInput.parseArray((String) value, element) : ExpressionCompiler.enumLabels(value, enumType);
-    return element == null || fromName.equals(typeName) ? value : ValueInput.toArray(value, element);
+    if (element == null || fromName.equals(typeName))
+      return value;
+    // A list with no declared element type can also come from a nested set operation.
+    return enumType == null ? ValueInput.toArray(value, element) : ExpressionCompiler.enumLabels(value, enumType);
   }
 
   /**

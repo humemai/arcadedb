@@ -177,7 +177,7 @@ class EnumArrayEmbeddedTest extends TestHelper {
         "SELECT v @> '{ok}' AS hit FROM (SELECT '{sad}'::mood[] AS v UNION ALL SELECT a FROM " + source + ") s",
         "WITH RECURSIVE t(v) AS (SELECT '{sad}'::mood[] UNION SELECT q.a FROM t, " + source + ") SELECT v @> '{ok}' AS hit FROM t")) {
       try (final ResultSet rows = database.query("postgresql", query, List.of())) {
-        final List<Boolean> hits = new java.util.ArrayList<>();
+        final List<Boolean> hits = new ArrayList<>();
         while (rows.hasNext())
           hits.add(rows.next().getProperty("hit"));
         assertThat(hits).as(query).containsExactlyInAnyOrder(false, false, true);
