@@ -2205,6 +2205,11 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     return database.isTransactionActive() && outermostTransaction(database).getAttachment(READ_ONLY) != null;
   }
 
+  /** Mode to restore when rebuilding the transaction without its savepoints. */
+  public static boolean isOuterBlockReadOnly(final Database database) {
+    return database.isTransactionActive() && Integer.valueOf(0).equals(outermostTransaction(database).getAttachment(READ_ONLY));
+  }
+
   /** Both RELEASE and ROLLBACK TO end the target subtransaction. Only the latter starts it again. */
   static void restoreTransactionMode(final TransactionContext transaction, final boolean rollback) {
     if (transaction.getAttachment(READ_ONLY) instanceof Integer depth

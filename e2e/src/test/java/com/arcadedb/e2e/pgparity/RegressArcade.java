@@ -477,8 +477,8 @@ final class RegressArcade implements RegressSubject {
       everything = false;
     }
     // A refused statement (for example a call on an unsupported temporary sequence) may force us to
-    // reopen the block. Keep the mode this side established, without copying it from PostgreSQL.
-    final boolean readOnly = wanted == 'T' && PostgreSQLQueryEngine.isReadOnlyTransaction(database());
+    // reopen the block. Restore only this side's outer mode, since the savepoints are gone.
+    final boolean readOnly = wanted == 'T' && PostgreSQLQueryEngine.isOuterBlockReadOnly(database());
     if (database().isTransactionActive()
         && (wanted == 'I' || failed() || work.stream().anyMatch(key -> needsSchemaChange(reference, key)))) {
       database().rollback();
