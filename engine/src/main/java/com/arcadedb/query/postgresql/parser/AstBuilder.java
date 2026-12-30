@@ -1368,6 +1368,9 @@ final class AstBuilder {
   }
 
   private MergeStatement merge(final MergeStmtContext context) {
+    // PostgreSQL rejects the keyword even when no CTE refers to itself. Check it before RETURNING and name resolution.
+    if (context.withClause() != null && context.withClause().RECURSIVE() != null)
+      throw new PostgreSQLEvaluationException("42601", "WITH RECURSIVE is not supported for MERGE statement");
     if (context.returningClause() != null)
       throw Diagnostics.notSupported("RETURNING of MERGE", context.returningClause().getStart());
     final List<MergeStatement.When> whens = new ArrayList<>();

@@ -266,9 +266,6 @@ public final class WritePlanner {
       return insert(insert);
     }
     if (statement instanceof WithWriteStatement with) {
-      // PostgreSQL rejects the keyword before resolving any CTE or the target, even without a self-reference.
-      if (with.recursive() && with.write() instanceof MergeStatement)
-        throw new PostgreSQLEvaluationException("42601", "WITH RECURSIVE is not supported for MERGE statement");
       final DataModifyingWith plan = selectPlanner.planWithWrite(with);
       return new WritePlan(plan.steps(), plan.columns(), plan.outputTypes(), plan::execute);
     }
