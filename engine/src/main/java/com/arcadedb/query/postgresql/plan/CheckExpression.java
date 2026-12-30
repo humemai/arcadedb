@@ -183,7 +183,7 @@ public final class CheckExpression {
     // the expression may name its table, which for an inherited column is the one that declares it
     final Set<String> generated = GeneratedColumn.of(type).stream().map(GeneratedColumn::property).collect(Collectors.toSet());
     try {
-      return generation(declaring.getName(), projection.expression(), declared(declaring, type), target, generated, type.getSchema());
+      return generation(declaring.getName(), projection.expression(), declared(declaring, type), target, generated, type.getSchema(), false);
     } catch (final PostgreSQLEvaluationException asEnum) {
       // The old expression may spell its array type as either mood[] or mood ARRAY.
       return generation(declaring.getName(), projection.expression(), declared(declaring, type), target, generated, type.getSchema(), true);
@@ -197,7 +197,35 @@ public final class CheckExpression {
    */
   static CheckExpression generation(final String table, final Expression expression, final Function<String, Column> declared,
       final Column target, final Set<String> generated, final Schema schema) {
-    return generation(table, expression, declared, target, generated, schema, false);
+    try {
+      return generation(table, expression, declared, target, generated, schema, false);
+    } catch (final PostgreSQLUndefinedColumnException missing) {
+      // Only a new declaration can refer to the current row. A previously valid stored expression
+      // whose input was dropped must still report the missing column when recompiled.
+      if (declared.apply(table) != null)
+        throw missing;
+      final boolean[] wholeRow = { false };
+      walk(expression, node -> {
+        if (node instanceof Expression.ColumnRef reference) {
+          requireTable(table, reference.qualifier());
+          final String name = reference.column().value();
+          if (reference.qualifier().isEmpty() && name.equals(table))
+            wholeRow[0] = true;
+          else if (declared.apply(name) == null && !SYSTEM_COLUMNS.contains(name) && !"rid".equals(name))
+            throw new PostgreSQLUndefinedColumnException(name, table, List.of(), false);
+        }
+      });
+      // Resolve every name before checking for a dependency on the generated column itself.
+      if (wholeRow[0])
+        throw new PostgreSQLEvaluationException("42P17", "cannot use whole-row variable in column generation expression");
+      throw missing;
+    }
+  }
+
+  private static void requireTable(final String table, final List<Name> qualifier) {
+    if (!qualifier.isEmpty() && (!qualifier.get(qualifier.size() - 1).value().equals(table)
+        || qualifier.size() > 1 && !RelationalCatalog.SCHEMA.equals(qualifier.get(0).value())))
+      throw new PostgreSQLUndefinedTableException(qualifier.get(qualifier.size() - 1).value());
   }
 
   private static CheckExpression generation(final String table, final Expression expression, final Function<String, Column> declared,
@@ -531,10 +559,7 @@ public final class CheckExpression {
     final List<Column> columns = new ArrayList<>();
     final Function<Expression.ColumnRef, Evaluable> read = reference -> {
       final String name = reference.column().value();
-      final List<Name> qualifier = reference.qualifier();
-      if (!qualifier.isEmpty() && (!qualifier.get(qualifier.size() - 1).value().equals(table)
-          || qualifier.size() > 1 && !RelationalCatalog.SCHEMA.equals(qualifier.get(0).value())))
-        throw new PostgreSQLUndefinedTableException(qualifier.get(qualifier.size() - 1).value());
+      requireTable(table, reference.qualifier());
       Integer slot = slots.get(name);
       if (slot == null) {
         final Column column = declared.apply(name);
@@ -544,9 +569,6 @@ public final class CheckExpression {
                 "index creation on system columns is not supported") : new PostgreSQLEvaluationException("42P10",
                 purpose == Purpose.GENERATED ? "cannot use system column \"" + name + "\" in column generation expression"
                     : "system column \"" + name + "\" reference in check constraint is invalid");
-          // A bare table name denotes the current row only after ordinary column lookup fails.
-          if (purpose == Purpose.GENERATED && qualifier.isEmpty() && name.equals(table))
-            throw new PostgreSQLEvaluationException("42P17", "cannot use whole-row variable in column generation expression");
           if ("rid".equals(name))
             throw purpose == Purpose.GENERATED
                 ? refused("A generated column that reads the record id", "read a column of the table", reference.position())

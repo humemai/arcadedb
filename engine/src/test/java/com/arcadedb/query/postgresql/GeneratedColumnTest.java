@@ -134,6 +134,22 @@ class GeneratedColumnTest extends TestHelper {
   }
 
   @Test
+  void anUnknownColumnIsReportedBeforeTheWholeRowDependency() {
+    assertThat(refused("CREATE TABLE e (a int, b int GENERATED ALWAYS AS (num_nulls(e, nosuch)) STORED)"))
+        .startsWith("42703 ").contains("nosuch");
+    assertThat(refused("CREATE TABLE e (a int, b int GENERATED ALWAYS AS (num_nulls(e, other.id)) STORED)"))
+        .startsWith("42P01 ");
+  }
+
+  @Test
+  void aDroppedPropertyIsNotReinterpretedAsAWholeRowWhenTheExpressionIsReloaded() {
+    run("CREATE TABLE g (g int, x int, b int GENERATED ALWAYS AS (g + 1) STORED)");
+    database.command("sql", "DROP PROPERTY g.g").close();
+    assertThat(refused("INSERT INTO g (x) VALUES (1)")).startsWith("55000 ")
+        .contains("column \"g\" of relation \"g\" does not exist");
+  }
+
+  @Test
   void theDeclarationIsHeldToTheRulesOfPostgreSql() {
     final String head = "CREATE TABLE e (a int, b int GENERATED ALWAYS AS (a) STORED, ";
     assertThat(refused(head + "c int GENERATED ALWAYS AS (b + 1) STORED)"))
