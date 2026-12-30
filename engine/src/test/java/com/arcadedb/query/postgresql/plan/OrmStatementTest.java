@@ -77,6 +77,13 @@ class OrmStatementTest extends TestHelper {
     assertThat(rows("SELECT current_schemas(false), current_schemas(true), current_schemas(NULL)"))
         .containsExactly("[\"public\"]|[\"pg_catalog\", \"public\"]|null");
     assertThat(rows("SELECT 'public' = ANY (current_schemas(false))")).containsExactly("true");
+    try (final PostgreSQLResultSet result = (PostgreSQLResultSet) database.query("postgresql",
+        "SELECT current_schemas(false), current_schemas(true), current_schemas(NULL), (current_schemas(false))[1]")) {
+      assertThat(result.columns()).extracting(PostgreSQLResultSet.Column::typeName).containsExactly("_name", "_name", "_name", "name");
+    }
+    assertThat(rows("SELECT pg_typeof(current_schemas(false)), pg_typeof((current_schemas(true))[1])"))
+        .containsExactly("name[]|name");
+    assertThat(rows("SELECT pg_typeof(s), s FROM unnest(current_schemas(false)) AS u(s)")).containsExactly("name|public");
   }
 
   private List<String> rows(final String sql) {

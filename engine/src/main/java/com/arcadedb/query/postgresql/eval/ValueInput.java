@@ -67,7 +67,14 @@ public final class ValueInput {
     if (typeName == null || !typeName.startsWith("_"))
       return null;
     // the labels of an enum type are read as texts where nothing asks for the type itself (fork issue #999)
-    return isEnumArray(typeName) ? PgType.TEXT : PgType.byName(List.of(typeName.substring(1)));
+    return isEnumArray(typeName) || "_name".equals(typeName) ? PgType.TEXT : PgType.byName(List.of(typeName.substring(1)));
+  }
+
+  /** Like current_schema(), a name from current_schemas() is evaluated as text but described as name. */
+  static String elementTypeName(final String arrayType, final PgType element) {
+    if (element == PgType.ENUM)
+      return enumElement(arrayType);
+    return "_name".equals(arrayType) ? "name" : element.typeName();
   }
 
   /**
