@@ -136,13 +136,29 @@ class PostgreSQLEnumArrayValueTest extends PostgreSQLSideBySideTestBase {
             "SELECT id FROM t WHERE m <> ALL('{sad}'::mood[]) ORDER BY id",
             "SELECT id FROM t WHERE m <> ALL(ARRAY['sad','ok']::public.mood[]) ORDER BY id", "SELECT 'sad' = ANY('{sad}'::mood[])",
             "SELECT cardinality('{sad,ok}'::mood[])", "SELECT unnest('{happy,sad}'::mood[]) ORDER BY 1",
+            "SELECT 'sad' = ANY(ARRAY['{sad,ok}'::mood[]])", "SELECT 'ok' = ANY(ARRAY['{sad,NULL}'::mood[]])",
+            "SELECT 'ok' <> ALL(ARRAY[ARRAY['sad'::mood], ARRAY['ok'::mood]])",
+            "SELECT unnest(ARRAY['{ok}'::mood[], '{sad}'::mood[]]) ORDER BY 1",
+            "SELECT a = ARRAY['{sad,ok}'::mood[]], a < ARRAY['{sad}'::mood[], '{ok}'::mood[]], a > '{sad,ok}'::mood[] "
+                + "FROM (SELECT ARRAY[ARRAY['sad'::mood, 'ok'::mood]] AS a) s",
+            "SELECT cardinality(a), array_ndims(a), array_dims(a), array_length(a, 2), array_to_string(a, ','), a @> '{ok}' "
+                + "FROM (SELECT ARRAY[ARRAY['sad'::mood, 'ok'::mood]] AS a) s",
+            "SELECT ('{sad,ok}'::mood[])[1] < ('{sad,ok}'::mood[])[2]", "SELECT pg_typeof(('{sad}'::mood[])[2])::text",
+            "SELECT ('{NULL,ok}'::mood[])[1]", "SELECT ('{sad,ok}'::mood[])[2]",
+            "SELECT (('{sad,ok}'::mood[])[1:2])[1]::text", "SELECT to_jsonb(('{sad}'::mood[])[1])",
+            "SELECT labels[1]::text FROM (SELECT '{sad}'::mood[] AS labels) s",
+            "SELECT array_position('{sad,ok}'::mood[], ('{ok}'::mood[])[1])",
+            "SELECT pg_typeof(array_agg(('{sad}'::mood[])[1]))::text", "SELECT '{sad}'::mood[] || ('{ok}'::mood[])[1]",
             "SELECT '{sad,ok}'::mood[]", "SELECT CAST(ARRAY[]::mood[] AS text)" })
           sameValues(postgres, arcade, query);
         for (final String query : new String[] { "SELECT id FROM t WHERE m = ANY('{sad,nope}'::mood[])",
-            "SELECT id FROM t WHERE m = ANY('{nope}')", "SELECT ARRAY['nope']::mood[]", "SELECT 'nope' = ANY('{sad}'::mood[])" })
+            "SELECT id FROM t WHERE m = ANY('{nope}')", "SELECT ARRAY['nope']::mood[]", "SELECT 'nope' = ANY('{sad}'::mood[])",
+            "SELECT ('{sad}'::mood[])[1] = 'missing'" })
           sameError(postgres, arcade, query, "22P02");
         sameError(postgres, arcade, "SELECT id FROM t WHERE id::text = ANY('{sad}'::mood[])", "42883");
-        refused(arcade, "SELECT '{sad}'::mood[] < '{ok}'::mood[]", "= ANY");
+        sameValues(postgres, arcade, "SELECT '{sad}'::mood[] < '{ok}'::mood[]");
+        sameValues(postgres, arcade, "SELECT array_remove('{sad,ok}'::mood[], 'sad') = '{ok}'");
+        sameError(postgres, arcade, "SELECT '{sad}'::mood[] = '{missing}'", "22P02");
       }
       assertThat(failures).as(String.join("\n", failures)).isEmpty();
     }

@@ -41,6 +41,7 @@ import com.arcadedb.query.postgresql.catalog.TablesSetAside;
 import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.query.postgresql.corpus.Values;
 import com.arcadedb.query.postgresql.eval.PgInfinity;
+import com.arcadedb.query.postgresql.eval.ValueInput;
 import com.arcadedb.query.postgresql.plan.PostgreSQLResultSet;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -337,7 +338,8 @@ final class RegressArcade implements RegressSubject {
       final List<String> types = new ArrayList<>(keys.size());
       for (final PostgreSQLResultSet.Column column : answer.columns()) {
         names.add(column.name());
-        final String type = column.typeName();
+        // Convert the evaluator's enum array marker to the same spelling as other arrays before comparing pg_type names.
+        final String type = ValueInput.shownType(column.typeName());
         types.add(type.endsWith("[]") ? "_" + type.substring(0, type.length() - 2) : type);
       }
       // The embedded API returns serialized text for json but plain values for jsonb (#943).

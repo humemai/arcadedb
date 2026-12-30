@@ -2828,7 +2828,9 @@ public class SelectPlanner {
         final String literal = recursive.literal(i);
         final PgType element = type == PgType.ARRAY ? ValueInput.elementType(typeNames.get(i)) : null;
         recursive.inferParameter(i, type, typeNames.get(i));
-        recursive.typeLiteral(i, type, literal == null ? null : element != null ? ValueInput.parseArray(literal, element)
+        recursive.typeLiteral(i, type, literal == null ? null : element != null && ValueInput.isEnumArray(typeName)
+            ? ExpressionCompiler.enumLabels(literal, EnumTypes.find(database, ValueInput.enumElement(typeName)))
+            : element != null ? ValueInput.parseArray(literal, element)
             : SetOperationPlan.read(literal, type, type == PgType.ENUM ? EnumTypes.find(database, typeNames.get(i)) : null));
       }
       final PgType produced = recursive.outputTypes().get(i);
@@ -2837,7 +2839,9 @@ public class SelectPlanner {
             + type.displayName() + " in non-recursive term but type text overall. Hint: Cast the output of the"
             + " non-recursive term to the correct type.");
       final String producedName = recursive.columns().get(i).typeName();
-      conversions.add(converted ? value -> SetOperationPlan.convert(value, produced, producedName, type, typeName, null) : null);
+      final EnumTypes arrayEnum = converted && type == PgType.ARRAY && ValueInput.isEnumArray(typeName)
+          ? EnumTypes.find(database, ValueInput.enumElement(typeName)) : null;
+      conversions.add(converted ? value -> SetOperationPlan.convert(value, produced, producedName, type, typeName, arrayEnum) : null);
     }
     final RecursiveCtePlan plan = new RecursiveCtePlan(name, set.all(), anchor, recursive, conversions, working, dependents, joinMemoryCap);
     final MaterializedSource.Materialization kept = materialization(plan, "a common table expression");
@@ -2953,7 +2957,8 @@ public class SelectPlanner {
       final String typeName = common.name();
       left.inferParameter(i, type, typeName);
       right.inferParameter(i, type, typeName);
-      enums.add(type == PgType.ENUM ? EnumTypes.find(database, typeName) : null);
+      enums.add(type == PgType.ENUM ? EnumTypes.find(database, typeName)
+          : type == PgType.ARRAY && ValueInput.isEnumArray(typeName) ? EnumTypes.find(database, ValueInput.enumElement(typeName)) : null);
       types.add(type);
       names.add(left.columns().get(i).name());
       columns.add(new PostgreSQLResultSet.Column(left.columns().get(i).name(), typeName, null, 0,
@@ -4543,12 +4548,13 @@ public class SelectPlanner {
       if (type == PgType.ARRAY && ValueInput.isElementType(ValueInput.elementType(argument.typeName())))
         return new SelectPlan.AggregateSpec(name, type, PgType.ARRAY, argument.typeName(), argument, call.distinct(), null, null,
             new Evaluable[0], List.of());
-      if (!ValueInput.isElementType(type))
+      if (type != PgType.ENUM && !ValueInput.isElementType(type))
         throw new PostgreSQLFeatureNotSupportedException(
             "array_agg of a value of type " + type.displayName() + " is not supported: an array has one dimension of booleans,"
                 + " numbers, text, uuids, bytea, dates or timestamps",
             "Use jsonb_agg, which collects any value");
-      return new SelectPlan.AggregateSpec(name, type, PgType.ARRAY, "_" + type.typeName(), argument, call.distinct(), null, null,
+      final String arrayType = type == PgType.ENUM ? ValueInput.enumArrayType(argument.typeName()) : "_" + type.typeName();
+      return new SelectPlan.AggregateSpec(name, type, PgType.ARRAY, arrayType, argument, call.distinct(), null, null,
           new Evaluable[0], List.of());
     }
     if (type == PgType.VECTOR || type == PgType.INTERVAL)
@@ -4930,6 +4936,8 @@ public class SelectPlanner {
       return keepsItsName(cast.operand());
     if (expression instanceof Expression.Case when)
       return keepsItsName(when.otherwise());
+    if (expression instanceof Expression.Subscript subscript)
+      return keepsItsName(subscript.base());
     return expression instanceof Expression.ScalarSubquery || expression != null && !"?column?".equals(outputName(expression));
   }
 }

@@ -181,8 +181,13 @@ public final class CheckExpression {
     if (target == null)
       throw new IllegalArgumentException("no column " + column.property());
     // the expression may name its table, which for an inherited column is the one that declares it
-    return generation(declaring.getName(), projection.expression(), declared(declaring, type), target,
-        GeneratedColumn.of(type).stream().map(GeneratedColumn::property).collect(Collectors.toSet()), type.getSchema());
+    final Set<String> generated = GeneratedColumn.of(type).stream().map(GeneratedColumn::property).collect(Collectors.toSet());
+    try {
+      return generation(declaring.getName(), projection.expression(), declared(declaring, type), target, generated, type.getSchema());
+    } catch (final PostgreSQLEvaluationException asEnum) {
+      // The old expression may spell its array type as either mood[] or mood ARRAY.
+      return generation(declaring.getName(), projection.expression(), declared(declaring, type), target, generated, type.getSchema(), true);
+    }
   }
 
   /**
@@ -192,12 +197,17 @@ public final class CheckExpression {
    */
   static CheckExpression generation(final String table, final Expression expression, final Function<String, Column> declared,
       final Column target, final Set<String> generated, final Schema schema) {
+    return generation(table, expression, declared, target, generated, schema, false);
+  }
+
+  private static CheckExpression generation(final String table, final Expression expression, final Function<String, Column> declared,
+      final Column target, final Set<String> generated, final Schema schema, final boolean legacyEnumSubscripts) {
     final CheckExpression compiled = compile(table, expression, name -> {
       if (generated.contains(name))
         throw new PostgreSQLEvaluationException("42P17",
             "cannot use generated column \"" + name + "\" in column generation expression");
       return declared.apply(name);
-    }, Purpose.GENERATED, schema);
+    }, Purpose.GENERATED, schema, legacyEnumSubscripts);
     final Evaluable value = compiled.condition;
     // a cast from or to timestamp with time zone follows the TimeZone of the session, so the expression is not immutable
     if (value.type() != PgType.UNKNOWN && (value.type() == PgType.TIMESTAMPTZ) != (target.type() == ColumnType.TIMESTAMPTZ))
@@ -224,9 +234,16 @@ public final class CheckExpression {
     try {
       return compile(declaring.getName(), projection.expression(), declared, type.getSchema());
     } catch (final PostgreSQLEvaluationException asEnum) {
+      // Re-read a pre-existing text subscript without changing the order of other enum comparisons in the check.
+      try {
+        return compile(declaring.getName(), projection.expression(), declared, Purpose.CHECK, type.getSchema(), true);
+      } catch (final PostgreSQLEvaluationException asLabel) {
+        // The column itself may have been stored before enum columns were typed.
+      }
       // a check added when an enum column was read as its text, such as length(mood) > 0, still holds as it did
       return compile(declaring.getName(), projection.expression(), declared.andThen(
-          column -> column == null || column.enumType() == null ? column : Column.declaration(column.name(), ColumnType.VARCHAR)), type.getSchema());
+          column -> column == null || column.enumType() == null ? column : Column.declaration(column.name(), ColumnType.VARCHAR)),
+          Purpose.CHECK, type.getSchema(), true);
     }
   }
 
@@ -496,8 +513,18 @@ public final class CheckExpression {
     compile(table, expression, declared, Purpose.INDEX, schema);
   }
 
+  static void checkLegacyIndexCondition(final String table, final Expression expression, final Function<String, Column> declared,
+      final Schema schema) {
+    compile(table, expression, declared, Purpose.INDEX, schema, true);
+  }
+
   private static CheckExpression compile(final String table, final Expression expression,
       final Function<String, Column> declared, final Purpose purpose, final Schema schema) {
+    return compile(table, expression, declared, purpose, schema, false);
+  }
+
+  private static CheckExpression compile(final String table, final Expression expression,
+      final Function<String, Column> declared, final Purpose purpose, final Schema schema, final boolean legacyEnumSubscripts) {
     walk(expression, node -> requireAllowed(node, purpose));
 
     final Map<String, Integer> slots = new LinkedHashMap<>();
@@ -535,6 +562,11 @@ public final class CheckExpression {
       @Override
       public Evaluable column(final Expression.ColumnRef reference) {
         return read.apply(reference);
+      }
+
+      @Override
+      public boolean legacyEnumSubscripts() {
+        return legacyEnumSubscripts;
       }
 
       @Override

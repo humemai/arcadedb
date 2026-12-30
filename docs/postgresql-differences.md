@@ -623,6 +623,10 @@ The record holds the label as a `STRING` property, with a regular expression of 
 
 ### Comparison and order of an enum
 
+**Upgrading a prototype database.** Earlier builds treated enum array elements as text. For views or stored expressions that need text, cast the subscript to `text`. Otherwise a view using `upper` can fail when read, and `CREATE OR REPLACE VIEW` can reject a changed result type. To use declaration order, recheck existing rows against affected constraints, recompute stored generated columns, and rebuild affected partial indexes before accepting writes.
+
+For **any array type**, a cast around a subscript can change the default column name. Preserve names used by views and clients with explicit aliases, including inside subqueries, for example `('{sad,ok}'::mood[])[1]::text AS mood` or `('{1,2}'::int[])[1]::text AS int4`.
+
 `PostgreSQLEnumOrderTest` (against PostgreSQL 18), the differential groups `enums` and `enumorder`, and `EnumColumnTest`.
 
 ```sql
@@ -642,8 +646,10 @@ The value that a scan returns is read with its position in the type as the type 
 | A label that the type has not as the operand (`m = 'angry'`) | `22P02` | the same |
 | An enum column and a number, `text`, or another enum type (`m = 1`, `m = 'ok'::text`) | `42883` | the same |
 | A bare string as the branch of `coalesce` or `CASE` next to an enum column | read as the type | `0A000` with a hint: write `'ok'::mood` |
-| An array of labels as a value: a parameter declared `mood[]`, `'{sad,ok}'::mood[]`, `ARRAY['sad','ok']::mood[]` | allowed | the same with `= ANY`, `<> ALL`, `cardinality`, `array_length`, `unnest`, and a cast to `text` or `text[]` (fork issue [#999](https://github.com/humemai/arcadedb/issues/999)); a result column of one is `text[]` on the wire, and two of them are not compared (`0A000`) |
-| An array made from values of the type (`ARRAY[m]`, `array_agg(m)`) | allowed | `0A000` with a hint: use `jsonb_agg` or a column of `text[]` |
+| An array of labels, such as `'{sad,ok}'::mood[]` | allowed | Supports subscripts, `= ANY`, `<> ALL`, `cardinality`, `array_length`, `unnest`, and casts to `text` or `text[]`. A result column is `text[]` on the wire. |
+| Binding enum labels | Uses the enum type OID | In embedded queries cast Java strings and lists explicitly with `$1::mood` and `$2::mood[]`. The wire protocol can report OID 0 (unspecified) for inferred enum parameters. |
+| Comparing elements or arrays of the same enum type | declaration order | The same for labels and arrays of one or two dimensions. Equal sequences of labels are ordered by array shape. |
+| An array made from enum values (`ARRAY[m]`, `array_agg(m)`) | allowed | Keeps the enum type. For `CREATE TABLE AS`, cast the result to `text[]` because enum array columns are unsupported. |
 | `UNIQUE` and `PRIMARY KEY` over an enum column | allowed | the same |
 | `FOREIGN KEY` over an enum column | allowed | `0A000` with a hint: use a text column |
 | [`COPY`](#copy) | allowed | the same |

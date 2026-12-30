@@ -617,9 +617,6 @@ public final class WritePlanner {
             + " is not supported: its edges have no record, so no index holds their key (" + clause.position() + ")");
       target = new ArrayList<>();
       predicate = clause.predicate();
-      if (predicate != null)
-        CheckExpression.checkIndexCondition(table.name(), predicate,
-            column -> table.findColumn(new Identifier(column, true)), database.getSchema());
       if (clause.constraint() != null) {
         // ON CONSTRAINT names a primary key or a unique key, which stands for its columns (fork issue #246)
         final Table.Key key = ConstraintNames.key(table, identifier(clause.constraint()).text());
@@ -633,6 +630,19 @@ public final class WritePlanner {
         final Column column = table.column(identifier(name));
         if (!target.contains(column))
           target.add(column);
+      }
+      if (predicate != null) {
+        try {
+          CheckExpression.checkIndexCondition(table.name(), predicate,
+              column -> table.findColumn(new Identifier(column, true)), database.getSchema());
+        } catch (final PostgreSQLEvaluationException e) {
+          // A target may repeat a stored predicate that read enum array elements as text. Never relax extra terms.
+          if (target.isEmpty() || matching(table).stream().noneMatch(index -> index.getCondition() != null
+              && conditionConjuncts(index.getCondition()).equals(conjuncts(predicate))))
+            throw e;
+          CheckExpression.checkLegacyIndexCondition(table.name(), predicate,
+              column -> table.findColumn(new Identifier(column, true)), database.getSchema());
+        }
       }
       // a target has to name a unique index, as PostgreSQL's inference does, also for DO NOTHING and also for an empty table
       if (!target.isEmpty() && matching(table).isEmpty())

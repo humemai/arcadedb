@@ -71,7 +71,7 @@ public final class Parameters {
         owner.arrayNames.putIfAbsent(index, typeName);
     }
 
-    /** A context converts the parameter to an object type, {@code regclass} and its kind, which is held as {@code type}. */
+    /** Keep the name of a type such as an enum or {@code regclass} for later references and the second planning pass. */
     void inferObject(final PgType type, final String typeName) {
       if (owner.fromContext.putIfAbsent(index, type) == null)
         owner.arrayNames.put(index, typeName);
@@ -174,9 +174,9 @@ public final class Parameters {
     return new Evaluable.Constant(type, null, null, arrayName);
   }
 
-  /** Whether the name of the type of {@code $index} can say more than {@code type}: an array, a text, or an {@code oid}. */
+  /** Whether the name of the type of {@code $index} can say more than {@code type}: an array, an enum, a text, or an {@code oid}. */
   private boolean named(final PgType type, final int index) {
-    return type == PgType.ARRAY || type == PgType.TEXT || type == PgType.INT8 && "oid".equals(arrayNames.get(index));
+    return type == PgType.ARRAY || type == PgType.ENUM || type == PgType.TEXT || type == PgType.INT8 && "oid".equals(arrayNames.get(index));
   }
 
   /** A context that is known before the statement is planned converts {@code $index} to {@code type}. Bound values ignore it. */

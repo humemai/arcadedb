@@ -118,9 +118,8 @@ class PostgreSQLEnumOrderTest extends PostgreSQLSideBySideTestBase {
         sameError(postgres, arcade, "SELECT id FROM t WHERE m = o", "42883");
         sameError(postgres, arcade, "SELECT id FROM t WHERE m < o", "42883");
         sameValues(postgres, arcade, "SELECT id FROM t ORDER BY m, o, id");
-        // a written array of labels is read (fork issue #999), an array made from values is not: the way out is named
         sameValues(postgres, arcade, "SELECT id FROM t WHERE m = ANY (ARRAY['sad', 'ok']::mood[]) ORDER BY id");
-        refused(arcade, "SELECT array_agg(m ORDER BY m) AS a FROM t", "jsonb_agg");
+        sameValues(postgres, arcade, "SELECT array_agg(m ORDER BY m) AS a FROM t");
         // a foreign key over an enum column is not held, a unique key is
         both(postgres, arcade, "CREATE TABLE keyed (m mood PRIMARY KEY)");
         refused(arcade, "CREATE TABLE refers (m mood REFERENCES keyed (m))", "A key over a column of type enum");
