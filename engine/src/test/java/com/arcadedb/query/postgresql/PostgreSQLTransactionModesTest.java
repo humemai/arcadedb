@@ -95,6 +95,23 @@ class PostgreSQLTransactionModesTest extends TestHelper {
   }
 
   @Test
+  void rebuildingABlockWithoutSavepointsKeepsOnlyTheOuterMode() {
+    for (final boolean outer : new boolean[] { false, true }) {
+      command(outer ? "BEGIN READ ONLY" : "BEGIN");
+      try {
+        command("SAVEPOINT a");
+        command("BEGIN READ ONLY");
+        assertThat(PostgreSQLQueryEngine.isReadOnlyTransaction(database)).isTrue();
+        assertThat(PostgreSQLQueryEngine.isOuterBlockReadOnly(database)).isEqualTo(outer);
+        command("RELEASE a");
+        assertThat(PostgreSQLQueryEngine.isReadOnlyTransaction(database)).isEqualTo(outer);
+      } finally {
+        command("ROLLBACK");
+      }
+    }
+  }
+
+  @Test
   void aBeginInATransactionOfOneRequestIsRefused() {
     // what a server opens around a request that has no session
     database.begin();

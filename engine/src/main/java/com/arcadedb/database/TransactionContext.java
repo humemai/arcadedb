@@ -1539,6 +1539,11 @@ public class TransactionContext implements Transaction {
     return topSavepointJournal() != null;
   }
 
+  /** Number of active savepoints, including the target retained by a rollback to a savepoint. */
+  public int getSavepointDepth() {
+    return savepoints == null ? 0 : savepoints.size();
+  }
+
   /** Whether a savepoint of this name is set. */
   public boolean hasSavepoint(final String name) {
     if (savepoints != null)

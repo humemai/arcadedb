@@ -1213,8 +1213,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       if (readOnly && (statement instanceof TransactionStatement || writes(statement)))
         throw new PostgreSQLEvaluationException("25006", "cannot execute " + statementName(parsed)
             + " in a read-only query: run it with command (" + statement.position() + ")");
-      if ((writes(statement) || locksRows(statement)) && database.isTransactionActive()
-          && Boolean.TRUE.equals(outermostTransaction().getAttachment(READ_ONLY)))
+      if ((writes(statement) || locksRows(statement)) && isReadOnlyTransaction(database))
         throw new PostgreSQLEvaluationException("25006", "cannot execute " + statementName(parsed)
             + " in a read-only transaction (" + statement.position() + ")");
       if (statement instanceof TransactionStatement transaction)
@@ -2186,7 +2185,42 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   }
 
   private TransactionContext outermostTransaction() {
+    return outermostTransaction(database);
+  }
+
+  private static TransactionContext outermostTransaction(final Database database) {
     return DatabaseContext.INSTANCE.getContext(database.getDatabasePath()).getTransactionAt(0);
+  }
+
+  /** The wire protocol handles BEGIN itself. Keep its mode on the same transaction as an embedded BEGIN. */
+  public static void markTransactionReadOnly(final Database database) {
+    final TransactionContext transaction = outermostTransaction(database);
+    // Repeating BEGIN READ ONLY must not narrow a mode already set in an enclosing block.
+    if (transaction.getAttachment(READ_ONLY) == null)
+      transaction.setAttachmentOutsideStatements(READ_ONLY, transaction.getSavepointDepth());
+  }
+
+  /** A SELECT can also write, for example when it evaluates nextval(). */
+  public static boolean isReadOnlyTransaction(final Database database) {
+    return database.isTransactionActive() && outermostTransaction(database).getAttachment(READ_ONLY) != null;
+  }
+
+  /** The wire block has ended, but a transaction another language nested inside it can outlive it. */
+  public static void endReadOnlyWireBlock(final Database database) {
+    if (isReadOnlyTransaction(database))
+      outermostTransaction(database).setAttachmentOutsideStatements(READ_ONLY, null);
+  }
+
+  /** Mode to restore when rebuilding the transaction without its savepoints. */
+  public static boolean isOuterBlockReadOnly(final Database database) {
+    return database.isTransactionActive() && Integer.valueOf(0).equals(outermostTransaction(database).getAttachment(READ_ONLY));
+  }
+
+  /** Both RELEASE and ROLLBACK TO end the target subtransaction. Only the latter starts it again. */
+  static void restoreTransactionMode(final TransactionContext transaction, final boolean rollback) {
+    if (transaction.getAttachment(READ_ONLY) instanceof Integer depth
+        && depth > transaction.getSavepointDepth() - (rollback ? 1 : 0))
+      transaction.setAttachmentOutsideStatements(READ_ONLY, null);
   }
 
   /**
@@ -2223,8 +2257,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
             + "Give the level as isolationLevel to /api/v1/begin, or to database.begin()");
     }
     if (Boolean.TRUE.equals(statement.readOnly()))
-      outermostTransaction().setAttachment(READ_ONLY, Boolean.TRUE);
-    else if (Boolean.FALSE.equals(statement.readOnly()) && Boolean.TRUE.equals(outermostTransaction().getAttachment(READ_ONLY)))
+      markTransactionReadOnly(database);
+    else if (Boolean.FALSE.equals(statement.readOnly()) && isReadOnlyTransaction(database))
       // PostgreSQL lifts it only before the first query, which is not tracked here
       throw new PostgreSQLEvaluationException("25001", "a read-only transaction cannot be made read-write (" + statement.position()
           + ")" + PostgreSQLError.HINT + "End it, and begin another one");

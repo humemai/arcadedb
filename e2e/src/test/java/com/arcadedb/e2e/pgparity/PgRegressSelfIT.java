@@ -119,6 +119,25 @@ class PgRegressSelfIT {
   }
 
   @Test
+  void reopeningAfterARefusedModeChangeDoesNotFailTheNextWrite() throws Exception {
+    final String name = "self_test_reopen";
+    final Path file = regress.resolve("sql").resolve(name + ".sql");
+    Files.writeString(file, """
+        CREATE TABLE reopened (id int);
+        BEGIN READ ONLY;
+        BEGIN READ WRITE;
+        INSERT INTO reopened VALUES (1);
+        ROLLBACK;
+        """);
+    try {
+      final RegressRun.FileResult result = run(name, 5, () -> new RegressArcade(30));
+      assertThat(line(result, "INSERT INTO reopened").verdict()).isEqualTo(RegressJudge.Verdict.PASSED);
+    } finally {
+      Files.deleteIfExists(file);
+    }
+  }
+
+  @Test
   void aPlantedWrongRowIsReportedAsWrong() throws Exception {
     final RegressRun.FileResult result = run(() -> new Planted(new RegressPostgresSubject(third), "planted_row",
         (real, send) -> {

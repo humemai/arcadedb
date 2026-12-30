@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.eval;
 
+import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
 import com.arcadedb.query.postgresql.PostgreSQLUndefinedColumnException;
 import com.arcadedb.query.postgresql.SessionSequences;
 import com.arcadedb.query.postgresql.PostgreSQLUndefinedTableException;
@@ -41,6 +42,7 @@ final class SequenceFunctions {
   /** {@code nextval(sequence)}: the next value, taken in a transaction of its own that commits at once. */
   static Long next(final RelationalCatalog catalog, final String written) {
     final String key = RegClass.sequence(catalog, written).key();
+    checkWritable(catalog, "nextval");
     final long value = Sequences.next(catalog.database(), key);
     SessionSequences.given(key, value);
     return value;
@@ -67,12 +69,19 @@ final class SequenceFunctions {
   /** {@code setval(sequence, value [, is_called])}: the value. */
   static Long set(final RelationalCatalog catalog, final String written, final long value, final boolean called) {
     final RegClass.Sequence sequence = RegClass.sequence(catalog, written);
+    checkWritable(catalog, "setval");
     final long set = Sequences.setValue(catalog.database(), sequence.key(), sequence.name(), value, called);
     // a value that is called is what currval of the sequence answers from now on (fork issue #643); lastval follows only when this
     // is the sequence that nextval used last
     if (called)
       SessionSequences.set(sequence.key(), set);
     return set;
+  }
+
+  // Resolve the sequence first, as PostgreSQL does, but refuse the write before bounds checks or a separate commit.
+  private static void checkWritable(final RelationalCatalog catalog, final String function) {
+    if (PostgreSQLQueryEngine.isReadOnlyTransaction(catalog.database()))
+      throw new PostgreSQLEvaluationException("25006", "cannot execute " + function + "() in a read-only transaction");
   }
 
   /** {@code pg_get_serial_sequence(table, column)}: {@code public.users_id_seq}, or NULL for a column with no sequence. */

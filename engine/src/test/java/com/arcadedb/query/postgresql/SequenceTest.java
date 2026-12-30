@@ -41,6 +41,55 @@ class SequenceTest extends TestHelper {
   }
 
   @Test
+  void aReadOnlyTransactionRefusesSequenceChangesBeforeCheckingBounds() {
+    run("CREATE SEQUENCE s MINVALUE 10 START WITH 10");
+    assertThat(longs("SELECT nextval('s') AS v")).containsExactly(10L);
+    for (final String expression : List.of("nextval('s')", "setval('s', 30)", "setval('s', 1, false)")) {
+      run("START TRANSACTION READ ONLY");
+      try {
+        assertThat(longs("SELECT currval('s') AS v")).containsExactly(10L);
+        assertThat(longs("SELECT lastval() AS v")).containsExactly(10L);
+        assertState("SELECT " + expression, "25006");
+      } finally {
+        run("ROLLBACK");
+      }
+    }
+    assertThat(longs("SELECT currval('s') AS v")).containsExactly(10L);
+    assertThat(longs("SELECT nextval('s') AS v")).containsExactly(11L);
+  }
+
+  @Test
+  void aNestedSavepointCannotClearTheOuterReadOnlyMode() {
+    run("CREATE SEQUENCE s");
+    run("BEGIN READ ONLY");
+    try {
+      database.begin();
+      try {
+        run("SAVEPOINT inner_point");
+        run("ROLLBACK TO inner_point");
+        assertState("SELECT nextval('s')", "25006");
+      } finally {
+        database.rollback();
+      }
+    } finally {
+      run("ROLLBACK");
+    }
+    assertThat(longs("SELECT nextval('s') AS v")).containsExactly(1L);
+  }
+
+  @Test
+  void readOnlyDoesNotRejectAnUnevaluatedCall() {
+    run("CREATE SEQUENCE s");
+    run("BEGIN READ ONLY");
+    try {
+      assertThat(longs("SELECT CASE WHEN false THEN nextval('s') ELSE 7 END AS v")).containsExactly(7L);
+      assertState("SELECT nextval('absent_seq')", "42P01");
+    } finally {
+      run("ROLLBACK");
+    }
+  }
+
+  @Test
   void aSequenceGivesStartAndThenAddsTheIncrement() {
     run("CREATE SEQUENCE s1");
     assertThat(longs("SELECT nextval('s1') AS v")).containsExactly(1L);

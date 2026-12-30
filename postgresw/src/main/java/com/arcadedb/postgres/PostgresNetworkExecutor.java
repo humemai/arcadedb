@@ -2103,7 +2103,7 @@ public class PostgresNetworkExecutor extends Thread {
         checkSupported(query.language, transactionStatement);
         applyTransactionControl(transactionStatement.control, transactionStatement.isolation);
         if (transactionStatement.readOnly)
-          sessionSettings.transactionReadOnly = true;
+          markReadOnlyBlock();
         commandTag = transactionStatement.tag;
         answersNoRows = true;
         resultSet = new IteratorResultSet(Collections.emptyIterator());
@@ -6195,6 +6195,13 @@ public class PostgresNetworkExecutor extends Thread {
     database.rollback();
     beginBlock(level);
     declareClientsBlock();
+    if (sessionSettings.transactionReadOnly)
+      PostgreSQLQueryEngine.markTransactionReadOnly(database);
+  }
+
+  private void markReadOnlyBlock() {
+    sessionSettings.transactionReadOnly = true;
+    PostgreSQLQueryEngine.markTransactionReadOnly(database);
   }
 
   /** Begins the transaction of a block that the client opens and ends. */
@@ -8218,7 +8225,7 @@ public class PostgresNetworkExecutor extends Thread {
     else
       applyTransactionControl(portal.transactionControl, portal.isolationLevel);
     if (portal.transactionControl == PostgresPortal.TransactionControl.BEGIN && portal.transactionReadOnly)
-      sessionSettings.transactionReadOnly = true;
+      markReadOnlyBlock();
     portal.transactionControl = null;
     return true;
   }
@@ -8284,6 +8291,10 @@ public class PostgresNetworkExecutor extends Thread {
         : control == PostgresPortal.TransactionControl.RELEASE ? "RELEASE SAVEPOINT" : "SAVEPOINT";
     if (!explicitTransactionStarted)
       throw new PostgreSQLEvaluationException("25P01", keywords + " can only be used in transaction blocks");
+    // Another language can replace the engine transaction without ending the client's wire block.
+    // Restore its mode before the new savepoint can narrow the scope of the marker.
+    if (sessionSettings.transactionReadOnly && database.isTransactionActive())
+      PostgreSQLQueryEngine.markTransactionReadOnly(database);
     switch (control) {
     case SAVEPOINT -> {
       Savepoints.set(database, name);
@@ -8298,6 +8309,7 @@ public class PostgresNetworkExecutor extends Thread {
     }
     default -> throw new IllegalStateException("Not a savepoint statement: " + control);
     }
+    sessionSettings.transactionReadOnly = PostgreSQLQueryEngine.isReadOnlyTransaction(database);
   }
 
   private static void recordSavepoint(final PostgresPortal portal, final PostgresTransactionStatement statement) {
@@ -8469,6 +8481,8 @@ public class PostgresNetworkExecutor extends Thread {
   private void checkReadOnlyBlock(final String language, final String text) {
     if (!sessionSettings.transactionReadOnly)
       return;
+    if (database.isTransactionActive())
+      PostgreSQLQueryEngine.markTransactionReadOnly(database);
     final QueryEngine engine = database.getQueryEngine(language);
     final String engineText = toEngineText(language, text);
     final QueryEngine.AnalyzedQuery analyzed = engine.analyze(engineText);
@@ -8521,6 +8535,8 @@ public class PostgresNetworkExecutor extends Thread {
    * to is over, so the statements the client sends next belong to a new one.
    */
   private void endTransactionBlockState() {
+    if (sessionSettings.transactionReadOnly)
+      PostgreSQLQueryEngine.endReadOnlyWireBlock(database);
     sessionSettings.transactionReadOnly = false;
     explicitTransactionStarted = false;
     errorInTransaction = false;

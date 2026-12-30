@@ -34,6 +34,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 class PostgreSQLRefusedBeginTest extends PostgreSQLSessionAgainstPostgresTestBase {
   private static final List<String> SETUP = List.of(
+      "CREATE SEQUENCE ro_seq MINVALUE 10 START WITH 10",
       "CREATE TABLE acc (id bigint PRIMARY KEY, amount int)",
       "INSERT INTO acc (id, amount) VALUES (1, 100)");
 
@@ -50,6 +51,15 @@ class PostgreSQLRefusedBeginTest extends PostgreSQLSessionAgainstPostgresTestBas
       List.of("BEGIN READ ONLY", "SHOW transaction_read_only", "SELECT amount FROM acc",
           "INSERT INTO acc (id, amount) VALUES (2, 5)", "SELECT amount FROM acc", "ROLLBACK", "SHOW transaction_read_only",
           "SELECT count(*) FROM acc"),
+      List.of("BEGIN READ ONLY", "SELECT nextval('ro_seq')", "ROLLBACK", "SELECT nextval('ro_seq')"),
+      List.of("BEGIN READ ONLY", "SAVEPOINT a", "BEGIN READ ONLY", "ROLLBACK TO a", "SHOW transaction_read_only",
+          "SELECT nextval('ro_seq')", "ROLLBACK"),
+      List.of("BEGIN", "SAVEPOINT a", "BEGIN READ ONLY", "SAVEPOINT a", "RELEASE a", "SHOW transaction_read_only",
+          "ROLLBACK TO a", "SHOW transaction_read_only", "SELECT nextval('ro_seq')", "ROLLBACK"),
+      List.of("BEGIN", "SAVEPOINT a", "BEGIN READ ONLY", "RELEASE a", "SHOW transaction_read_only",
+          "SELECT nextval('ro_seq')", "COMMIT"),
+      List.of("START TRANSACTION READ ONLY", "SELECT setval('ro_seq', 1)", "ROLLBACK"),
+      List.of("BEGIN READ ONLY", "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", "SELECT setval('ro_seq', 30)", "ROLLBACK"),
       List.of("BEGIN TRANSACTION READ ONLY", "UPDATE acc SET amount = 0 WHERE id = 1", "COMMIT", "SELECT amount FROM acc"),
       List.of("START TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY", "DELETE FROM acc", "ROLLBACK",
           "SELECT count(*) FROM acc"),
@@ -139,6 +149,33 @@ class PostgreSQLRefusedBeginTest extends PostgreSQLSessionAgainstPostgresTestBas
         assertThat(answer(own, "UPDATE acc SET amount = 0 WHERE id = 1")).isEqualTo("error 25P02");
         assertThat(answer(own, "ROLLBACK")).isEqualTo("count 0");
         assertThat(answer(own, "SELECT amount FROM acc")).isEqualTo("rows [100]");
+      }
+    });
+  }
+
+  @Test
+  void aSavepointKeepsTheWireModeWhenTheEngineTransactionChanges() throws Exception {
+    compare((postgres, arcade) -> {
+      try (final Connection own = arcade.connect(false)) {
+        for (final String sql : List.of("CREATE SEQUENCE switched", "BEGIN READ ONLY", "{cypher}COMMIT",
+            "{cypher}START TRANSACTION", "SAVEPOINT a", "RELEASE a"))
+          assertThat(answer(own, sql)).as(sql).doesNotStartWith("error");
+        assertThat(answer(own, "SHOW transaction_read_only")).isEqualTo("rows [on]");
+        assertThat(answer(own, "SELECT nextval('switched')")).isEqualTo("error 25006");
+        assertThat(answer(own, "ROLLBACK")).isEqualTo("count 0");
+      }
+    });
+  }
+
+  @Test
+  void aNewWireBlockDoesNotInheritTheModeOfANestedTransaction() throws Exception {
+    compare((postgres, arcade) -> {
+      try (final Connection own = arcade.connect(false)) {
+        for (final String sql : List.of("CREATE TABLE reopened (id int)", "BEGIN READ ONLY", "{cypher}START TRANSACTION",
+            "{cypher}START TRANSACTION", "ROLLBACK", "BEGIN"))
+          assertThat(answer(own, sql)).as(sql).doesNotStartWith("error");
+        assertThat(answer(own, "INSERT INTO reopened VALUES (1)")).isEqualTo("count 1");
+        assertThat(answer(own, "ROLLBACK")).isEqualTo("count 0");
       }
     });
   }

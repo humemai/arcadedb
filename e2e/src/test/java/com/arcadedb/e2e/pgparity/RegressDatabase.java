@@ -155,6 +155,11 @@ final class RegressDatabase implements AutoCloseable {
     return wire.transactionState();
   }
 
+  /** SHOW takes no snapshot, so the file can still set the isolation level before its first query. */
+  boolean transactionReadOnly() {
+    return "on".equals(select("SHOW transaction_read_only").get(0)[0]);
+  }
+
   boolean standardStrings() {
     return !"off".equals(wire.parameter("standard_conforming_strings"));
   }
