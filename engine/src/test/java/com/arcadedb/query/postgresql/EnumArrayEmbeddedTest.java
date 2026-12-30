@@ -170,6 +170,22 @@ class EnumArrayEmbeddedTest extends TestHelper {
   }
 
   @Test
+  void setOperationsConvertUntypedListsToTheDeclaredEnumArray() {
+    command("CREATE TYPE mood AS ENUM ('sad', 'ok')");
+    final String source = "(SELECT $1 AS a UNION ALL SELECT '{ok}'::mood[]) q";
+    for (final String query : List.of(
+        "SELECT v @> '{ok}' AS hit FROM (SELECT '{sad}'::mood[] AS v UNION ALL SELECT a FROM " + source + ") s",
+        "WITH RECURSIVE t(v) AS (SELECT '{sad}'::mood[] UNION SELECT q.a FROM t, " + source + ") SELECT v @> '{ok}' AS hit FROM t")) {
+      try (final ResultSet rows = database.query("postgresql", query, List.of())) {
+        final List<Boolean> hits = new java.util.ArrayList<>();
+        while (rows.hasNext())
+          hits.add(rows.next().getProperty("hit"));
+        assertThat(hits).as(query).containsExactlyInAnyOrder(false, false, true);
+      }
+    }
+  }
+
+  @Test
   void aParameterWithoutAnEnumNameCannotTypeAnArrayLiteral() {
     final PostgreSQLQueryEngine engine = (PostgreSQLQueryEngine) ((DatabaseInternal) database).getQueryEngine("postgresql");
     for (final String query : List.of("SELECT ARRAY[$1] || '{ok}'", "SELECT '{ok}' || ARRAY[$1]",
