@@ -339,14 +339,19 @@ public final class CheckExpression {
     return null;
   }
 
+  private static Evaluable.Slot columnSlot(final Column column, final int at) {
+    // ExpressionCompiler expects the PostgreSQL type name (_text), not the DDL spelling (text[]).
+    final String typeName = column.type().isArray() ? Assignments.arrayName(column) : column.typeName();
+    return new Evaluable.Slot(PgType.of(column.type()), typeName, at);
+  }
+
   private static ExpressionCompiler compilerOver(final Function<String, Column> declared, final Schema schema) {
     return new ExpressionCompiler(new ExpressionCompiler.Scope() {
       @Override
       public Evaluable column(final Expression.ColumnRef reference) {
         final Column column = declared.apply(reference.column().value());
         // a column that is no property, as the end of a link table, is a text here
-        return column == null ? new Evaluable.Slot(PgType.TEXT, "text", 0)
-            : new Evaluable.Slot(PgType.of(column.type()), column.typeName(), 0);
+        return column == null ? new Evaluable.Slot(PgType.TEXT, "text", 0) : columnSlot(column, 0);
       }
 
       @Override
@@ -554,9 +559,7 @@ public final class CheckExpression {
         slots.put(name, slot);
         columns.add(column);
       }
-      final int at = slot;
-      final Column column = columns.get(at);
-      return new Evaluable.Slot(PgType.of(column.type()), column.typeName(), at);
+      return columnSlot(columns.get(slot), slot);
     };
     final ExpressionCompiler.Scope scope = new ExpressionCompiler.Scope() {
       @Override
