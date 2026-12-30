@@ -376,7 +376,7 @@ The engine evaluates each `CHECK` for every record that any language creates or 
 
 ### Generated columns
 
-A stored generation expression cannot refer to its entire row, because the row includes the column being computed (`42P17`). If a column has the same name as the table, that name refers to the column first.
+A stored expression cannot read its whole row because that includes the column being computed. For a bare row or a direct null test such as `num_nulls(t)` on table `t`, ArcadeDB reports `42P17`. A column named `t` takes precedence over the row. More complex expressions can still report a missing column.
 
 `GENERATED ALWAYS AS (expression) STORED` computes a column from the other columns of the row, in `CREATE TABLE` and `ADD COLUMN`, as PostgreSQL 18 does: the same errors (`428C9`, `42P17`), `DROP EXPRESSION`, and the answers of `information_schema.columns`, `pg_attribute`, and `pg_attrdef`. `COPY` without a column list leaves such a column out, one that names it is `42P10`, and a row that `COPY ... FROM` loads gets its value.
 
