@@ -115,9 +115,27 @@ class EnumArrayEmbeddedTest extends TestHelper {
   }
 
   @Test
+  void enumOperatorsKeepTheTypeAndArrayFunctionsReadTheShape() {
+    command("CREATE TYPE mood AS ENUM ('sad', 'ok')");
+    command("CREATE TYPE colour AS ENUM ('sad')");
+    final String a = "ARRAY[ARRAY['sad'::mood, 'ok'::mood]]";
+    assertThat(column("SELECT cardinality(" + a + ") AS a")).containsExactly(2);
+    assertThat(column("SELECT array_ndims(" + a + ") AS a")).containsExactly(2);
+    assertThat(column("SELECT array_dims(" + a + ") AS a")).containsExactly("[1:1][1:2]");
+    assertThat(column("SELECT array_length(" + a + ", 2) AS a")).containsExactly(2);
+    assertThat(column("SELECT array_to_string(" + a + ", ',') AS a")).containsExactly("sad,ok");
+    assertThat(column("SELECT " + a + " @> '{ok}' AS a")).containsExactly(true);
+    fails("SELECT ARRAY['sad'::mood] && '{typo}'", "22P02");
+    fails("SELECT ARRAY['sad'::mood] && ARRAY['sad'::colour]", "42883");
+    fails("SELECT ARRAY['sad'::mood] @> ARRAY['sad']::text[]", "42883");
+    fails("SELECT '{}'::jsonb ?| ARRAY['sad'::mood]", "42883");
+  }
+
+  @Test
   void aParameterWithoutAnEnumNameCannotTypeAnArrayLiteral() {
     final PostgreSQLQueryEngine engine = (PostgreSQLQueryEngine) ((DatabaseInternal) database).getQueryEngine("postgresql");
-    for (final String query : List.of("SELECT ARRAY[$1] || '{ok}'", "SELECT '{ok}' || ARRAY[$1]"))
+    for (final String query : List.of("SELECT ARRAY[$1] || '{ok}'", "SELECT '{ok}' || ARRAY[$1]",
+        "WITH RECURSIVE t(a) AS (SELECT ARRAY[$1] UNION ALL SELECT '{ok}' FROM t WHERE false) SELECT * FROM t"))
       assertThatThrownBy(() -> engine.describeStatement(query, PgType.ENUM)).as(query)
           .isInstanceOfSatisfying(PostgreSQLEvaluationException.class, error -> assertThat(error.getSqlState()).isEqualTo("0A000"));
   }
@@ -136,6 +154,9 @@ class EnumArrayEmbeddedTest extends TestHelper {
     final CheckExpression wrapped = CheckExpression.of(table, table, "name LIKE ANY (COALESCE(" + slice + ", '{}'))");
     assertThat(wrapped.isViolatedBy(database.newVertex("t").set("name", "sad"))).isFalse();
     assertThat(wrapped.isViolatedBy(database.newVertex("t").set("name", "ok"))).isTrue();
+    final CheckExpression fallback = CheckExpression.of(table, table, "name = ANY(COALESCE('{sad}'::mood[], '{}'))");
+    assertThat(fallback.isViolatedBy(database.newVertex("t").set("name", "sad"))).isFalse();
+    assertThat(fallback.isViolatedBy(database.newVertex("t").set("name", "ok"))).isTrue();
     assertThat(old.isViolatedBy(database.newVertex("t").set("name", "sad"))).isFalse();
     assertThat(old.isViolatedBy(database.newVertex("t").set("name", "ok"))).isTrue();
   }

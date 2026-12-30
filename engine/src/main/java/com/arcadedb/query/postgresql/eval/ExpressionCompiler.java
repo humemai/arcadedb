@@ -775,6 +775,11 @@ public final class ExpressionCompiler {
           continue;
         }
       }
+      if (type == PgType.ARRAY && scope.legacyEnumSubscripts() && ValueInput.isEnumArray(item.typeName())) {
+        // A stored CASE or COALESCE must give both the enum branch and an untyped fallback the old text[] type.
+        out.add(new Evaluable.Node(PgType.ARRAY, "_text", row -> elements(item.eval(row), PgType.TEXT), item));
+        continue;
+      }
       // a literal among arrays is an array of the same elements, as in coalesce(array_agg(id), '{}')
       if (arrayLabels != null && item.type() == PgType.UNKNOWN) {
         out.add(enumArrayCast(item, arrayLabels));
@@ -1505,7 +1510,7 @@ public final class ExpressionCompiler {
   private static Evaluable textArray(final Evaluable operand) {
     if (operand.type() == PgType.UNKNOWN)
       return arrayOfUntyped(operand, PgType.TEXT);
-    if (operand.type() != PgType.ARRAY)
+    if (operand.type() != PgType.ARRAY || ValueInput.isEnumArray(operand.typeName()))
       return null;
     final PgType element = declaredElement(operand);
     return element == null || element.isString() ? operand : null;
@@ -1629,7 +1634,17 @@ public final class ExpressionCompiler {
    * The operands of an operator that PostgreSQL defines for two arrays of one element type ({@code anyarray}): an operand of no type
    * (a literal, a parameter with no declared type) is an array of the type of the other one.
    */
-  private static ArrayPair arrayPair(final String operator, final Evaluable left, final Evaluable right) {
+  private ArrayPair arrayPair(final String operator, final Evaluable left, final Evaluable right) {
+    if (ValueInput.isEnumArray(left.typeName()) || ValueInput.isEnumArray(right.typeName())) {
+      final String name = ValueInput.isEnumArray(left.typeName()) ? left.typeName() : right.typeName();
+      final EnumTypes labels = scope.enumType(ValueInput.enumElement(name));
+      if (labels == null || left.type() != PgType.UNKNOWN && !name.equals(left.typeName())
+          || right.type() != PgType.UNKNOWN && !name.equals(right.typeName()))
+        throw PostgreSQLEvaluationException.noOperator(operator, ValueInput.shownType(left.typeName()),
+            ValueInput.shownType(right.typeName()));
+      return new ArrayPair(PgType.ENUM, left.type() == PgType.UNKNOWN ? enumArrayCast(left, labels) : left,
+          right.type() == PgType.UNKNOWN ? enumArrayCast(right, labels) : right);
+    }
     final PgType a = left.type();
     final PgType b = right.type();
     if (a != PgType.ARRAY && a != PgType.UNKNOWN || b != PgType.ARRAY && b != PgType.UNKNOWN)
@@ -1672,18 +1687,7 @@ public final class ExpressionCompiler {
   private Evaluable arrayComparison(final Expression.BinaryOperator operator, final Evaluable left, final Evaluable right) {
     final boolean distinctness = operator == Expression.BinaryOperator.IS_DISTINCT_FROM
         || operator == Expression.BinaryOperator.IS_NOT_DISTINCT_FROM;
-    final ArrayPair pair;
-    if (ValueInput.isEnumArray(left.typeName()) || ValueInput.isEnumArray(right.typeName())) {
-      final String name = ValueInput.isEnumArray(left.typeName()) ? left.typeName() : right.typeName();
-      final EnumTypes labels = scope.enumType(ValueInput.enumElement(name));
-      if (labels == null || left.type() != PgType.UNKNOWN && !name.equals(left.typeName())
-          || right.type() != PgType.UNKNOWN && !name.equals(right.typeName()))
-        throw PostgreSQLEvaluationException.noOperator(operator.symbol(), ValueInput.shownType(left.typeName()),
-            ValueInput.shownType(right.typeName()));
-      pair = new ArrayPair(PgType.ENUM, left.type() == PgType.UNKNOWN ? enumArrayCast(left, labels) : left,
-          right.type() == PgType.UNKNOWN ? enumArrayCast(right, labels) : right);
-    } else
-      pair = arrayPair(operator.symbol(), left, right);
+    final ArrayPair pair = arrayPair(operator.symbol(), left, right);
     return new Evaluable.Node(PgType.BOOL, row -> {
       final List<Object> x = elements(pair.left().eval(row), pair.element());
       final List<Object> y = elements(pair.right().eval(row), pair.element());
@@ -1720,11 +1724,11 @@ public final class ExpressionCompiler {
    * {@code @>}, {@code <@} and {@code &&} of two arrays: {@code NULL} when an array is {@code NULL}. A {@code NULL} element is
    * equal to nothing, so an array that has one is contained in no array.
    */
-  private static Evaluable arrayContainment(final Expression.BinaryOperator operator, final Evaluable left, final Evaluable right) {
+  private Evaluable arrayContainment(final Expression.BinaryOperator operator, final Evaluable left, final Evaluable right) {
     final ArrayPair pair = arrayPair(operator.symbol(), left, right);
     return new Evaluable.Node(PgType.BOOL, row -> {
-      final List<Object> x = elements(pair.left().eval(row), pair.element());
-      final List<Object> y = elements(pair.right().eval(row), pair.element());
+      final List<Object> x = scalarElements(pair.left().eval(row), pair.element());
+      final List<Object> y = scalarElements(pair.right().eval(row), pair.element());
       if (x == null || y == null)
         return null;
       final boolean reversed = operator == Expression.BinaryOperator.CONTAINED_BY;
@@ -1904,23 +1908,30 @@ public final class ExpressionCompiler {
       throw PostgreSQLEvaluationException.unsupported("The function " + name + " of an array of " + array.typeName()
           + " is not supported by the postgresql language");
     final String arrayType = "_" + element.typeName();
+    final PgType scalar = ValueInput.isEnumArray(array.typeName()) ? PgType.ENUM : element;
     switch (name) {
     case "cardinality": {
       if (args.length != 1)
         throw PostgreSQLEvaluationException.noFunction(name, types(args));
-      return strictCall(PgType.INT4, args, v -> oneDimension(name, v[0], element).size());
+      return strictCall(PgType.INT4, args, v -> (scalar == PgType.ENUM ? scalarElements(v[0], scalar)
+          : oneDimension(name, v[0], element)).size());
     }
     case "array_ndims": {
       if (args.length != 1)
         throw PostgreSQLEvaluationException.noFunction(name, types(args));
-      return strictCall(PgType.INT4, args, v -> oneDimension(name, v[0], element).isEmpty() ? null : 1);
+      return strictCall(PgType.INT4, args, v -> {
+        final List<?> items = scalar == PgType.ENUM ? ValueInput.asList(v[0]) : oneDimension(name, v[0], element);
+        return items.isEmpty() ? null : items.getFirst() instanceof List ? 2 : 1;
+      });
     }
     case "array_dims": {
       if (args.length != 1)
         throw PostgreSQLEvaluationException.noFunction(name, types(args));
       return strictCall(PgType.TEXT, args, v -> {
-        final int size = oneDimension(name, v[0], element).size();
-        return size == 0 ? null : "[1:" + size + "]";
+        final List<?> items = scalar == PgType.ENUM ? ValueInput.asList(v[0]) : oneDimension(name, v[0], element);
+        if (items.isEmpty())
+          return null;
+        return "[1:" + items.size() + "]" + (items.getFirst() instanceof List<?> nested ? "[1:" + nested.size() + "]" : "");
       });
     }
     case "array_length":
@@ -1930,8 +1941,12 @@ public final class ExpressionCompiler {
       if (args.length != 2)
         throw PostgreSQLEvaluationException.noFunction(name, types(args));
       return strictCall(PgType.INT4, a, v -> {
-        final int size = oneDimension(name, v[0], element).size();
-        if (size == 0 || (Integer) v[1] != 1)
+        final List<?> items = scalar == PgType.ENUM ? ValueInput.asList(v[0]) : oneDimension(name, v[0], element);
+        final int dim = (Integer) v[1];
+        if (items.isEmpty())
+          return null;
+        final int size = dim == 1 ? items.size() : dim == 2 && items.getFirst() instanceof List<?> nested ? nested.size() : 0;
+        if (size == 0)
           return null;
         return name.equals("array_lower") ? 1 : size;
       });
@@ -1950,7 +1965,7 @@ public final class ExpressionCompiler {
         final String forNull = nulls == null ? null : (String) nulls.eval(row);
         final StringBuilder out = new StringBuilder();
         boolean any = false;
-        for (final Object item : oneDimension(name, value, element)) {
+        for (final Object item : scalar == PgType.ENUM ? scalarElements(value, scalar) : oneDimension(name, value, element)) {
           if (item == null && forNull == null)
             continue;
           if (any)
@@ -3027,9 +3042,9 @@ public final class ExpressionCompiler {
     final Evaluable left = compile(e.operand());
     final Evaluable right = compile(e.pattern());
     final Evaluable operand = implicit(shown(left), PgType.TEXT);
-    final Evaluable patterns = textArray(right);
     final boolean legacy = scope.legacyEnumSubscripts();
-    if (operand == null || patterns == null || ValueInput.isEnumArray(right.typeName()) && !legacy)
+    final Evaluable patterns = legacy && ValueInput.isEnumArray(right.typeName()) ? right : textArray(right);
+    if (operand == null || patterns == null)
       throw PostgreSQLEvaluationException.noOperator(operator, left.type(), right.type());
     final boolean negated = e.negated();
     final boolean ignoreCase = e.ignoreCase();
@@ -3301,6 +3316,8 @@ public final class ExpressionCompiler {
 
   /** The values of the enum type that an array of its labels holds, {@code null} for {@code null}. */
   public static List<Object> enumLabels(final Object array, final EnumTypes enumType) {
+    if (enumType == null)
+      throw PostgreSQLEvaluationException.unsupported("The element type of this enum array is unknown. Cast the parameter to its named enum type");
     final List<Object> labels = ValueInput.toArray(array, PgType.TEXT);
     if (labels == null)
       return null;
