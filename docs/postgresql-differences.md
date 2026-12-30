@@ -623,6 +623,8 @@ The record holds the label as a `STRING` property, with a regular expression of 
 
 ### Comparison and order of an enum
 
+**Upgrading a prototype database.** Earlier builds treated enum array elements as text. To keep alphabetical order, cast the element to `text` explicitly in stored expressions and views. To use declaration order, recheck existing rows against affected constraints, recompute stored generated columns, and rebuild affected partial indexes before accepting writes.
+
 `PostgreSQLEnumOrderTest` (against PostgreSQL 18), the differential groups `enums` and `enumorder`, and `EnumColumnTest`.
 
 ```sql
@@ -644,7 +646,7 @@ The value that a scan returns is read with its position in the type as the type 
 | A bare string as the branch of `coalesce` or `CASE` next to an enum column | read as the type | `0A000` with a hint: write `'ok'::mood` |
 | An array of labels, such as `'{sad,ok}'::mood[]` | allowed | Supports subscripts, `= ANY`, `<> ALL`, `cardinality`, `array_length`, `unnest`, and casts to `text` or `text[]`. A result column is `text[]` on the wire. |
 | Comparing elements or arrays of the same enum type | declaration order | The same for individual labels and one-dimensional arrays. Multidimensional enum array comparisons are refused (`0A000`). |
-| An array made from values of the type (`ARRAY[m]`, `array_agg(m)`) | allowed | `0A000` with a hint: use `jsonb_agg` or a column of `text[]` |
+| An array made from enum values (`ARRAY[m]`, `array_agg(m)`) | allowed | Keeps the enum type. For `CREATE TABLE AS`, cast the result to `text[]` because enum array columns are unsupported. |
 | `UNIQUE` and `PRIMARY KEY` over an enum column | allowed | the same |
 | `FOREIGN KEY` over an enum column | allowed | `0A000` with a hint: use a text column |
 | [`COPY`](#copy) | allowed | the same |

@@ -19,6 +19,8 @@
 package com.arcadedb.query.postgresql;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.plan.CheckExpression;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -105,6 +107,14 @@ class EnumArrayEmbeddedTest extends TestHelper {
     }
     fails("SELECT array_append('{red}'::colour[], " + item + ")", "42883");
     fails("SELECT '{red}'::colour[] || " + item, "42883");
+  }
+
+  @Test
+  void aParameterWithoutAnEnumNameCannotTypeAnArrayLiteral() {
+    final PostgreSQLQueryEngine engine = (PostgreSQLQueryEngine) ((DatabaseInternal) database).getQueryEngine("postgresql");
+    for (final String query : List.of("SELECT ARRAY[$1] || '{ok}'", "SELECT '{ok}' || ARRAY[$1]"))
+      assertThatThrownBy(() -> engine.describeStatement(query, PgType.ENUM)).as(query)
+          .isInstanceOfSatisfying(PostgreSQLEvaluationException.class, error -> assertThat(error.getSqlState()).isEqualTo("0A000"));
   }
 
   @Test

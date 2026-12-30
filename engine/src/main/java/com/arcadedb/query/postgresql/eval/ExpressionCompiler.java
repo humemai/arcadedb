@@ -3264,6 +3264,9 @@ public final class ExpressionCompiler {
    * {@code 22P02}.
    */
   private Evaluable enumArrayCast(final Evaluable compiled, final EnumTypes enumType) {
+    // During Describe an enum parameter can still lack the name needed to validate a literal on the other side.
+    if (enumType == null)
+      throw PostgreSQLEvaluationException.unsupported("The element type of this enum array is unknown. Cast the parameter to its named enum type");
     final Evaluable operand = shown(compiled);
     final PgType from = operand.type();
     final String typeName = ValueInput.enumArrayType(enumType.name());
