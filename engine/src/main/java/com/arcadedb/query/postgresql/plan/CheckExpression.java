@@ -202,11 +202,19 @@ public final class CheckExpression {
     final List<Expression> inputs = nullTestInputs(expression);
     if (inputs.stream().anyMatch(input -> bareName(input, table)) && !SYSTEM_COLUMNS.contains(table)
         && !"rid".equals(table) && declared.apply(table) == null) {
-      // Resolve the other arguments first. PostgreSQL allows tableoid in a generation expression.
+      // Bind all arguments before reporting the first forbidden dependency in expression order.
+      // PostgreSQL permits tableoid in a generation expression.
+      final List<String> reads = new ArrayList<>();
       for (final Expression input : inputs)
-        if (!bareName(input, table) && !bareName(input, "tableoid"))
-          compile(table, input, declared, Purpose.GENERATED, schema);
-      throw new PostgreSQLEvaluationException("42P17", "cannot use whole-row variable in column generation expression");
+        if (bareName(input, table))
+          reads.add(table);
+        else if (!bareName(input, "tableoid"))
+          reads.addAll(compile(table, input, declared, Purpose.GENERATED, schema).columnNames());
+      for (final String name : reads) {
+        if (name.equals(table))
+          throw new PostgreSQLEvaluationException("42P17", "cannot use whole-row variable in column generation expression");
+        rejectGenerated(name, generated);
+      }
     }
     return generation(table, expression, declared, target, generated, schema, false);
   }
@@ -228,12 +236,16 @@ public final class CheckExpression {
     return List.of(expression);
   }
 
+  private static void rejectGenerated(final String name, final Set<String> generated) {
+    if (generated.contains(name))
+      throw new PostgreSQLEvaluationException("42P17",
+          "cannot use generated column \"" + name + "\" in column generation expression");
+  }
+
   private static CheckExpression generation(final String table, final Expression expression, final Function<String, Column> declared,
       final Column target, final Set<String> generated, final Schema schema, final boolean legacyEnumSubscripts) {
     final CheckExpression compiled = compile(table, expression, name -> {
-      if (generated.contains(name))
-        throw new PostgreSQLEvaluationException("42P17",
-            "cannot use generated column \"" + name + "\" in column generation expression");
+      rejectGenerated(name, generated);
       return declared.apply(name);
     }, Purpose.GENERATED, schema, legacyEnumSubscripts);
     final Evaluable value = compiled.condition;
