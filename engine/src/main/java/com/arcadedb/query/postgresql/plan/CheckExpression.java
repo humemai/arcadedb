@@ -183,10 +183,10 @@ public final class CheckExpression {
     // the expression may name its table, which for an inherited column is the one that declares it
     final Set<String> generated = GeneratedColumn.of(type).stream().map(GeneratedColumn::property).collect(Collectors.toSet());
     try {
-      return generation(declaring.getName(), projection.expression(), declared(declaring, type), target, generated, type.getSchema(), false);
+      return generation(declaring.getName(), projection.expression(), declared(declaring, type), target, generated, type.getSchema(), Generation.STORED);
     } catch (final PostgreSQLEvaluationException asEnum) {
       // The old expression may spell its array type as either mood[] or mood ARRAY.
-      return generation(declaring.getName(), projection.expression(), declared(declaring, type), target, generated, type.getSchema(), true);
+      return generation(declaring.getName(), projection.expression(), declared(declaring, type), target, generated, type.getSchema(), Generation.LEGACY);
     }
   }
 
@@ -197,45 +197,21 @@ public final class CheckExpression {
    */
   static CheckExpression generation(final String table, final Expression expression, final Function<String, Column> declared,
       final Column target, final Set<String> generated, final Schema schema) {
-    try {
-      return generation(table, expression, declared, target, generated, schema, false);
-    } catch (final PostgreSQLUndefinedColumnException missing) {
-      // Only a new declaration can refer to the current row. A previously valid stored expression
-      // whose input was dropped must still report the missing column when recompiled.
-      if (declared.apply(table) != null)
-        throw missing;
-      final boolean[] wholeRow = { false };
-      walk(expression, node -> {
-        if (node instanceof Expression.ColumnRef reference) {
-          requireTable(table, reference.qualifier());
-          final String name = reference.column().value();
-          if (reference.qualifier().isEmpty() && name.equals(table))
-            wholeRow[0] = true;
-          else if (declared.apply(name) == null && !SYSTEM_COLUMNS.contains(name) && !"rid".equals(name))
-            throw new PostgreSQLUndefinedColumnException(name, table, List.of(), false);
-        }
-      });
-      // Resolve every name before checking for a dependency on the generated column itself.
-      if (wholeRow[0])
-        throw new PostgreSQLEvaluationException("42P17", "cannot use whole-row variable in column generation expression");
-      throw missing;
-    }
+    return generation(table, expression, declared, target, generated, schema, Generation.DECLARATION);
   }
 
-  private static void requireTable(final String table, final List<Name> qualifier) {
-    if (!qualifier.isEmpty() && (!qualifier.get(qualifier.size() - 1).value().equals(table)
-        || qualifier.size() > 1 && !RelationalCatalog.SCHEMA.equals(qualifier.get(0).value())))
-      throw new PostgreSQLUndefinedTableException(qualifier.get(qualifier.size() - 1).value());
+  private enum Generation {
+    DECLARATION, STORED, LEGACY
   }
 
   private static CheckExpression generation(final String table, final Expression expression, final Function<String, Column> declared,
-      final Column target, final Set<String> generated, final Schema schema, final boolean legacyEnumSubscripts) {
+      final Column target, final Set<String> generated, final Schema schema, final Generation generation) {
     final CheckExpression compiled = compile(table, expression, name -> {
       if (generated.contains(name))
         throw new PostgreSQLEvaluationException("42P17",
             "cannot use generated column \"" + name + "\" in column generation expression");
       return declared.apply(name);
-    }, Purpose.GENERATED, schema, legacyEnumSubscripts);
+    }, Purpose.GENERATED, schema, generation == Generation.LEGACY, generation == Generation.DECLARATION);
     final Evaluable value = compiled.condition;
     // a cast from or to timestamp with time zone follows the TimeZone of the session, so the expression is not immutable
     if (value.type() != PgType.UNKNOWN && (value.type() == PgType.TIMESTAMPTZ) != (target.type() == ColumnType.TIMESTAMPTZ))
@@ -553,17 +529,41 @@ public final class CheckExpression {
 
   private static CheckExpression compile(final String table, final Expression expression,
       final Function<String, Column> declared, final Purpose purpose, final Schema schema, final boolean legacyEnumSubscripts) {
-    walk(expression, node -> requireAllowed(node, purpose));
+    return compile(table, expression, declared, purpose, schema, legacyEnumSubscripts, false);
+  }
 
+  private static CheckExpression compile(final String table, final Expression expression,
+      final Function<String, Column> declared, final Purpose purpose, final Schema schema, final boolean legacyEnumSubscripts,
+      final boolean declaringColumn) {
+    final boolean[] mentionsTable = { false };
+    walk(expression, node -> {
+      requireAllowed(node, purpose);
+      if (declaringColumn && node instanceof Expression.ColumnRef ref && ref.qualifier().isEmpty()
+          && ref.column().value().equals(table))
+        mentionsTable[0] = true;
+    });
+    // Ordinary columns take precedence. A stored expression has already resolved its columns, so a dropped
+    // input must still be reported as missing when it is recompiled.
+    final boolean wholeRow = mentionsTable[0] && !SYSTEM_COLUMNS.contains(table) && !"rid".equals(table)
+        && declared.apply(table) == null;
     final Map<String, Integer> slots = new LinkedHashMap<>();
     final List<Column> columns = new ArrayList<>();
     final Function<Expression.ColumnRef, Evaluable> read = reference -> {
       final String name = reference.column().value();
-      requireTable(table, reference.qualifier());
+      final List<Name> qualifier = reference.qualifier();
+      if (!qualifier.isEmpty() && (!qualifier.get(qualifier.size() - 1).value().equals(table)
+          || qualifier.size() > 1 && !RelationalCatalog.SCHEMA.equals(qualifier.get(0).value())))
+        throw new PostgreSQLUndefinedTableException(qualifier.get(qualifier.size() - 1).value());
       Integer slot = slots.get(name);
       if (slot == null) {
         final Column column = declared.apply(name);
         if (column == null) {
+          // Bind only for type checking. PostgreSQL allows tableoid in generation expressions.
+          // Neither placeholder can reach a stored plan because the whole-row dependency is rejected below.
+          if (wholeRow && qualifier.isEmpty() && name.equals(table))
+            return new Evaluable.Slot(PgType.JSON, ExpressionCompiler.RECORD, -1);
+          if (wholeRow && "tableoid".equals(name))
+            return new Evaluable.Slot(PgType.INT8, "oid", -1);
           if (SYSTEM_COLUMNS.contains(name))
             throw purpose == Purpose.INDEX ? new PostgreSQLEvaluationException("0A000",
                 "index creation on system columns is not supported") : new PostgreSQLEvaluationException("42P10",
@@ -601,8 +601,18 @@ public final class CheckExpression {
       }
     };
     final ExpressionCompiler compiler = new ExpressionCompiler(scope, Parameters.NONE);
-    final Evaluable condition = purpose == Purpose.GENERATED ? compiler.compile(expression)
-        : compiler.compileCondition(expression, purpose == Purpose.INDEX ? "WHERE" : "CHECK");
+    final Evaluable condition;
+    try {
+      condition = purpose == Purpose.GENERATED ? compiler.compile(expression)
+          : compiler.compileCondition(expression, purpose == Purpose.INDEX ? "WHERE" : "CHECK");
+    } catch (final PostgreSQLEvaluationException e) {
+      // A known PostgreSQL function such as num_nulls can resolve even when this engine cannot execute it.
+      if (wholeRow && "0A000".equals(e.getSqlState()))
+        throw wholeRowDependency();
+      throw e;
+    }
+    if (wholeRow)
+      throw wholeRowDependency();
     walk(expression, node -> {
       if (purpose == Purpose.GENERATED)
         requireImmutableInColumn(node, compiler);
@@ -697,6 +707,10 @@ public final class CheckExpression {
     if (children.stream().anyMatch(child -> compiler.compile(child).type() == PgType.TIMESTAMPTZ)
         && !(node instanceof Expression.IsNull))
       throw notImmutableColumn();
+  }
+
+  private static PostgreSQLEvaluationException wholeRowDependency() {
+    return new PostgreSQLEvaluationException("42P17", "cannot use whole-row variable in column generation expression");
   }
 
   private static PostgreSQLEvaluationException notImmutableColumn() {

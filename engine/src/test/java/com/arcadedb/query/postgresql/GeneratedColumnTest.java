@@ -134,7 +134,15 @@ class GeneratedColumnTest extends TestHelper {
   }
 
   @Test
-  void anUnknownColumnIsReportedBeforeTheWholeRowDependency() {
+  void otherBindingErrorsAreReportedBeforeTheWholeRowDependency() {
+    final String head = "CREATE TABLE e (a int, b int GENERATED ALWAYS AS (";
+    final String end = ") STORED)";
+    assertThat(refused(head + "num_nulls(e, xmin)" + end)).startsWith("42P10 ");
+    assertThat(refused(head + "num_nulls(e, tableoid)" + end)).startsWith("42P17 ");
+    assertThat(refused(head + "num_nulls(tableoid, e)" + end)).startsWith("42P17 ");
+    assertThat(refused(head + "num_nulls(e, rid)" + end)).startsWith("0A000 ");
+    assertThat(refused(head + "nosuchfunc(e)" + end)).startsWith("42883 ");
+    assertThat(refused(head + "e + 1" + end)).startsWith("42883 ");
     assertThat(refused("CREATE TABLE e (a int, b int GENERATED ALWAYS AS (num_nulls(e, nosuch)) STORED)"))
         .startsWith("42703 ").contains("nosuch");
     assertThat(refused("CREATE TABLE e (a int, b int GENERATED ALWAYS AS (num_nulls(e, other.id)) STORED)"))
