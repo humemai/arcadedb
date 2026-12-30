@@ -796,17 +796,22 @@ public final class ExpressionCompiler {
   }
 
   /** The element type of the arrays among the branches, {@code null} when none says it; two that differ do not match. */
-  private static PgType elementOfArrays(final List<Evaluable> items, final String what) {
+  private PgType elementOfArrays(final List<Evaluable> items, final String what) {
     PgType element = null;
     String name = null;
     for (final Evaluable item : items) {
-      final PgType found = item.type() == PgType.ARRAY ? ValueInput.elementType(item.typeName()) : null;
-      if (found == null)
+      if (item.type() != PgType.ARRAY)
+        continue;
+      // A stored text[] slot lacks the catalog spelling _text. It still cannot supply EnumValues.
+      final PgType found = ValueInput.elementType(item.typeName());
+      if (found == null && (scope.legacyEnumSubscripts() || untypedList(item)))
         continue;
       if (name != null && differentEnumArrays(name, item.typeName()))
         throw PostgreSQLEvaluationException.mismatch(
             what + " types " + ValueInput.shownType(name) + " and " + ValueInput.shownType(item.typeName()) + " cannot be matched");
       name = item.typeName();
+      if (found == null)
+        continue;
       if (element != null && element != found && !(element.isString() && found.isString()))
         throw PostgreSQLEvaluationException.mismatch(what + " types " + element.displayName() + "[] and " + found.displayName()
             + "[] cannot be matched");
@@ -2791,7 +2796,7 @@ public final class ExpressionCompiler {
     Evaluable compiledOperand = compile(e.operand());
     Evaluable compiled = compile(e.array());
     // a literal or a parameter beside a value of an enum type is an array of its labels, as in PostgreSQL (fork issue #999)
-    if (compiledOperand.type() == PgType.ENUM && compiled.type() == PgType.UNKNOWN) {
+    if (compiledOperand.type() == PgType.ENUM && (compiled.type() == PgType.UNKNOWN || untypedList(compiled))) {
       final EnumTypes enumType = scope.enumType(compiledOperand.typeName());
       if (enumType != null)
         compiled = enumArrayCast(compiled, enumType);
