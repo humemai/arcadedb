@@ -144,6 +144,23 @@ class EnumArrayEmbeddedTest extends TestHelper {
   }
 
   @Test
+  void anEmptyOrAllNullListTakesTheEnumArrayTypeFromTheOtherOperand() {
+    command("CREATE TYPE mood AS ENUM ('sad', 'ok')");
+    final String query = "SELECT '{sad}'::mood[] @> $1 AS contains_list, $1 <@ '{sad}'::mood[] AS contained, "
+        + "'{sad}'::mood[] && $1 AS overlaps_list";
+    for (final List<?> list : List.of(List.of(), java.util.Collections.singletonList(null))) {
+      try (final ResultSet rows = database.query("postgresql", query, list)) {
+        final var row = rows.next();
+        assertThat((Object) row.getProperty("contains_list")).isEqualTo(list.isEmpty());
+        assertThat((Object) row.getProperty("contained")).isEqualTo(list.isEmpty());
+        assertThat((Object) row.getProperty("overlaps_list")).isEqualTo(false);
+      }
+    }
+    assertThatThrownBy(() -> command("SELECT '{sad}'::mood[] && '{}'::text[]"))
+        .isInstanceOfSatisfying(PostgreSQLEvaluationException.class, error -> assertThat(error.getSqlState()).isEqualTo("42883"));
+  }
+
+  @Test
   void aParameterWithoutAnEnumNameCannotTypeAnArrayLiteral() {
     final PostgreSQLQueryEngine engine = (PostgreSQLQueryEngine) ((DatabaseInternal) database).getQueryEngine("postgresql");
     for (final String query : List.of("SELECT ARRAY[$1] || '{ok}'", "SELECT '{ok}' || ARRAY[$1]",
