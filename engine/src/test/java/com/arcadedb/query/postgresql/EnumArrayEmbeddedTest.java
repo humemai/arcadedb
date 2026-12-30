@@ -31,6 +31,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -141,6 +142,24 @@ class EnumArrayEmbeddedTest extends TestHelper {
     fails("SELECT ARRAY['sad'::mood] @> ARRAY['sad']::text[]", "42883");
     fails("SELECT '{}'::jsonb ?| ARRAY['sad'::mood]", "42883");
     assertThatThrownBy(() -> command("SELECT '{}'::jsonb ?& '{sad}'::mood[]")).hasMessageContaining("jsonb ?& mood[]");
+  }
+
+  @Test
+  void boundArraysAndSetsKeepAnyDeclaredElementType() {
+    command("CREATE TYPE mood AS ENUM ('sad', 'ok')");
+    final String query = "SELECT '{sad}'::mood[] @> $1 AS contained";
+    for (final Object input : List.of(new Object[0], Set.of(), new Object[] { null }, java.util.Collections.singleton(null))) {
+      try (final ResultSet rows = database.query("postgresql", query, input)) {
+        final boolean empty = input instanceof Object[] array ? array.length == 0 : ((Set<?>) input).isEmpty();
+        assertThat((Object) rows.next().getProperty("contained")).isEqualTo(empty);
+      }
+    }
+    for (final Object typed : List.of(new String[0], new String[] { null }, new Integer[0]))
+      assertThatThrownBy(() -> {
+        try (final ResultSet rows = database.query("postgresql", query, typed)) {
+          rows.next();
+        }
+      }).isInstanceOfSatisfying(PostgreSQLEvaluationException.class, error -> assertThat(error.getSqlState()).isEqualTo("42883"));
   }
 
   @Test

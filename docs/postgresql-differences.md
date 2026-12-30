@@ -623,7 +623,9 @@ The record holds the label as a `STRING` property, with a regular expression of 
 
 ### Comparison and order of an enum
 
-**Upgrading a prototype database.** Earlier builds treated enum array elements as text. For views or stored expressions that need text, cast the subscript to `text`. Preserve the original view column name with an alias, for example `('{sad,ok}'::mood[])[1]::text AS mood`. Otherwise a view using `upper` can fail when read, and `CREATE OR REPLACE VIEW` can reject a changed result type. To use declaration order, recheck existing rows against affected constraints, recompute stored generated columns, and rebuild affected partial indexes before accepting writes.
+**Upgrading a prototype database.** Earlier builds treated enum array elements as text. For views or stored expressions that need text, cast the subscript to `text`. Otherwise a view using `upper` can fail when read, and `CREATE OR REPLACE VIEW` can reject a changed result type. To use declaration order, recheck existing rows against affected constraints, recompute stored generated columns, and rebuild affected partial indexes before accepting writes.
+
+For **any array type**, a cast around a subscript can change the default column name. Preserve names used by views and clients with explicit aliases, including inside subqueries, for example `('{sad,ok}'::mood[])[1]::text AS mood` or `('{1,2}'::int[])[1]::text AS int4`.
 
 `PostgreSQLEnumOrderTest` (against PostgreSQL 18), the differential groups `enums` and `enumorder`, and `EnumColumnTest`.
 

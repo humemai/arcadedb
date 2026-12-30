@@ -1656,8 +1656,8 @@ public final class ExpressionCompiler {
     if (ValueInput.isEnumArray(left.typeName()) || ValueInput.isEnumArray(right.typeName())) {
       final String name = ValueInput.isEnumArray(left.typeName()) ? left.typeName() : right.typeName();
       final EnumTypes labels = scope.enumType(ValueInput.enumElement(name));
-      final boolean inferLeft = left.type() == PgType.UNKNOWN || untypedList(left);
-      final boolean inferRight = right.type() == PgType.UNKNOWN || untypedList(right);
+      final boolean inferLeft = left.type() == PgType.UNKNOWN || untypedArray(left);
+      final boolean inferRight = right.type() == PgType.UNKNOWN || untypedArray(right);
       if (labels == null || !inferLeft && !name.equals(left.typeName()) || !inferRight && !name.equals(right.typeName()))
         throw PostgreSQLEvaluationException.noOperator(operator, PostgreSQLEvaluationException.nameOf(left),
             PostgreSQLEvaluationException.nameOf(right));
@@ -1666,10 +1666,16 @@ public final class ExpressionCompiler {
     return plainArrayPair(operator, left, right);
   }
 
-  // An empty or all-null bound list has no element type. A named array keeps its type even when empty.
-  private static boolean untypedList(final Evaluable value) {
-    return value instanceof Evaluable.Constant constant && constant.type() == PgType.ARRAY && constant.arrayName() == null
-        && constant.value() instanceof List<?> items && items.stream().allMatch(item -> item == null || item == JSONObject.NULL);
+  // Empty and all-null inputs can take the other operand's type unless SQL or the Java component type already gives one.
+  private static boolean untypedArray(final Evaluable value) {
+    if (!(value instanceof Evaluable.Constant constant) || constant.type() != PgType.ARRAY || constant.arrayName() != null)
+      return false;
+    final Object raw = constant.value();
+    final Class<?> component = raw == null ? null : raw.getClass().getComponentType();
+    if (component != null && (component.isPrimitive() || elementTypeOfClass(component) != null))
+      return false;
+    final List<?> items = ValueInput.asList(raw);
+    return items != null && items.stream().allMatch(item -> item == null || item == JSONObject.NULL);
   }
 
   private static ArrayPair plainArrayPair(final String operator, final Evaluable left, final Evaluable right) {
@@ -2803,7 +2809,7 @@ public final class ExpressionCompiler {
     Evaluable compiledOperand = compile(e.operand());
     Evaluable compiled = compile(e.array());
     // a literal or a parameter beside a value of an enum type is an array of its labels, as in PostgreSQL (fork issue #999)
-    if (compiledOperand.type() == PgType.ENUM && (compiled.type() == PgType.UNKNOWN || untypedList(compiled))) {
+    if (compiledOperand.type() == PgType.ENUM && (compiled.type() == PgType.UNKNOWN || untypedArray(compiled))) {
       final EnumTypes enumType = scope.enumType(compiledOperand.typeName());
       if (enumType != null)
         compiled = enumArrayCast(compiled, enumType);
@@ -3351,7 +3357,7 @@ public final class ExpressionCompiler {
     final String typeName = ValueInput.enumArrayType(enumType.name());
     if (from == PgType.ARRAY) {
       final PgType source = ValueInput.elementType(operand.typeName());
-      if (!typeName.equals(operand.typeName()) && !untypedList(operand)
+      if (!typeName.equals(operand.typeName()) && !untypedArray(operand)
           && (source == null || !source.isString() || ValueInput.isEnumArray(operand.typeName())))
         throw new PostgreSQLEvaluationException("42846", "cannot cast type " + ValueInput.shownType(operand.typeName()) + " to " + enumType.name() + "[]");
     } else if (from != PgType.UNKNOWN && !from.isString())
