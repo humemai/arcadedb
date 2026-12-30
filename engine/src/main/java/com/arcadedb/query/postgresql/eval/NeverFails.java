@@ -181,8 +181,9 @@ public final class NeverFails {
     final PgType operand = compiled.apply(any.operand()).type();
     final String array = compiled.apply(any.array()).typeName();
     final PgType element = ValueInput.elementType(array);
+    // An untyped array literal takes the operand's type. Only a value read from a column might need a conversion.
     if (element == null)
-      return false;
+      return !readsColumn(any.array());
     return !(readsColumn(any.operand()) && canFailBeside(operand, element)) && !(readsColumn(any.array()) && canFailBeside(element, operand));
   }
 
