@@ -1645,14 +1645,20 @@ public final class ExpressionCompiler {
     if (ValueInput.isEnumArray(left.typeName()) || ValueInput.isEnumArray(right.typeName())) {
       final String name = ValueInput.isEnumArray(left.typeName()) ? left.typeName() : right.typeName();
       final EnumTypes labels = scope.enumType(ValueInput.enumElement(name));
-      if (labels == null || left.type() != PgType.UNKNOWN && !name.equals(left.typeName())
-          || right.type() != PgType.UNKNOWN && !name.equals(right.typeName()))
+      final boolean inferLeft = left.type() == PgType.UNKNOWN || untypedList(left);
+      final boolean inferRight = right.type() == PgType.UNKNOWN || untypedList(right);
+      if (labels == null || !inferLeft && !name.equals(left.typeName()) || !inferRight && !name.equals(right.typeName()))
         throw PostgreSQLEvaluationException.noOperator(operator, PostgreSQLEvaluationException.nameOf(left),
             PostgreSQLEvaluationException.nameOf(right));
-      return new ArrayPair(PgType.ENUM, left.type() == PgType.UNKNOWN ? enumArrayCast(left, labels) : left,
-          right.type() == PgType.UNKNOWN ? enumArrayCast(right, labels) : right);
+      return new ArrayPair(PgType.ENUM, inferLeft ? enumArrayCast(left, labels) : left, inferRight ? enumArrayCast(right, labels) : right);
     }
     return plainArrayPair(operator, left, right);
+  }
+
+  // An empty or all-null bound list has no element type. A named array keeps its type even when empty.
+  private static boolean untypedList(final Evaluable value) {
+    return value instanceof Evaluable.Constant constant && constant.type() == PgType.ARRAY && constant.arrayName() == null
+        && constant.value() instanceof List<?> items && items.stream().allMatch(item -> item == null || item == JSONObject.NULL);
   }
 
   private static ArrayPair plainArrayPair(final String operator, final Evaluable left, final Evaluable right) {
@@ -3333,7 +3339,7 @@ public final class ExpressionCompiler {
     final String typeName = ValueInput.enumArrayType(enumType.name());
     if (from == PgType.ARRAY) {
       final PgType source = ValueInput.elementType(operand.typeName());
-      if (!typeName.equals(operand.typeName())
+      if (!typeName.equals(operand.typeName()) && !untypedList(operand)
           && (source == null || !source.isString() || ValueInput.isEnumArray(operand.typeName())))
         throw new PostgreSQLEvaluationException("42846", "cannot cast type " + ValueInput.shownType(operand.typeName()) + " to " + enumType.name() + "[]");
     } else if (from != PgType.UNKNOWN && !from.isString())
