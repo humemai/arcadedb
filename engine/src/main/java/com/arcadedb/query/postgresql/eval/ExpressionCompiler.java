@@ -785,6 +785,12 @@ public final class ExpressionCompiler {
         out.add(enumArrayCast(item, arrayLabels));
         continue;
       }
+      // Projecting an empty or all-null parameter leaves only the generic array type on the subquery slot.
+      if (arrayLabels != null && item.type() == PgType.ARRAY && PgType.ARRAY.typeName().equals(item.typeName())) {
+        out.add(new Evaluable.Node(PgType.ARRAY, ValueInput.enumArrayType(arrayLabels.name()),
+            row -> enumLabels(item.eval(row), arrayLabels), item));
+        continue;
+      }
       final Evaluable converted = element != null && item.type() == PgType.UNKNOWN ? arrayOfUntyped(item, element)
           : implicit(item, type);
       if (converted == null)
@@ -804,7 +810,7 @@ public final class ExpressionCompiler {
         continue;
       // A stored text[] slot lacks the catalog spelling _text. It still cannot supply EnumValues.
       final PgType found = ValueInput.elementType(item.typeName());
-      if (found == null && (scope.legacyEnumSubscripts() || untypedList(item)))
+      if (found == null && (scope.legacyEnumSubscripts() || PgType.ARRAY.typeName().equals(item.typeName())))
         continue;
       if (name != null && differentEnumArrays(name, item.typeName()))
         throw PostgreSQLEvaluationException.mismatch(
