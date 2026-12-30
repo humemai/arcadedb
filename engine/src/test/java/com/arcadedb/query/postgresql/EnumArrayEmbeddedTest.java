@@ -158,6 +158,12 @@ class EnumArrayEmbeddedTest extends TestHelper {
         assertThat((Object) row.getProperty("any_list")).isEqualTo(list.isEmpty() ? false : null);
         assertThat((Object) row.getProperty("all_list")).isEqualTo(list.isEmpty() ? true : null);
       }
+      for (final String branch : List.of("COALESCE(a, '{sad}'::mood[])", "CASE WHEN a IS NULL THEN '{sad}'::mood[] ELSE a END")) {
+        try (final ResultSet rows = database.query("postgresql",
+            "SELECT " + branch + " AS labels FROM (SELECT $1 AS a) s", list)) {
+          assertThat((Object) rows.next().getProperty("labels")).as(branch).isEqualTo(list);
+        }
+      }
     }
     assertThatThrownBy(() -> command("SELECT '{sad}'::mood[] && '{}'::text[]"))
         .isInstanceOfSatisfying(PostgreSQLEvaluationException.class, error -> assertThat(error.getSqlState()).isEqualTo("42883"));
