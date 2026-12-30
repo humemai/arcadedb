@@ -623,7 +623,7 @@ The record holds the label as a `STRING` property, with a regular expression of 
 
 ### Comparison and order of an enum
 
-**Upgrading a prototype database.** Earlier builds treated enum array elements as text. To keep alphabetical order, cast the element to `text` explicitly in stored expressions and views. To use declaration order, recheck existing rows against affected constraints, recompute stored generated columns, and rebuild affected partial indexes before accepting writes.
+**Upgrading a prototype database.** Earlier builds treated enum array elements as text. Before upgrading, cast subscripts to `text` in views or stored expressions that need text functions, alphabetical order, or a text result. Otherwise a view using `upper` can fail when read, and `CREATE OR REPLACE VIEW` can reject a changed result type. To use declaration order, recheck existing rows against affected constraints, recompute stored generated columns, and rebuild affected partial indexes before accepting writes.
 
 `PostgreSQLEnumOrderTest` (against PostgreSQL 18), the differential groups `enums` and `enumorder`, and `EnumColumnTest`.
 

@@ -212,6 +212,10 @@ class EnumArrayEmbeddedTest extends TestHelper {
     final CheckExpression allowed = CheckExpression.of(table, table, "tags <@ '{sad,ok}'::mood[]");
     final CheckExpression nested = CheckExpression.of(table, table, "ARRAY['{sad}'::mood[]] = ARRAY['{sad}'::mood[]]");
     assertThat(nested.isViolatedBy(sad)).isFalse();
+    final String slice = " AND ('{sad,ok}'::mood[])[1:1] = '{sad}'::mood[]";
+    assertThatThrownBy(() -> CheckExpression.of(table, table, "upper(('{sad}'::mood[])[1]) = 'SAD'" + slice))
+        .isInstanceOfSatisfying(PostgreSQLEvaluationException.class, error -> assertThat(error.getSqlState()).isEqualTo("0A000"));
+    assertThat(CheckExpression.of(table, table, "upper(('{sad}'::mood[])[1]::text) = 'SAD'" + slice).isViolatedBy(sad)).isFalse();
     assertThat(allowed.isViolatedBy(sad)).isFalse();
     assertThat(allowed.isViolatedBy(other)).isTrue();
     final CheckExpression generated = CheckExpression.ofColumn(table, table,

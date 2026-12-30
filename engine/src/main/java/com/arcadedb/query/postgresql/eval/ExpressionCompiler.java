@@ -1699,6 +1699,10 @@ public final class ExpressionCompiler {
   private Evaluable arrayComparison(final Expression.BinaryOperator operator, final Evaluable left, final Evaluable right) {
     final boolean distinctness = operator == Expression.BinaryOperator.IS_DISTINCT_FROM
         || operator == Expression.BinaryOperator.IS_NOT_DISTINCT_FROM;
+    // The old compiler refused enum array comparisons. Its text fallback can return strings for slices, not EnumValues.
+    if (scope.legacyEnumSubscripts() && (ValueInput.isEnumArray(left.typeName()) || ValueInput.isEnumArray(right.typeName())))
+      throw PostgreSQLEvaluationException.unsupported(
+          "An enum array comparison requires typed elements. Hint: Cast subscripts used as text to text explicitly");
     final ArrayPair pair = arrayPair(operator.symbol(), left, right);
     return new Evaluable.Node(PgType.BOOL, row -> {
       final List<Object> x = elements(pair.left().eval(row), pair.element());
@@ -3322,7 +3326,8 @@ public final class ExpressionCompiler {
   private Evaluable enumArrayCast(final Evaluable compiled, final EnumTypes enumType) {
     // During Describe an enum parameter can still lack the name needed to validate a literal on the other side.
     if (enumType == null)
-      throw PostgreSQLEvaluationException.unsupported("The element type of this enum array is unknown. Cast the parameter to its named enum type");
+      throw PostgreSQLEvaluationException.unsupported(
+          "The element type of this enum array is unknown. Hint: Cast the parameter to its named enum type");
     final Evaluable operand = shown(compiled);
     final PgType from = operand.type();
     final String typeName = ValueInput.enumArrayType(enumType.name());
@@ -3345,7 +3350,8 @@ public final class ExpressionCompiler {
   /** The values of the enum type that an array of its labels holds, {@code null} for {@code null}. */
   public static List<Object> enumLabels(final Object array, final EnumTypes enumType) {
     if (enumType == null)
-      throw PostgreSQLEvaluationException.unsupported("The element type of this enum array is unknown. Cast the parameter to its named enum type");
+      throw PostgreSQLEvaluationException.unsupported(
+          "The element type of this enum array is unknown. Hint: Cast the parameter to its named enum type");
     final List<Object> labels = ValueInput.toArray(array, PgType.TEXT);
     if (labels == null)
       return null;
