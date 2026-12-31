@@ -1,9 +1,9 @@
 # DiskANN3 and JVector inside ArcadeDB, at matched recall
 
-PRIVATE. Do not publish. Run: `OUT=<label> bash run_ab.sh`; the head of `run_ab.sh` lists the labels and their order.
+Run: `OUT=<label> bash run_ab.sh`; the head of `run_ab.sh` lists the labels and their order.
 
 - JVector's PRODUCT mode was not measured, so no conclusion is drawn about it.
-- Rescoring is off on every quantized arm (diskann-8, diskann-1, jvector-int8, jvector-binary): rows are ranked and returned by their codes, and no stored vector is read (a label is invalid otherwise). jvector-float has no codes. Both engines' switches are changes in this private engine: `graphRerankFactor` / the query's rerank 0 for DiskANN3, rerank 0 for JVector BINARY; INT8 gained the on side.
+- Rescoring is off on every quantized arm (diskann-8, diskann-1, jvector-int8, jvector-binary): rows are ranked and returned by their codes, and no stored vector is read (a label is invalid otherwise). jvector-float has no codes. Both engines' switches are changes in this engine: `graphRerankFactor` / the query's rerank 0 for DiskANN3, rerank 0 for JVector BINARY; INT8 gained the on side.
 - `rescore` (r1 only): the four quantized arms at the same efforts, off and then on. With it on, both sides of a pair score the same number of rows on the stored vectors: max(100, the larger effort of the two).
 - Data: Cohere Wikipedia, 1M x 768, cosine. Exact answers by brute force in the kit. Queries 0 to q-1 tune the search effort, queries q to 2q-1 score it (test queries), the rest warm up (q = 2,000; 1,000 at 20k).
 - Targets, rescoring off: int8 against 8 bit (jvector-float is shown beside it at the same target) and binary against 1 bit. Each is 0.97; if either side of a pair cannot reach that at any effort up to 4096, the pair's target is the lower of the two ceilings rounded down to two decimals. The summary shows both. Each build chooses its targets and efforts on the tuning queries.
