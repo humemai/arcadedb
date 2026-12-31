@@ -139,6 +139,12 @@ class PostgreSQLDeferrableForeignKeyWireTest extends PostgreSQLSideBySideTestBas
       // DDL on a table with a check that waits
       sameError(postgres, arcade, "TRUNCATE TABLE c", "55006");
       both(postgres, arcade, "ROLLBACK");
+      for (final String statement : List.of("BEGIN", "SET CONSTRAINTS ALL DEFERRED", "INSERT INTO c VALUES (1000, 2000)"))
+        both(postgres, arcade, statement);
+      sameError(postgres, arcade, "SET CONSTRAINTS ALL IMMEDIATE", "23503");
+      sameError(postgres, arcade, "SELECT 1", "25P02");
+      both(postgres, arcade, "ROLLBACK");
+      same(postgres, arcade, "SELECT * FROM c ORDER BY id");
       both(postgres, arcade, "ALTER TABLE c ALTER CONSTRAINT cfk NOT DEFERRABLE");
       both(postgres, arcade, "BEGIN");
       sameError(postgres, arcade, "INSERT INTO c VALUES (6, 80)", "23503");

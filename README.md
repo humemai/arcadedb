@@ -161,7 +161,7 @@ projects with Docker Compose, SQL schemas, and runnable demos covering:
 
 ### Getting started in 5 minutes
 
-For the PostgreSQL prototype in this fork, see [Choosing indexes for PostgreSQL queries](docs/postgresql-indexes.md), including how migrations can add indexes inside a transaction. The [syntax reference](docs/postgresql-supported-syntax.md) also covers the catalog queries Django and Rails use to inspect constraints and indexes.
+For the PostgreSQL prototype in this fork, see [Choosing indexes for PostgreSQL queries](docs/postgresql-indexes.md), including how migrations can add indexes inside a transaction. See [deferred foreign key checks](docs/postgresql-differences.md#foreign-keys) and the [syntax reference](docs/postgresql-supported-syntax.md) for constraint and index inspection.
 
 Start ArcadeDB Server with Docker:
 
