@@ -24,6 +24,7 @@ import org.testcontainers.containers.GenericContainer;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -190,5 +191,74 @@ class PostgreSQLPgDumpCatalogTest extends PostgreSQLSideBySideTestBase {
 
       assertThat(failures).isEmpty();
     }
+  }
+
+  @Test
+  void catalogOidsAndIntegersAreExact() throws Exception {
+    try (final GenericContainer<?> container = startPostgres();
+        final Connection postgres = postgres(container, "");
+        final Connection arcade = arcade("")) {
+      for (final String statement : SCHEMA)
+        both(postgres, arcade, statement);
+      final String one = " FROM pg_namespace WHERE nspname = 'public'";
+
+      // every catalog table that is modelled has its OID, both ways
+      final Map<String, Integer> catalogs = Map.ofEntries(Map.entry("pg_auth_members", 1261), Map.entry("pg_database", 1262),
+          Map.entry("pg_db_role_setting", 2964), Map.entry("pg_depend", 2608), Map.entry("pg_description", 2609),
+          Map.entry("pg_foreign_table", 3118), Map.entry("pg_inherits", 2611), Map.entry("pg_init_privs", 3394),
+          Map.entry("pg_largeobject_metadata", 2995), Map.entry("pg_parameter_acl", 6243),
+          Map.entry("pg_partitioned_table", 3350), Map.entry("pg_range", 3541), Map.entry("pg_sequence", 2224),
+          Map.entry("pg_shdescription", 2396), Map.entry("pg_tablespace", 1213));
+      for (final Map.Entry<String, Integer> catalog : catalogs.entrySet())
+        sameValues(postgres, arcade,
+            "SELECT 'pg_catalog." + catalog.getKey() + "'::regclass = " + catalog.getValue() + " AS a, " + catalog.getValue() + "::regclass AS b" + one);
+      sameValues(postgres, arcade, "SELECT tableoid, seqstart FROM pg_sequence ORDER BY seqstart");
+      final String depend = answer(arcade, "SELECT tableoid FROM pg_depend", false);
+      if (!depend.contains("2608"))
+        failures.add("SELECT tableoid FROM pg_depend\n  expected: 2608\n  ArcadeDB:   " + depend);
+
+      // the whole range of bigint, and no value outside the range of the element type
+      sameValues(postgres, arcade, "SELECT 9223372036854775807 = ANY('{9223372036854775807}'::bigint[]) AS a, "
+          + "-9223372036854775808 = ANY('{-9223372036854775808}'::int8[]) AS b, 4294967295 = ANY('{4294967295}'::oid[]) AS c" + one);
+      for (final String array : List.of("'{32768}'::smallint[]", "'{-32769}'::int2[]", "'{2147483648}'::integer[]",
+          "'{4294967296}'::oid[]", "'{9223372036854775808}'::bigint[]"))
+        refusedState(arcade, "SELECT 1 = ANY(" + array + ")" + one);
+
+      // integers that a double cannot tell apart
+      sameValues(postgres, arcade, "SELECT 9007199254740992 = ANY('{9007199254740993}'::bigint[]) AS a, "
+          + "9007199254740992 < ALL('{9007199254740993}'::bigint[]) AS b, 9007199254740992 IN (9007199254740993) AS c, "
+          + "9007199254740992 <> 9007199254740993 AS d" + one);
+
+      final String frozen = "SELECT relname, relallfrozen FROM pg_class "
+          + "WHERE relname IN ('author', 'author_pkey', 'cheap_books', 'order_no') AND relallfrozen = 0 ORDER BY relname";
+      sameValues(postgres, arcade, frozen);
+      try (final ResultSet result = arcade.createStatement().executeQuery(frozen)) {
+        compare("type of " + frozen, "int4", result.getMetaData().getColumnTypeName(2));
+      }
+
+      // the columns of the empty catalogs have their types
+      for (final Map.Entry<String, String> column : Map.of("pg_transform", "oid, trftype, trflang",
+          "pg_partitioned_table", "partrelid, partnatts, partdefid", "pg_seclabels", "objoid, classoid, objsubid, objnamespace",
+          "pg_init_privs", "objoid, classoid, objsubid").entrySet())
+        try (final ResultSet result = arcade.createStatement()
+            .executeQuery("SELECT " + column.getValue() + " FROM " + column.getKey())) {
+          for (int i = 1; i <= result.getMetaData().getColumnCount(); i++)
+            compare("type " + i + " of " + column.getKey(), "int4", result.getMetaData().getColumnTypeName(i));
+        }
+
+      // numbers are not cut to 32 bits, and a text is not removed from an array of integers as if it were absent
+      refusedState(arcade, "SELECT typname[4294967296] FROM pg_type WHERE typname = 'mood'");
+      refusedState(arcade, "SELECT 4294967296::regclass" + one);
+      refusedState(arcade, "SELECT acldefault('r', 4294967306)" + one);
+      refusedState(arcade, "SELECT array_remove('{1,2}'::int[], '1')" + one);
+
+      assertThat(failures).isEmpty();
+    }
+  }
+
+  private void refusedState(final Connection arcade, final String query) throws Exception {
+    final String state = state(arcade, query);
+    if (!"0A000".equals(state))
+      failures.add(query + "\n  expected: 0A000\n  ArcadeDB:   " + state);
   }
 }

@@ -545,6 +545,11 @@ public class PostgresCatalog {
 
   /** The OIDs PostgreSQL 18 gives its catalogs, which {@code tableoid} of a row of each answers. */
   private static final Map<String, Integer> CATALOG_RELATION_OIDS = Map.ofEntries(Map.entry("pg_type", 1247),
+      Map.entry("pg_auth_members", 1261), Map.entry("pg_database", 1262), Map.entry("pg_db_role_setting", 2964),
+      Map.entry("pg_depend", 2608), Map.entry("pg_description", 2609), Map.entry("pg_foreign_table", 3118),
+      Map.entry("pg_inherits", 2611), Map.entry("pg_init_privs", 3394), Map.entry("pg_largeobject_metadata", 2995),
+      Map.entry("pg_parameter_acl", 6243), Map.entry("pg_partitioned_table", 3350), Map.entry("pg_range", 3541),
+      Map.entry("pg_sequence", 2224), Map.entry("pg_shdescription", 2396), Map.entry("pg_tablespace", 1213),
       Map.entry("pg_attribute", 1249), Map.entry("pg_proc", 1255), Map.entry("pg_class", 1259), Map.entry("pg_attrdef", 2604),
       Map.entry("pg_constraint", 2606), Map.entry("pg_namespace", 2615), Map.entry("pg_extension", 3079),
       Map.entry("pg_language", 2612), Map.entry("pg_am", 2601), Map.entry("pg_opclass", 2616), Map.entry("pg_index", 2610),
@@ -867,7 +872,7 @@ public class PostgresCatalog {
     // PostgresCatalogColumnsTest.ColumnTypes over every modelled relation
     columnTypes("pg_namespace", PostgresType.INTEGER, "oid", "nspowner");
     columnTypes("pg_class", PostgresType.INTEGER, "oid", "relnamespace", "reltype", "reloftype", "relowner", "relam", "relfilenode",
-        "reltablespace", "relpages", "reltuples", "reltoastrelid", "relnatts", "relchecks", "relrewrite");
+        "reltablespace", "relpages", "reltuples", "relallfrozen", "reltoastrelid", "relnatts", "relchecks", "relrewrite");
     columnTypes("pg_class", PostgresType.BOOLEAN, "relhasindex", "relisshared", "relhasrules", "relhastriggers", "relhassubclass",
         "relrowsecurity", "relforcerowsecurity", "relispopulated", "relispartition");
     columnTypes("pg_tables", PostgresType.BOOLEAN, "hasindexes", "hasrules", "hastriggers", "rowsecurity");
@@ -954,6 +959,12 @@ public class PostgresCatalog {
     columnTypes("pg_largeobject_metadata", PostgresType.INTEGER, "oid", "lomowner");
     columnTypes("pg_parameter_acl", PostgresType.INTEGER, "oid");
     columnTypes("pg_settings", PostgresType.BOOLEAN, "pending_restart");
+    columnTypes("pg_transform", PostgresType.INTEGER, "oid", "trftype", "trflang");
+    columnTypes("pg_partitioned_table", PostgresType.INTEGER, "partrelid", "partnatts", "partdefid");
+    columnTypes("pg_partitioned_table", PostgresType.CHAR, "partstrat");
+    columnTypes("pg_seclabels", PostgresType.INTEGER, "objoid", "classoid", "objsubid", "objnamespace");
+    columnTypes("pg_init_privs", PostgresType.INTEGER, "objoid", "classoid", "objsubid");
+    columnTypes("pg_init_privs", PostgresType.CHAR, "privtype");
 
     // The three lists name the same relations in three places: a relation answered with no rows must be read by the join path,
     // and the join path must know its columns. A drift fails the class here rather than as a refusal in a client.
@@ -2121,7 +2132,7 @@ public class PostgresCatalog {
     if (kind == ArgumentKind.DIMENSION)
       return switch (source.relation) {
         case "pg_type" -> Set.of("typlen", "typtypmod", "typndims").contains(name);
-        case "pg_class" -> Set.of("relpages", "relnatts", "relchecks").contains(name);
+        case "pg_class" -> Set.of("relpages", "relallfrozen", "relnatts", "relchecks").contains(name);
         case "pg_attribute" -> Set.of("attstattarget", "attlen", "attnum", "attndims", "atttypmod", "attinhcount").contains(name);
         case "pg_index" -> Set.of("indnatts", "indnkeyatts").contains(name);
         case "pg_constraint" -> "coninhcount".equals(name);
@@ -3672,7 +3683,7 @@ public class PostgresCatalog {
             // -1 is PostgreSQL's own "never analysed, count unknown", which is honest here: counting the
             // records of every type to answer a table list would turn a metadata query into a full scan.
             // reltype names the relation's row type, which pg_type has (issue #10873): 0 is PostgreSQL's answer for an index alone
-            "reltuples", -1, "relpages", 0, "relam", HEAP_ACCESS_METHOD_OID, "reltype", rowTypeOidOf(name), "relfilenode", oid,
+            "reltuples", -1, "relpages", 0, "relallfrozen", 0, "relam", HEAP_ACCESS_METHOD_OID, "reltype", rowTypeOidOf(name), "relfilenode", oid,
             "reltablespace", 0, "reloftype", 0, "reltoastrelid", 0, "relreplident", "d", "relrewrite", 0)//
         .with("pg_am", HEAP_ACCESS_METHOD_VALUES);
     // the type row a join on reltype reads, and the one pg_type itself lists for the relation
@@ -3991,7 +4002,7 @@ public class PostgresCatalog {
             RELKIND_VIEW, "relpersistence", "p", "relnatts", view.columns().size(), "relhasindex", Boolean.FALSE, "relhasrules",
             Boolean.TRUE, "relhastriggers", Boolean.FALSE, "relhassubclass", Boolean.FALSE, "relispartition", Boolean.FALSE,
             "relisshared", Boolean.FALSE, "relispopulated", Boolean.TRUE, "relrowsecurity", Boolean.FALSE, "relforcerowsecurity",
-            Boolean.FALSE, "relchecks", 0, "reltuples", 0, "relpages", 0, "relam", 0, "reltype", rowTypeOidOf(name), "relfilenode", 0,
+            Boolean.FALSE, "relchecks", 0, "reltuples", 0, "relpages", 0, "relallfrozen", 0, "relam", 0, "reltype", rowTypeOidOf(name), "relfilenode", 0,
             "reltablespace", 0, "reloftype", 0, "reltoastrelid", 0, "relreplident", "n", "relrewrite", 0);
     row.of("pg_type").putAll(rowTypeColumns(name));
     return row;
@@ -4583,7 +4594,7 @@ public class PostgresCatalog {
         "relkind", "S", "relpersistence", "p", "relnatts", 3, "relhasindex", Boolean.FALSE, "relhasrules", Boolean.FALSE,
         "relhastriggers", Boolean.FALSE, "relhassubclass", Boolean.FALSE, "relispartition", Boolean.FALSE, "relisshared",
         Boolean.FALSE, "relispopulated", Boolean.TRUE, "relrowsecurity", Boolean.FALSE, "relforcerowsecurity", Boolean.FALSE,
-        "relchecks", 0, "reltuples", -1, "relpages", 0, "relam", 0, "reltype", 0, "relfilenode", sequence.oid(), "reltablespace", 0,
+        "relchecks", 0, "reltuples", -1, "relpages", 0, "relallfrozen", 0, "relam", 0, "reltype", 0, "relfilenode", sequence.oid(), "reltablespace", 0,
         "reloftype", 0, "reltoastrelid", 0, "relreplident", "n", "relrewrite", 0 };
   }
 
@@ -5961,7 +5972,7 @@ public class PostgresCatalog {
         return PostgresCatalogExpression.UNKNOWN;
       if (arguments.get(0) == null || arguments.get(1) == null)
         return null;
-      if (!(arguments.get(1) instanceof Number owner) || owner.intValue() != OWNER_OID)
+      if (!(arguments.get(1) instanceof Number owner) || owner.longValue() != OWNER_OID)
         return PostgresCatalogExpression.UNKNOWN;
       final String[] privileges = ACL_DEFAULTS.get(PostgresCatalogExpression.asString(arguments.get(0)));
       if (privileges == null)
@@ -6035,7 +6046,7 @@ public class PostgresCatalog {
       final Object relation = arguments.get(0);
       final String name;
       if (relation instanceof Number oid)
-        name = viewNamed(oid.intValue(), context);
+        name = oid.longValue() == oid.intValue() ? viewNamed(oid.intValue(), context) : null;
       else if (relation instanceof String text)
         // a name, or what a cast to regclass printed, which has its schema under a search_path that leaves it out
         name = regClass(List.of(text), context, false) instanceof Integer oid ? viewNamed(oid, context) : null;
@@ -6110,13 +6121,16 @@ public class PostgresCatalog {
       return null;
     }
 
-    private List<Object> arrayRemove(final List<?> list, final Object removed) {
+    private Object arrayRemove(final List<?> list, final Object removed) {
       // the answer keeps a copy for every row, so each element is paid for before any is copied
       context.charge(list.size());
       final List<Object> kept = new ArrayList<>(list.size());
       int read = 0;
       for (final Object element : list) {
         checkStopped(read++);
+        // PostgreSQL reads a text beside an array of integers as an integer, which this does not
+        if (element instanceof Number && removed != null && !(removed instanceof Number))
+          return PostgresCatalogExpression.UNKNOWN;
         if (!sameElement(element, removed))
           kept.add(element);
       }
@@ -6124,11 +6138,8 @@ public class PostgresCatalog {
     }
 
     private static boolean sameElement(final Object element, final Object removed) {
-      if (!(element instanceof Number left && removed instanceof Number right))
-        return Objects.equals(element, removed);
-      // two integers compare exactly: a double cannot tell neighbouring bigint values apart
-      return (left instanceof Integer || left instanceof Long) && (right instanceof Integer || right instanceof Long)
-          ? left.longValue() == right.longValue() : Double.compare(left.doubleValue(), right.doubleValue()) == 0;
+      return element instanceof Number left && removed instanceof Number right
+          ? PostgresCatalogExpression.compareNumbers(left, right) == 0 : Objects.equals(element, removed);
     }
 
     /**
@@ -6232,8 +6243,13 @@ public class PostgresCatalog {
       if (value == null || value == PostgresCatalogExpression.UNKNOWN)
         return value;
 
-      if (value instanceof Number oid)
-        return relationNamed(oid.intValue(), context);
+      if (value instanceof Number oid) {
+        final long number = oid.longValue();
+        if (number == (int) number)
+          return relationNamed((int) number, context);
+        // an OID is unsigned 32-bit: one above the int range names nothing here, and one above 32 bits is no OID
+        return number > 0 && number <= 0xFFFF_FFFFL ? Long.toString(number) : PostgresCatalogExpression.UNKNOWN;
+      }
 
       final String written = PostgresCatalogExpression.asString(value).trim();
       if (isDigits(written))

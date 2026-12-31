@@ -80,13 +80,39 @@ abstract class PostgresCatalogExpression {
   /** The function that {@code conkey::text} and {@code confkey::text} stand for: the array as PostgreSQL prints it, {@code {1,2}}. */
   static final String KEYS_AS_TEXT = "::keys_text";
 
-  /** Whether {@code operand::castType} is the text of the key columns of a constraint, the one cast that changes a value. */
-  private static final Pattern INTEGER = Pattern.compile("-?\\d{1,18}");
+  private static final Pattern INTEGER = Pattern.compile("-?\\d{1,19}");
 
-  /** The elements of an array of integers written as PostgreSQL prints it, {@code {1,2}}, or null for any other value. */
-  private static List<Object> integerArray(final Object value) {
+  /**
+   * The elements of an array of integers written as PostgreSQL prints it, {@code {1,2}}, or null for any other value, which
+   * includes one with a number outside the range of the element type.
+   */
+  private static List<Object> integerArray(final Object value, final String elementType) {
     if (!(value instanceof String text) || !text.startsWith("{") || !text.endsWith("}"))
       return null;
+    final long minimum;
+    final long maximum;
+    switch (elementType) {
+      case "int2", "smallint" -> {
+        minimum = Short.MIN_VALUE;
+        maximum = Short.MAX_VALUE;
+      }
+      case "int", "int4", "integer" -> {
+        minimum = Integer.MIN_VALUE;
+        maximum = Integer.MAX_VALUE;
+      }
+      // unsigned 32-bit
+      case "oid" -> {
+        minimum = 0;
+        maximum = 0xFFFF_FFFFL;
+      }
+      case "int8", "bigint" -> {
+        minimum = Long.MIN_VALUE;
+        maximum = Long.MAX_VALUE;
+      }
+      default -> {
+        return null;
+      }
+    }
     final List<Object> elements = new ArrayList<>();
     if (text.length() > 2)
       // one element at a time: a pattern that repeats a group overflows the stack on thousands of OIDs
@@ -97,15 +123,33 @@ abstract class PostgresCatalogExpression {
         }
         if (!INTEGER.matcher(element).matches())
           return null;
-        final long number = Long.parseLong(element);
+        final long number;
+        try {
+          number = Long.parseLong(element);
+        } catch (final NumberFormatException e) {
+          return null;
+        }
+        if (number < minimum || number > maximum)
+          return null;
         elements.add(number == (int) number ? (Object) (int) number : number);
       }
     return elements;
   }
 
+  /** Two integers compare exactly: a double cannot tell neighbouring bigint values apart. */
+  static int compareNumbers(final Number left, final Number right) {
+    return isIntegral(left) && isIntegral(right) ? Long.compare(left.longValue(), right.longValue())
+        : Double.compare(left.doubleValue(), right.doubleValue());
+  }
+
+  private static boolean isIntegral(final Number number) {
+    return number instanceof Long || number instanceof Integer || number instanceof Short || number instanceof Byte;
+  }
+
   /** The columns of the catalog of the type {@code name}: {@code relname}, {@code typname} and their kind. */
   private static final Pattern NAME_COLUMN = Pattern.compile("[a-z]{3,}name");
 
+  /** Whether {@code operand::castType} is the text of the key columns of a constraint, the one cast that changes a value. */
   private static boolean isKeyArray(final String castType, final PostgresCatalogExpression operand) {
     return "text".equals(castType) && operand instanceof ColumnReference reference
         && ("conkey".equalsIgnoreCase(reference.name) || "confkey".equalsIgnoreCase(reference.name));
@@ -1382,7 +1426,7 @@ abstract class PostgresCatalogExpression {
 
       final int comparison;
       if (l instanceof Number ln && r instanceof Number rn)
-        comparison = Double.compare(ln.doubleValue(), rn.doubleValue());
+        comparison = compareNumbers(ln, rn);
       else if (l instanceof Boolean || r instanceof Boolean)
         comparison = Boolean.compare(truth(l), truth(r));
       else
@@ -1870,7 +1914,9 @@ abstract class PostgresCatalogExpression {
       // a column of the type name, such as typname, subscripts to its characters from 0: pg_dump tells an array type by it
       if (value instanceof String text && operand instanceof ColumnReference column && NAME_COLUMN.matcher(column.name).matches()
           && position instanceof Number at)
-        return at.intValue() < 0 || at.intValue() >= text.length() ? null : text.substring(at.intValue(), at.intValue() + 1);
+        // a subscript is an int4, which a longer number is not cut to
+        return at.longValue() != at.intValue() ? UNKNOWN
+            : at.intValue() < 0 || at.intValue() >= text.length() ? null : text.substring(at.intValue(), at.intValue() + 1);
       if (!(value instanceof List<?> list))
         return UNKNOWN;
       if (position == null)
@@ -2228,10 +2274,14 @@ abstract class PostgresCatalogExpression {
             operand = new FunctionCall(castType, List.of(operand));
           else if (isKeyArray(castType, operand))
             operand = new FunctionCall(KEYS_AS_TEXT, List.of(operand));
-          else if ("[]".equals(castType) && operand instanceof Literal literal && integerElements() && integerArray(literal.value) != null)
-            operand = new Literal(integerArray(literal.value));
-          else
-            operand.recordCast(castType);
+          else {
+            final List<Object> integers = "[]".equals(castType) && operand instanceof Literal literal ?
+                integerArray(literal.value, elementType()) : null;
+            if (integers != null)
+              operand = new Literal(integers);
+            else
+              operand.recordCast(castType);
+          }
         } else if (token != null && token.isSymbol("[")) {
           ++position;
           final PostgresCatalogExpression index = parseExpression();
@@ -2248,11 +2298,9 @@ abstract class PostgresCatalogExpression {
       }
     }
 
-    /** Whether the array type just consumed, {@code name[]}, holds integers. */
-    private boolean integerElements() {
-      final String element = position < 3 ? "" : tokens.get(position - 3).text.toLowerCase(Locale.ENGLISH);
-      return element.equals("oid") || element.equals("int") || element.equals("int2") || element.equals("int4") || element.equals("int8")
-          || element.equals("integer") || element.equals("smallint") || element.equals("bigint");
+    /** The element type of the array type just consumed, {@code name[]}. */
+    private String elementType() {
+      return position < 3 ? "" : tokens.get(position - 3).text.toLowerCase(Locale.ENGLISH);
     }
 
     /**

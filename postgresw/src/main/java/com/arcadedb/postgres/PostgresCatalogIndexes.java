@@ -635,7 +635,7 @@ final class PostgresCatalogIndexes {
         "relpersistence", "p", "relnatts", index.columns().length, "relhasindex", Boolean.FALSE, "relhasrules", Boolean.FALSE,
         "relhastriggers", Boolean.FALSE, "relhassubclass", Boolean.FALSE, "relispartition", Boolean.FALSE, "relisshared",
         Boolean.FALSE, "relispopulated", Boolean.TRUE, "relrowsecurity", Boolean.FALSE, "relforcerowsecurity", Boolean.FALSE,
-        "relchecks", 0, "reltuples", -1, "relpages", 0, "relam", index.method().oid(), "reltype", 0, "relfilenode", index.oid(),
+        "relchecks", 0, "reltuples", -1, "relpages", 0, "relallfrozen", 0, "relam", index.method().oid(), "reltype", 0, "relfilenode", index.oid(),
         "reltablespace", 0, "reloftype", 0, "reltoastrelid", 0, "relreplident", "n", "relrewrite", 0 };
   }
 
