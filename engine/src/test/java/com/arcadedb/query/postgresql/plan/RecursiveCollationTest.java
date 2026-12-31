@@ -90,6 +90,7 @@ class RecursiveCollationTest extends TestHelper {
     database.transaction(() -> database.command("postgresql", "INSERT INTO words VALUES ('a')"));
     assertTaken("SELECT w FROM words", "(n || 'c') COLLATE \"POSIX\"");
     assertTaken("SELECT w FROM words", "(n || 'c') COLLATE \"C\"");
+    assertTaken("VALUES ('a'::text COLLATE \"default\") UNION ALL SELECT w FROM words", "(n || 'c') COLLATE \"POSIX\"");
   }
 
   private void assertTaken(final String first, final String next) {

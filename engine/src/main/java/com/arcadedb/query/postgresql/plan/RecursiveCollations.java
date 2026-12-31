@@ -174,11 +174,16 @@ final class RecursiveCollations {
     return null;
   }
 
+  /** Whether {@code written} is {@code COLLATE "default"} and the other side has, or may have, another collation of its own. */
+  private static boolean yields(final Collation written, final Collation other) {
+    return written != null && written.explicit && written.name.equals(DEFAULT)
+        && (other == null || !other.explicit && !other.name.equals(DEFAULT));
+  }
+
   /** The collation of two operands together, as {@code select_common_collation} of PostgreSQL finds it. */
   private static Collation combine(final Collation left, final Collation right) {
     // a VALUES list of one row is a plain SELECT here, but its COLLATE does not count as one in PostgreSQL: "default" then yields
-    if (left != null && right != null && left.explicit != right.explicit && (left.explicit ? left : right).name.equals(DEFAULT)
-        && !left.name.equals(right.name))
+    if (yields(left, right) || yields(right, left))
       return null;
     // COLLATE decides whatever the other side is; two different ones are refused elsewhere or left alone here
     if (left != null && left.explicit)
