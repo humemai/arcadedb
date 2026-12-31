@@ -53,6 +53,7 @@ import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.postgresql.catalog.Identifier;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Table;
+import com.arcadedb.query.postgresql.catalog.TableDefinition;
 import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.query.postgresql.parser.StatementParser;
 import com.arcadedb.query.postgresql.eval.Casts;
@@ -168,6 +169,8 @@ public class SelectPlanner {
     /** How many plans are being made to see whether they can be: such a plan has to fail at once, not at its end. */
     private int trials;
     final Set<String>  ctes   = new HashSet<>();
+    /** The columns of each {@code *} that a view writes into its text, {@code null} unless one is being made. */
+    Map<SelectItem.Star, List<Expression.ColumnRef>> stars;
     /** The references that name the target of a write, by identity. */
     final Set<TableReference.Table> targets = Collections.newSetFromMap(new IdentityHashMap<>());
     final List<String> tables = new ArrayList<>();
@@ -535,7 +538,11 @@ public class SelectPlanner {
     inner.scans = scans;
     final Statement query = StatementParser.parse(view.query());
     final int leftOut = reads.leftOut;
+    // a * of this view belongs to its own text, not to the text that is being written
+    final Map<SelectItem.Star, List<Expression.ColumnRef>> stars = reads.stars;
+    reads.stars = null;
     final QueryPlan plan = inner.outlineOf(query);
+    reads.stars = stars;
     if (plan.columns().size() < view.columns().size())
       throw new PostgreSQLEvaluationException("55000", "the view \"" + view.name() + "\" reads a column that no longer exists."
           + " Hint: drop the view and create it again: DROP VIEW " + view.name());
@@ -547,6 +554,23 @@ public class SelectPlanner {
     return new MaterializedSource(keptSource(plan, "a view"), fields,
         "SCAN VIEW " + view.name() + (relation.equals(view.name()) ? "" : " AS " + relation), reads.scope == null,
         inner.replanned(query, "a view", 0, reads.leftOut > leftOut));
+  }
+
+  /**
+   * Makes the planning collect the columns of each {@code *} over a table whose columns may move, for a view to write them into
+   * its text (fork issue #1080).
+   */
+  Map<SelectItem.Star, List<Expression.ColumnRef>> recordStars() {
+    return reads.stars = new IdentityHashMap<>();
+  }
+
+  /**
+   * Whether a new column of the table can come before an old one: the columns of a type that {@code CREATE TABLE} did not make are
+   * ordered by name.
+   */
+  private boolean columnsMayMove(final String table) {
+    final Table found = catalog.findTable(new Identifier(table, true));
+    return found != null && TableDefinition.of(found.documentType()) == null;
   }
 
   /** What the planning has read so far: every table and every view, in the order they were read, each once. */
@@ -871,6 +895,10 @@ public class SelectPlanner {
     for (final SelectItem item : select.items()) {
       if (item instanceof SelectItem.Star star) {
         final List<Expression.ColumnRef> expanded = scope.expand(star);
+        if (reads.stars != null && scope.tablesStarred(star).stream().anyMatch(this::columnsMayMove))
+          // columns that share a name cannot be written one by one
+          if (expanded.stream().noneMatch(scope::sharesItsName))
+            reads.stars.put(star, expanded);
         modified.addAll(scope.modifiedTypes(star, expanded));
         for (final Expression.ColumnRef reference : expanded) {
           outputs.add(listCompiler.compile(reference));
