@@ -132,6 +132,18 @@ class TimeSeriesPushdownTest extends TestHelper {
   }
 
   @Test
+  void aTagThatIsShownAsUuidIsNotPushed() {
+    // a series of its own: a missing tag reads as the empty string, which is no uuid
+    database.command("sql", "CREATE TIMESERIES TYPE u TIMESTAMP ts TAGS (host STRING) FIELDS (n LONG) SHARDS 1").close();
+    // another language writes the upper case, which the column shows in lower case
+    database.transaction(() -> database.command("sql",
+        "INSERT INTO u SET ts = 1000, host = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11', n = 100").close());
+    database.command("sql",
+        "ALTER TYPE u CUSTOM postgresql_table = '{\"columns\":[\"ts\",\"host\"],\"text\":[],\"unique\":[],\"defaults\":{},\"foreignKeys\":{},\"uuid\":[\"host\"]}'").close();
+    assertThat(rows("SELECT n FROM u WHERE host = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'")).containsExactly("100");
+  }
+
+  @Test
   void theEngineReadsLess() {
     assertThat(samplesRead("SELECT * FROM m")).isEqualTo(ROWS);
     assertThat(samplesRead("SELECT * FROM m WHERE (ts < '1970-01-01 00:00:10') OR false")).isEqualTo(ROWS);

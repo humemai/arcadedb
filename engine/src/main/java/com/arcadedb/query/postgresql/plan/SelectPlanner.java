@@ -3231,9 +3231,17 @@ public class SelectPlanner {
         || slot.index() >= table.table().columns().size())
       return;
     final Column column = table.table().columns().get(slot.index());
-    // a char(n) shows a text without the spaces at its end, which the engine would compare as it is stored
-    if (column.kind() != Column.Kind.PROPERTY || column.property() == null || column.type() == ColumnType.BPCHAR)
+    if (column.kind() != Column.Kind.PROPERTY || column.property() == null)
       return;
+    // the engine compares what it stores, so only a type that is shown as stored: a char(n) is shown without its last spaces,
+    // and a uuid in lower case
+    switch (column.type()) {
+    case TEXT, VARCHAR, TIMESTAMP, FLOAT8, INT8, INT4, INT2 -> {
+    }
+    default -> {
+      return;
+    }
+    }
     Evaluable value = compiler.compile(valueSide);
     // a volatile value must not be computed once more
     if (!value.isConstant() || !value.isPure())
