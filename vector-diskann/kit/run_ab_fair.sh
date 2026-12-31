@@ -27,7 +27,7 @@ SIZE="${BASH_REMATCH[1]}"; GROUP="${BASH_REMATCH[2]}"; WHAT="${BASH_REMATCH[3]#-
 case "$SIZE" in
     20k) N=20000; heap=2g; mem=5G; limit=1800; Q=1000; WARM=2; SECS=2; SETTLE=300 ;;
     100k) N=100000; heap=4g; mem=10G; limit=21600; Q=2000; WARM=10; SECS=15; SETTLE=1800 ;;
-    1m) N=1000000; heap=16g; mem=26G; limit=21600; Q=2000; WARM=30; SECS=30; SETTLE=14400 ;;
+    1m) N=1000000; heap=16g; mem=24G; limit=21600; Q=2000; WARM=30; SECS=30; SETTLE=14400 ;;
 esac
 HEAP="${HEAP:-$heap}"; MEM="${MEM:-$mem}"; LIMIT="${LIMIT:-$limit}"
 ARMS=(jvector-float diskann-8 jvector-int8 jvector-binary diskann-1 diskann-4)
