@@ -173,6 +173,8 @@ public final class TableSource implements RelationSource {
   private final String         condition;
   /** The part of an indexed column that a scan has to read, {@code null} for the whole table (fork issue #686). */
   private final IndexRange     range;
+  /** What the time series engine is asked for, {@code null} for every sample or a table of records (fork issue #36). */
+  private final SeriesScan     series;
   /** The columns a row holds, {@code null} for all of them; the others stay {@code null} (fork issue #85). */
   private final int[]          readColumns;
   /** The condition the scan applies before it reads the rest of a row, with the columns it needs, or {@code null}. */
@@ -184,6 +186,8 @@ public final class TableSource implements RelationSource {
   private final ColumnSet      restSet;
   /** The column values read from records since this source was built, for the tests. Not thread safe. */
   private long                 columnsRead;
+  /** For the tests too: the samples that the time series engine gave. */
+  private long                 samplesRead;
   /** For the tests too: the records whose columns were found in one pass, and the rows of a range that were loaded page by page. */
   private long                 onePassReads;
   private long                 pageLoadedRecords;
@@ -206,13 +210,14 @@ public final class TableSource implements RelationSource {
 
   /** @param rowsRead counts the records that this source and those made from it read into rows */
   TableSource(final Database database, final Table table, final String relation, final boolean only, final RowCounter rowsRead) {
-    this(database, table, relation, only, Access.SCAN, null, null, null, null, null, null, null, rowsRead, null, null, null);
+    this(database, table, relation, only, Access.SCAN, null, null, null, null, null, null, null, rowsRead, null, null, null, null);
   }
 
   private TableSource(final Database database, final Table table, final String relation, final boolean only, final Access access,
       final Column keyColumn, final Evaluable key, final int[] readColumns, final Evaluable scanFilter, final int[] filterColumns,
       final List<Column> prefix, final IndexRange range, final RowCounter rowsRead, final TableScans scans,
-      final LaterLookup later, final String condition) {
+      final LaterLookup later, final String condition, final SeriesScan series) {
+    this.series = series;
     this.condition = condition;
     this.rowsRead = rowsRead;
     this.scans = scans;
@@ -282,7 +287,7 @@ public final class TableSource implements RelationSource {
    */
   public TableSource withReadColumns(final BitSet columns) {
     return new TableSource(database, table, relation, only, access, keyColumn, key, columns.stream().toArray(), null, null,
-        prefix, range, rowsRead, scans, later, condition);
+        prefix, range, rowsRead, scans, later, condition, series);
   }
 
   /**
@@ -292,7 +297,7 @@ public final class TableSource implements RelationSource {
    */
   public TableSource withScanFilter(final Evaluable condition, final BitSet conditionColumns, final BitSet columns) {
     return new TableSource(database, table, relation, only, access, keyColumn, key, columns.stream().toArray(), condition,
-        conditionColumns.stream().toArray(), prefix, range, rowsRead, scans, later, this.condition);
+        conditionColumns.stream().toArray(), prefix, range, rowsRead, scans, later, this.condition, series);
   }
 
   /** {@link #withScanFilter(Evaluable, BitSet, BitSet)} for the columns that the rows of this source hold already. */
@@ -313,13 +318,13 @@ public final class TableSource implements RelationSource {
       if (names.contains(catalogColumns.get(i).name().toLowerCase(Locale.ROOT)))
         columns.set(i);
     return new TableSource(database, table, relation, only, access, keyColumn, key, columns.stream().toArray(), null, null,
-        prefix, range, rowsRead, scans, later, condition);
+        prefix, range, rowsRead, scans, later, condition, series);
   }
 
   /** The same source, whose first scan may read in parallel: {@code statementScans} closes it when the statement ends. */
   TableSource withScans(final TableScans statementScans) {
     return new TableSource(database, table, relation, only, access, keyColumn, key, readColumns, scanFilter, filterColumns, prefix, range,
-        rowsRead, statementScans, later, condition);
+        rowsRead, statementScans, later, condition, series);
   }
 
   /** The condition the scan applies, or {@code null} (for the tests). */
@@ -330,6 +335,11 @@ public final class TableSource implements RelationSource {
   /** The column values read from records since this source was built (for the tests). */
   public long columnsRead() {
     return columnsRead;
+  }
+
+  /** The samples that the time series engine gave since this source was built (for the tests). */
+  long samplesRead() {
+    return samplesRead;
   }
 
   /** The records whose columns were located in one pass over their header (for the tests). */
@@ -441,7 +451,7 @@ public final class TableSource implements RelationSource {
 
   /** The same table read through the index on the property of {@code column}, for the rows where it equals {@code key}. */
   public TableSource withIndexLookup(final Column column, final Evaluable key) {
-    return new TableSource(database, table, relation, only, Access.INDEX, column, key, readColumns, null, null, null, null, rowsRead, scans, null, null);
+    return new TableSource(database, table, relation, only, Access.INDEX, column, key, readColumns, null, null, null, null, rowsRead, scans, null, null, series);
   }
 
   /**
@@ -449,12 +459,12 @@ public final class TableSource implements RelationSource {
    * rows where they equal the values {@code key} gives as an array, in the order of the columns (fork issue #682).
    */
   public TableSource withIndexPrefixLookup(final List<Column> columns, final Evaluable key) {
-    return new TableSource(database, table, relation, only, Access.INDEX, columns.get(0), key, readColumns, null, null, columns, null, rowsRead, scans, null, null);
+    return new TableSource(database, table, relation, only, Access.INDEX, columns.get(0), key, readColumns, null, null, columns, null, rowsRead, scans, null, null, series);
   }
 
   /** This lookup by the first columns of an index, for the rows that have a value of {@code next} in its range: the column after them. */
   TableSource withKeyRange(final IndexRange next) {
-    return new TableSource(database, table, relation, only, access, keyColumn, key, readColumns, null, null, prefix, next, rowsRead, scans, null, condition);
+    return new TableSource(database, table, relation, only, access, keyColumn, key, readColumns, null, null, prefix, next, rowsRead, scans, null, condition, series);
   }
 
   /** Whether this lookup reads a range of the column after its keys. */
@@ -499,20 +509,26 @@ public final class TableSource implements RelationSource {
    */
   TableSource withRange(final IndexRange range) {
     return new TableSource(database, table, relation, only, access, keyColumn, key, readColumns, scanFilter, filterColumns,
-        prefix, range, rowsRead, scans, later, condition);
+        prefix, range, rowsRead, scans, later, condition, series);
   }
 
   /** The same source, which is read by {@code later} instead when that has a lookup (fork issue #856). For the planner it stays what it is. */
   TableSource withLater(final LaterLookup later) {
     return new TableSource(database, table, relation, only, access, keyColumn, key, readColumns, scanFilter, filterColumns, prefix, range,
-        rowsRead, scans, later, condition);
+        rowsRead, scans, later, condition, series);
+  }
+
+  /** The same scan of a time series type, which asks its engine for no more than {@code series} needs. */
+  TableSource withSeries(final SeriesScan series) {
+    return new TableSource(database, table, relation, only, access, keyColumn, key, readColumns, scanFilter, filterColumns, prefix, range,
+        rowsRead, scans, later, condition, series);
   }
 
   /** What is read: this source, or the lookup that the values of a subquery gave, for the same columns and with the same condition. */
   private TableSource decided() {
     final TableSource lookup = later == null ? null : later.get();
     return lookup == null ? this : new TableSource(database, table, relation, only, lookup.access, lookup.keyColumn, lookup.key, readColumns,
-        scanFilter, filterColumns, lookup.prefix, lookup.range, rowsRead, scans, null, lookup.condition);
+        scanFilter, filterColumns, lookup.prefix, lookup.range, rowsRead, scans, null, lookup.condition, series);
   }
 
   /** The whole range of a column that a scan can narrow, or {@code null}: the column has an index of its own and a type with ranges. */
@@ -809,7 +825,7 @@ public final class TableSource implements RelationSource {
    */
   TableSource withPartialLookup(final List<Column> columns, final Evaluable key, final String where) {
     return new TableSource(database, table, relation, only, Access.INDEX, columns.get(0), key, readColumns, null, null, columns, null,
-        rowsRead, scans, null, where);
+        rowsRead, scans, null, where, series);
   }
 
   /** The plan line of a lookup of this table by several columns, built when it is read. */
@@ -1171,7 +1187,7 @@ public final class TableSource implements RelationSource {
 
   /** The same table read as one record, the one whose id is {@code key}. */
   public TableSource withIdLookup(final Column column, final Evaluable key) {
-    return new TableSource(database, table, relation, only, Access.ID, column, key, readColumns, null, null, null, null, rowsRead, scans, null, null);
+    return new TableSource(database, table, relation, only, Access.ID, column, key, readColumns, null, null, null, null, rowsRead, scans, null, null, series);
   }
 
   /**
@@ -2297,8 +2313,8 @@ public final class TableSource implements RelationSource {
 
   /**
    * The samples of a time series type, each as a document that is not stored (fork issue #36). The engine hands over a row of the
-   * timestamp and then the other columns in the order of the schema; the whole series is read, and the planner's filter on top
-   * keeps the answer right. A bound on the timestamp is not pushed into the engine yet.
+   * timestamp and then the other columns in the order of the schema; {@link SeriesScan} leaves out what the {@code WHERE}
+   * cannot keep, and the planner's filter on top keeps the answer right.
    */
   private Iterator<Document> samples(final TimeSeriesType type) {
     final TimeSeriesEngine engine = ((com.arcadedb.schema.LocalTimeSeriesType) type).getEngine(SecurityDatabaseUser.ACCESS.READ_RECORD);
@@ -2307,7 +2323,7 @@ public final class TableSource implements RelationSource {
     final List<String> names = TimeSeriesGateway.columnNames(type.getTsColumns(), null);
     final Iterator<Object[]> rows;
     try {
-      rows = engine.iterateQuery(Long.MIN_VALUE, Long.MAX_VALUE, null, null);
+      rows = series == null ? engine.iterateQuery(Long.MIN_VALUE, Long.MAX_VALUE, null, null) : series.read(engine, type.getTsColumns());
     } catch (final IOException e) {
       throw new PostgreSQLEvaluationException("XX000", "The samples of \"" + type.getName() + "\" cannot be read: " + e.getMessage());
     }
@@ -2320,6 +2336,7 @@ public final class TableSource implements RelationSource {
       @Override
       public Document next() {
         final Object[] row = rows.next();
+        ++samplesRead;
         final MutableDocument sample = database.newDocument(type.getName());
         for (int i = 0; i < names.size() && i < row.length; i++)
           sample.set(names.get(i), row[i]);
