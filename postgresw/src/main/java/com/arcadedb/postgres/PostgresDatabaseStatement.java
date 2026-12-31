@@ -57,6 +57,12 @@ record PostgresDatabaseStatement(boolean create, String name, boolean ifExists, 
     return text != null ? text.length() : 0;
   }
 
+  /** Whether {@code query} starts with {@code CREATE DATABASE} or {@code DROP DATABASE}, however the rest of it reads. */
+  static boolean isDatabaseStatement(final String query) {
+    final Reader reader = new Reader(query);
+    return (reader.takeWord("create") || reader.takeWord("drop")) && reader.takeWord("database");
+  }
+
   /**
    * The statement {@code query} spells, or null when it does not start with {@code CREATE DATABASE} or {@code DROP DATABASE}.
    *

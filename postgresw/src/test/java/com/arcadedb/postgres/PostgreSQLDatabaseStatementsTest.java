@@ -372,6 +372,34 @@ class PostgreSQLDatabaseStatementsTest extends PostgresWireProtocolTestBase {
     }
   }
 
+  /** A Parse refused by the database parser drops the unnamed statement, and one behind a failure is discarded unanswered. */
+  @Test
+  void aRefusedParseLeavesNoEarlierDrop() throws Exception {
+    getServer(0).createDatabase("old", ComponentFile.MODE.READ_WRITE);
+    try (final Socket socket = new Socket()) {
+      final DataOutputStream out = login(socket, getDatabaseName());
+      final DataInputStream in = new DataInputStream(socket.getInputStream());
+      sendParse(out, "", "{postgresql}DROP DATABASE old");
+      sendSync(out);
+      assertThat(errors(readUntilReadyForQuery(in))).isEmpty();
+      sendParse(out, "", "{postgresql}CREATE DATABASE");
+      sendSync(out);
+      assertThat(errors(readUntilReadyForQuery(in))).singleElement().asString().contains("42601");
+      sendBind(out, "", "");
+      sendExecute(out, "", 0);
+      sendSync(out);
+      assertThat(errors(readUntilReadyForQuery(in))).isNotEmpty();
+      assertThat(getServer(0).isDatabaseOfServer("old")).isTrue();
+
+      sendParse(out, "", "SELECT FROM nope");
+      sendBind(out, "", "");
+      sendExecute(out, "", 0);
+      sendParse(out, "", "{postgresql}CREATE DATABASE");
+      sendSync(out);
+      assertThat(errors(readUntilReadyForQuery(in))).singleElement().asString().contains("nope");
+    }
+  }
+
   @Test
   void anEmptyExecuteOpensNoPipeline() throws Exception {
     try (final Socket socket = new Socket()) {

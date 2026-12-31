@@ -5527,9 +5527,10 @@ public class PostgresNetworkExecutor extends Thread {
       // ParameterDescription (asyncpg, pgx, tokio-postgres) is understood, where a text value was refused by the engine as not a number.
       // Collected by the scan that counts the placeholders, so the statement text is still read once per Parse
       final BitSet rowCountPlaceholders = new BitSet();
-      // parsed before the placeholders are counted: the $1 of a name such as test$1 is no placeholder
-      final PostgresDatabaseStatement databaseStatement = parseDatabaseStatement(portal.language, portal.query);
-      final int highestPlaceholder = databaseStatement == null ? scanPlaceholders(engineText, rowCountPlaceholders) : 0;
+      // the $1 of a name such as test$1 is no placeholder. Only recognized here: the statement is parsed, and may be refused, after
+      // the checks below that discard or refuse a Parse
+      final int highestPlaceholder = PostgresQueryLanguages.POSTGRESQL.equalsIgnoreCase(portal.language)
+          && PostgresDatabaseStatement.isDatabaseStatement(portal.query) ? 0 : scanPlaceholders(engineText, rowCountPlaceholders);
       final long rowCountType = PostgresType.LONG.code;
 
       if (paramCount > 0) {
@@ -5658,6 +5659,7 @@ public class PostgresNetworkExecutor extends Thread {
       final String upperCaseText = portal.query.toUpperCase(Locale.ENGLISH);
       final PostgresSystemQuery systemQuery = PostgresSystemQuery.parse(portal.query);
       final PostgresTransactionStatement savepointStatement = PostgresTransactionStatement.parseSavepoint(portal.query);
+      final PostgresDatabaseStatement databaseStatement = parseDatabaseStatement(portal.language, portal.query);
 
       if (isEmptyStatement(portal.query)) {
         // An empty statement is a statement (issue #11028): PostgreSQL's exec_parse_message registers it and answers
