@@ -236,6 +236,15 @@ public final class WorkGuard {
   }
 
   /**
+   * Whether {@link #check()} would abort for a termination or the deadline. For a wait that is only there to make the work
+   * cheaper: it ends the wait, and leaves the abort to the work, which raises it where its owner expects it.
+   */
+  public boolean isAbortDue() {
+    return runningQuery != null && runningQuery.isTerminated()
+        || deadline < Long.MAX_VALUE && System.currentTimeMillis() > deadline;
+  }
+
+  /**
    * Aborts the call if the statement was terminated, the query thread was interrupted or the command deadline has
    * passed. Call from a loop whose single iteration already costs enough to swallow a flag test.
    */
