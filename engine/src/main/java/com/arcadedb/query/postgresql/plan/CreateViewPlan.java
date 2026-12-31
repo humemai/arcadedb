@@ -170,7 +170,7 @@ public final class CreateViewPlan {
             + ". Hint: DROP VIEW " + name + " and CREATE VIEW it again");
     }
     replaced = before;
-    made = new Views(name, statement.queryText(), names, types, read);
+    made = new Views(name, ViewText.withColumnsForStars(database, catalog, statement.queryText()), names, types, read);
     Views.put(database, made);
     if (before == null) {
       commentBefore = Comments.ofView(database, name);

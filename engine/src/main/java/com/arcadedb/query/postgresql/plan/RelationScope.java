@@ -656,6 +656,24 @@ public final class RelationScope implements ExpressionCompiler.Scope {
     return out;
   }
 
+  /**
+   * Whether {@code *} reads a column that a join merged ({@code USING}, {@code NATURAL}): its type modifier and its binding are
+   * not those of any name that could be written for it.
+   */
+  boolean starMergesColumns(final SelectItem.Star star) {
+    return star.qualifier().isEmpty() && outputs != null;
+  }
+
+  /** The tables whose columns {@code *} or {@code relation.*} reads. */
+  Set<String> tablesStarred(final SelectItem.Star star) {
+    final Name relation = star.qualifier().isEmpty() ? null : star.qualifier().get(star.qualifier().size() - 1);
+    final Set<String> tables = new HashSet<>();
+    for (final RelationSource.Field field : fields)
+      if (field.table() != null && !field.hidden() && (relation == null || sameRelation(relation, field.relation())))
+        tables.add(field.table());
+    return tables;
+  }
+
   /** The relation and name of each column that another column of its relation has too, found in one pass over a wide table. */
   private Set<List<String>> sharedNames() {
     final Set<List<String>> seen = new HashSet<>();
