@@ -136,6 +136,16 @@ class PostgreSQLViewStarTest extends TestHelper {
   }
 
   @Test
+  void aStarOverAJoinThatMergesColumnsStaysAsWritten() {
+    person();
+    run("postgresql", "CREATE TABLE city (name text)");
+    run("postgresql", "CREATE VIEW v AS SELECT * FROM person JOIN city USING (name)");
+
+    assertThat(rows("SELECT view_definition FROM information_schema.views WHERE table_name = 'v'"))
+        .containsExactly("view_definition=SELECT * FROM person JOIN city USING (name);");
+  }
+
+  @Test
   void theDefinitionNamesTheColumns() {
     person();
     run("postgresql", "CREATE VIEW v AS SELECT * FROM person");

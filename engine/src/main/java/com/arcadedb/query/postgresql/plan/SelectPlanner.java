@@ -911,7 +911,8 @@ public class SelectPlanner {
     for (final SelectItem item : select.items()) {
       if (item instanceof SelectItem.Star star) {
         final List<Expression.ColumnRef> expanded = scope.expand(star);
-        if (reads.stars != null && scope.tablesStarred(star).stream().anyMatch(this::columnsMayMove))
+        if (reads.stars != null && !scope.starMergesColumns(star)
+            && scope.tablesStarred(star).stream().anyMatch(this::columnsMayMove))
           // columns that share a name cannot be written one by one
           if (expanded.stream().noneMatch(scope::sharesItsName))
             reads.stars.put(star, expanded);
