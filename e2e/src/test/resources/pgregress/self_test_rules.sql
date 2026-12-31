@@ -272,6 +272,7 @@ SET search_path = public, late_schema;
 SELECT current_schemas(false) AS before_late;
 CREATE SCHEMA late_schema;
 SELECT current_schemas(false) AS with_late;
+SELECT current_schemas(false) AS late_and_text, ARRAY['late_schema'] AS plain_text;
 CREATE SCHEMA "late schema";
 SET search_path = public, "late schema";
 SELECT current_schemas(false) AS with_quoted;

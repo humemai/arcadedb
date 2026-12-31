@@ -20,6 +20,7 @@ package com.arcadedb.e2e.pgparity;
 
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -317,6 +318,7 @@ class RegressScriptTest {
     assertThat(RegressJudge.startsWith(wanted, List.of(List.of(0.0), List.of(2.0)))).isFalse();
     assertThat(RegressJudge.startsWith(wanted, List.of(List.of(2.0), List.of(1e-10)))).isFalse();
     assertThat(RegressJudge.startsWith(wanted.subList(0, 1), wanted)).isFalse();
+    assertThat(RegressJudge.startsWith(List.of(List.of(new BigDecimal("1.00"))), List.of(List.of(new BigDecimal("1.0"))))).isFalse();
   }
 
   /** The query of a statement whose tied rows keep the order of the input (fork issue #635). */

@@ -45,7 +45,7 @@ class PgRegressSelfIT {
   private static final String FILE       = "self_test";
   private static final int    STATEMENTS = 27;
   private static final String RULES      = "self_test_rules";
-  private static final int    RULE_STATEMENTS = 266;
+  private static final int    RULE_STATEMENTS = 267;
   private static final String SETUP = "self_test_setup";
 
   private static RegressServer first;
@@ -273,6 +273,7 @@ class PgRegressSelfIT {
     assertJudged(line(result, "ALTER TYPE never_multirange"));
     assertJudged(line(result, "AS before_late"));
     assertBlocked(line(result, "AS with_late"), "answers with the schema late_schema");
+    assertBlocked(line(result, "AS late_and_text"), "answers with the schema late_schema");
     assertBlocked(line(result, "AS with_quoted"), "answers with the schema late schema");
     // the search path does not lead to the table: both sides say that it does not exist
     assertThat(line(result, "'halves'::regclass, 1").verdict()).isEqualTo(RegressJudge.Verdict.PASSED);

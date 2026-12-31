@@ -129,26 +129,18 @@ final class RegressJudge {
   }
 
   private static boolean same(final List<Object> a, final List<Object> b) {
-    return same(a, b, Values.DEFAULT_TOLERANCE);
-  }
-
-  private static boolean same(final List<Object> a, final List<Object> b, final double tolerance) {
     if (a.size() != b.size())
       return false;
     for (int i = 0; i < a.size(); i++)
-      if (!Values.equal(a.get(i), b.get(i), tolerance))
+      if (!Values.equal(a.get(i), b.get(i), Values.DEFAULT_TOLERANCE))
         return false;
     return true;
   }
 
   /** Whether {@code rows} starts with the rows of {@code first}, in their order and with exactly their values. */
   static boolean startsWith(final List<List<Object>> rows, final List<List<Object>> first) {
-    if (first.size() > rows.size())
-      return false;
-    for (int i = 0; i < first.size(); i++)
-      if (!same(rows.get(i), first.get(i), 0))
-        return false;
-    return true;
+    // equals and not the comparison of a verdict, for which 1.0 and 1.00 are one value
+    return first.size() <= rows.size() && rows.subList(0, first.size()).equals(first);
   }
 
   /** @return how two sets of rows differ as multisets, {@code null} when they do not */

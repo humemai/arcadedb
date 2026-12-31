@@ -498,7 +498,7 @@ final class RegressRun {
         final RegressJudge.Judgement judgement = RegressJudge.judge(expected, actual, difference, keys);
         // a wrong answer that rests on what an earlier statement left differing between the sides is not judged (fork issue #637)
         final String schemaReason = judgement.verdict() == RegressJudge.Verdict.WRONG && difference == null
-            ? onlyRefusedSchemasDiffer(tokens, expected, actual, result.refusedSchemas) : null;
+            ? onlyRefusedSchemasDiffer(tokens, expected, actual, keys, result.refusedSchemas) : null;
         final String lostReason = schemaReason != null ? schemaReason
             : judgement.verdict() == RegressJudge.Verdict.WRONG && !actual.crashed()
             ? dependsOnWhatIsLost(word, tokens, quoted, uses, writes, expected, serverState, actual.sqlState(), setupsBefore, database, subject, result)
@@ -901,23 +901,26 @@ final class RegressRun {
    *         #1055), else {@code null}
    */
   private static String onlyRefusedSchemasDiffer(final List<RegressSql.Token> tokens, final RegressSubject.Answer expected,
-      final RegressSubject.Answer actual, final Set<String> refused) {
+      final RegressSubject.Answer actual, final List<List<Object>> keys, final Set<String> refused) {
     if (refused.isEmpty() || expected.failed() || actual.failed() || tokens.stream().noneMatch(token -> token.is("current_schemas")))
       return null;
     final Set<String> left = new LinkedHashSet<>();
     final List<List<Object>> without = new ArrayList<>();
     for (final List<Object> row : expected.rows()) {
       final List<Object> cells = new ArrayList<>();
-      for (final Object cell : row)
-        cells.add(cell instanceof List<?> list ? list.stream().filter(each -> {
+      for (int i = 0; i < row.size(); i++)
+        // only name[], the type of current_schemas: a list of another type may hold the same text for another reason
+        cells.add(row.get(i) instanceof List<?> list && "_name".equals(expected.types().get(i)) ? list.stream().filter(each -> {
           final boolean only = each instanceof String name && refused.contains(name);
           if (only)
             left.add((String) each);
           return !only;
-        }).toList() : cell);
+        }).toList() : row.get(i));
       without.add(cells);
     }
-    return !left.isEmpty() && RegressJudge.rows(without, actual.rows()) == null
+    final RegressSubject.Answer present = new RegressSubject.Answer(expected.columns(), expected.types(), without, expected.affected(),
+        null, null, false);
+    return !left.isEmpty() && RegressJudge.answers(present, actual, keys) == null
         ? "answers with the schema " + String.join(", ", left) + ": the language refused the statement that makes it"
         : null;
   }
