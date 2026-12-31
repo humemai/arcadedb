@@ -183,6 +183,8 @@ final class PostgresCatalogRowSets {
     if (values.isEmpty())
       return null;
     long integral = 0;
+    // what of the integer sum no longer fits in a long: PostgreSQL's sum of a bigint is numeric and does not overflow
+    BigInteger carried = BigInteger.ZERO;
     double real = 0;
     boolean allIntegral = true;
     for (final Object value : values) {
@@ -190,13 +192,25 @@ final class PostgresCatalogRowSets {
         return PostgresCatalogExpression.UNKNOWN;
       if (number instanceof Double || number instanceof Float || number instanceof BigDecimal)
         allIntegral = false;
-      else
-        integral += number.longValue();
+      else {
+        final long next = number.longValue();
+        final long total = integral + next;
+        if (((integral ^ total) & (next ^ total)) < 0) {
+          carried = carried.add(BigInteger.valueOf(integral));
+          integral = next;
+        } else
+          integral = total;
+      }
       real += number.doubleValue();
     }
     if ("avg".equals(name))
       return real / values.size();
-    return allIntegral ? (Object) integral : (Object) real;
+    if (!allIntegral)
+      return real;
+    if (carried.signum() == 0)
+      return integral;
+    final BigInteger sum = carried.add(BigInteger.valueOf(integral));
+    return sum.bitLength() < 64 ? (Object) sum.longValue() : new BigDecimal(sum);
   }
 
   /**
