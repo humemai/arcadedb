@@ -307,10 +307,15 @@ record PostgresDatabaseStatement(boolean create, String name, boolean ifExists, 
       final Token token = next();
       if (token.kind == Kind.NAME && !token.text.isEmpty())
         return token.text;
-      if (token.kind == Kind.WORD && !Character.isDigit(token.text.charAt(0)) && token.text.charAt(0) != '-'
+      if (token.kind == Kind.WORD && !isAsciiDigit(token.text.charAt(0)) && token.text.charAt(0) != '-'
           && token.text.charAt(0) != '$' && !Identifier.isReserved(token.text))
         return token.text;
       throw syntaxError();
+    }
+
+    /** As PostgreSQL, which takes every character outside ASCII, a digit of another script too, as a letter of a name. */
+    private static boolean isAsciiDigit(final char c) {
+      return c >= '0' && c <= '9';
     }
 
     /** The value of an option: a name, a string, or a number; null for the keyword {@code DEFAULT}. */
