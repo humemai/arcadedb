@@ -515,12 +515,13 @@ final class RegressRun {
       // parent, while the error names the partition
       final Set<String> written = new LinkedHashSet<>(writes);
       written.addAll(changed);
-      for (final String key : written) {
-        // a table that the statement itself made is only in the later state
-        final RegressDatabase.Table table = before.getOrDefault(key, database.tables().get(key));
-        if (table != null && table.writeLimits().contains("a deferrable key"))
-          result.missingKeys.add(new RelationName(table.schema(), table.name()));
-      }
+      // the state before and the state after: the statement can make the table or its key itself, and can hide or drop the table
+      for (final Map<String, RegressDatabase.Table> state : List.of(before, database.tables()))
+        for (final String key : written) {
+          final RegressDatabase.Table table = state.get(key);
+          if (table != null && table.writeLimits().contains("a deferrable key"))
+            result.missingKeys.add(new RelationName(table.schema(), table.name()));
+        }
     }
     subject.sync(database, changed);
     // the transaction block has ended, or the statement was in none; AND CHAIN ends it and starts the next one at once

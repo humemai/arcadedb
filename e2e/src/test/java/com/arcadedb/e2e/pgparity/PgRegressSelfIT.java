@@ -45,7 +45,7 @@ class PgRegressSelfIT {
   private static final String FILE       = "self_test";
   private static final int    STATEMENTS = 27;
   private static final String RULES      = "self_test_rules";
-  private static final int    RULE_STATEMENTS = 227;
+  private static final int    RULE_STATEMENTS = 233;
   private static final String SETUP = "self_test_setup";
 
   private static RegressServer first;
@@ -252,9 +252,11 @@ class PgRegressSelfIT {
     assertBlocked(line(result, "SET CONSTRAINTS \"held_unique\" IMMEDIATE"), "after a blocked write to public.pending_unique");
     assertBlocked(line(result, "SET CONSTRAINTS held_part"), "after a blocked write to public.parted_unique_1");
     assertBlocked(line(result, "SET CONSTRAINTS public.held_unique"), "after a blocked write to public.pending_unique");
-    // a table that the blocked statement made itself, and a transaction that AND CHAIN starts, which holds no blocked write
+    // a table or a key that the blocked statement made itself, and a transaction that AND CHAIN starts, which holds no blocked write
     assertBlocked(line(result, "SELECT make_pending"), "make_pending");
     assertBlocked(line(result, "SET CONSTRAINTS held_made"), "after a blocked write to public.made_unique");
+    assertBlocked(line(result, "SELECT add_key"), "add_key");
+    assertBlocked(line(result, "SET CONSTRAINTS held_late"), "after a blocked write to public.late_key");
     assertJudged(line(result, "commit and no chain"));
     assertJudged(line(result, "SET CONSTRAINTS \"child_p_fkey\" IMMEDIATE"));
     assertJudged(line(result, "SET CONSTRAINTS child_p_fkey IMMEDIATE"));

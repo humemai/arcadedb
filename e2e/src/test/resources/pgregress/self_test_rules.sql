@@ -237,6 +237,13 @@ BEGIN;
 SELECT make_pending();
 SET CONSTRAINTS held_made IMMEDIATE;
 ROLLBACK;
+-- The blocked statement gives a table that is there already the key that it breaks.
+CREATE TABLE late_key (i int);
+CREATE FUNCTION add_key() RETURNS int LANGUAGE plpgsql AS $$ BEGIN ALTER TABLE late_key ADD CONSTRAINT held_late UNIQUE (i) DEFERRABLE INITIALLY DEFERRED; INSERT INTO late_key VALUES (11), (11); RETURN 1; END; $$;
+BEGIN;
+SELECT add_key();
+SET CONSTRAINTS held_late IMMEDIATE;
+ROLLBACK;
 -- The transaction that AND CHAIN starts holds no blocked write.
 BEGIN;
 INSERT INTO pending_unique VALUES (10), (10);
