@@ -87,6 +87,8 @@ class PostgreSQLCatalogValueTypesTest extends PostgresWireProtocolTestBase {
         statement.execute("CREATE TABLE a (id bigserial PRIMARY KEY)");
       }
       assertThat(typeAndValues(connection, "SELECT sum(seqmax) FROM pg_sequence")).containsExactly("numeric", "9223372036854775807");
+      // the largest bigint fits bigint
+      assertThat(typeAndValues(connection, "SELECT sum(seqmax)::bigint FROM pg_sequence")).containsExactly("int8", "9223372036854775807");
       try (final Statement statement = connection.createStatement()) {
         statement.execute("CREATE TABLE b (id bigserial PRIMARY KEY)");
       }

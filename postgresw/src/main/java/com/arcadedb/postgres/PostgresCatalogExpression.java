@@ -472,8 +472,10 @@ abstract class PostgresCatalogExpression {
         return value;
       }
     }
-    final boolean fits = number instanceof BigDecimal decimal ? decimal.toBigInteger().bitLength() <= bits :
-        number.doubleValue() >= -Math.pow(2, bits) && number.doubleValue() < Math.pow(2, bits);
+    // exact for the integers: as a double, the largest bigint is 2^63 and would be out of range
+    final boolean fits = number instanceof Double || number instanceof Float ?
+        number.doubleValue() >= -Math.pow(2, bits) && number.doubleValue() < Math.pow(2, bits) :
+        new BigDecimal(number.toString()).toBigInteger().bitLength() <= bits;
     if (!fits)
       throw new PostgreSQLEvaluationException("22003", type + " out of range");
     return value;
