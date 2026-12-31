@@ -5225,10 +5225,53 @@ public class PostgresCatalog {
       columns.put(item.alias, item.expression instanceof PostgresCatalogExpression.ColumnReference column
           && isSystemTableOid(column, from, columnsByRelation) ? PostgresType.OID : relation != null ?
           declaredType(relation, ((PostgresCatalogExpression.ColumnReference) item.expression).name) :
+          declaredResultType(item.expression, from, columnsByRelation) != null ?
+              declaredResultType(item.expression, from, columnsByRelation) :
           item.expression instanceof PostgresCatalogExpression.FunctionCall call && TEXT_FUNCTIONS.contains(call.name.toLowerCase(Locale.ENGLISH)) ?
               PostgresType.TEXT : sampledType(item.alias, rows));
     }
     return columns;
+  }
+
+  /**
+   * The type of an expression whose values do not tell it: {@code unnest} of a typed array literal, {@code sum} of a
+   * {@code bigint}, and a constant cast to {@code oid}. A cast written on it wins. Null for any other expression.
+   */
+  private static PostgresType declaredResultType(final PostgresCatalogExpression expression, final List<FromEntry> from,
+      final Map<String, Collection<String>> columnsByRelation) {
+    final String elementType = expression.unnestedElementType();
+    final boolean sum = isSumOfBigint(expression, from, columnsByRelation);
+    if (elementType == null && !sum && !expression.isOidConstant())
+      return null;
+    if (expression.castType() != null)
+      return typeOfCast(expression.castType());
+    return sum ? PostgresType.NUMERIC : typeOfCast(elementType);
+  }
+
+  /** The type a cast to an integer type, {@code oid}, {@code numeric} or {@code text} announces, else null. */
+  private static PostgresType typeOfCast(final String name) {
+    return switch (name) {
+      case "int2", "smallint" -> PostgresType.SMALLINT;
+      case "int", "int4", "integer" -> PostgresType.INTEGER;
+      case "int8", "bigint" -> PostgresType.LONG;
+      case "oid" -> PostgresType.OID;
+      case "numeric", "decimal" -> PostgresType.NUMERIC;
+      case "text" -> PostgresType.TEXT;
+      default -> null;
+    };
+  }
+
+  /** PostgreSQL answers {@code numeric} for the sum of a {@code bigint}, however small the sum is. */
+  private static boolean isSumOfBigint(final PostgresCatalogExpression expression, final List<FromEntry> from,
+      final Map<String, Collection<String>> columnsByRelation) {
+    if (!(expression instanceof PostgresCatalogExpression.AggregateCall call) || !"sum".equals(call.name) || call.argument == null)
+      return false;
+    if (call.argument.isCastToBigint())
+      return true;
+    if (!call.argument.isUncast() || !(call.argument instanceof PostgresCatalogExpression.ColumnReference reference))
+      return false;
+    final String relation = relationOf(reference, from, columnsByRelation);
+    return relation != null && declaredType(relation, reference.name) == PostgresType.LONG;
   }
 
   /** Whether the reference reads the system column {@code tableoid}, and not a column of its source that has that name. */
@@ -5292,7 +5335,7 @@ public class PostgresCatalog {
       type = type == null ? next : PostgresType.mergeTypes(type, next, false);
       // A later binding can widen an integer or an array of integers. getTypeForValue
       // samples arrays of short and byte elements as ARRAY_INT too.
-      if (type != PostgresType.SMALLINT && type != PostgresType.INTEGER && type != PostgresType.ARRAY_INT)
+      if (type != PostgresType.SMALLINT && type != PostgresType.INTEGER && type != PostgresType.LONG && type != PostgresType.ARRAY_INT)
         return type;
     }
     return type == null ? fallback : type;
@@ -6335,7 +6378,7 @@ public class PostgresCatalog {
       final PostgresCatalogIndexes.Info index = table == null ? context.indexWithOid(oid) : null;
       // any other OID that names no relation prints as the number, as in PostgreSQL: NULL would read as "no object"
       if (table == null && index == null)
-        return Integer.toString(oid);
+        return Integer.toUnsignedString(oid);
       final String schema = context.searchPathSkips() ? context.schema() + "." : "";
       // the name of an index is quoted as an identifier needs it, a keyword too
       if (index != null)
@@ -6355,7 +6398,7 @@ public class PostgresCatalog {
           case SCHEMA_OID -> context.schema();
           case INFORMATION_SCHEMA_OID -> "information_schema";
           case PostgresTypeCatalog.PG_CATALOG_OID -> "pg_catalog";
-          default -> Integer.toString(oid.intValue());
+          default -> Integer.toUnsignedString(oid.intValue());
         };
       final String written = PostgresCatalogExpression.asString(value).trim();
       // the OID 0 and a number, as regclass reads them
@@ -6397,7 +6440,8 @@ public class PostgresCatalog {
         return value;
 
       if (value instanceof Number oid)
-        return typeNamed(oid.intValue(), context);
+        // a negative one is an OID above the int range, which names no type and prints as the unsigned number
+        return oid.intValue() < 0 ? Integer.toUnsignedString(oid.intValue()) : typeNamed(oid.intValue(), context);
 
       final String written = PostgresCatalogExpression.asString(value).trim();
       if (isDigits(written))

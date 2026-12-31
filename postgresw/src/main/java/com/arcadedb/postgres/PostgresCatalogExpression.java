@@ -19,8 +19,10 @@
 package com.arcadedb.postgres;
 
 import com.arcadedb.function.text.TrimFunction;
+import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.utility.TimeBoundRegex;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -427,7 +429,99 @@ abstract class PostgresCatalogExpression {
    * there, and stays the text it was written as everywhere else.
    */
   final PostgresCatalogExpression asArray() {
-    return this instanceof Literal literal && literal.elements != null && !chainedCast ? new Literal(literal.elements) : this;
+    return this instanceof Literal literal && literal.elements != null && !chainedCast ?
+        new Literal(literal.elements, null, literal.elementType) :
+        this;
+  }
+
+  /** The declared element type of the array an {@code unnest} reads from a literal such as {@code '{1}'::bigint[]}, else null. */
+  final String unnestedElementType() {
+    return this instanceof Unnest unnest && unnest.array instanceof Literal literal ? literal.elementType : null;
+  }
+
+  /** Whether this is a constant that was cast to {@code oid}, whatever it was cast to after. */
+  final boolean isOidConstant() {
+    return this instanceof Literal literal && literal.oid;
+  }
+
+  /** The type of the last cast written on this expression, else null. */
+  final String castType() {
+    return castType;
+  }
+
+  /** A number that the integer type it was cast to cannot hold is refused, as PostgreSQL refuses it, not cut on the wire. */
+  final Object checkCastRange(final Object value) {
+    if (castType == null || !(value instanceof Number number))
+      return value;
+    final int bits;
+    final String type;
+    switch (castType) {
+      case "int2", "smallint" -> {
+        bits = 15;
+        type = "smallint";
+      }
+      case "int", "int4", "integer" -> {
+        bits = 31;
+        type = "integer";
+      }
+      case "int8", "bigint" -> {
+        bits = 63;
+        type = "bigint";
+      }
+      default -> {
+        return value;
+      }
+    }
+    // exact for the integers: as a double, the largest bigint is 2^63 and would be out of range
+    final boolean fits = number instanceof Double || number instanceof Float ?
+        number.doubleValue() >= -Math.pow(2, bits) && number.doubleValue() < Math.pow(2, bits) :
+        new BigDecimal(number.toString()).toBigInteger().bitLength() <= bits;
+    if (!fits)
+      throw new PostgreSQLEvaluationException("22003", type + " out of range");
+    return value;
+  }
+
+  /** Whether this is a {@code bigint} by a cast written on it. */
+  final boolean isCastToBigint() {
+    return "int8".equals(castType) || "bigint".equals(castType);
+  }
+
+  /**
+   * A constant cast to {@code oid}: an OID is unsigned 32-bit, so a negative integer stands for the one with the same bits. Any
+   * other expression is returned as it is, as no column of this catalog holds a negative OID.
+   */
+  private static PostgresCatalogExpression asOid(final PostgresCatalogExpression operand) {
+    if (!(operand instanceof Literal || operand instanceof Negate negate && negate.operand instanceof Literal))
+      return operand;
+    final Object value = operand.evaluate(null);
+    long number;
+    if (value instanceof Number integer && (integer instanceof Integer || integer instanceof Long))
+      number = integer.longValue();
+    else if (value instanceof String text && INTEGER.matcher(text).matches() && text.length() <= 11)
+      number = Long.parseLong(text);
+    else
+      return operand;
+    if (number < Integer.MIN_VALUE || number > 0xFFFF_FFFFL)
+      return operand;
+    final Literal literal = new Literal(number < 0 ? Integer.toUnsignedLong((int) number) : number);
+    literal.oid = true;
+    return literal;
+  }
+
+  /**
+   * {@code operand}, about to be cast to {@code type}, with the value the cast gives it where {@code oid} is involved: to
+   * {@code oid} a negative integer becomes unsigned, and from there to {@code integer} it is signed again.
+   */
+  private static PostgresCatalogExpression castConstant(final String type, final PostgresCatalogExpression operand) {
+    if ("oid".equals(type))
+      return asOid(operand);
+    if (operand instanceof Literal literal && literal.oid && literal.value instanceof Long number
+        && ("int".equals(type) || "int4".equals(type) || "integer".equals(type))) {
+      final Literal signed = new Literal((long) number.intValue());
+      signed.oid = true;
+      return signed;
+    }
+    return operand;
   }
 
   final boolean isUncast() {
@@ -577,14 +671,19 @@ abstract class PostgresCatalogExpression {
     private final Object       value;
     /** Those of an integer array written as text, for where an array is read, else null. See {@link #asArray}. */
     private final List<Object> elements;
+    /** The declared element type of {@link #elements}, else null. */
+    private final String       elementType;
+    /** Whether the value is a constant cast to {@code oid}. */
+    private boolean            oid;
 
     Literal(final Object value) {
-      this(value, null);
+      this(value, null, null);
     }
 
-    Literal(final Object value, final List<Object> elements) {
+    Literal(final Object value, final List<Object> elements, final String elementType) {
       this.value = value;
       this.elements = elements;
+      this.elementType = elementType;
       if (value instanceof String text)
         weigh(text.length() / CHARACTERS_PER_NODE);
     }
@@ -719,7 +818,7 @@ abstract class PostgresCatalogExpression {
 
     @Override
     Object evaluate(final Resolver resolver) {
-      return resolver.aggregate(this);
+      return checkCastRange(resolver.aggregate(this));
     }
   }
 
@@ -1098,7 +1197,7 @@ abstract class PostgresCatalogExpression {
         return null;
       if (!(value instanceof List<?> list))
         return UNKNOWN;
-      return position >= list.size() ? null : element(list, position);
+      return position >= list.size() ? null : checkCastRange(element(list, position));
     }
 
     /** What the call answers on the row of the element at {@code position}, from 0. */
@@ -2289,8 +2388,9 @@ abstract class PostgresCatalogExpression {
             if ("[]".equals(castType) && operand instanceof Literal literal && literal.isUncast()) {
               final List<Object> integers = integerArray(literal.value, elementType());
               if (integers != null)
-                operand = new Literal(literal.value, integers);
-            }
+                operand = new Literal(literal.value, integers, elementType());
+            } else
+              operand = castConstant(castType, operand);
             operand.recordCast(castType);
           }
         } else if (token != null && token.isSymbol("[")) {
@@ -2482,8 +2582,9 @@ abstract class PostgresCatalogExpression {
         return new FunctionCall(castType, List.of(operand));
       if (isKeyArray(castType, operand))
         return new FunctionCall(KEYS_AS_TEXT, List.of(operand));
-      operand.recordCast(castType);
-      return operand;
+      final PostgresCatalogExpression cast = castConstant(castType, operand);
+      cast.recordCast(castType);
+      return cast;
     }
 
     /**
