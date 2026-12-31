@@ -1922,16 +1922,22 @@ abstract class PostgresCatalogExpression {
       // A NULL operand or an empty probe row still requires a valid integer subscript.
       if ((value == null || position == null) && !index.canBind(ArgumentKind.DIMENSION, resolver::acceptsColumnArgument))
         return UNKNOWN;
+      // a column of the type name, such as typname, subscripts to its characters from 0: pg_dump tells an array type by it.
+      // NULL with a NULL name or subscript, as the row that only tells the types of the columns has
+      if ((value == null || value instanceof String) && operand instanceof ColumnReference column
+          && NAME_COLUMN.matcher(column.name).matches()) {
+        if (value == null || position == null)
+          return null;
+        // a subscript is an int4, which a longer number is not cut to
+        if (!(position instanceof Number at) || at.longValue() != at.intValue())
+          return UNKNOWN;
+        final String text = (String) value;
+        return at.intValue() < 0 || at.intValue() >= text.length() ? null : text.substring(at.intValue(), at.intValue() + 1);
+      }
       if (value == null) {
         final boolean array = operand.projectsArray(resolver::acceptsColumnArgument);
         return array ? null : UNKNOWN;
       }
-      // a column of the type name, such as typname, subscripts to its characters from 0: pg_dump tells an array type by it
-      if (value instanceof String text && operand instanceof ColumnReference column && NAME_COLUMN.matcher(column.name).matches()
-          && position instanceof Number at)
-        // a subscript is an int4, which a longer number is not cut to
-        return at.longValue() != at.intValue() ? UNKNOWN
-            : at.intValue() < 0 || at.intValue() >= text.length() ? null : text.substring(at.intValue(), at.intValue() + 1);
       if (!(value instanceof List<?> list))
         return UNKNOWN;
       if (position == null)

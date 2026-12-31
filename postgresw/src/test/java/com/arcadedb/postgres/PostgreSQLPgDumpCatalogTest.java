@@ -286,6 +286,55 @@ class PostgreSQLPgDumpCatalogTest extends PostgreSQLSideBySideTestBase {
     }
   }
 
+  @Test
+  void theAnswersTheSixthReviewAskedFor() throws Exception {
+    try (final GenericContainer<?> container = startPostgres();
+        final Connection postgres = postgres(container, "");
+        final Connection arcade = arcade("")) {
+      for (final String statement : SCHEMA)
+        both(postgres, arcade, statement);
+
+      // tableoid is in no row of the catalog, so a join cannot look rows up by it
+      final String series = " FROM pg_namespace n, generate_series(1,1) AS g(n) WHERE n.nspname = 'public' AND ";
+      for (final String condition : List.of("n.tableoid = 2615", "2615 = n.tableoid", "tableoid = 2615", "n.tableoid IN (2615)"))
+        sameValues(postgres, arcade, "SELECT n.nspname" + series + condition);
+      sameValues(postgres, arcade, "SELECT n.nspname FROM generate_series(1,1) AS g(i), pg_namespace n "
+          + "WHERE tableoid = 2615 AND n.nspname = 'public'");
+      sameValues(postgres, arcade, "SELECT n.nspname FROM generate_series(1,1) AS g(i) "
+          + "JOIN pg_namespace n ON n.tableoid = 2615 AND n.nspname = 'public'");
+      sameValues(postgres, arcade, "SELECT g.i FROM generate_series(1,1) AS g(i) "
+          + "LEFT JOIN pg_namespace n ON n.tableoid = 2615 AND n.nspname = 'missing' WHERE n.tableoid IS NULL");
+      // a column that has the name is looked up as any other
+      sameValues(postgres, arcade, "SELECT g.tableoid FROM pg_namespace n, generate_series(7,8) AS g(tableoid) "
+          + "WHERE n.nspname = 'public' AND g.tableoid = 8");
+
+      // the numbers of pg_sequence are numbers
+      final String sequence = "SELECT seqrelid, seqtypid, seqstart, seqincrement, seqmax, seqmin, seqcache FROM pg_sequence";
+      try (final ResultSet result = arcade.createStatement().executeQuery(sequence)) {
+        for (int i = 1; i <= 7; i++)
+          compare("type " + i + " of pg_sequence", i <= 2 ? "int4" : "int8", result.getMetaData().getColumnTypeName(i));
+      }
+
+      // the name of an index that is a keyword is quoted with and without its schema
+      both(postgres, arcade, "CREATE INDEX \"order\" ON author (name)");
+      final String index = "SELECT i.indexrelid::regclass::text AS i FROM pg_index i JOIN pg_class c ON c.oid = i.indrelid "
+          + "WHERE c.relname = 'author' AND i.indisprimary IS FALSE";
+      sameValues(postgres, arcade, index);
+      both(postgres, arcade, "SELECT set_config('search_path', '', false)");
+      sameValues(postgres, arcade, index);
+      both(postgres, arcade, "RESET search_path");
+
+      // a subscript of a name is NULL when either side is
+      sameValues(postgres, arcade, "SELECT typname[0] AS a FROM pg_type WHERE typname = 'missing'");
+      sameValues(postgres, arcade, "SELECT typname[NULL] AS a, typname[NULL::int] AS b FROM pg_type WHERE typname = 'mood'");
+      sameValues(postgres, arcade, "SELECT c.relname[0] AS a FROM generate_series(1,1) AS g(i) "
+          + "LEFT JOIN pg_class c ON c.relname = 'missing'");
+      sameValues(postgres, arcade, "SELECT acldefault('n', nspowner) FROM pg_namespace WHERE nspname = 'missing'");
+
+      assertThat(failures).isEmpty();
+    }
+  }
+
   private void refusedState(final Connection arcade, final String query) throws Exception {
     final String state = state(arcade, query);
     if (!"0A000".equals(state))

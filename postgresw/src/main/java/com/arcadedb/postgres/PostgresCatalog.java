@@ -894,6 +894,8 @@ public class PostgresCatalog {
         "typbasetype", "typtypmod", "typndims", "typcollation");
     columnTypes("pg_type", PostgresType.BOOLEAN, "typbyval", "typispreferred", "typisdefined", "typnotnull");
     columnTypes("pg_attrdef", PostgresType.INTEGER, "oid", "adrelid", "adnum");
+    columnTypes("pg_sequence", PostgresType.INTEGER, "seqrelid", "seqtypid");
+    columnTypes("pg_sequence", PostgresType.LONG, "seqstart", "seqincrement", "seqmax", "seqmin", "seqcache");
     columnTypes("pg_sequence", PostgresType.BOOLEAN, "seqcycle");
     columnTypes("pg_collation", PostgresType.INTEGER, "collencoding");
     columnTypes("pg_am", PostgresType.INTEGER, "oid");
@@ -2142,8 +2144,7 @@ public class PostgresCatalog {
         default -> false;
       };
     if (kind == ArgumentKind.INTEGER)
-      return type == PostgresType.INTEGER || type == PostgresType.SMALLINT || type == PostgresType.LONG
-          || "pg_sequence".equals(source.relation) && !"seqcycle".equals(name);
+      return type == PostgresType.INTEGER || type == PostgresType.SMALLINT || type == PostgresType.LONG;
     return type.isArrayType() || switch (source.relation) {
       case "pg_index" -> Set.of("indkey", "indoption", "indclass", "indcollation").contains(name);
       case "pg_class" -> Set.of("reloptions", "relacl").contains(name);
@@ -2507,8 +2508,9 @@ public class PostgresCatalog {
       final PostgresCatalogExpression.ColumnReference column = PostgresCatalogExpression.columnOf(
           side == 0 ? equality.left() : equality.right());
       final PostgresCatalogExpression key = side == 0 ? equality.right() : equality.left();
+      // the system column tableoid of a relation is in none of its rows, which the lookup reads: the resolver supplies it
       if (column != null && entryOf(column.qualifier, column.name, from, owners) == entry && readsOnlyBefore(key, entry, from,
-          owners))
+          owners) && !("tableoid".equalsIgnoreCase(column.name) && from.get(entry).derived == null && from.get(entry).function == null))
         into.add(new PostgresCatalogJoin.Access(column.name, key));
     }
   }
@@ -6300,9 +6302,11 @@ public class PostgresCatalog {
       // any other OID that names no relation prints as the number, as in PostgreSQL: NULL would read as "no object"
       if (table == null && index == null)
         return Integer.toString(oid);
-      if (context.searchPathSkips())
-        return context.schema() + "." + ObjectText.printed(table != null ? table : index.name());
-      return table != null ? table : PostgresCatalogIndexes.quoteIdentifier(index.name());
+      final String schema = context.searchPathSkips() ? context.schema() + "." : "";
+      // the name of an index is quoted as an identifier needs it, a keyword too
+      if (index != null)
+        return schema + PostgresCatalogIndexes.quoteIdentifier(index.name());
+      return schema.isEmpty() ? table : schema + ObjectText.printed(table);
     }
 
     /** {@code regnamespace}: the OID of the schema of a name, and the name of an OID, as {@link #regClass} reads either. */
