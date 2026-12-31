@@ -137,6 +137,12 @@ final class RegressJudge {
     return true;
   }
 
+  /** Whether {@code rows} starts with the rows of {@code first}, in their order and with exactly their values. */
+  static boolean startsWith(final List<List<Object>> rows, final List<List<Object>> first) {
+    // equals and not the comparison of a verdict, for which 1.0 and 1.00 are one value
+    return first.size() <= rows.size() && rows.subList(0, first.size()).equals(first);
+  }
+
   /** @return how two sets of rows differ as multisets, {@code null} when they do not */
   static String rows(final List<List<Object>> expected, final List<List<Object>> actual) {
     if (expected == null || actual == null)

@@ -310,6 +310,48 @@ final class RegressSql {
     return names;
   }
 
+  /** The strings that a statement writes as a {@code regclass}, as they are written: {@code 'name'::regclass}, {@code regclass 'name'}. */
+  static Set<String> regclassLiterals(final List<Token> tokens) {
+    final Set<String> literals = new LinkedHashSet<>();
+    for (int i = 0; i < tokens.size(); i++)
+      if (tokens.get(i).type() == Type.STRING && tokens.get(i).text().startsWith("'")
+          && (i > 0 && tokens.get(i - 1).is("regclass")
+              || i + 2 < tokens.size() && tokens.get(i + 1).isSymbol("::") && tokens.get(i + 2).is("regclass")))
+        literals.add(tokens.get(i).text());
+    return literals;
+  }
+
+  /** The schema that a {@code CREATE SCHEMA} makes, {@code null} for another statement. */
+  static String createdSchema(final List<Token> tokens) {
+    if (tokens.size() < 3 || !tokens.get(0).is("create") || !tokens.get(1).is("schema"))
+      return null;
+    int i = 2;
+    if (tokens.get(i).is("if"))
+      i += 3;
+    if (i < tokens.size() && tokens.get(i).is("authorization"))
+      i++;
+    return i < tokens.size() ? tokens.get(i).name() : null;
+  }
+
+  /**
+   * The multirange type that a {@code CREATE TYPE ... AS RANGE} makes beside the range type: the one it names, else the name of
+   * the range type with its first {@code range} written as {@code multirange}, or with {@code _multirange} at its end.
+   *
+   * @return {@code null} for another statement
+   */
+  static String createdMultirange(final List<Token> tokens) {
+    if (tokens.size() < 5 || !tokens.get(0).is("create") || !tokens.get(1).is("type"))
+      return null;
+    final int name = tokens.get(3).isSymbol(".") ? 4 : 2;
+    if (name + 2 >= tokens.size() || !tokens.get(name + 1).is("as") || !tokens.get(name + 2).is("range"))
+      return null;
+    for (int i = name + 3; i + 2 < tokens.size(); i++)
+      if (tokens.get(i).is("multirange_type_name") && tokens.get(i + 1).isSymbol("="))
+        return i + 4 < tokens.size() && tokens.get(i + 3).isSymbol(".") ? tokens.get(i + 4).name() : tokens.get(i + 2).name();
+    final String range = tokens.get(name).name();
+    return range == null ? null : range.contains("range") ? range.replaceFirst("range", "multirange") : range + "_multirange";
+  }
+
   /** Whether the statement is a {@code CREATE TABLE}, with {@code TEMP}, {@code UNLOGGED} and the like or without. */
   static boolean createsTable(final List<Token> tokens) {
     if (tokens.isEmpty() || !tokens.get(0).is("create"))

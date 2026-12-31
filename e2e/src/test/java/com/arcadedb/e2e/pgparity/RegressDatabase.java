@@ -32,6 +32,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Supplier;
+import java.util.stream.Stream;
 
 /**
  * One session on one database of a PostgreSQL server, for the regression harness (fork issue #119): it runs the statements of a
@@ -226,6 +227,18 @@ final class RegressDatabase implements AutoCloseable {
       else
         candidates.stream().filter(relation -> relation.key().equals(written)).forEach(relation -> resolved.add(relation.key()));
     }
+    return resolved;
+  }
+
+  /** The keys of the relations that strings of type {@code regclass} name, as the server finds them; none for a name it does not find. */
+  Set<String> resolveRegclass(final Set<String> literals) {
+    final Set<String> resolved = new LinkedHashSet<>();
+    for (final String literal : literals)
+      for (final String[] row : answerOf("SELECT n.nspname::text, c.relname::text FROM pg_catalog.pg_class c "
+          + "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = pg_catalog.to_regclass(" + literal + ")"))
+        Stream.concat(tables.values().stream(), others.values().stream())
+            .filter(relation -> relation.schema().equals(row[0]) && relation.name().equals(row[1]))
+            .forEach(relation -> resolved.add(relation.key()));
     return resolved;
   }
 
@@ -529,6 +542,18 @@ final class RegressDatabase implements AutoCloseable {
     return probe(true, () -> select(sql.toString()));
   }
 
+  /** The comments of a table and of its columns, by the name of the column, and that of the table by the empty name. */
+  Map<String, String> comments(final Table table) {
+    final Map<String, String> comments = new LinkedHashMap<>();
+    for (final String[] row : probe(true, () -> select("SELECT coalesce(a.attname::text, ''), d.description FROM pg_class c "
+        + "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        + "JOIN pg_description d ON d.classoid = 'pg_class'::regclass AND d.objoid = c.oid "
+        + "LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = d.objsubid AND d.objsubid > 0 "
+        + "WHERE n.nspname = '" + table.schema().replace("'", "''") + "' AND c.relname = '" + table.name().replace("'", "''") + "'")))
+      comments.put(row[0], row[1]);
+    return comments;
+  }
+
   /**
    * The sequences that the serial and identity columns of the table own (fork issue #561), as column, {@code start_value} and
    * {@code last_value}; the last is {@code null} while the sequence has given no value.
@@ -561,7 +586,12 @@ final class RegressDatabase implements AutoCloseable {
 
   /** The rows of the table in the normal form of the comparison. */
   List<List<Object>> rows(final Table table) {
-    return normalize(textRows(table), table.columns().stream().map(Column::type).toList(), "ISO");
+    return rows(table, textRows(table));
+  }
+
+  /** The rows that {@link #textRows} read, as {@link #rows(Table)} gives them. */
+  static List<List<Object>> rows(final Table table, final List<String[]> textRows) {
+    return normalize(textRows, table.columns().stream().map(Column::type).toList(), "ISO");
   }
 
   /**

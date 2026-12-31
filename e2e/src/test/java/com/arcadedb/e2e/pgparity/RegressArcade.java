@@ -32,6 +32,7 @@ import com.arcadedb.query.postgresql.SearchPath;
 import com.arcadedb.query.postgresql.SessionSequences;
 import com.arcadedb.query.postgresql.SessionSettings;
 import com.arcadedb.query.postgresql.SessionTimeZone;
+import com.arcadedb.query.postgresql.catalog.Comments;
 import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Sequences;
@@ -591,7 +592,7 @@ final class RegressArcade implements RegressSubject {
         RegressValues.length(column); // refuses a bpchar without a length before the type is made
       holders.add(holder);
     }
-    final List<Object[]> values = values(reference, table);
+    final List<Object[]> values = values(table, reference.textRows(table));
 
     final VertexType type = database().getSchema().createVertexType(table.name());
     for (int i = 0; i < holders.size(); i++) {
@@ -612,6 +613,13 @@ final class RegressArcade implements RegressSubject {
     for (final List<String> key : keys)
       database().getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, table.name(), key.toArray(new String[0]));
     type.setCustomValue(TableDefinition.CUSTOM_KEY, definition(table).toJson());
+    // the comments too: a table is copied again after a statement that is not judged, and would lose those that both sides took
+    reference.comments(table).forEach((column, comment) -> {
+      if (column.isEmpty())
+        Comments.setTable(type, comment);
+      else
+        Comments.setColumn(type.getProperty(column), comment);
+    });
     database().transaction(() -> insert(table, values));
   }
 
@@ -635,9 +643,9 @@ final class RegressArcade implements RegressSubject {
     return new TableDefinition(columns, text, primaryKey, uniqueKeys, Map.of(), Map.of());
   }
 
-  private static List<Object[]> values(final RegressDatabase reference, final RegressDatabase.Table table) {
+  private static List<Object[]> values(final RegressDatabase.Table table, final List<String[]> textRows) {
     final List<Object[]> values = new ArrayList<>();
-    for (final String[] text : reference.textRows(table)) {
+    for (final String[] text : textRows) {
       final Object[] row = new Object[text.length];
       for (int i = 0; i < text.length; i++)
         row[i] = RegressValues.toEngine(table.columns().get(i).type(), text[i]);
@@ -689,15 +697,24 @@ final class RegressArcade implements RegressSubject {
     try {
       // the harness writes rows that a blocked insert gave the reference, and the insert advanced its counters (fork issue #561)
       setCounters(reference, table);
-      if (RegressJudge.rows(reference.rows(table), engineRows(table)) == null)
+      // one read for the comparison and for the rows to write: PostgreSQL fixes no order between two reads
+      final List<String[]> read = reference.textRows(table);
+      final List<List<Object>> wanted = RegressDatabase.rows(table, read);
+      final List<List<Object>> held = engineRows(table);
+      if (RegressJudge.rows(wanted, held) == null)
         return;
-      final List<Object[]> values = values(reference, table);
-      database().transaction(() -> {
-        final List<Record> old = new ArrayList<>();
-        database().iterateType(table.name(), false).forEachRemaining(record -> old.add((Record) record));
-        old.forEach(record -> record.asDocument().delete());
-        insert(table, values);
-      });
+      final List<Object[]> values = values(table, read);
+      // rows that the reference only added are added here too. Writing all of them again would change the order of a scan, which a
+      // LIMIT without ORDER BY shows
+      if (held != null && RegressJudge.startsWith(wanted, held))
+        database().transaction(() -> insert(table, values.subList(held.size(), values.size())));
+      else
+        database().transaction(() -> {
+          final List<Record> old = new ArrayList<>();
+          database().iterateType(table.name(), false).forEachRemaining(record -> old.add((Record) record));
+          old.forEach(record -> record.asDocument().delete());
+          insert(table, values);
+        });
       copied.add(key);
       if (duringBlock)
         inBlock.add(key);
