@@ -18,6 +18,8 @@
  */
 package com.arcadedb.postgres;
 
+import java.nio.file.Path;
+import java.nio.file.Files;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.engine.ComponentFile;
@@ -210,13 +212,12 @@ class PostgreSQLDatabaseStatementsTest extends PostgresWireProtocolTestBase {
   @ParameterizedTest
   @ValueSource(strings = { "simple", "extended" })
   void namesAndValuesAsPostgreSQLReadsThem(final String mode) throws Exception {
-    for (final String name : new String[] { "Ädb", "ädb", "select", "join" })
+    for (final String name : new String[] { "Ädb", "select", "join" })
       getServer(0).createDatabase(name, ComponentFile.MODE.READ_WRITE);
     try (final Connection connection = connect("root", DEFAULT_PASSWORD_FOR_TESTS, getDatabaseName(), mode)) {
       // only the ASCII letters fold
       execute(connection, "DROP DATABASE ÄDB");
       assertThat(getServer(0).isDatabaseOfServer("Ädb")).isFalse();
-      assertThat(getServer(0).isDatabaseOfServer("ädb")).isTrue();
 
       for (final String[] refused : new String[][] {
           { "DROP DATABASE select", "42601" },
@@ -397,6 +398,22 @@ class PostgreSQLDatabaseStatementsTest extends PostgresWireProtocolTestBase {
       sendParse(out, "", "{postgresql}CREATE DATABASE");
       sendSync(out);
       assertThat(errors(readUntilReadyForQuery(in))).singleElement().asString().contains("nope");
+    }
+  }
+
+  /** A second name for one directory, as a file system that ignores case gives, is the same database to DROP DATABASE. */
+  @Test
+  void aDatabaseReachedByAnotherNameIsInUse() throws Exception {
+    getServer(0).createDatabase("real", ComponentFile.MODE.READ_WRITE);
+    final Path directory = Path.of(getServer(0).getConfiguration().getValueAsString(GlobalConfiguration.SERVER_DATABASE_DIRECTORY));
+    Files.createSymbolicLink(directory.resolve("alias"), Path.of("real"));
+    try (final Connection aliased = connect("root", DEFAULT_PASSWORD_FOR_TESTS, "alias", "simple");
+        final Connection connection = connect("root", DEFAULT_PASSWORD_FOR_TESTS, getDatabaseName(), "simple")) {
+      assertRefused(aliased, "DROP DATABASE real", "55006", "currently open");
+      assertRefused(connection, "DROP DATABASE real", "55006", "being accessed");
+      assertThat(getServer(0).isDatabaseOfServer("real")).isTrue();
+    } finally {
+      Files.delete(directory.resolve("alias"));
     }
   }
 

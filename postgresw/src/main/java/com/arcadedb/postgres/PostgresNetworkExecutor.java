@@ -18,6 +18,9 @@
  */
 package com.arcadedb.postgres;
 
+import java.nio.file.Path;
+import java.nio.file.InvalidPathException;
+import java.nio.file.Files;
 import com.arcadedb.Constants;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
@@ -6231,7 +6234,7 @@ public class PostgresNetworkExecutor extends Thread {
       refuseMissingDatabase(statement);
       return;
     }
-    if (name.equals(databaseName))
+    if (sameDatabase(name, databaseName))
       throw refusal("cannot drop the currently open database", SQLSTATE_OBJECT_IN_USE);
 
     // the drop is replicated to every server, and only the connections of this one are seen
@@ -6288,6 +6291,24 @@ public class PostgresNetworkExecutor extends Thread {
   }
 
   /**
+   * Whether the two names reach one database directory: on a file system that ignores case, {@code FOO} is {@code foo}, and a
+   * connection keeps the spelling it started with.
+   */
+  private boolean sameDatabase(final String name, final String other) {
+    if (other == null)
+      return false;
+    if (name.equals(other))
+      return true;
+    final String directory = server.getConfiguration().getValueAsString(GlobalConfiguration.SERVER_DATABASE_DIRECTORY);
+    try {
+      return Files.isSameFile(Path.of(directory, name), Path.of(directory, other));
+    } catch (final IOException | InvalidPathException e) {
+      // one of the two is no directory here
+      return false;
+    }
+  }
+
+  /**
    * Waits for the other connections of this protocol to leave the database, five seconds at most, as PostgreSQL does: a client
    * that has just closed one is often still being cleaned up. With {@code force} they are terminated first. On return the
    * database admits no new connection, and the caller removes it from {@link #DROPPING}. Connections of other protocols are not
@@ -6304,7 +6325,7 @@ public class PostgresNetworkExecutor extends Thread {
         others.clear();
         synchronized (SERVING) {
           for (final PostgresNetworkExecutor session : SERVING)
-            if (session != this && session.server == server && dropped.name().equals(session.databaseName))
+            if (session != this && session.server == server && sameDatabase(dropped.name(), session.databaseName))
               others.add(session);
           // With FORCE no new connection may come in while the old ones leave; without it, only an unused database is claimed
           if (!claimed && (force || others.isEmpty()))
@@ -6594,7 +6615,7 @@ public class PostgresNetworkExecutor extends Thread {
 
   private boolean admitToDatabase() {
     synchronized (SERVING) {
-      if (DROPPING.contains(new DroppedDatabase(server, databaseName)))
+      if (DROPPING.stream().anyMatch(dropped -> dropped.server() == server && sameDatabase(dropped.name(), databaseName)))
         return false;
       SERVING.add(this);
       return true;
