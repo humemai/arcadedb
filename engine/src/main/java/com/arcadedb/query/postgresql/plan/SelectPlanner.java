@@ -2827,6 +2827,8 @@ public class SelectPlanner {
         throw new PostgreSQLEvaluationException("42804", "recursive query \"" + name + "\" column " + (i + 1) + " has type "
             + shownType(type, typeName) + " with a modifier that is not known here in non-recursive term but type "
             + shownType(type, typeName) + " overall. Hint: Cast the output of the non-recursive term to the correct type.");
+      if (type.isText())
+        RecursiveCollations.check(name, set, i);
       // a literal, a NULL or a parameter of the recursive term is read in the type of the column, as in PostgreSQL
       if (untyped && TypeModifiers.isNone(modified, type)) {
         final String literal = recursive.literal(i);
