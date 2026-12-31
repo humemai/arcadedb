@@ -119,7 +119,7 @@ record PostgresDatabaseStatement(boolean create, String name, boolean ifExists, 
       case "template" -> template = reader.value();
       case "encoding" -> encoding = reader.value();
       case "owner" -> owner = reader.value();
-      case "connection limit" -> connectionLimit = reader.value();
+      case "connection limit" -> connectionLimit = reader.signedValue();
       default -> {
         if (UNSUPPORTED_OPTIONS.contains(option))
           throw new PostgresSessionSettings.SettingException(
@@ -321,6 +321,19 @@ record PostgresDatabaseStatement(boolean create, String name, boolean ifExists, 
           throw syntaxError();
       }
       return token.text;
+    }
+
+    /** A value that may have its sign apart from its digits, as PostgreSQL reads a number: {@code - 1} is {@code -1}. */
+    String signedValue() {
+      final boolean negative = takeWord("-");
+      if (!negative)
+        take("+");
+      final String value = value();
+      if (!negative)
+        return value;
+      if (value == null)
+        throw syntaxError();
+      return "-" + value;
     }
 
     /** The end of the statement, past its terminators: the extended protocol strips only one that ends the text. */

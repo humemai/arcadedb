@@ -1575,7 +1575,9 @@ public class PostgresNetworkExecutor extends Thread {
         applyDatabaseStatement(portal.databaseStatement);
         portal.databaseStatement = null;
       }
-      pipelineRanStatement = !leavesNothingOpen;
+      // an empty statement neither opens nor ends a transaction
+      if (!portal.emptyQuery)
+        pipelineRanStatement = !leavesNothingOpen;
 
       if (portal.emptyQuery)
         // An empty statement has no command tag: EmptyQueryResponse takes the place of CommandComplete (issue #11028)
@@ -6190,7 +6192,7 @@ public class PostgresNetworkExecutor extends Thread {
     if (owner != null && !owner.equals(authenticatedUser.getName()))
       throw refusal("a database has no owner: the option OWNER takes the current user only", "0A000");
     final String limit = statement.connectionLimit();
-    if (limit != null && !"-1".equals(limit))
+    if (limit != null && !limit.matches("-0*1"))
       throw refusal("a connection limit of a database is not supported by the postgresql language", "0A000");
     final String template = statement.template();
     if (template != null && !"template0".equals(template) && !"template1".equals(template)) {
@@ -6234,6 +6236,13 @@ public class PostgresNetworkExecutor extends Thread {
       throw refusal("cannot drop database \"" + name + "\" in a cluster without FORCE, as its users on the other servers cannot be "
           + "checked: use DROP DATABASE ... WITH (FORCE)", "0A000");
 
+    // The database the statement names. One created under the name while the statement waits is another, which it leaves alone
+    final ServerDatabase named = server.getRegisteredDatabase(name);
+    final Runnable stillNamed = () -> {
+      if (server.getRegisteredDatabase(name) != named)
+        throw refusal("database \"" + name + "\" was reopened or created again while DROP DATABASE waited: run it again",
+            SQLSTATE_OBJECT_IN_USE);
+    };
     final DroppedDatabase dropped = new DroppedDatabase(server, name);
     final AtomicBoolean emptied = new AtomicBoolean();
     final Runnable empty = () -> {
@@ -6245,11 +6254,14 @@ public class PostgresNetworkExecutor extends Thread {
       // the drop itself is not stopped half way: a cancel from there on is too late
       if (statement.force())
         // under the drop's maintenance slot: no session is terminated for a drop that another operation refuses
-        RunningQuery.withoutCurrent(() -> controlPlane.dropDatabase(name, empty));
+        RunningQuery.withoutCurrent(() -> controlPlane.dropDatabase(name, () -> {
+          stillNamed.run();
+          empty.run();
+        }));
       else {
         // ahead of the slot, which a wait for other users does not hold
         empty.run();
-        RunningQuery.withoutCurrent(() -> controlPlane.dropDatabase(name));
+        RunningQuery.withoutCurrent(() -> controlPlane.dropDatabase(name, stillNamed));
       }
     } catch (final IllegalArgumentException e) {
       // another session dropped it first
@@ -8850,6 +8862,8 @@ public class PostgresNetworkExecutor extends Thread {
     sessionSettings.transactionReadOnly = false;
     explicitTransactionStarted = false;
     errorInTransaction = false;
+    // whatever the pipeline ran ended with the block: every way a block ends comes through here
+    pipelineRanStatement = false;
     skipUntilSync = false;
     dropPortals();
   }

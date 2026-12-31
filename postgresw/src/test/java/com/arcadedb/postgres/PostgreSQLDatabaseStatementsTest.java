@@ -306,6 +306,77 @@ class PostgreSQLDatabaseStatementsTest extends PostgresWireProtocolTestBase {
     }
   }
 
+  /** The database the statement named is gone: one created under its name since is another, which the drop leaves alone. */
+  @ParameterizedTest
+  @ValueSource(strings = { "simple", "extended" })
+  void aWaitingDropKeepsADatabaseCreatedUnderItsNameSince(final String mode) throws Exception {
+    getServer(0).createDatabase("busy", ComponentFile.MODE.READ_WRITE);
+    try (final Connection connection = connect("root", DEFAULT_PASSWORD_FOR_TESTS, getDatabaseName(), mode);
+        final Statement statement = connection.createStatement()) {
+      final CompletableFuture<Void> drop;
+      try (final Connection ignored = connect("root", DEFAULT_PASSWORD_FOR_TESTS, "busy", mode)) {
+        drop = runAsync(statement, "DROP DATABASE IF EXISTS busy");
+        awaitListed("DROP DATABASE busy");
+        new ServerControlPlane(getServer(0)).dropDatabase("busy");
+        getServer(0).createDatabase("busy", ComponentFile.MODE.READ_WRITE);
+      }
+      assertThatThrownBy(() -> drop.get(20, TimeUnit.SECONDS)).rootCause()
+          .satisfies(e -> assertThat(((SQLException) e).getSQLState()).isEqualTo("55006"));
+      assertThat(getServer(0).isDatabaseOfServer("busy")).isTrue();
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = { "simple", "extended" })
+  void aConnectionLimitWithItsSignApart(final String mode) throws Exception {
+    try (final Connection connection = connect("root", DEFAULT_PASSWORD_FOR_TESTS, getDatabaseName(), mode)) {
+      execute(connection, "CREATE DATABASE a CONNECTION LIMIT - 1");
+      execute(connection, "CREATE DATABASE b CONNECTION LIMIT = -/* c */01");
+      assertThat(getServer(0).isDatabaseOfServer("a")).isTrue();
+      assertThat(getServer(0).isDatabaseOfServer("b")).isTrue();
+      assertRefused(connection, "CREATE DATABASE x CONNECTION LIMIT + 1", "0A000", "");
+      assertRefused(connection, "CREATE DATABASE x CONNECTION LIMIT - DEFAULT", "42601", "");
+    }
+  }
+
+  /** The extended protocol lets a ROLLBACK through behind the failure of its pipeline, and it ends the block there. */
+  @Test
+  void aRollbackOfAnAbortedBlockEndsThePipeline() throws Exception {
+    try (final Socket socket = new Socket()) {
+      final DataOutputStream out = login(socket, getDatabaseName());
+      final DataInputStream in = new DataInputStream(socket.getInputStream());
+      for (final String sql : new String[] { "BEGIN", "SELECT FROM nope", "ROLLBACK", "{postgresql}CREATE DATABASE d" }) {
+        sendParse(out, "", sql);
+        sendBind(out, "", "");
+        sendExecute(out, "", 0);
+      }
+      sendSync(out);
+      assertThat(errors(readUntilReadyForQuery(in))).singleElement().asString().contains("nope");
+      assertThat(getServer(0).isDatabaseOfServer("d")).isTrue();
+    }
+  }
+
+  @Test
+  void anEmptyExecuteOpensNoPipeline() throws Exception {
+    try (final Socket socket = new Socket()) {
+      final DataOutputStream out = login(socket, getDatabaseName());
+      final DataInputStream in = new DataInputStream(socket.getInputStream());
+      for (final String sql : new String[] { "", "{postgresql}CREATE DATABASE d" }) {
+        sendParse(out, "", sql);
+        sendBind(out, "", "");
+        sendExecute(out, "", 0);
+      }
+      sendSync(out);
+      assertThat(errors(readUntilReadyForQuery(in))).isEmpty();
+      assertThat(getServer(0).isDatabaseOfServer("d")).isTrue();
+    }
+  }
+
+  private static List<String> errors(final List<PostgresWireMessages.WireMessage> messages) {
+    return messages.stream().filter(message -> message.type() == 'E')
+        .map(message -> new String(message.body(), StandardCharsets.UTF_8)).toList();
+  }
+
   /** A connection that comes while the database is dropped is refused, rather than left on a database that goes. */
   @Test
   void aDatabaseBeingDroppedTakesNoConnection() throws Exception {
