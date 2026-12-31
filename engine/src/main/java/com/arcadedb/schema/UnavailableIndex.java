@@ -22,6 +22,7 @@ import com.arcadedb.serializer.json.JSONObject;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * An index the last load left out of the schema, on some buckets of its type or on all of them, because the first page of its file is
@@ -40,16 +41,21 @@ public record UnavailableIndex(String name, String typeName, List<String> proper
                                Map<String, JSONObject> definitionsByFile) {
   /** Whether the index has a condition: it is then known by its name alone, not by its properties (fork issue #978). */
   boolean isPartial() {
-    return definitionsByFile.values().iterator().next().getString("where", null) != null;
+    return condition() != null;
+  }
+
+  private String condition() {
+    return definitionsByFile.values().iterator().next().getString("where", null);
   }
 
   /**
    * Whether {@code index} is this very index: of the same family, on the same properties of the same type. A partial index is the very
-   * index of the same name only, and is never the same as one without a condition.
+   * index of the same name and condition only, and is never the same as one without a condition.
    */
-  boolean isSameIndexAs(final String otherName, final boolean otherPartial, final String otherTypeName,
+  boolean isSameIndexAs(final String otherName, final String otherCondition, final String otherTypeName,
       final List<String> otherPropertyNames, final Schema.INDEX_TYPE otherType) {
-    if (!typeName.equals(otherTypeName) || otherPartial != isPartial() || otherPartial && !name.equals(otherName))
+    if (!typeName.equals(otherTypeName) || !Objects.equals(condition(), otherCondition)
+        || otherCondition != null && !name.equals(otherName))
       return false;
     return propertyNames.equals(otherPropertyNames) && LocalSchema.sameIndexFamily(indexType, otherType);
   }

@@ -293,6 +293,20 @@ public class InsertOnDuplicateKeySkipTest extends TestHelper {
     assertThat(database.countType("gen", true)).isEqualTo(2);
   }
 
+  /** Generating a column rounds the columns to their modifiers first, so every unique index is asked about again. */
+  @Test
+  void skipsARecordThatIsADuplicateOnceItsValuesAreRounded() {
+    database.command("postgresql",
+        "CREATE TABLE priced (price numeric(4,1), a integer, g integer GENERATED ALWAYS AS (a * 2) STORED)");
+    database.command("sql", "CREATE INDEX ON priced (price) UNIQUE");
+    database.command("sql", "CREATE INDEX ON priced (g) UNIQUE");
+    database.command("sql", "INSERT INTO priced SET price = 1.2, a = 1");
+
+    final Result skipped = database.command("sql", "INSERT INTO priced SET price = 1.24, a = 2 ON DUPLICATE KEY SKIP").next();
+    assertThat(skipped.<Boolean>getProperty("@skipped")).isTrue();
+    assertThat(database.countType("priced", true)).isEqualTo(1);
+  }
+
   @Test
   void skipsARecordWhoseKeyComesFromADefault() {
     createCouponTypeWithDefaultCode();

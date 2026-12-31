@@ -782,7 +782,10 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
             checkModifierFitsTheHierarchy(value);
           return replaceCustomValue(key, value);
         },
-        () -> SchemaValueSize.ofEntry(key, value) - SchemaValueSize.ofEntry(key, custom.get(key)));
+        // a modifier that is refused adds nothing: the callback tells why, not the size of the document
+        () -> TypeModifier.CUSTOM_KEY.equals(key) && isRefusedModifier(value) ?
+            0L :
+            SchemaValueSize.ofEntry(key, value) - SchemaValueSize.ofEntry(key, custom.get(key)));
     forgetUnrestoredCustomValue(key);
     return previous;
   }
@@ -891,16 +894,22 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
 
   /** {@code values} as they are set: without a type modifier that is refused, which adds nothing to the schema document. */
   private Map<String, Object> withoutRefusedModifier(final Map<String, Object> values) {
-    final Object modifier = values.get(TypeModifier.CUSTOM_KEY);
-    if (modifier == null || Objects.equals(custom.get(TypeModifier.CUSTOM_KEY), modifier))
+    if (!isRefusedModifier(values.get(TypeModifier.CUSTOM_KEY)))
       return values;
+    final Map<String, Object> fitting = new LinkedHashMap<>(values);
+    fitting.remove(TypeModifier.CUSTOM_KEY);
+    return fitting;
+  }
+
+  /** Whether {@code modifier} is a new type modifier that {@link #checkModifierFitsTheHierarchy} refuses. */
+  private boolean isRefusedModifier(final Object modifier) {
+    if (modifier == null || Objects.equals(custom.get(TypeModifier.CUSTOM_KEY), modifier))
+      return false;
     try {
       checkModifierFitsTheHierarchy(modifier);
-      return values;
+      return false;
     } catch (final SchemaException e) {
-      final Map<String, Object> fitting = new LinkedHashMap<>(values);
-      fitting.remove(TypeModifier.CUSTOM_KEY);
-      return fitting;
+      return true;
     }
   }
 

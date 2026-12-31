@@ -509,6 +509,25 @@ class LostLSMTreeIndexHeaderPageTest extends TestHelper {
         .isInstanceOf(DuplicatedKeyException.class);
   }
 
+  /** A partial index of another condition is another index: building it keeps what is known of the lost one. */
+  @Test
+  void anIndexOfAnotherConditionDoesNotReplaceTheLostPartialIndex() throws Exception {
+    database.getSchema().buildDocumentType().withName(TYPE).withTotalBuckets(1).create().createProperty("code", Type.STRING);
+    database.getSchema().getType(TYPE).createProperty("live", Type.BOOLEAN);
+    database.transaction(() -> database.getSchema().buildTypeIndex(TYPE, new String[] { "code" }).withCondition("live")
+        .withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(true).withPageSize(65_536).withIndexName("doc_live").create());
+    database.transaction(() -> database.newDocument(TYPE).set("code", "c1").set("live", true).save());
+    loseAndReopen("doc_live", true);
+
+    database.transaction(() -> database.getSchema().buildTypeIndex(TYPE, new String[] { "code" }).withCondition("live = false")
+        .withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(true).withIndexName("doc_live").create());
+    assertThat(sql("CHECK DATABASE").<Collection<String>>getProperty("incompleteIndexes")).containsExactly("doc_live");
+
+    database.command("sql", "DROP INDEX doc_live").close();
+    assertThat(sql("CHECK DATABASE FIX").<Collection<String>>getProperty("rebuiltIndexes")).contains("doc_live");
+    assertThat(((TypeIndex) database.getSchema().getIndexByName("doc_live")).getCondition()).isEqualTo("live");
+  }
+
   private File createLeftover() throws IOException {
     final File leftover = new File(getDatabasePath(),
         "Doc_0_999999999.77.262144.v" + LSMTreeIndexMutable.CURRENT_VERSION + "." + LSMTreeIndexMutable.UNIQUE_INDEX_EXT);

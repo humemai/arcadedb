@@ -2213,11 +2213,12 @@ public class LocalSchema implements Schema {
         }
         final List<String> properties = definition.getJSONArray("properties", new JSONArray()).toListOfStrings();
 
-        final boolean partial = definition.getString("where", null) != null;
+        final String condition = definition.getString("where", null);
+        final boolean partial = condition != null;
         final String manualName = definition.getString("typeIndexName", null);
         UnavailableIndex sameIndex = null;
         for (int i = firstOfType; i < result.size() && sameIndex == null; i++)
-          if (result.get(i).isSameIndexAs(manualName, partial, typeName, properties, indexType))
+          if (result.get(i).isSameIndexAs(manualName, condition, typeName, properties, indexType))
             sameIndex = result.get(i);
         if (sameIndex != null) {
           sameIndex.definitionsByFile().put(entry.getKey(), definition);
@@ -2260,7 +2261,7 @@ public class LocalSchema implements Schema {
     if (unavailable.isPartial())
       // the name of a lost index is free: what holds it now may be an index of another type or of other properties
       return lookupIndex(unavailable.name()) instanceof TypeIndex typeIndex && unavailable.isSameIndexAs(typeIndex.getName(),
-          typeIndex.getCondition() != null, typeIndex.getTypeName(), typeIndex.getPropertyNames(), typeIndex.getType()) ?
+          typeIndex.getCondition(), typeIndex.getTypeName(), typeIndex.getPropertyNames(), typeIndex.getType()) ?
           typeIndex :
           null;
     final LocalDocumentType type = getTypeOrNull(unavailable.typeName());
@@ -2363,7 +2364,7 @@ public class LocalSchema implements Schema {
       return;
     final List<UnavailableIndex> replaced = new ArrayList<>(1);
     for (final UnavailableIndex unavailable : getUnavailableIndexes())
-      if (unavailable.isSameIndexAs(index.getName(), index.getCondition() != null, index.getTypeName(), index.getPropertyNames(),
+      if (unavailable.isSameIndexAs(index.getName(), index.getCondition(), index.getTypeName(), index.getPropertyNames(),
           index.getType()))
         replaced.add(unavailable);
     if (!replaced.isEmpty())

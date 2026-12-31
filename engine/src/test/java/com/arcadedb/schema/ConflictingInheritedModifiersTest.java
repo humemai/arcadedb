@@ -234,6 +234,35 @@ class ConflictingInheritedModifiersTest extends TestHelper {
     }
   }
 
+  /** The conflict is what is told, also when there is no room for the modifier that is refused. */
+  @Test
+  void aSingleRefusedModifierIsToldAsAConflictWithoutRoomInTheSchemaDocument() {
+    declare("A", "name", "STRING", "3");
+    declare("B", "name", "STRING", "3");
+    sql("CREATE DOCUMENT TYPE C EXTENDS A, B");
+
+    final LocalDatabase local = (LocalDatabase) database;
+    final DatabaseInternal previous = local.getWrappedDatabaseInstance();
+    local.setWrappedDatabaseInstance((DatabaseInternal) Proxy.newProxyInstance(DatabaseInternal.class.getClassLoader(),
+        new Class<?>[] { DatabaseInternal.class }, (proxy, method, args) -> {
+          if ("limitsSchemaDocumentSize".equals(method.getName()))
+            return true;
+          if ("refuseSchemaDocumentSize".equals(method.getName()))
+            return (long) args[1] > 0 ? "no room" : null;
+          try {
+            return method.invoke(local, args);
+          } catch (final InvocationTargetException e) {
+            throw e.getCause();
+          }
+        }));
+    try {
+      assertThatThrownBy(() -> sql("ALTER PROPERTY A.name CUSTOM " + TypeModifier.CUSTOM_KEY + " = '500000'"))
+          .hasStackTraceContaining("Cannot give the property 'A.name'").hasStackTraceContaining("type 'B' declares it");
+    } finally {
+      local.setWrappedDatabaseInstance(previous);
+    }
+  }
+
   @Test
   void anUnchangedModifierIsNotAskedAbout() throws IOException {
     declare("A", "price", "DECIMAL", "3,2");

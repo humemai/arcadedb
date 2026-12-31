@@ -181,10 +181,11 @@ public class SaveElementStep extends AbstractExecutionStep {
             final boolean keyFromDefault = modifiableDoc.getIdentity() == null && markIndexesAwaitingDefaults(modifiableDoc,
                 cachedDefaultedKeys, awaitsDefaults);
             DuplicateKeyConflict conflict = findDuplicateKeyConflict(modifiableDoc, cachedUniqueIndexes,
-                keyFromDefault ? awaitsDefaults : null, false);
+                keyFromDefault ? awaitsDefaults : null);
             if (conflict == null && keyFromDefault) {
               completeForTheProbe(context, modifiableDoc);
-              conflict = findDuplicateKeyConflict(modifiableDoc, cachedUniqueIndexes, awaitsDefaults, true);
+              // every index again: generating a column rounds the other columns to their modifiers first
+              conflict = findDuplicateKeyConflict(modifiableDoc, cachedUniqueIndexes, null);
             }
             if (conflict != null)
               return skippedResult(modifiableDoc, conflict);
@@ -290,17 +291,15 @@ public class SaveElementStep extends AbstractExecutionStep {
    * whether a null key gets a physical index entry, not whether an all-null key is exempt from uniqueness. A
    * composite key with only SOME null components is not exempt: it is still a real key that must be probed.
    *
-   * @param awaitsDefaults the indexes whose key the save completes from a default (see {@link #markIndexesAwaitingDefaults}),
-   *                       {@code null} when there is none and every index is probed
-   * @param afterDefaults  with {@code awaitsDefaults}: {@code false} probes the indexes whose key the record holds already,
-   *                       {@code true} the other ones, once the defaults are set
+   * @param awaitsDefaults the indexes to leave out because the save completes their key from a default (see
+   *                       {@link #markIndexesAwaitingDefaults}), {@code null} to probe every index
    *
    * @return the conflicting index/RID, or {@code null} if no unique index on this type is violated
    */
   private static DuplicateKeyConflict findDuplicateKeyConflict(final MutableDocument doc, final List<TypeIndex> uniqueIndexes,
-      final boolean[] awaitsDefaults, final boolean afterDefaults) {
+      final boolean[] awaitsDefaults) {
     for (int i = 0; i < uniqueIndexes.size(); i++) {
-      if (awaitsDefaults != null && awaitsDefaults[i] != afterDefaults)
+      if (awaitsDefaults != null && awaitsDefaults[i])
         continue;
 
       final TypeIndex index = uniqueIndexes.get(i);
