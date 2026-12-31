@@ -173,6 +173,7 @@ import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
@@ -1927,6 +1928,8 @@ public class PostgresNetworkExecutor extends Thread {
       messageLanguage = null;
       multiStatementQuery = false;
       simpleQueryBlockContinues = false;
+      // the message ended the transaction of a pipeline it was sent into, unless a block is open, which is refused by itself
+      pipelineRanStatement = false;
       if (!explicitTransactionStarted)
         // A simple Query outside an explicit block is a transaction of its own, and the portals bound before it
         // end with it exactly as they do at a Sync (issue #8212)
@@ -6226,20 +6229,39 @@ public class PostgresNetworkExecutor extends Thread {
     if (name.equals(databaseName))
       throw refusal("cannot drop the currently open database", SQLSTATE_OBJECT_IN_USE);
 
+    // the drop is replicated to every server, and only the connections of this one are seen
+    if (server.getHA() != null && !statement.force())
+      throw refusal("cannot drop database \"" + name + "\" in a cluster without FORCE, as its users on the other servers cannot be "
+          + "checked: use DROP DATABASE ... WITH (FORCE)", "0A000");
+
     final DroppedDatabase dropped = new DroppedDatabase(server, name);
-    emptyDatabase(dropped, statement.force(), stopCheck);
+    final AtomicBoolean emptied = new AtomicBoolean();
+    final Runnable empty = () -> {
+      emptyDatabase(dropped, statement.force(), stopCheck);
+      emptied.set(true);
+    };
+    final ServerControlPlane controlPlane = new ServerControlPlane(server);
     try {
-      // not stopped half way: a cancel from here on is too late
-      RunningQuery.withoutCurrent(() -> new ServerControlPlane(server).dropDatabase(name));
+      // the drop itself is not stopped half way: a cancel from there on is too late
+      if (statement.force())
+        // under the drop's maintenance slot: no session is terminated for a drop that another operation refuses
+        RunningQuery.withoutCurrent(() -> controlPlane.dropDatabase(name, empty));
+      else {
+        // ahead of the slot, which a wait for other users does not hold
+        empty.run();
+        RunningQuery.withoutCurrent(() -> controlPlane.dropDatabase(name));
+      }
     } catch (final IllegalArgumentException e) {
       // another session dropped it first
       if (server.isDatabaseOfServer(name))
         throw e;
       refuseMissingDatabase(statement);
     } finally {
-      synchronized (SERVING) {
-        DROPPING.remove(dropped);
-      }
+      // only a claim of this statement: another drop of the name may hold one
+      if (emptied.get())
+        synchronized (SERVING) {
+          DROPPING.remove(dropped);
+        }
     }
   }
 

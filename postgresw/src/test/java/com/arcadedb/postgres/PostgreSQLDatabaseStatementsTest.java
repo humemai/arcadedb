@@ -21,8 +21,10 @@ package com.arcadedb.postgres;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.engine.MaintenanceCoordinator;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.server.HAServerPlugin;
 import com.arcadedb.server.ServerControlPlane;
 import com.arcadedb.server.security.ServerSecurity;
 import org.junit.jupiter.api.Test;
@@ -33,6 +35,7 @@ import org.postgresql.util.PSQLException;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.File;
+import java.lang.reflect.Proxy;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
@@ -49,6 +52,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
 
+import static com.arcadedb.postgres.PostgresWireMessages.readUntilReadyForQuery;
 import static com.arcadedb.postgres.PostgresWireMessages.readWireMessage;
 import static com.arcadedb.postgres.PostgresWireMessages.sendBind;
 import static com.arcadedb.postgres.PostgresWireMessages.sendExecute;
@@ -351,6 +355,63 @@ class PostgreSQLDatabaseStatementsTest extends PostgresWireProtocolTestBase {
 
       assertTimeoutPreemptively(Duration.ofSeconds(20), () -> execute(connection, "DROP DATABASE busy WITH (FORCE)"));
       assertThat(getServer(0).isDatabaseOfServer("busy")).isFalse();
+    }
+  }
+
+  /** The maintenance slot is taken before any session is terminated: a drop it refuses costs no client its work. */
+  @Test
+  void forceRefusedByARunningBackupTerminatesNobody() throws Exception {
+    getServer(0).createDatabase("busy", ComponentFile.MODE.READ_WRITE);
+    try (final Connection connection = connect("root", DEFAULT_PASSWORD_FOR_TESTS, getDatabaseName(), "simple");
+        final Connection other = connect("root", DEFAULT_PASSWORD_FOR_TESTS, "busy", "simple")) {
+      getServer(0).getBackupCoordinator().begin("busy", MaintenanceCoordinator.Operation.BACKUP);
+      try {
+        assertRefused(connection, "DROP DATABASE busy WITH (FORCE)", "55006", "backup");
+        assertThat(query(other, "SELECT 1")).isEqualTo("1");
+      } finally {
+        getServer(0).getBackupCoordinator().end("busy", MaintenanceCoordinator.Operation.BACKUP);
+      }
+      execute(connection, "DROP DATABASE busy WITH (FORCE)");
+      assertThat(getServer(0).isDatabaseOfServer("busy")).isFalse();
+    }
+  }
+
+  /** The sessions on the other servers of a cluster cannot be seen, so only FORCE drops a database there. */
+  @Test
+  void aClusterDropsADatabaseWithForceOnly() throws Exception {
+    getServer(0).createDatabase("shared", ComponentFile.MODE.READ_WRITE);
+    try (final Connection connection = connect("root", DEFAULT_PASSWORD_FOR_TESTS, getDatabaseName(), "simple")) {
+      final HAServerPlugin ha = getServer(0).getHA();
+      // a leader, as far as the statement asks
+      getServer(0).setHA((HAServerPlugin) Proxy.newProxyInstance(getClass().getClassLoader(),
+          new Class<?>[] { HAServerPlugin.class }, (proxy, method, args) -> "isLeader".equals(method.getName()) ? true : null));
+      try {
+        assertRefused(connection, "DROP DATABASE shared", "0A000", "WITH (FORCE)");
+        assertRefused(connection, "DROP DATABASE IF EXISTS shared", "0A000", "WITH (FORCE)");
+        assertThat(getServer(0).isDatabaseOfServer("shared")).isTrue();
+        assertThat(execute(connection, "DROP DATABASE IF EXISTS nope")).contains("skipping");
+        execute(connection, "DROP DATABASE shared WITH (FORCE)");
+        assertThat(getServer(0).isDatabaseOfServer("shared")).isFalse();
+      } finally {
+        getServer(0).setHA(ha);
+      }
+    }
+  }
+
+  /** A simple COMMIT ends the transaction of a pipeline that has sent no Sync yet. */
+  @Test
+  void aSimpleCommitEndsThePipeline() throws Exception {
+    try (final Socket socket = new Socket()) {
+      final DataOutputStream out = login(socket, getDatabaseName());
+      final DataInputStream in = new DataInputStream(socket.getInputStream());
+      sendParse(out, "", "SET application_name = 'x'");
+      sendBind(out, "", "");
+      sendExecute(out, "", 0);
+      for (final String sql : new String[] { "COMMIT", "{postgresql}CREATE DATABASE d" }) {
+        sendSimpleQuery(out, sql);
+        assertThat(readUntilReadyForQuery(in)).as(sql).noneMatch(message -> message.type() == 'E');
+      }
+      assertThat(getServer(0).isDatabaseOfServer("d")).isTrue();
     }
   }
 

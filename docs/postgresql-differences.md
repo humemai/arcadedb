@@ -153,6 +153,7 @@ A server has no database named `postgres` of its own. The test runners of Rails 
 | Options of `CREATE DATABASE` | all of them | `ENCODING` `UTF8` (another encoding is `22023`), `OWNER` the current user, `CONNECTION LIMIT -1`, or `DEFAULT` for any of them. Every other value or option is `0A000` |
 | Names | any name, cut at 63 bytes | the name is a directory of the server: a name with `/`, `\`, `..`, `*`, or `?`, the name `.`, and a reserved name are `42602`. A name is not cut |
 | Other sessions on the database that is dropped | `55006` after five seconds; `WITH (FORCE)` ends them | the same for sessions of the PostgreSQL protocol. Sessions of HTTP, Bolt, gRPC, and the other protocols are not counted, and the database is dropped under them |
+| `DROP DATABASE` in a cluster (HA) | | needs `WITH (FORCE)`, else `0A000`, also on a cluster of one server: the sessions on the other servers cannot be checked. `FORCE` ends the sessions on the leader only, and the database is dropped under the others |
 | A connection that arrives while the database is dropped | waits, then `3D000` | `57P03`, `database "d" is being dropped` |
 | A connection to a database that does not exist | `3D000`, `database "d" does not exist` | the same. Rails reads the name in the message to know that it has to create the database |
 | On a replica | `25006` | `25006`: connect to the leader |
