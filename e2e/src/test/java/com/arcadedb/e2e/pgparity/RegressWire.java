@@ -54,6 +54,8 @@ final class RegressWire implements AutoCloseable {
     String         tag;
     String         sqlState;
     String         message;
+    String         errorSchema;
+    String         errorTable;
 
     boolean failed() {
       return sqlState != null;
@@ -217,6 +219,10 @@ final class RegressWire implements AutoCloseable {
         reply.sqlState = value;
       else if (field == 'M')
         reply.message = value;
+      else if (field == 's')
+        reply.errorSchema = value;
+      else if (field == 't')
+        reply.errorTable = value;
       at = end + 1;
     }
   }

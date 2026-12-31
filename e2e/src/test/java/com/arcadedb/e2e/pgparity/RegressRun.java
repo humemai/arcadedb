@@ -60,6 +60,10 @@ final class RegressRun {
       String entry, boolean onCopy, String statement) {
   }
 
+  /** A relation by its schema and its name. */
+  private record RelationName(String schema, String name) {
+  }
+
   /** What a run of one file gave. */
   static final class FileResult {
     final String     file;
@@ -74,6 +78,19 @@ final class RegressRun {
     String failure;
     /** Whether the open transaction block of the file holds a write that was not judged. */
     private boolean blockedWrite;
+    /**
+     * The tables that blocked writes of the open transaction block changed on PostgreSQL only, and that have a deferrable unique or
+     * primary key. By schema and name, as an error of PostgreSQL gives them: the key of a table changes when a temporary table
+     * hides it.
+     */
+    private final Set<RelationName> missingKeys = new HashSet<>();
+
+    /** The transaction block that held blocked writes is over. */
+    private void forgetBlockedWrites() {
+      blockedWrite = false;
+      missingKeys.clear();
+    }
+
     /** The functions, procedures, aggregates, types and domains that a statement the side under test refused would have made (fork issue #260). */
     final Set<String> refusedDefinitions = new HashSet<>();
     /** The settings that change answers, which the server took and the side under test refused (fork issue #261). */
@@ -306,6 +323,7 @@ final class RegressRun {
         public void connect(final String user) {
           database.connect(user);
           subject.connect(user);
+          result.forgetBlockedWrites();
           subject.sync(database, database.changes());
         }
 
@@ -415,6 +433,13 @@ final class RegressRun {
         blocked = "a query of information_schema about an object that differs between the sides: " + name;
     }
 
+    // A check can run before COMMIT. Use the relation in PostgreSQL's error, not the name of a constraint in the SQL
+    // (ALL names none). Keep judging foreign keys and checks of other tables in the same transaction (fork issue #1051).
+    if (entry == null && blocked == null && word.equals("set") && tokens.size() > 1 && tokens.get(1).is("constraints")
+        && "23505".equals(expected.sqlState())
+        && result.missingKeys.contains(new RelationName(executed.errorSchema(), executed.errorTable())))
+      blocked = "checks a deferrable key after a blocked write to " + executed.errorSchema() + "." + executed.errorTable();
+
     final String serverState = expected.failed() ? expected.sqlState() : "00000";
     if (entry != null) {
       subject.setup(send, sameData);
@@ -483,14 +508,36 @@ final class RegressRun {
       result.lost.remove(OPEN_CURSOR);
       result.openCursors = 0;
     }
-    subject.sync(database, changed);
     if (result.lines.get(result.lines.size() - 1).verdict() == RegressJudge.Verdict.BLOCKED
-        && (!writes.isEmpty() || !changed.isEmpty()))
+        && (!writes.isEmpty() || !changed.isEmpty())) {
       result.blockedWrite = true;
-    // the transaction block has ended, or the statement was in none
-    if (database.transactionState() == 'I')
-      result.blockedWrite = false;
+      // what changed too: neither the words nor the plan of an EXECUTE name its table, and a write to a partitioned table names the
+      // parent, while the error names the partition
+      final Set<String> written = new LinkedHashSet<>(writes);
+      written.addAll(changed);
+      // the state before and the state after: the statement can make the table or its key itself, and can hide or drop the table
+      for (final Map<String, RegressDatabase.Table> state : List.of(before, database.tables()))
+        for (final String key : written) {
+          final RegressDatabase.Table table = state.get(key);
+          if (table != null && table.writeLimits().contains("a deferrable key"))
+            result.missingKeys.add(new RelationName(table.schema(), table.name()));
+        }
+    }
+    subject.sync(database, changed);
+    // the transaction block has ended, or the statement was in none; AND CHAIN ends it and starts the next one at once
+    if (database.transactionState() == 'I' || !expected.failed() && chains(word, tokens))
+      result.forgetBlockedWrites();
     return executed;
+  }
+
+  /** Whether the statement ends a transaction block and starts another one: {@code COMMIT AND CHAIN}, not {@code AND NO CHAIN}. */
+  private static boolean chains(final String word, final List<RegressSql.Token> tokens) {
+    if (!Set.of("commit", "end", "rollback", "abort").contains(word))
+      return false;
+    for (int i = 1; i < tokens.size(); i++)
+      if (tokens.get(i).is("chain") && tokens.get(i - 1).is("and"))
+        return true;
+    return false;
   }
 
   private static final Pattern DEFINES = Pattern.compile(

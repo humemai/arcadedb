@@ -1,6 +1,6 @@
 --
 -- The script of the self-test of the rules of the regression harness that block a statement or put it out of scope (fork issue
--- #121, class PgRegressSelfIT). It is no file of PostgreSQL. 79 statements reach the server.
+-- #121, class PgRegressSelfIT). This fixture belongs to the harness.
 --
 CREATE TABLE ruled (a int);
 CREATE RULE keep_out AS ON INSERT TO ruled DO INSTEAD NOTHING;
@@ -187,3 +187,65 @@ DROP INDEX indexed_both;
 -- the copy lacks what the language refused in the CREATE TABLE
 CREATE TABLE no_inherit (a int NOT NULL NO INHERIT);
 ALTER TABLE no_inherit ADD PRIMARY KEY (a);
+-- A copy cannot defer a unique check. The foreign key, and a new transaction, still have to be judged.
+CREATE TABLE pending_unique (i int CONSTRAINT held_unique UNIQUE DEFERRABLE INITIALLY DEFERRED);
+BEGIN;
+INSERT INTO pending_unique VALUES (3), (3);
+SET CONSTRAINTS ALL IMMEDIATE;
+ROLLBACK;
+BEGIN;
+INSERT INTO pending_unique VALUES (4), (4);
+SET CONSTRAINTS "child_p_fkey" IMMEDIATE;
+SET CONSTRAINTS held_unique IMMEDIATE;
+ROLLBACK;
+BEGIN;
+INSERT INTO child VALUES (2);
+SET CONSTRAINTS child_p_fkey IMMEDIATE;
+ROLLBACK;
+BEGIN;
+SET CONSTRAINTS ALL DEFERRED;
+set constraints all immediate;
+ROLLBACK;
+-- A table outside of public is not copied at all.
+CREATE TABLE elsewhere.held_outside (i int CONSTRAINT held_out UNIQUE DEFERRABLE INITIALLY DEFERRED);
+BEGIN;
+INSERT INTO elsewhere.held_outside VALUES (5), (5);
+SET CONSTRAINTS elsewhere.held_out IMMEDIATE;
+ROLLBACK;
+-- Only the changed rows show what an EXECUTE writes.
+PREPARE pending_insert AS INSERT INTO pending_unique VALUES (6), (6);
+BEGIN;
+EXECUTE pending_insert;
+SET CONSTRAINTS "held_unique" IMMEDIATE;
+ROLLBACK;
+-- The error names the partition, the statement names the parent.
+CREATE TABLE parted_unique (i int CONSTRAINT held_part UNIQUE DEFERRABLE INITIALLY DEFERRED) PARTITION BY LIST (i);
+CREATE TABLE parted_unique_1 PARTITION OF parted_unique FOR VALUES IN (7);
+BEGIN;
+INSERT INTO parted_unique VALUES (7), (7);
+SET CONSTRAINTS held_part IMMEDIATE;
+ROLLBACK;
+-- A temporary table of the same name hides the written table before the check.
+BEGIN;
+INSERT INTO pending_unique VALUES (8), (8);
+CREATE TEMP TABLE pending_unique (x int);
+SET CONSTRAINTS public.held_unique IMMEDIATE;
+ROLLBACK;
+-- The blocked statement makes the table that it writes.
+CREATE FUNCTION make_pending() RETURNS int LANGUAGE plpgsql AS $$ BEGIN CREATE TABLE made_unique (i int CONSTRAINT held_made UNIQUE DEFERRABLE INITIALLY DEFERRED); INSERT INTO made_unique VALUES (9), (9); RETURN 1; END; $$;
+BEGIN;
+SELECT make_pending();
+SET CONSTRAINTS held_made IMMEDIATE;
+ROLLBACK;
+-- The blocked statement gives a table that is there already the key that it breaks.
+CREATE TABLE late_key (i int);
+CREATE FUNCTION add_key() RETURNS int LANGUAGE plpgsql AS $$ BEGIN ALTER TABLE late_key ADD CONSTRAINT held_late UNIQUE (i) DEFERRABLE INITIALLY DEFERRED; INSERT INTO late_key VALUES (11), (11); RETURN 1; END; $$;
+BEGIN;
+SELECT add_key();
+SET CONSTRAINTS held_late IMMEDIATE;
+ROLLBACK;
+-- The transaction that AND CHAIN starts holds no blocked write.
+BEGIN;
+INSERT INTO pending_unique VALUES (10), (10);
+ROLLBACK AND CHAIN;
+commit and no chain;
