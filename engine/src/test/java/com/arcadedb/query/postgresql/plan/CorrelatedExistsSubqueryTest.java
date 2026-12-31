@@ -102,6 +102,56 @@ class CorrelatedExistsSubqueryTest extends TestHelper {
         .satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).as(e.getMessage()).isEqualTo("0A000"));
   }
 
+  /** A {@code LIMIT} of one or more does not change whether the subquery finds a row (fork issue #1078). */
+  @ParameterizedTest
+  @ValueSource(strings = { "LIMIT 1", "LIMIT 5", "ORDER BY b.g LIMIT 1", "FETCH FIRST 1 ROW ONLY" })
+  void aLimitOfOneOrMoreDoesNotChangeTheAnswer(final String limit) {
+    final String subquery = "EXISTS (SELECT 1 FROM b WHERE b.g = a.g " + limit + ")";
+    assertThat(values("SELECT x FROM a WHERE " + subquery + " ORDER BY x")).containsExactly("2");
+    assertThat(values("SELECT x FROM a WHERE NOT " + subquery + " ORDER BY x")).containsExactly("1", "3");
+    assertThat(values("SELECT " + subquery + " AS x FROM a ORDER BY a.x")).containsExactly("false", "true", "false");
+  }
+
+  /** A {@code LIMIT} of zero or an {@code OFFSET} can change the answer: refused, never ignored. */
+  @ParameterizedTest
+  @ValueSource(strings = { "LIMIT 0", "OFFSET 1", "LIMIT 1 OFFSET 1" })
+  void anyOtherLimitOrOffsetIsRefused(final String limit) {
+    final String statement = "SELECT x FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.g = a.g " + limit + ") ORDER BY x";
+    assertThatThrownBy(() -> values(statement)).as(statement)
+        .satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).as(e.getMessage()).isEqualTo("0A000"));
+  }
+
+  @Test
+  void aBoundConstantInTheItemsIsAnsweredWithALimit() {
+    try (final ResultSet resultSet = database.query("postgresql",
+        "SELECT x FROM a WHERE EXISTS (SELECT $1 AS y FROM b WHERE b.g = a.g LIMIT 1) ORDER BY x", 1)) {
+      assertThat(String.valueOf((Object) resultSet.next().getProperty("x"))).isEqualTo("2");
+      assertThat(resultSet.hasNext()).isFalse();
+    }
+  }
+
+  /** What would make another answer than the rows that the equalities find is refused, with a LIMIT that is left out too. */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "SELECT 1 FROM b WHERE b.g = a.g ORDER BY count(*) LIMIT 1",
+      "SELECT 1 FROM b WHERE b.g = a.g ORDER BY count(*)",
+      "SELECT 1 + generate_series(1, 0) FROM b WHERE b.g = a.g LIMIT 1",
+      "SELECT 1 FROM b WHERE b.g = a.g ORDER BY generate_series(1, 0) LIMIT 1",
+      "SELECT regexp_matches('x', 'y') FROM b WHERE b.g = a.g LIMIT 1",
+      "SELECT 1 FROM b WHERE b.g = a.g LIMIT 9223372036854775808" })
+  void aSubqueryThatIsNotItsMatchingRowsIsRefused(final String subquery) {
+    final String statement = "SELECT x FROM a WHERE EXISTS (" + subquery + ") ORDER BY x";
+    assertThatThrownBy(() -> values(statement)).as(statement).satisfies(
+        e -> assertThat(PostgreSQLErrors.sqlState(e)).as(e.getMessage()).isIn("0A000", "22003"));
+  }
+
+  /** A column or a constant in the items and in ORDER BY leaves the LIMIT as harmless as SELECT 1 does. */
+  @ParameterizedTest
+  @ValueSource(strings = { "SELECT * FROM b WHERE b.g = a.g LIMIT 1", "SELECT b.g, 'x', NULL, true FROM b WHERE b.g = a.g ORDER BY 1 LIMIT 1" })
+  void plainItemsAreAnsweredWithALimit(final String subquery) {
+    assertThat(values("SELECT x FROM a WHERE EXISTS (" + subquery + ") ORDER BY x")).containsExactly("2");
+  }
+
   private List<String> values(final String statement) {
     final List<String> values = new ArrayList<>();
     try (final ResultSet resultSet = database.query("postgresql", statement)) {
