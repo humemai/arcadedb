@@ -5876,6 +5876,7 @@ public class PostgresNetworkExecutor extends Thread {
     return new PostgresSessionSettings.Assignment(paramName, value, local);
   }
 
+  private static final Pattern READ_WRITE_MODE = Pattern.compile("\\bREAD\\s+WRITE\\b", Pattern.CASE_INSENSITIVE);
   private static final Pattern SET_TRANSACTION = Pattern.compile("\\s*SET\\s+TRANSACTION\\s+([A-Za-z,\\s]+?)[\\s;]*",
       Pattern.CASE_INSENSITIVE);
 
@@ -5893,8 +5894,10 @@ public class PostgresNetworkExecutor extends Thread {
       if (modes.matches()) {
         final PostgresTransactionStatement begin = PostgresTransactionStatement.parseOfLanguage(
             "BEGIN " + modes.group(1).toUpperCase(Locale.ENGLISH));
-        if (begin != null && begin.readOnly)
-          return new PostgresSessionSettings.Assignment(PostgresSessionSettings.READ_ONLY_BLOCK,
+        final boolean readWrite = begin != null && !begin.readOnly && READ_WRITE_MODE.matcher(modes.group(1)).find();
+        if (begin != null && (begin.readOnly || readWrite))
+          return new PostgresSessionSettings.Assignment(
+              readWrite ? PostgresSessionSettings.READ_WRITE_BLOCK : PostgresSessionSettings.READ_ONLY_BLOCK,
               begin.isolation == null ? null : begin.isolation.name().replace('_', ' ').toLowerCase(Locale.ENGLISH), false);
       }
     }

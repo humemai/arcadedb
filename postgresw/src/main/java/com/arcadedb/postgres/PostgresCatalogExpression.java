@@ -81,15 +81,22 @@ abstract class PostgresCatalogExpression {
   static final String KEYS_AS_TEXT = "::keys_text";
 
   /** Whether {@code operand::castType} is the text of the key columns of a constraint, the one cast that changes a value. */
-  private static final Pattern INTEGER_ARRAY = Pattern.compile("\\{(-?\\d{1,18}(,-?\\d{1,18})*)?}");
+  private static final Pattern INTEGER = Pattern.compile("-?\\d{1,18}");
 
   /** The elements of an array of integers written as PostgreSQL prints it, {@code {1,2}}, or null for any other value. */
   private static List<Object> integerArray(final Object value) {
-    if (!(value instanceof String text) || !INTEGER_ARRAY.matcher(text).matches())
+    if (!(value instanceof String text) || !text.startsWith("{") || !text.endsWith("}"))
       return null;
     final List<Object> elements = new ArrayList<>();
     if (text.length() > 2)
-      for (final String element : text.substring(1, text.length() - 1).split(",")) {
+      // one element at a time: a pattern that repeats a group overflows the stack on thousands of OIDs
+      for (final String element : text.substring(1, text.length() - 1).split(",", -1)) {
+        if ("NULL".equals(element)) {
+          elements.add(null);
+          continue;
+        }
+        if (!INTEGER.matcher(element).matches())
+          return null;
         final long number = Long.parseLong(element);
         elements.add(number == (int) number ? (Object) (int) number : number);
       }
@@ -2244,7 +2251,7 @@ abstract class PostgresCatalogExpression {
     /** Whether the array type just consumed, {@code name[]}, holds integers. */
     private boolean integerElements() {
       final String element = position < 3 ? "" : tokens.get(position - 3).text.toLowerCase(Locale.ENGLISH);
-      return element.equals("oid") || element.equals("int2") || element.equals("int4") || element.equals("int8")
+      return element.equals("oid") || element.equals("int") || element.equals("int2") || element.equals("int4") || element.equals("int8")
           || element.equals("integer") || element.equals("smallint") || element.equals("bigint");
     }
 

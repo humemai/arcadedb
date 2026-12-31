@@ -5676,13 +5676,14 @@ public class PostgresCatalog {
 
     @Override
     public Object column(final String qualifier, final String name) {
-      if ("tableoid".equalsIgnoreCase(name))
-        return tableOid(qualifier);
+      final boolean systemColumn = "tableoid".equalsIgnoreCase(name);
       if (qualifier != null) {
         final int index = entryIndex(from, qualifier);
         if (index < 0)
           return outerColumn(from, outer, qualifier, name);
         final Map<String, Object> columns = row.columnsOf(from, index);
+        if (systemColumn && (columns == null || !columns.containsKey(name)))
+          return tableOid(index);
         if (columns == null || !columns.containsKey(name) || row.isAmbiguous(columns, name))
           return PostgresCatalogExpression.UNKNOWN;
         return nulled != null && nulled[index] ? null : columns.get(name);
@@ -5698,21 +5699,19 @@ public class PostgresCatalog {
           return nulled != null && nulled[i] ? null : columns.get(name);
         }
       }
+      if (systemColumn && from.size() == 1) {
+        final Object oid = tableOid(0);
+        if (oid != PostgresCatalogExpression.UNKNOWN)
+          return oid;
+      }
       return outer != null ? outer.column(null, name) : PostgresCatalogExpression.UNKNOWN;
     }
 
     /**
      * {@code tableoid} of a catalog relation: the OID of the relation itself, which {@code pg_dump} reads beside every
-     * {@code oid}. A system column, so no {@code *} lists it. UNKNOWN where the name reads anything else, or several relations.
+     * {@code oid}. A system column, so no {@code *} lists it. UNKNOWN for an entry that is no catalog relation.
      */
-    private Object tableOid(final String qualifier) {
-      int index = -1;
-      if (qualifier != null)
-        index = entryIndex(from, qualifier);
-      else if (from.size() == 1)
-        index = 0;
-      if (index < 0)
-        return qualifier != null && outer != null ? outer.column(qualifier, "tableoid") : PostgresCatalogExpression.UNKNOWN;
+    private Object tableOid(final int index) {
       final FromEntry entry = from.get(index);
       final Integer oid = entry.derived != null || entry.function != null ? null : CATALOG_RELATION_OIDS.get(entry.relation);
       if (oid == null)
@@ -5870,7 +5869,7 @@ public class PostgresCatalog {
             ? PostgresCatalogExpression.UNKNOWN
             : arguments.get(0) == null ? null
             : arguments.get(0) instanceof List<?> list
-                ? list.stream().filter(element -> !Objects.equals(element, arguments.get(1))).toList()
+                ? list.stream().filter(element -> !sameElement(element, arguments.get(1))).toList()
                 : PostgresCatalogExpression.UNKNOWN;
         // NULL is what PostgreSQL answers for an object with no comment. Only the language keeps comments (fork issue #852).
         case "shobj_description" -> null;
@@ -6099,6 +6098,11 @@ public class PostgresCatalog {
         if (notNull.oid() == oid.intValue())
           return "NOT NULL " + CheckClause.written(notNull.constraint().column());
       return null;
+    }
+
+    private static boolean sameElement(final Object element, final Object removed) {
+      return element instanceof Number left && removed instanceof Number right
+          ? Double.compare(left.doubleValue(), right.doubleValue()) == 0 : Objects.equals(element, removed);
     }
 
     /**

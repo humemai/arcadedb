@@ -172,6 +172,9 @@ final class PostgresSessionSettings {
   /** The name of the assignment of {@code SET TRANSACTION ... READ ONLY}, which no parameter has. */
   static final String READ_ONLY_BLOCK = "@read_only_block";
 
+  /** The name of the assignment of {@code SET TRANSACTION ... READ WRITE}, which no parameter has either. */
+  static final String READ_WRITE_BLOCK = "@read_write_block";
+
   /** pg_dump sets it to {@code view, foreign-table}: the language then reads no view. There is no foreign table. */
   private static final String RESTRICT_RELATION_KIND = "restrict_nonsystem_relation_kind";
 
@@ -315,6 +318,15 @@ final class PostgresSessionSettings {
       if (assignment.value() != null)
         set("transaction_isolation", assignment.value(), false);
       readOnlyBlock.run();
+      return;
+    }
+    if (READ_WRITE_BLOCK.equals(assignment.name())) {
+      // PostgreSQL allows it before the first query of the block; this server cannot take the refusal of writes back
+      if (transactionReadOnly)
+        throw new SettingException("a read-only transaction cannot be made read-write again: send ROLLBACK, then BEGIN",
+            SQLSTATE_FEATURE_NOT_SUPPORTED);
+      if (assignment.value() != null)
+        set("transaction_isolation", assignment.value(), false);
       return;
     }
     if (assignment.name() == null)
