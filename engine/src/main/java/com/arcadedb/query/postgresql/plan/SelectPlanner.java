@@ -3986,7 +3986,7 @@ public class SelectPlanner {
 
   // ---- grouping ----
 
-  /** Whether the expression is a column or a constant. */
+  /** Whether the expression is a column, a constant, or a parameter, which Django binds for its 1 with server-side binding. */
   private static boolean isPlain(final Expression expression) {
     return switch (expression) {
       case Expression.ColumnRef column -> true;
@@ -3995,6 +3995,7 @@ public class SelectPlanner {
       case Expression.StringLiteral literal -> true;
       case Expression.BooleanLiteral literal -> true;
       case Expression.NullLiteral literal -> true;
+      case Expression.ParameterRef parameter -> true;
       default -> false;
     };
   }

@@ -121,6 +121,15 @@ class CorrelatedExistsSubqueryTest extends TestHelper {
         .satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).as(e.getMessage()).isEqualTo("0A000"));
   }
 
+  @Test
+  void aBoundConstantInTheItemsIsAnsweredWithALimit() {
+    try (final ResultSet resultSet = database.query("postgresql",
+        "SELECT x FROM a WHERE EXISTS (SELECT $1 AS y FROM b WHERE b.g = a.g LIMIT 1) ORDER BY x", 1)) {
+      assertThat(String.valueOf((Object) resultSet.next().getProperty("x"))).isEqualTo("2");
+      assertThat(resultSet.hasNext()).isFalse();
+    }
+  }
+
   /** What would make another answer than the rows that the equalities find is refused, with a LIMIT that is left out too. */
   @ParameterizedTest
   @ValueSource(strings = {
