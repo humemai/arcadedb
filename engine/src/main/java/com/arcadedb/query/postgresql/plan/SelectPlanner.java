@@ -1821,9 +1821,12 @@ public class SelectPlanner {
 
     // a LIMIT of one or more leaves the answer as it is, since EXISTS asks for a first row only, and Django writes LIMIT 1 in every
     // EXISTS (fork issue #1078)
-    // a number that is no bigint is refused by the planning of the LIMIT, so it is not left out unread
+    // The items and ORDER BY are left out below without being planned, so only plain ones are taken with a LIMIT: a function there
+    // could return no row. A number that is no bigint is refused by the planning of the LIMIT, and is not left out either
     final boolean limited = select.limit() != null && !(select.limit() instanceof Expression.IntegerLiteral literal
-        && literal.value().signum() > 0 && literal.value().bitLength() < Long.SIZE);
+        && literal.value().signum() > 0 && literal.value().bitLength() < Long.SIZE
+        && select.items().stream().allMatch(item -> !(item instanceof SelectItem.Projection projection) || isPlain(projection.expression()))
+        && select.orderBy().stream().allMatch(item -> isPlain(item.expression())));
     if (!select.groupBy().isEmpty() || select.having() != null || limited || select.offset() != null)
       throw new PostgreSQLFeatureNotSupportedException("A correlated EXISTS with GROUP BY, HAVING, LIMIT or OFFSET is not supported");
     if (!select.distinctOn().isEmpty())
@@ -3982,6 +3985,19 @@ public class SelectPlanner {
   }
 
   // ---- grouping ----
+
+  /** Whether the expression is a column or a constant. */
+  private static boolean isPlain(final Expression expression) {
+    return switch (expression) {
+      case Expression.ColumnRef column -> true;
+      case Expression.IntegerLiteral literal -> true;
+      case Expression.DecimalLiteral literal -> true;
+      case Expression.StringLiteral literal -> true;
+      case Expression.BooleanLiteral literal -> true;
+      case Expression.NullLiteral literal -> true;
+      default -> false;
+    };
+  }
 
   private static boolean callsSetReturning(final Expression expression) {
     if (expression instanceof Expression.FunctionCall call && TableFunction.isSetReturning(call))

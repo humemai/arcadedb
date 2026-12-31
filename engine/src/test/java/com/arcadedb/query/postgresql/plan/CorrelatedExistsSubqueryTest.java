@@ -127,11 +127,20 @@ class CorrelatedExistsSubqueryTest extends TestHelper {
       "SELECT 1 FROM b WHERE b.g = a.g ORDER BY count(*) LIMIT 1",
       "SELECT 1 FROM b WHERE b.g = a.g ORDER BY count(*)",
       "SELECT 1 + generate_series(1, 0) FROM b WHERE b.g = a.g LIMIT 1",
+      "SELECT 1 FROM b WHERE b.g = a.g ORDER BY generate_series(1, 0) LIMIT 1",
+      "SELECT regexp_matches('x', 'y') FROM b WHERE b.g = a.g LIMIT 1",
       "SELECT 1 FROM b WHERE b.g = a.g LIMIT 9223372036854775808" })
   void aSubqueryThatIsNotItsMatchingRowsIsRefused(final String subquery) {
     final String statement = "SELECT x FROM a WHERE EXISTS (" + subquery + ") ORDER BY x";
     assertThatThrownBy(() -> values(statement)).as(statement).satisfies(
         e -> assertThat(PostgreSQLErrors.sqlState(e)).as(e.getMessage()).isIn("0A000", "22003"));
+  }
+
+  /** A column or a constant in the items and in ORDER BY leaves the LIMIT as harmless as SELECT 1 does. */
+  @ParameterizedTest
+  @ValueSource(strings = { "SELECT * FROM b WHERE b.g = a.g LIMIT 1", "SELECT b.g, 'x', NULL, true FROM b WHERE b.g = a.g ORDER BY 1 LIMIT 1" })
+  void plainItemsAreAnsweredWithALimit(final String subquery) {
+    assertThat(values("SELECT x FROM a WHERE EXISTS (" + subquery + ") ORDER BY x")).containsExactly("2");
   }
 
   private List<String> values(final String statement) {
