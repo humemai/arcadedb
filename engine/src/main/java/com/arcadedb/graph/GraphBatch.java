@@ -47,6 +47,7 @@ import com.arcadedb.index.IndexMaintenanceSuspension;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.executor.QueryHeapBudget;
 import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.schema.CheckConstraint;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.LocalDocumentType;
@@ -1229,7 +1230,9 @@ public class GraphBatch implements AutoCloseable {
   }
 
   private boolean typeAppliesSchemaToEmptyEdge(final String edgeTypeName) {
-    return emptyEdgeSchemaCache.computeIfAbsent(edgeTypeName, name -> edgeType(name).findPropertyAppliedToEmptyRecord() != null);
+    return emptyEdgeSchemaCache.computeIfAbsent(edgeTypeName, name -> edgeType(name).findPropertyAppliedToEmptyRecord() != null
+        // fork issue #227: an edge with no record would escape the check constraints of its type
+        || CheckConstraint.declaredOn(edgeType(name)));
   }
 
   /** The edge type {@code name}, or a clear refusal for a name that is missing or not an edge type. */
@@ -1838,8 +1841,11 @@ public class GraphBatch implements AutoCloseable {
     // place that honors Property.isExternal(): an EXTERNAL value written that way is stored INLINE and the paired bucket stays
     // empty, silently breaking the contract of small primary records (issue #9814). Such a type takes the ordinary save() path,
     // the one a multi-type flush already takes.
+    // a partial index asks its condition of the record, which only the ordinary save() path does.
     // So does a type whose records hold properties a module computes: only a save sets them (issue #12592).
-    if (singleBucket && (bucketTypeFlags.get(firstBucket) & (TYPE_DECLARES_EXTERNAL | TYPE_DERIVES_PROPERTIES)) == 0) {
+    if (singleBucket && (bucketTypeFlags.get(firstBucket) & (TYPE_DECLARES_EXTERNAL | TYPE_DERIVES_PROPERTIES)) == 0
+        && database.getSchema().getTypeByBucketId(firstBucket).getPolymorphicBucketIndexByBucketId(firstBucket, null).stream()
+        .noneMatch(index -> index.getCondition() != null)) {
       // Asked again before the buffer is serialized: the user bound to the thread when the edges were buffered is not
       // necessarily the one flushing them
       database.checkPermissionsOnFile(firstBucket, SecurityDatabaseUser.ACCESS.CREATE_RECORD);

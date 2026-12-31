@@ -161,6 +161,18 @@ class ProductionModeErrorBodyIT extends BaseGraphServerTest {
     assertThat(errorBodyOf(get).getString("detail")).contains("Variable 'm' not defined");
   }
 
+  // Regression: fork issue #913
+  @Test
+  void aPostgreSQLStatementThatDoesNotParseIsAnsweredInFullInProductionMode() throws Exception {
+    final JSONObject body = errorBodyOf(post("postgresql", "SELEC 1"));
+
+    assertThat(body.getString("sqlState")).isEqualTo("42601");
+    assertThat(body.getString("detail")).contains("SELEC");
+
+    // what fails while the statement runs stays concealed
+    assertThat(errorBodyOf(post("postgresql", "SELECT 1 / 0")).has("detail")).isFalse();
+  }
+
   // Regression: #15765
   // A refusal worded while the statement RUNS can quote what it read: point() names the stored crs, and stays concealed
   @Test

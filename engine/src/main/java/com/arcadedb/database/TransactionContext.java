@@ -66,6 +66,7 @@ import com.arcadedb.query.sql.executor.QueryHeapTracker;
 import com.arcadedb.schema.CreatorScope;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
+import com.arcadedb.schema.ForeignKey;
 import com.arcadedb.schema.FullTextIndexMetadata;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.LocalSchema;
@@ -86,6 +87,7 @@ import java.util.*;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.stream.Collectors;
 
@@ -167,6 +169,8 @@ public class TransactionContext implements Transaction {
    * are a different record, handed out by a scan as a document rather than skipped as somebody's content.
    */
   public static final byte SLOT_KIND_CHUNK_COLLAPSED_TO_PLACEHOLDER_CONTENT = 6;
+  /** A further chunk of a multi-page record, written into a free slot of an existing page: only ever an insert (fork issue #956). */
+  public static final byte SLOT_KIND_NEXT_CHUNK              = 7;
 
   private final DatabaseInternal                     database;
   private final Map<Integer, Integer>                newPageCounters       = new ConcurrentHashMap<>();
@@ -464,6 +468,8 @@ public class TransactionContext implements Transaction {
    * transaction back and re-begins it.
    */
   private       long                                 commitCount           = 0;
+  // see disownCommitsSince()
+  private       long                                 disownedCommits       = 0;
   // Writes of this context's blocks that another node committed: statements a replica forwarded to the leader (issue #12635). Kept
   // apart from commitCount because the two answer different questions: both make a block unsafe to replay, but only a local commit
   // publishes the writes buffered HERE, which the async worker's shared batch must otherwise keep tracking (see getLocalCommitCount)
@@ -474,6 +480,7 @@ public class TransactionContext implements Transaction {
   // Schema changes of this context's blocks (issue #14550): a schema statement is not part of the transaction, so no rollback takes it
   // back and a block that made one is unsafe to replay. Kept apart from commitCount for the reason above: no buffered write was published
   private       long                                 schemaChanges                = 0;
+  private       long                                 ownSchemaChanges                = 0;
   // The edges of unidirectional types this context's transactions created or deleted, for the queries that read their
   // incoming side (issue #8625). Created on the first such change; outlives the transaction, like the context.
   private       UnidirectionalEdgeChanges            unidirectionalEdgeChanges;
@@ -520,6 +527,8 @@ public class TransactionContext implements Transaction {
   private       long                                 indexRegistrationSequenceAtBegin;
   // #10588: the indexes an index build already queued this transaction's writes for, which the commit must not queue again
   private       Set<Long>                            indexesReconciled;
+  // fork issue #1017: the sequences of the foreign keys this transaction added itself, whose tables it can have written before
+  private       Set<Long>                            foreignKeysAdded;
   // #10588: for each bucket this transaction has written to, the index registration sequence when it first wrote there. An index
   // bound after that write owes the write an entry; one bound before it does not. lastNotedBucket spares the lookup for a run of
   // writes into one bucket, the common case; it is reset wherever the map is (begin() and reset(), which a rollback reaches)
@@ -587,6 +596,12 @@ public class TransactionContext implements Transaction {
   /** The page whose copy takes {@link #spareBuffer}, set and cleared with it. */
   private       PageId                               spareBufferPageId;
   private       StatementSavepoint                   pooledStatement;
+  // The journal of the running statement. `statement` is the journal that records now: this one, else the newest savepoint's
+  private       StatementSavepoint                   running;
+  // The savepoints of the caller, oldest first, and journal objects to use again: null until the context has had one
+  private       ArrayList<Savepoint>                 savepoints;
+  private       ArrayList<StatementSavepoint>        spareJournals;
+  private       long                                 undoEpoch;
   private       int                                  statementJournalLimit;
   /**
    * The write refusal ({@link LocalDatabase#refuseWrites}) in force when this transaction began, or {@code null}
@@ -639,6 +654,11 @@ public class TransactionContext implements Transaction {
   private       Thread                               afterCompletionOwner        = null;
   // Issue #11937: work that reads what the transaction is about to commit, run when the commit starts, see addBeforeCommitCallbackIfAbsent()
   private       Map<String, Runnable>                beforeCommitCallbacks       = null;
+  // Fork issue #292: the checks a query language runs inside the commit, under its file locks, see commitCheck()
+  private       Map<String, CommitCheck>             commitChecks                = null;
+  // Fork issue #958: what SET CONSTRAINTS said of all constraints, and after that of those it named
+  private       Boolean                              allConstraintsDeferred      = null;
+  private       Map<String, Boolean>                 constraintModes             = null;
   // Read by begin() on the thread that runs the callbacks, which is the one that sets it
   private       boolean                              runningAfterCompletion      = false;
   // Issue #12251: a commit that runs the callbacks its transaction owes somewhere else than where the transaction concludes, see
@@ -841,7 +861,15 @@ public class TransactionContext implements Transaction {
    * committed for it and the schema changes made under it
    */
   public long getCommitCount() {
-    return commitCount + writesCommittedByAnotherNode + nestedBlockCommits + schemaChanges;
+    return commitCount + writesCommittedByAnotherNode + nestedBlockCommits + schemaChanges - disownedCommits;
+  }
+
+  /**
+   * Takes out of {@link #getCommitCount()} what was added to it since {@code commitCount} was read from it, by the engine's own
+   * clean-up after a transaction that did not commit, such as taking back a schema change: none of it is work of the caller's.
+   */
+  public void disownCommitsSince(final long commitCount) {
+    disownedCommits += getCommitCount() - commitCount;
   }
 
   /**
@@ -918,6 +946,14 @@ public class TransactionContext implements Transaction {
    */
   public void reportSchemaChange() {
     ++schemaChanges;
+  }
+
+  /**
+   * As {@link #reportSchemaChange()}, for a change that the caller takes back itself, in the {@code after} of
+   * {@link #rollbackToSavepoint(String, Runnable)}: a rollback to a savepoint without one is refused.
+   */
+  public void reportOwnSchemaChange() {
+    ++ownSchemaChanges;
   }
 
   /**
@@ -1274,13 +1310,14 @@ public class TransactionContext implements Transaction {
   /**
    * Call it when an operation of several writes fails after the first one. What it wrote is in the transaction, so a caller that handles
    * the failure and commits would store half of the operation, such as an edge record that no vertex lists. The commit is refused instead,
-   * as after a delete that was refused halfway. A statement is taken back to its savepoint by the layer that runs it.
+   * as after a delete that was refused halfway. A statement is taken back to its savepoint by the layer that runs it, and a rollback to a
+   * savepoint of the transaction lifts the refusal with the half it takes back.
    */
   public void failedHalfway(final String operation, final Throwable cause) {
-    if (statement == null)
+    if (running == null)
       setRollbackOnly(operation + " failed after a part of it was written (" + cause.getClass().getSimpleName() + ")");
     else
-      statement.nestedStatementFailed(cause);
+      running.nestedStatementFailed(cause);
   }
 
   /** Why {@link #commit1stPhase(boolean)} will refuse this transaction, or {@code null} when it will not. */
@@ -1364,14 +1401,269 @@ public class TransactionContext implements Transaction {
   public StatementSavepoint beginStatement() {
     if (statementDepth++ == 0 && status == STATUS.BEGUN)
       ++statementsBegun;
-    if (statement != null || status != STATUS.BEGUN || statementJournalLimit <= 0)
+    if (running != null || status != STATUS.BEGUN || statementJournalLimit <= 0)
       return null;
     StatementSavepoint savepoint = pooledStatement;
     if (savepoint == null)
       pooledStatement = savepoint = new StatementSavepoint(this);
-    savepoint.begin(statementJournalLimit);
-    statement = savepoint;
+    // under a savepoint the journal below takes this one over, so it must not stop short
+    savepoint.begin(topSavepointJournal() != null ? Integer.MAX_VALUE : statementJournalLimit);
+    running = statement = savepoint;
     return savepoint;
+  }
+
+  // ------------------------------------------------------------------------------------------------------------------------------
+  // SAVEPOINTS OF THE CALLER
+  // ------------------------------------------------------------------------------------------------------------------------------
+
+  private static final int MAX_SPARE_JOURNALS = 8;
+
+  private record Savepoint(String name, StatementSavepoint journal, long schemaChanges, long ownSchemaChanges,
+      String rollbackOnlyReason, LinkedHashMap<Object, Runnable> undos) {
+  }
+
+  /**
+   * Sets a savepoint: {@link #rollbackToSavepoint} takes the records and the index entries of the transaction back to this moment.
+   * Schema changes are not taken back here: after a schema statement that was reported (see {@link #reportSchemaChange()}) the
+   * rollback is refused; a query language that reports none takes its own back. One made through the Java schema API
+   * is not noticed.
+   * Savepoints stack and a name may repeat, the newest one being meant. There is no limit on their number or on what is changed
+   * under them: what it takes to undo the changes is memory of the transaction, like the pages it writes, held until the savepoint
+   * is released or the transaction ends.
+   * <p>
+   * A record whose type has EXTERNAL properties and was already updated by the transaction cannot be kept: once it is read or
+   * changed again under a savepoint, that savepoint and the older ones cannot be rolled back to (a failed statement has the same limit).
+   *
+   * @throws TransactionException when the transaction is not begun, or a statement is running in it
+   */
+  public void setSavepoint(final String name) {
+    checkSavepointCall();
+    if (savepoints == null) {
+      savepoints = new ArrayList<>(4);
+      spareJournals = new ArrayList<>(4);
+    }
+    final StatementSavepoint journal = spareJournals.isEmpty() ?
+        new StatementSavepoint(this) :
+        spareJournals.removeLast();
+    journal.begin(Integer.MAX_VALUE);
+    savepoints.add(new Savepoint(name, journal, schemaChanges, ownSchemaChanges, rollbackOnlyReason, new LinkedHashMap<>(0)));
+    statement = journal;
+    // the object queued for the commit is the only copy of its update, and the caller may hold it and change it
+    if (updatedRecords != null)
+      for (final Record queued : updatedRecords.values())
+        if (queued instanceof MutableDocument document) {
+          document.watchForSavepoint();
+          if (document.canChangeUnseen())
+            journal.recordObtained(document.getIdentity(), document, true);
+        }
+  }
+
+  /**
+   * Takes back what the transaction changed in records and index entries since the savepoint, which stays; the ones set after it are
+   * gone. A refusal to commit that arose since the savepoint goes too, one set by {@link #setRollbackOnly} included. A record object
+   * the caller still holds is not promised to hold the old values: read the record again. Work registered
+   * to run when the commit starts stays registered (see {@link #addBeforeCommitCallbackIfAbsent}), and events already fired are not taken back.
+   *
+   * @throws TransactionException when there is no such savepoint, or it cannot be rolled back to exactly (the schema changed after
+   *                              it, for one): nothing is changed then. Also when the undo failed halfway: the transaction is then
+   *                              rollback-only
+   */
+  public void rollbackToSavepoint(final String name) {
+    rollbackToSavepoint(name, null);
+  }
+
+  /**
+   * As {@link #rollbackToSavepoint(String)}, then runs {@code after} before the savepoint journals again: for what takes back
+   * changes that are not journaled, such as those of the schema, and needs the records back first. What it does to the
+   * transaction is not taken back by a later rollback to the savepoint. What it throws leaves the savepoint set.
+   */
+  public void rollbackToSavepoint(final String name, final Runnable after) {
+    checkSavepointCall();
+    final int found = findSavepoint(name);
+    final Savepoint target = savepoints.get(found);
+    final String refusal = "Cannot roll back to savepoint '" + name + "': ";
+    if (schemaChanges != target.schemaChanges || after == null && ownSchemaChanges != target.ownSchemaChanges)
+      throw new TransactionException(refusal + "the schema changed after it");
+    for (int i = savepoints.size() - 1; i >= found; i--) {
+      final StatementSavepoint journal = savepoints.get(i).journal;
+      if (!journal.isRestorable())
+        throw new TransactionException(refusal + (journal.getUnrestorableReason() != null ?
+            journal.getUnrestorableReason() :
+            "what it journaled is not complete"));
+    }
+
+    // the undo goes through the methods that journal, and must not journal itself
+    statement = null;
+    edgeListHeadMergeRefused = true;
+    // first, so that an undo that fails halfway can still set its own
+    rollbackOnlyReason = target.rollbackOnlyReason;
+    boolean undoFailed = false;
+    // the newest first: a page logged twice ends with its older bytes
+    for (int i = savepoints.size() - 1; i >= found; i--) {
+      final StatementSavepoint journal = savepoints.get(i).journal;
+      journal.rollback();
+      undoFailed |= journal.hasUndoFailed();
+      journal.end(false);
+      // what the caller keeps outside the transaction, newest first too
+      final LinkedHashMap<Object, Runnable> undos = savepoints.get(i).undos;
+      final Runnable[] newestFirst = undos.values().toArray(new Runnable[0]);
+      undos.clear();
+      for (int u = newestFirst.length - 1; u >= 0; u--)
+        newestFirst[u].run();
+      if (i > found) {
+        savepoints.remove(i);
+        spare(journal);
+      }
+    }
+    try {
+      if (after != null && !undoFailed) {
+        after.run();
+        ownSchemaChanges = target.ownSchemaChanges;
+      }
+    } finally {
+      target.journal.begin(Integer.MAX_VALUE);
+      statement = target.journal;
+    }
+    if (undoFailed) {
+      for (final Savepoint savepoint : savepoints)
+        savepoint.journal.markUnrestorable("an earlier rollback to a savepoint failed halfway");
+      throw new TransactionException(refusal + "the undo failed halfway, and the transaction can only be rolled back");
+    }
+  }
+
+  /**
+   * Forgets the savepoint and the ones set after it, keeping what was changed.
+   *
+   * @throws TransactionException when there is no such savepoint
+   */
+  public void releaseSavepoint(final String name) {
+    checkSavepointCall();
+    final int found = findSavepoint(name);
+    if (found == 0) {
+      endJournals();
+      return;
+    }
+    for (int i = savepoints.size() - 1; i >= found; i--) {
+      final Savepoint released = savepoints.remove(i);
+      final StatementSavepoint journal = released.journal;
+      savepoints.get(i - 1).journal.absorb(journal);
+      released.undos.forEach(savepoints.get(i - 1).undos::putIfAbsent);
+      journal.end(false);
+      spare(journal);
+    }
+    statement = savepoints.getLast().journal;
+  }
+
+  /** Whether a savepoint is set, so that {@link #addSavepointUndo} keeps what it is given. */
+  public boolean hasSavepoints() {
+    return topSavepointJournal() != null;
+  }
+
+  /** Number of active savepoints, including the target retained by a rollback to a savepoint. */
+  public int getSavepointDepth() {
+    return savepoints == null ? 0 : savepoints.size();
+  }
+
+  /** Whether a savepoint of this name is set. */
+  public boolean hasSavepoint(final String name) {
+    if (savepoints != null)
+      for (final Savepoint savepoint : savepoints)
+        if (savepoint.name.equals(name))
+          return true;
+    return false;
+  }
+
+  /**
+   * For what a caller keeps next to the transaction, such as the settings and cursors of a session: {@code undo} runs when the
+   * newest savepoint, or one below it, is rolled back to. Releasing hands it to the savepoint below; it is forgotten with the last
+   * one. Nothing is kept when no savepoint is set.
+   */
+  public void addSavepointUndo(final Runnable undo) {
+    addSavepointUndo(undo, () -> undo);
+  }
+
+  /**
+   * {@link #addSavepointUndo(Runnable)} for what one undo takes back whole, such as a copy of the settings as they were: each
+   * savepoint keeps the first one made under {@code key}, also over the ones that releases hand down, and {@code undo} is asked
+   * for only then.
+   */
+  public void addSavepointUndo(final Object key, final Supplier<Runnable> undo) {
+    if (topSavepointJournal() != null)
+      savepoints.getLast().undos.computeIfAbsent(key, k -> undo.get());
+  }
+
+  /**
+   * For a query language whose statement is itself a savepoint call: runs {@code call} as the statement, not inside it, ending the
+   * journal that {@link #beginStatement} opened for it, which holds nothing.
+   *
+   * @throws TransactionException when the savepoint statement runs inside another statement
+   */
+  public void runSavepointStatement(final Runnable call) {
+    if (statementDepth > 1)
+      throw new TransactionException("A savepoint cannot be set, released or rolled back to inside another statement");
+    final int depth = statementDepth;
+    if (running != null) {
+      final StatementSavepoint ended = running;
+      running = null;
+      statement = topSavepointJournal();
+      ended.end(statement == null);
+    }
+    statementDepth = 0;
+    try {
+      call.run();
+    } finally {
+      statementDepth = depth;
+    }
+  }
+
+  /** A record that was queued for the commit when a savepoint was set is about to be read or changed through its object. */
+  void keepForSavepoint(final Record record) {
+    if (statement != null && topSavepointJournal() != null && updatedRecords != null) {
+      final RID rid = record.getIdentity();
+      if (updatedRecords.get(rid) == record)
+        statement.recordObtained(rid, record, true);
+    }
+  }
+
+  private void checkSavepointCall() {
+    if (status != STATUS.BEGUN)
+      throw new TransactionException("Transaction not begun");
+    if (running != null || statementDepth > 0)
+      throw new TransactionException("A savepoint cannot be set, released or rolled back to while a statement is running");
+  }
+
+  private int findSavepoint(final String name) {
+    if (savepoints != null)
+      for (int i = savepoints.size() - 1; i >= 0; i--)
+        if (savepoints.get(i).name.equals(name))
+          return i;
+    throw new TransactionException("There is no savepoint named '" + name + "' in this transaction");
+  }
+
+  private StatementSavepoint topSavepointJournal() {
+    return savepoints == null || savepoints.isEmpty() ? null : savepoints.getLast().journal;
+  }
+
+  private void spare(final StatementSavepoint journal) {
+    if (spareJournals.size() < MAX_SPARE_JOURNALS)
+      spareJournals.add(journal);
+  }
+
+  /** Ends the running statement's journal and every savepoint, newest first, keeping what was changed. */
+  private void endJournals() {
+    statement = null;
+    final boolean underSavepoint = topSavepointJournal() != null;
+    if (running != null) {
+      final StatementSavepoint ended = running;
+      running = null;
+      ended.end(!underSavepoint);
+    }
+    if (underSavepoint)
+      for (int i = savepoints.size() - 1; i >= 0; i--) {
+        final StatementSavepoint journal = savepoints.remove(i).journal;
+        journal.end(i == 0);
+        spare(journal);
+      }
   }
 
   /**
@@ -1404,7 +1696,7 @@ public class TransactionContext implements Transaction {
 
   /** The savepoint of the statement running in this transaction, or null. */
   public StatementSavepoint getActiveStatement() {
-    return statement;
+    return running;
   }
 
   /**
@@ -1415,10 +1707,10 @@ public class TransactionContext implements Transaction {
    * which case nothing was changed and the transaction has to be refused its commit, as it was before statement savepoints existed
    */
   public boolean rollbackStatement(final StatementSavepoint savepoint) {
-    if (savepoint == null || statement != savepoint)
+    if (savepoint == null || running != savepoint)
       return false;
     // Detached first: the undo goes through the methods that journal, and must not journal itself
-    statement = null;
+    running = statement = null;
     // #11498: the segments the statement created are taken back with it and their RIDs can be handed out again
     edgeListHeadMergeRefused = true;
     return savepoint.rollback();
@@ -1438,9 +1730,20 @@ public class TransactionContext implements Transaction {
     final boolean ofThisTransaction = savepoint.isActive();
     final Throwable nestedFailure = savepoint.getNestedFailure();
     final boolean takenBack = savepoint.isRolledBack();
-    if (statement == savepoint)
-      statement = null;
-    savepoint.end();
+    if (running == savepoint)
+      running = null;
+    if (ofThisTransaction) {
+      // a savepoint below takes over what the statement changed, unless the statement was taken back
+      final StatementSavepoint below = topSavepointJournal();
+      if (below != null) {
+        if (savepoint.hasUndoFailed())
+          below.markUnrestorable("a failed statement could not be taken back");
+        else if (!takenBack)
+          below.absorb(savepoint);
+      }
+      savepoint.end(below == null);
+      statement = below;
+    }
     if (ofThisTransaction && nestedFailure != null && !takenBack && status == STATUS.BEGUN)
       setRollbackOnly("a statement run by another failed after part of its records were written ("
           + nestedFailure.getClass().getSimpleName() + "), and the transaction has no savepoint to take it back to");
@@ -1460,9 +1763,9 @@ public class TransactionContext implements Transaction {
   public void statementFailed(final StatementSavepoint savepoint, final long writesBefore, final Throwable cause) {
     if (!isActive())
       return;
-    if (savepoint == null && statement != null) {
+    if (savepoint == null && running != null) {
       if (completedRecordWrites != writesBefore)
-        statement.nestedStatementFailed(cause);
+        running.nestedStatementFailed(cause);
       return;
     }
     // Taken back even when it wrote no record: it may have changed the object the transaction queued for an earlier update
@@ -1492,6 +1795,10 @@ public class TransactionContext implements Transaction {
 
   // PACKAGE-PRIVATE SUPPORT OF StatementSavepoint: the marks it takes when a statement begins, and the primitives that put the
   // transaction back
+
+  long nextUndoEpoch() {
+    return ++undoEpoch;
+  }
 
   int getNewRecordsCount() {
     return newRecords.size();
@@ -2181,11 +2488,20 @@ public class TransactionContext implements Transaction {
       if (completionOwner == Thread.currentThread())
         // With the interrupt flag cleared by rollback() (#12805, #13431): the work owed commits a transaction of its own
         fireOrDefer(null, false, completion);
-      else
+      else {
+        // Never run the carrier's work on the sweeping thread. Release only reservations tied to that work.
+        for (final Runnable callback : completion.values())
+          if (callback instanceof RunsWhereConcluded local)
+            try {
+              local.abandoned();
+            } catch (final Exception e) {
+              LogManager.instance().log(this, Level.WARNING, "Error abandoning an after-completion callback: %s", e, e.getMessage());
+            }
         LogManager.instance().log(this, Level.INFO,
             "Dropping %d after-completion callback(s) of a transaction rolled back by another thread than the one that carries it: "
-                + "the continuous aggregates they would have refreshed catch up at their next refresh",
+                + "the work they stand for is not done (a continuous aggregate catches up at its next refresh)",
             null, completion.size());
+      }
     }
   }
 
@@ -2349,6 +2665,17 @@ public class TransactionContext implements Transaction {
     return afterCompletionCallbacks.putIfAbsent(key, callback) == null;
   }
 
+  /**
+   * An after-completion callback that a rollback runs at once even while the callbacks are deferred
+   * ({@link #rollbackTakingOwedCallbacks()}): it commits nothing and only notes or releases what the transaction held, which whoever
+   * ended it has to find done. A commit keeps it with the others, behind the after-commit callbacks.
+   */
+  public interface RunsWhereConcluded extends Runnable {
+    /** Release in-memory reservations when a foreign rollback discards the callback. Never access the sweeping thread's database context. */
+    default void abandoned() {
+    }
+  }
+
   public boolean hasAfterCompletionCallbackKey(final String key) {
     return afterCompletionCallbacks != null && afterCompletionCallbacks.containsKey(key);
   }
@@ -2421,6 +2748,70 @@ public class TransactionContext implements Transaction {
     beforeCommitCallbacks = null;
     for (final Runnable callback : callbacks.values())
       callback.run();
+  }
+
+  /**
+   * The check of this transaction registered under {@code key}, made by {@code create} the first time it is asked for (fork issue
+   * #292). The commit of the transaction locks the files it names and runs it under those locks, see {@link CommitCheck}. It is
+   * dropped with the transaction. A statement that is taken back takes with it the checks it registered and what it added to
+   * the others, see {@link CommitCheck#mark}.
+   */
+  @SuppressWarnings("unchecked")
+  public <T extends CommitCheck> T commitCheck(final String key, final Supplier<T> create) {
+    if (commitChecks == null)
+      commitChecks = new LinkedHashMap<>(2);
+    return (T) commitChecks.computeIfAbsent(key, k -> create.get());
+  }
+
+  /** The mark of each registered check, in the order of their registration, or null when none is registered. */
+  CommitCheck.Mark[] markCommitChecks() {
+    if (commitChecks == null)
+      return null;
+    final CommitCheck.Mark[] marks = new CommitCheck.Mark[commitChecks.size()];
+    int next = 0;
+    for (final CommitCheck check : commitChecks.values())
+      marks[next++] = check.mark();
+    return marks;
+  }
+
+  /** Whether a check was registered, or one took something in, since {@link #markCommitChecks} answered {@code marks}. */
+  boolean haveCommitChecksGrown(final CommitCheck.Mark[] marks) {
+    if (commitChecks == null)
+      return false;
+    if (marks == null || commitChecks.size() > marks.length)
+      return true;
+    for (final CommitCheck.Mark mark : marks)
+      if (mark.hasGrown())
+        return true;
+    return false;
+  }
+
+  /** A failed statement takes back the checks it registered, and what it added to those registered before it. */
+  void restoreCommitChecks(final CommitCheck.Mark[] marks) {
+    if (marks == null) {
+      commitChecks = null;
+      return;
+    }
+    // registration order: the checks the statement registered come after the marked ones
+    int index = 0;
+    for (final Iterator<CommitCheck> checks = commitChecks.values().iterator(); checks.hasNext(); ++index) {
+      checks.next();
+      if (index >= marks.length)
+        checks.remove();
+    }
+    for (final CommitCheck.Mark mark : marks)
+      mark.restore();
+  }
+
+  /** Runs the registered checks in a transaction of their own, which reads the pages as they are committed. */
+  private void runCommitChecks() {
+    database.begin(Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
+    try {
+      for (final CommitCheck check : commitChecks.values())
+        check.checkCommitted();
+    } finally {
+      database.rollback();
+    }
   }
 
   /**
@@ -2525,14 +2916,27 @@ public class TransactionContext implements Transaction {
       fireCommitCallbacks(callbacks, commitPointWasReached, completion);
       return;
     }
-    if (callbacks == null && completion == null)
+    Map<String, Runnable> later = completion;
+    if (callbacks == null && !commitPointWasReached && completion != null) {
+      final Map<String, Runnable> now = new LinkedHashMap<>(completion);
+      now.values().removeIf(callback -> !(callback instanceof RunsWhereConcluded));
+      if (!now.isEmpty()) {
+        later = new LinkedHashMap<>(completion);
+        later.keySet().removeAll(now.keySet());
+        if (later.isEmpty())
+          later = null;
+        fireAfterCompletionCallbacks(now);
+      }
+    }
+    final Map<String, Runnable> deferred = later;
+    if (callbacks == null && deferred == null)
       return;
     // Run by the driver once it has left its locks, on a thread whose flag nothing cleared (#13431): with the flag cleared and handed
     // back, as where the transaction concludes (concludePhase2, rollback()), since the work owed commits a transaction of its own
     final Runnable owed = () -> {
       final boolean interrupted = Thread.interrupted();
       try {
-        fireCommitCallbacks(callbacks, commitPointWasReached, completion);
+        fireCommitCallbacks(callbacks, commitPointWasReached, deferred);
       } finally {
         if (interrupted)
           Thread.currentThread().interrupt();
@@ -2803,6 +3207,9 @@ public class TransactionContext implements Transaction {
     if (!database.isReadYourWrites())
       // With read-your-writes on it is accounted with the record cache, below
       chargeRecord(record, queued, true);
+
+    if (statementDepth == 0 && record instanceof MutableDocument document)
+      document.markHeldByCaller();
 
     final Record previousQueued = updatedRecords.put(rid, record);
     if (statement != null)
@@ -4320,6 +4727,20 @@ public class TransactionContext implements Transaction {
   }
 
   /**
+   * Records that a free slot of an existing page receives a further chunk of a multi-page record (fork issue #956). It is replayed as the
+   * insert of that slot, from the page this transaction wrote. A later change of the chunk poisons the page, as every write to a chain does.
+   *
+   * @return false when the page is not merged at the commit
+   */
+  public boolean trackRebasableInsertedChunk(final int fileId, final int pageNumber, final int slot) {
+    trackRebasableInsert(fileId, pageNumber, slot);
+    if (!slotMerge || isSlotRebasePagePoisoned(fileId, pageNumber))
+      return false;
+    slotRebaseByPage.get(packPageKey(fileId, pageNumber)).trackKind(slot, SLOT_KIND_NEXT_CHUNK);
+    return true;
+  }
+
+  /**
    * Records a record update that stayed INSIDE its page - an overwrite of the same size or smaller, or a growth the
    * page could host by shifting the records that follow (#5279) - as rebasable, keeping {@code baseBody} (the
    * pre-image) so the rebase can distinguish a false page conflict (a concurrent write to another slot) from a
@@ -4498,6 +4919,46 @@ public class TransactionContext implements Transaction {
     if (slotRebasePoisonedPages != null && slotRebasePoisonedPages.contains(key))
       return false;
     return slotRebaseByPage.containsKey(key);
+  }
+
+  /**
+   * Brings the transaction's image of the page of {@code rid}, a record this transaction locked and did not write, up to the
+   * committed page, with the transaction's own writes to it kept (fork issue #854). Under {@code READ_COMMITTED} the image is as
+   * old as the first write to the page, so a record another transaction changed meanwhile would be read as it was.
+   *
+   * @throws ConcurrentModificationException when the transaction reads a snapshot, or its writes to the page cannot be replayed
+   */
+  public void refreshPage(final LocalBucket bucket, final RID rid) {
+    final PageId pageId = new PageId(database, bucket.getFileId(), (int) (rid.getPosition() / bucket.getMaxRecordsInPage()));
+    final MutablePage own = modifiedPages.get(pageId);
+    final boolean written = own != null && own.getModifiedRange()[1] > 0;
+    if (own == null || isolationLevel == Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ
+        || written && !(hasReplayableSlotWrites(pageId) && own.isFullyCoveredBy(MutablePage.COVERAGE_SLOT_MERGE)))
+      throw new ConcurrentModificationException("Record " + rid + " was changed by a concurrent transaction. Please retry the operation");
+    // before the attempt: one that fails has already dropped the page
+    if (statement != null)
+      statement.markUnrestorable("a page of the transaction was read again");
+    try {
+      final MutablePage current;
+      if (written)
+        current = rebaseSlots(own, null);
+      else {
+        modifiedPages.remove(pageId);
+        current = getPageToModify(pageId, bucket.getPageSize(), false);
+      }
+      // the updates that wait for the commit are not on the page yet: each has to start from the record it was computed from
+      if (updatedRecords != null)
+        for (final Record queued : updatedRecords.values())
+          if (queued.getIdentity().getBucketId() == rid.getBucketId()
+              && queued.getIdentity().getPosition() / bucket.getMaxRecordsInPage() == pageId.getPageNumber())
+            checkQueuedUpdate(bucket, queued.getIdentity(), current, queued);
+    } catch (final IOException e) {
+      setRollbackOnly("a page could not be read again");
+      throw new TransactionException("Error on reading page " + pageId + " again", e);
+    } catch (final ConcurrentModificationException e) {
+      setRollbackOnly("a page of the transaction could not be brought up to date");
+      throw e;
+    }
   }
 
   private boolean isRebasableSlotPage(final MutablePage page) {
@@ -5057,6 +5518,8 @@ public class TransactionContext implements Transaction {
    *
    * @param ownPage the page as this transaction wrote it: the final images of the slots it INSERTED are read from it
    *                (#10661), everything else comes from the images tracked at write time.
+   * @param withoutRoom takes the records that grew and find no room on the committed page, for {@link #spillRebasedGrowths}: they
+   *                    are not written yet. Null to refuse them.
    *
    * @return the freshly rebased page, ALREADY COMPRESSED and ready to be version-checked and committed. The
    * compression is part of the contract, not the caller's job: see the note at the end of the method body (#5608).
@@ -5065,7 +5528,7 @@ public class TransactionContext implements Transaction {
    *                                         or the page can no longer host a record: the caller falls back to a
    *                                         normal full-transaction retry.
    */
-  private MutablePage rebaseSlots(final MutablePage ownPage) throws IOException {
+  private MutablePage rebaseSlots(final MutablePage ownPage, final List<RebasedGrowth> withoutRoom) throws IOException {
     final PageId pageId = ownPage.getPageId();
     final long key = packPageKey(pageId.getFileId(), pageId.getPageNumber());
     final SlotRebaseBuffer buffer = slotRebaseByPage.get(key);
@@ -5079,9 +5542,11 @@ public class TransactionContext implements Transaction {
       if (!buffer.isTracked(slot) || !buffer.isFinalImageOnPage(slot))
         continue;
       // #11788: an insert that outgrew the page left a chunk head in its slot
-      ownImages[slot] = buffer.kindOf(slot) == SLOT_KIND_FIRST_CHUNK ?
-          bucket.readHeadChunkImage(ownPage, slot) :
-          bucket.readPlainRecordBody(ownPage, slot);
+      ownImages[slot] = switch (buffer.kindOf(slot)) {
+        case SLOT_KIND_FIRST_CHUNK -> bucket.readInsertedChunkImage(ownPage, slot, LocalBucket.FIRST_CHUNK);
+        case SLOT_KIND_NEXT_CHUNK -> bucket.readInsertedChunkImage(ownPage, slot, LocalBucket.NEXT_CHUNK);
+        default -> bucket.readPlainRecordBody(ownPage, slot);
+      };
       if (ownImages[slot] == null)
         // Cannot happen while every later write to the slot either tracks an image of its own or poisons the page.
         // Refusing the merge is the safe answer if it ever does: the retry re-runs the whole transaction.
@@ -5132,9 +5597,18 @@ public class TransactionContext implements Transaction {
       if (!bucket.rebaseRecordOnPage(committed, slot, finalBody, baseBody, buffer.kindOf(slot))//
           && (insertedHere || buffer.kindOf(slot) != SLOT_KIND_RECORD
           || ownPage.isStaleReadRecorded() && (ownPage.isWholePageRead() || ownPage.isSlotRead(slot))
-          || !replayEdgeAppendsOnSlot(bucket, committed, slot, baseBody, finalBody)))
-        throw new ConcurrentModificationException(
-            "Slot rebase not possible on page " + pageId + " slot " + slot + " (concurrent change to the same record). Please retry the operation");
+          || !replayEdgeAppendsOnSlot(bucket, committed, slot, baseBody, finalBody))) {
+        // #944: the record is the one this transaction started from, so what is missing is only the room to grow
+        final byte kind = buffer.kindOf(slot);
+        final boolean noRoom = !insertedHere && (kind == SLOT_KIND_RECORD && finalBody.length > baseBody.length
+            || kind == SLOT_KIND_RECORD_SPILLED_TO_CHUNK) && Arrays.equals(bucket.readPlainRecordBody(committed, slot), baseBody);
+        if (!noRoom || withoutRoom == null)
+          throw new ConcurrentModificationException("Slot rebase not possible on page " + pageId + " slot " + slot + (noRoom ? NO_ROOM_TO_GROW : insertedHere ?
+              " (concurrent changes to the page took the place of a new record). Please retry the operation" :
+              " (concurrent change to the same record). Please retry the operation"));
+        withoutRoom.add(new RebasedGrowth(bucket, committed, slot, finalBody, baseBody, kind));
+      } else if (SPILL_TEST_HOOK != null && buffer.kindOf(slot) == SLOT_KIND_NEXT_CHUNK)
+        SPILL_TEST_HOOK.chunkReplayed();
     }
 
     // #5608: MUST stay here, in the method that produces the rebased page. A shrinking update or a delete replayed
@@ -5144,9 +5618,89 @@ public class TransactionContext implements Transaction {
     bucket.compressPage(committed, false);
 
     // Counted AFTER the compression, for the reason given at the end of rebaseEdgeAppends: only a merge that really
-    // produced a committable page belongs in the statistic operators watch.
-    database.getPageManager().incrementTxPageSlotMerges();
+    // produced a committable page belongs in the statistic operators watch. A commit counts its pages itself, once their records are placed.
+    if (withoutRoom == null)
+      database.getPageManager().incrementTxPageSlotMerges();
     return committed;
+  }
+
+  private static final String NO_ROOM_TO_GROW =
+      " (concurrent changes to other records of the page took the room this record grew into). Please retry the operation";
+
+  /** A record this transaction made longer, which finds no room on the committed page (#944). */
+  private record RebasedGrowth(LocalBucket bucket, MutablePage page, int slot, byte[] body, byte[] baseBody, byte kind) {
+  }
+
+  /**
+   * Test hook: called at the end of {@link #spillRebasedGrowths} with the transaction, the records it moved, and what each page was for
+   * the commit before their chunks were written: {@code own}, {@code rebased}, or {@code created}. A page the chunks brought in is not named.
+   */
+  interface SpillTestHook {
+    void spilled(TransactionContext tx, List<RID> records, Map<PageId, String> pagesBefore);
+
+    /** A further chunk of a record was written again on a newer page (#956). */
+    default void chunkReplayed() {
+    }
+  }
+
+  static volatile SpillTestHook SPILL_TEST_HOOK;
+
+  /**
+   * Writes the records {@link #rebaseSlots} found no room for: each keeps its slot and goes on on other pages, as an update that
+   * finds its page full does (#944). Runs after every page of the commit is rebased, since the chunks can land on any page of the
+   * bucket, one that was not part of the commit included: such a page is added to {@code pages}.
+   */
+  private void spillRebasedGrowths(final List<RebasedGrowth> growths, final List<MutablePage> rebased, final List<MutablePage> pages)
+      throws IOException {
+    final SpillTestHook hook = SPILL_TEST_HOOK;
+    final Map<PageId, String> pagesBefore = hook != null ? new HashMap<>() : null;
+    if (hook != null) {
+      pages.forEach(p -> pagesBefore.put(p.getPageId(), "own"));
+      rebased.forEach(p -> pagesBefore.put(p.getPageId(), "rebased"));
+      if (newPages != null)
+        newPages.keySet().forEach(p -> pagesBefore.put(p, "created"));
+    }
+
+    // REPEATABLE_READ keeps the pages it only read as they were then. Nothing reads them any more, and a chunk must not land on an old one
+    immutablePages.keySet().removeIf(pageId -> growths.stream().anyMatch(growth -> growth.bucket.getFileId() == pageId.getFileId()));
+
+    final Map<Integer, LocalBucket> buckets = new HashMap<>();
+    for (final RebasedGrowth growth : growths) {
+      if (!growth.bucket.spillRebasedRecord(growth.page, growth.slot, growth.body, growth.baseBody, growth.kind))
+        throw new ConcurrentModificationException("Slot rebase not possible on page " + growth.page.getPageId() + " slot " + growth.slot + NO_ROOM_TO_GROW);
+      buckets.put(growth.bucket.getFileId(), growth.bucket);
+    }
+
+    final Set<MutablePage> known = Collections.newSetFromMap(new IdentityHashMap<>());
+    known.addAll(pages);
+    known.addAll(rebased);
+    for (final Iterator<MutablePage> it = modifiedPages.values().iterator(); it.hasNext(); ) {
+      final MutablePage page = it.next();
+      final LocalBucket bucket = buckets.get(page.getPageId().getFileId());
+      if (bucket == null)
+        continue;
+      if (page.getModifiedRange()[1] <= 0) {
+        if (!known.contains(page))
+          it.remove();
+        continue;
+      }
+      // measured again, for the free space the chunks took
+      bucket.compressPage(page, false);
+      if (!known.contains(page)) {
+        database.getPageManager().checkPageVersion(page, false);
+        pages.add(page);
+      }
+    }
+    if (newPages != null)
+      for (final MutablePage page : newPages.values()) {
+        final LocalBucket bucket = buckets.get(page.getPageId().getFileId());
+        if (bucket != null)
+          bucket.compressPage(page, false);
+      }
+
+    if (hook != null)
+      hook.spilled(this, growths.stream().map(g -> new RID(g.bucket.getFileId(),
+          (long) g.page.getPageId().getPageNumber() * g.bucket.getMaxRecordsInPage() + g.slot)).toList(), pagesBefore);
   }
 
   @Override
@@ -5568,6 +6122,15 @@ public class TransactionContext implements Transaction {
     // Issue #10588: while the transaction is still BEGUN, the one state an index queues an entry instead of writing it
     reconcileIndexesRegisteredSinceBegin(isLeader);
 
+    // Fork issue #1017: under the database read lock, which a change of the schema excludes, and on every node that can start a commit
+    if (bucketFirstWriteSequences != null)
+      try {
+        database.getSchema().getEmbedded().refuseForeignKeysAddedSince(this, indexRegistrationSequenceAtBegin);
+      } catch (final RuntimeException e) {
+        rollback();
+        throw e;
+      }
+
     // Issue #11751: the same state, for what was assigned to a record after the save() that queued it, since the flush below writes the
     // record as it is now and does not index. After the reconciliation, which brings the new indexes to the pending values of the records.
     // Issue #12612: such a record is validated first, since the save that validated it saw other values
@@ -5594,6 +6157,16 @@ public class TransactionContext implements Transaction {
    *                 conflict-rebase, which stays leader-only.
    */
   public TransactionPhase1 commit1stPhase(final boolean isLeader) {
+    // #16036: a commit asked for from inside a statement (a function, a script) that holds the half of an operation that failed.
+    // endStatement() would refuse it only once it is published. Not marked rollback-only: the statement can still be taken back.
+    // Before endJournals(), which ends the running statement under a savepoint
+    if (running != null && running.getNestedFailure() != null)
+      throw new TransactionException("Transaction cannot be committed: an operation of the running statement failed after a part of it "
+          + "was written (" + running.getNestedFailure().getClass().getSimpleName() + "). Roll it back and retry");
+
+    // nothing is taken back past this point, and the commit writes pages of its own
+    if (topSavepointJournal() != null)
+      endJournals();
     if (status == STATUS.INACTIVE)
       throw new TransactionException("Transaction not started");
 
@@ -5604,11 +6177,6 @@ public class TransactionContext implements Transaction {
       throw new TransactionException("Transaction cannot be committed: " + rollbackOnlyReason
           + ". Roll it back and retry");
 
-    // #16036: a commit asked for from inside a statement (a function, a script) that holds the half of an operation that failed.
-    // endStatement() would refuse it only once it is published. Not marked rollback-only: the statement can still be taken back
-    if (statement != null && statement.getNestedFailure() != null)
-      throw new TransactionException("Transaction cannot be committed: an operation of the running statement failed after a part of it "
-          + "was written (" + statement.getNestedFailure().getClass().getSimpleName() + "). Roll it back and retry");
     checkLinkedChangesAreCoordinated();
 
     // Issue #9680: a statement terminated on request does not publish what it wrote, even when it reached its commit
@@ -5642,6 +6210,43 @@ public class TransactionContext implements Transaction {
       completingWrites = false;
     }
 
+    // Fork issue #228: the referential actions and the checks of the foreign keys, while the transaction can still write and read
+    // its own view. The files of the referenced records are locked with the others
+    final ForeignKeyChecks foreignKeys = indexChanges.getForeignKeyChecks();
+    IntHashSet referencedFiles = null;
+    if (foreignKeys != null)
+      try {
+        if (!isLeader)
+          // the second check is only safe where the commits are ordered
+          throw new TransactionException("A commit that starts on a replica cannot write what a foreign key has to check:"
+              + " run the transaction on the leader");
+        foreignKeys.resolveAgain();
+        // what SET CONSTRAINTS and the declarations put off is due now
+        foreignKeys.checkPostponed(key -> false);
+        // A cascade can delete a vertex with a linked edge after the commit path was chosen.
+        checkLinkedChangesAreCoordinated();
+        referencedFiles = foreignKeys.referencedFiles();
+      } catch (final RuntimeException e) {
+        rollback();
+        throw e;
+      }
+
+    // Fork issue #292: the files the checks of a query language read under, locked with the others
+    IntHashSet checkedFiles = null;
+    if (commitChecks != null)
+      try {
+        checkedFiles = new IntHashSet();
+        for (final CommitCheck check : commitChecks.values()) {
+          if (!isLeader)
+            // as for the foreign keys: the check is only safe where the commits are ordered
+            throw check.replicaRefusal();
+          check.filesToLock(checkedFiles);
+        }
+      } catch (final RuntimeException e) {
+        rollback();
+        throw e;
+      }
+
     // Acquire file locks BEFORE processing updatedRecords so that updateRecordNoLock
     // (which loads pages and follows multi-page record chunk chains) is serialized.
     // Without this, concurrent updateRecordNoLock calls could both load the same page
@@ -5674,6 +6279,10 @@ public class TransactionContext implements Transaction {
       // re-applied the second onto it through the equal-version repair path (#4926), splicing two partial
       // page images together and dropping the records the first delta carried.
       final IntHashSet modifiedFiles = lockFilesFromChanges();
+      if (referencedFiles != null)
+        referencedFiles.forEach(modifiedFiles::add);
+      if (checkedFiles != null)
+        checkedFiles.forEach(modifiedFiles::add);
 
       // checkExplicitLocks nulls explicitLockedFiles on success, so remember the mode now for the
       // late-joiner check further down (#4937): otherwise that check always sees null and would
@@ -5757,6 +6366,13 @@ public class TransactionContext implements Transaction {
         // #15840: a vertex can have been deleted while no lock was held
         refuseAppendsToVerticesDeletedSinceBegin(isLeader);
       }
+
+      // Fork issue #228: under the locks this commit keeps to its end, and before its own index changes reach the pages
+      if (foreignKeys != null)
+        foreignKeys.checkCommitted();
+      // Fork issue #292: the checks of a query language, at the same place
+      if (commitChecks != null)
+        runCommitChecks();
 
       // COMMIT INDEX CHANGES: always, on whichever node originates this commit (#6964) - see the note on
       // indexChangesReplayed above.
@@ -5852,9 +6468,18 @@ public class TransactionContext implements Transaction {
         for (final MutablePage ownPage : pagesToRebase)
           addRebasedPage(rebaseEdgeAppends(ownPage), pages);
 
-      if (slotPagesToRebase != null)
+      if (slotPagesToRebase != null) {
+        final List<RebasedGrowth> withoutRoom = new ArrayList<>(0);
+        final List<MutablePage> rebased = new ArrayList<>(slotPagesToRebase.size());
         for (final MutablePage ownPage : slotPagesToRebase)
-          addRebasedPage(rebaseSlots(ownPage), pages);
+          rebased.add(rebaseSlots(ownPage, withoutRoom));
+        if (!withoutRoom.isEmpty())
+          spillRebasedGrowths(withoutRoom, rebased, pages);
+        for (final MutablePage page : rebased) {
+          addRebasedPage(page, pages);
+          pageManager.incrementTxPageSlotMerges();
+        }
+      }
 
       if (newPages != null)
         for (final MutablePage p : newPages.values()) {
@@ -6695,12 +7320,8 @@ public class TransactionContext implements Transaction {
   }
 
   public void reset() {
-    // The statement ends with the transaction it runs in (a script's own COMMIT, a batch boundary): nothing is left to take back
-    if (statement != null) {
-      final StatementSavepoint ended = statement;
-      statement = null;
-      ended.end();
-    }
+    // The statement and the savepoints end with the transaction (a script's own COMMIT, a batch boundary): nothing is left to take back
+    endJournals();
     linkedChanges = null;
     linkedChangesCoordinated = false;
     applyingLinkedChanges = false;
@@ -6709,6 +7330,7 @@ public class TransactionContext implements Transaction {
     scannedBuckets = null;
     endMergedEdges();
     indexesReconciled = null;
+    foreignKeysAdded = null;
     closeDerived();
     fileStamps = null;
     bucketFirstWriteSequences = null;
@@ -6793,6 +7415,9 @@ public class TransactionContext implements Transaction {
     afterCompletionCallbacks = null;
     afterCompletionOwner = null;
     beforeCommitCallbacks = null;
+    commitChecks = null;
+    allConstraintsDeferred = null;
+    constraintModes = null;
     attachments = null;
     clientManaged = false;
     implicit = false;
@@ -6897,7 +7522,8 @@ public class TransactionContext implements Transaction {
   }
 
   public void removeFile(final int fileId) {
-    if (statement != null)
+    // a file that the transaction holds nothing of, such as an index that ALTER TABLE drops, takes nothing from a journal
+    if (statement != null && holdsWritesOfFile(fileId))
       statement.markUnrestorable("the statement dropped a file");
     if (newPages != null)
       newPages.values().removeIf(mutablePage -> fileId == mutablePage.getPageId().getFileId());
@@ -6923,6 +7549,107 @@ public class TransactionContext implements Transaction {
     final PaginatedComponent component = (PaginatedComponent) database.getSchema().getFileByIdIfExists(fileId);
     if (component instanceof LSMTreeIndexAbstract)
       indexChanges.removeIndex(component.getName());
+  }
+
+  private boolean holdsWritesOfFile(final int fileId) {
+    // which index a queued entry is for cannot be asked any more here, so any entry counts
+    return !indexChanges.isEmpty() || newPages != null && newPages.keySet().stream().anyMatch(page -> page.getFileId() == fileId)
+        || modifiedPages != null && modifiedPages.keySet().stream().anyMatch(page -> page.getFileId() == fileId)
+        || updatedRecords != null && updatedRecords.keySet().stream().anyMatch(rid -> rid.bucketId == fileId);
+  }
+
+  /**
+   * Runs the referential actions of the foreign keys for what was written since the last call, and checks it, as PostgreSQL does at
+   * the end of a statement (fork issue #228). The commit does the same for what no call has checked.
+   *
+   * @throws com.arcadedb.exception.ForeignKeyException when a key does not hold
+   */
+  public void checkForeignKeys() {
+    checkForeignKeys(Set.of());
+  }
+
+  /**
+   * As {@link #checkForeignKeys()}, for a statement that emptied tables, their referring tables with them: the keys that refer to
+   * one of them are checked at once, which leaves no check of theirs waiting, as PostgreSQL's {@code TRUNCATE} leaves none.
+   */
+  public void checkForeignKeys(final Set<String> emptied) {
+    final ForeignKeyChecks checks = indexChanges.getForeignKeyChecks();
+    if (checks != null && status == STATUS.BEGUN)
+      checks.checkStatement(key -> !emptied.contains(key.referencedType()) && isDeferred(key));
+  }
+
+  /** A constraint that is renamed keeps the mode {@code SET CONSTRAINTS} gave it. */
+  public void renameConstraintMode(final String from, final String to) {
+    final Boolean mode = constraintModes == null ? null : constraintModes.remove(from);
+    if (mode != null)
+      constraintModes.put(to, mode);
+  }
+
+  /**
+   * {@code SET CONSTRAINTS} (fork issue #958): the deferrable foreign keys of these names, all of them for {@code null}, are checked
+   * at the commit or at the end of each statement from now on. A key made immediate is checked at once.
+   *
+   * @throws com.arcadedb.exception.ForeignKeyException when a key that is immediate now does not hold
+   */
+  public void setConstraintMode(final Collection<String> names, final boolean deferred) {
+    final Boolean allBefore = allConstraintsDeferred;
+    final Map<String, Boolean> modesBefore = constraintModes == null ? null : new HashMap<>(constraintModes);
+    if (names == null) {
+      allConstraintsDeferred = deferred;
+      constraintModes = null;
+    } else {
+      if (constraintModes == null)
+        constraintModes = new HashMap<>(names.size());
+      for (final String name : names)
+        constraintModes.put(name, deferred);
+    }
+    final ForeignKeyChecks checks = indexChanges.getForeignKeyChecks();
+    if (checks != null && !deferred && status == STATUS.BEGUN)
+      try {
+        checks.checkPostponed(this::isDeferred);
+      } catch (final RuntimeException e) {
+        // a SET CONSTRAINTS that is refused leaves the modes as they were. What it checked waits for the next check, with what its
+        // referential actions wrote: only the statement that runs it can take both back
+        allConstraintsDeferred = allBefore;
+        constraintModes = modesBefore;
+        throw e;
+      }
+  }
+
+  /** The state of the deferrable constraints: the modes {@code SET CONSTRAINTS} set, and the checks that wait. */
+  record ConstraintMark(Boolean all, Map<String, Boolean> modes, ForeignKeyChecks.Mark checks) {
+  }
+
+  /** What a statement that is taken back restores, see {@link StatementSavepoint}: null for a transaction with none of it. */
+  ConstraintMark markConstraints() {
+    final ForeignKeyChecks checks = indexChanges.getForeignKeyChecks();
+    final ForeignKeyChecks.Mark waiting = checks == null ? null : checks.mark();
+    if (allConstraintsDeferred == null && constraintModes == null && waiting == null)
+      return null;
+    return new ConstraintMark(allConstraintsDeferred, constraintModes == null ? null : new HashMap<>(constraintModes), waiting);
+  }
+
+  void restoreConstraints(final ConstraintMark mark) {
+    allConstraintsDeferred = mark == null ? null : mark.all();
+    constraintModes = mark == null || mark.modes() == null ? null : new HashMap<>(mark.modes());
+    final ForeignKeyChecks checks = indexChanges.getForeignKeyChecks();
+    if (checks != null)
+      checks.restore(mark == null ? null : mark.checks());
+  }
+
+  /** Whether a deferred check of a foreign key still waits for a record of the type. */
+  public boolean hasDeferredChecks(final String typeName) {
+    final ForeignKeyChecks checks = indexChanges.getForeignKeyChecks();
+    return checks != null && checks.isPostponed(typeName);
+  }
+
+  private boolean isDeferred(final ForeignKey key) {
+    if (key.deferral() == ForeignKey.Deferral.NOT_DEFERRABLE)
+      return false;
+    Boolean mode = constraintModes == null ? null : constraintModes.get(key.name());
+    if (mode == null)
+      mode = allConstraintsDeferred;
+    return mode != null ? mode : key.deferral() == ForeignKey.Deferral.INITIALLY_DEFERRED;
   }
 
   public TransactionIndexContext getIndexChanges() {
@@ -8014,8 +8741,18 @@ public class TransactionContext implements Transaction {
     lastNotedBucket = bucketId;
     if (bucketFirstWriteSequences == null)
       bucketFirstWriteSequences = new LongLongHashMap(SMALL_PER_FILE_MAP);
-    if (bucketFirstWriteSequences.get(bucketId, -1L) < 0L)
+    if (bucketFirstWriteSequences.get(bucketId, -1L) < 0L) {
+      if (statement != null)
+        statement.firstBucketWrite(bucketId);
       bucketFirstWriteSequences.put(bucketId, database.getTransactionManager().getIndexRegistrationSequence());
+    }
+  }
+
+  // A write rolled back before CREATE INDEX must not count as a write preceding its registration.
+  // LongLongHashMap has no remove. Both readers use -1 for a bucket with no write.
+  void undoFirstBucketWrite(final int bucketId) {
+    bucketFirstWriteSequences.put(bucketId, -1L);
+    lastNotedBucket = -1;
   }
 
   /**
@@ -8062,6 +8799,32 @@ public class TransactionContext implements Transaction {
    */
   public boolean hidesAnyIndex() {
     return mayHideIndexes() && database.getSchema().getEmbedded().isAnyIndexHiddenFrom(this, indexRegistrationSequenceAtBegin);
+  }
+
+  /** Called when this transaction adds foreign keys or changes them, with the sequence they took. */
+  public void foreignKeysAdded(final long sequence) {
+    if (foreignKeysAdded == null)
+      foreignKeysAdded = new HashSet<>();
+    foreignKeysAdded.add(sequence);
+  }
+
+  /** Whether this transaction called {@link #foreignKeysAdded} with the sequence. */
+  public boolean hasAddedForeignKeys(final long sequence) {
+    return foreignKeysAdded != null && foreignKeysAdded.contains(sequence);
+  }
+
+  /**
+   * Whether the index was made after this transaction wrote to one of its buckets, by another session: until the commit it does not find
+   * what this transaction wrote then, see {@link #reconcileIndexesRegisteredSinceBegin}.
+   */
+  boolean owesEntriesOf(final TypeIndex index) {
+    if (database.getTransactionManager().getIndexRegistrationSequence() == indexRegistrationSequenceAtBegin)
+      return false;
+    for (final IndexInternal bucketIndex : index.getIndexesOnBuckets())
+      if (!isIndexReconciled(bucketIndex.getName()) && wroteToBucketBefore(bucketIndex.getAssociatedBucketId(),
+          database.getTransactionManager().getIndexRegisteredAt(bucketIndex.getName())))
+        return true;
+    return false;
   }
 
   /**

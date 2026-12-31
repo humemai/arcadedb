@@ -18,13 +18,20 @@
  */
 package com.arcadedb.postgres;
 
+import com.arcadedb.query.postgresql.catalog.CatalogOids;
+import com.arcadedb.query.postgresql.catalog.NotValidConstraints;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.postgresql.catalog.DeclaredIndexes;
+import com.arcadedb.query.postgresql.plan.CheckClause;
+import com.arcadedb.query.postgresql.plan.NotNullConstraints;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.ForeignKey;
 import com.arcadedb.schema.Schema;
 
 import java.util.AbstractList;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -102,6 +109,8 @@ final class PostgresCatalogIndexes {
   static final AccessMethod GIN   = new AccessMethod(2742, "gin", "ginhandler");
   /** A COLUMNAR index summarizes a column for facets and answers no lookup, the closest of the built-in methods. */
   static final AccessMethod BRIN  = new AccessMethod(3580, "brin", "brinhandler");
+  /** Listed by the postgresql language only, for the operator classes of its pg_opclass that name it (fork issue #247). */
+  static final AccessMethod SPGIST = new AccessMethod(4000, "spgist", "spghandler");
   /** PostgreSQL has no built-in vector index: the extensions that add one give it an OID of their own, so this one is ours. */
   static final AccessMethod HNSW  = new AccessMethod(9001, "hnsw", "hnswhandler");
 
@@ -115,9 +124,14 @@ final class PostgresCatalogIndexes {
    * @param attnums        for each key, the number of its column in the table ({@code pg_attribute.attnum}), 0 for a key that is
    *                       not a column of the type, which PostgreSQL calls an expression
    * @param attributeNames for each key, the name of the index's own attribute: the column's, or {@code expr} for an expression
+   * @param primary        the index of the primary key of a table, which a statement of the {@code postgresql} language sees
+   *                       (fork issue #12): {@code indisprimary}, and a {@code p} constraint instead of a {@code u} one
+   * @param virtual        no ArcadeDB index is behind it: the key is the record id, which is unique by construction (decision of
+   *                       fork issue #10, comment of 2026-11-24)
    */
   record Info(String name, DocumentType type, int tableOid, int oid, int constraintOid, boolean unique, boolean ready,
-              AccessMethod method, String[] columns, int[] attnums, String[] attributeNames) {
+              AccessMethod method, String[] columns, int[] attnums, String[] attributeNames, boolean primary, boolean virtual,
+              DeclaredIndexes.Index declared) {
     boolean hasConstraint() {
       return constraintOid != 0;
     }
@@ -179,7 +193,7 @@ final class PostgresCatalogIndexes {
    * @param typeOids the OIDs the types already have, which an index must not take
    */
   static List<Info> of(final List<DocumentType> types, final ToIntFunction<DocumentType> tableOid,
-      final Function<DocumentType, List<String>> columnNames, final Set<Integer> typeOids, final int firstOid, final int oidSpace) {
+      final Function<DocumentType, List<String>> columnNames, final Set<Integer> typeOids) {
     final Set<Integer> used = new HashSet<>(typeOids);
     final List<Info> infos = new ArrayList<>();
 
@@ -195,7 +209,7 @@ final class PostgresCatalogIndexes {
         numbers.put(column, ++ordinal);
 
       for (final TypeIndex index : indexes) {
-        final Info info = describe(index, type, tableOid.applyAsInt(type), numbers, used, firstOid, oidSpace);
+        final Info info = describe(index, type, tableOid.applyAsInt(type), numbers, used);
         if (info != null)
           infos.add(info);
       }
@@ -204,7 +218,7 @@ final class PostgresCatalogIndexes {
   }
 
   private static Info describe(final TypeIndex index, final DocumentType type, final int tableOid, final Map<String, Integer> numbers,
-      final Set<Integer> used, final int firstOid, final int oidSpace) {
+      final Set<Integer> used) {
     final String name;
     final boolean unique;
     final boolean ready;
@@ -232,11 +246,246 @@ final class PostgresCatalogIndexes {
     for (final int attnum : attnums)
       expression |= attnum == 0;
 
-    final int oid = freeOid("index:" + name, used, firstOid, oidSpace);
+    final int oid = CatalogOids.free("index:" + name, used);
     // a unique index over an expression enforces uniqueness without being a constraint, which PostgreSQL defines over columns
-    final int constraintOid = unique && !expression ? freeOid("constraint:" + name, used, firstOid, oidSpace) : 0;
+    final int constraintOid = unique && !expression ? CatalogOids.free("constraint:" + name, used) : 0;
     return new Info(name, type, tableOid, oid, constraintOid, unique, ready, method, columns, attnums,
-        attributeNames(columns, attnums));
+        attributeNames(columns, attnums), false, false, null);
+  }
+
+  /**
+   * A foreign key, as a {@code pg_constraint} row of kind {@code f}: it has no index of its own, the index it needs is the one of
+   * the key it refers to.
+   *
+   * @param oid             the OID of the constraint
+   * @param attnums         the numbers of the referencing columns in the table
+   * @param referencedIndex the OID of the index of the key it refers to, {@code pg_constraint.conindid}
+   * @param deleteRule      what deleting the referenced row does, as {@code information_schema} names it
+   * @param updateRule      what a change of the referenced key does, as {@code information_schema} names it
+   * @param enforced        whether the engine holds the key: not for a {@code LINK} property
+   */
+  record Reference(String name, DocumentType type, int tableOid, int oid, String[] columns, int[] attnums,
+                   DocumentType referencedType, int referencedTableOid, String[] referencedColumns, int[] referencedAttnums,
+                   int referencedIndex, String deleteRule, String updateRule, boolean enforced,
+                   ForeignKey.Deferral deferral) {
+  }
+
+  /** The letter of {@code pg_constraint.confdeltype} and {@code confupdtype} for a rule. */
+  private static String actionCode(final String rule) {
+    return switch (rule) {
+      case "RESTRICT" -> "r";
+      case "CASCADE" -> "c";
+      case "SET NULL" -> "n";
+      default -> "a";
+    };
+  }
+
+  /**
+   * A check constraint of the relational view, as a {@code pg_constraint} row of kind {@code c} (fork issue #297).
+   *
+   * @param attnums    the numbers of the columns it reads, in the order of their first use
+   * @param type       the table that has it, which declares it or inherits it
+   * @param constraint the constraint as it is declared
+   */
+  record Check(int tableOid, int oid, int[] attnums, DocumentType type, CheckClause.Declared constraint) {
+    /** The expression as PostgreSQL writes it, or as it was declared when {@link CheckClause} does not write its shape. */
+    String written(final boolean pretty) {
+      return CheckClause.of(constraint, type, pretty);
+    }
+  }
+
+  /**
+   * A {@code NOT NULL} constraint, as a {@code pg_constraint} row of kind {@code n} (fork issue #519): one per column that is not
+   * nullable, the primary key's columns included, as PostgreSQL 18 lists them.
+   */
+  record NotNull(int tableOid, int oid, int attnum, DocumentType type, NotNullConstraints.NotNull constraint) {
+  }
+
+  /** {@code pg_constraint.conbin} of a check: the expression that {@code pg_get_expr()} prints, written when it is asked for. */
+  record CheckBin(Check check) {
+    @Override
+    public String toString() {
+      return check.written(false);
+    }
+  }
+
+  /**
+   * {@code pg_index.indpred} of a partial index (fork issue #413): the condition that {@code pg_get_expr()} prints, as after
+   * {@code WHERE} in {@code pg_get_indexdef}. PostgreSQL keeps a node tree there, which needs the OIDs of its operators; a client
+   * such as SQLAlchemy tests it for NULL and prints it with {@code pg_get_expr}, and reads nothing else of it.
+   */
+  record PredicateBin(Info index) {
+    String written(final boolean pretty) {
+      return CheckClause.of(new CheckClause.Declared(index.name(), index.type(), index.declared().predicate(), List.of()),
+          index.type(), pretty);
+    }
+
+    @Override
+    public String toString() {
+      return written(false);
+    }
+  }
+
+  /** The {@code pg_constraint} columns of a {@code NOT NULL} constraint, name and value in turn. */
+  static Object[] notNullValues(final NotNull notNull, final int schemaOid) {
+    final NotNullConstraints.NotNull constraint = notNull.constraint();
+    return new Object[] { "oid", notNull.oid(), "conname", constraint.name(), "connamespace", schemaOid, "contype", "n",
+        "condeferrable", Boolean.FALSE, "condeferred", Boolean.FALSE, "conenforced", Boolean.TRUE, "conperiod", Boolean.FALSE,
+        "convalidated", Boolean.TRUE, "conrelid", notNull.tableOid(), "contypid", 0, "conindid", 0, "conparentid", 0, "confrelid", 0,
+        "confupdtype", " ", "confdeltype", " ", "confmatchtype", " ", "conislocal", constraint.local(), "coninhcount",
+        constraint.inheritedCount(), "connoinherit", Boolean.FALSE, "conkey", numbers(new int[] { notNull.attnum() }),
+        "conbin", null };
+  }
+
+  /** The {@code pg_constraint} columns of a check constraint, name and value in turn. */
+  static Object[] checkValues(final Check check, final int schemaOid) {
+    final boolean local = check.constraint().declaring().getName().equals(check.type().getName());
+    return new Object[] { "oid", check.oid(), "conname", check.constraint().name(), "connamespace", schemaOid, "contype", "c",
+        "condeferrable", Boolean.FALSE, "condeferred", Boolean.FALSE, "conenforced", Boolean.TRUE, "conperiod", Boolean.FALSE, "convalidated",
+        validated(check.type(), check.constraint().name()),
+        "conrelid", check.tableOid(), "contypid", 0, "conindid", 0, "conparentid", 0, "confrelid", 0, "confupdtype", " ",
+        "confdeltype", " ", "confmatchtype", " ", "conislocal", local, "coninhcount", local ? 0 : 1, "connoinherit", Boolean.FALSE,
+        "conkey", check.attnums().length == 0 ? null : numbers(check.attnums()), "conbin", new CheckBin(check) };
+  }
+
+  /**
+   * The indexes, the foreign keys and the check constraints of a database as a statement of the {@code postgresql} language sees
+   * them.
+   */
+  record Keys(List<Info> indexes, List<Reference> references, List<Check> checks, List<NotNull> notNulls) {
+  }
+
+  /**
+   * The keys of the relational view (fork issue #10, decision of 2026-11-24): the primary key, the unique keys and the foreign
+   * keys of each table, under the names the language gives them ({@code person_pkey}, {@code person_pid_key},
+   * {@code works_at_source_id_fkey}), numbered by the position of the column in the table of the view. A key that a unique ArcadeDB
+   * index backs is that index, so its method and readiness are the index's. The key of the record id has no index: the primary key
+   * gets a virtual index of its name, which is what {@code psql \d} and JDBC {@code getPrimaryKeys} read, and a unique key over the
+   * record id gets one too, because PostgreSQL has no foreign key without an index under the key it refers to. No other index is
+   * made up. An index that is not a key of the view (not unique, full text, vector, a unique one over a column the view does not
+   * list) is listed as it is, under its ArcadeDB name, as {@link #of} lists it.
+   *
+   * @param types    the types of the database in name order, which have a table
+   * @param tables   the table of each type, by the name of the type
+   * @param typeOids the OIDs the types already have, which an index must not take
+   */
+  static Keys ofRelational(final List<DocumentType> types, final Map<String, com.arcadedb.query.postgresql.catalog.Table> tables,
+      final ToIntFunction<DocumentType> tableOid, final Set<Integer> typeOids) {
+    final Set<Integer> used = new HashSet<>(typeOids);
+    final List<Info> infos = new ArrayList<>();
+    final Map<String, Map<List<String>, Info>> keyIndexes = new HashMap<>();
+    final Map<String, Map<String, Integer>> numbersByType = new HashMap<>();
+
+    for (final CatalogOids.Index index : CatalogOids.indexes(types, tables, used)) {
+      final DocumentType type = index.type();
+      final Map<String, Integer> numbers = numbersByType.computeIfAbsent(type.getName(), name -> {
+        final Map<String, Integer> result = new HashMap<>();
+        int ordinal = 0;
+        for (final com.arcadedb.query.postgresql.catalog.Column column : tables.get(name).listedColumns())
+          result.put(column.name(), ++ordinal);
+        return result;
+      });
+      final Info info = describeRelational(index, tableOid.applyAsInt(type), numbers, tables.get(type.getName()));
+      if (info == null)
+        continue;
+      infos.add(info);
+      if (index.key() != null)
+        keyIndexes.computeIfAbsent(type.getName(), name -> new HashMap<>()).put(index.key().columns(), info);
+    }
+
+    final List<Reference> references = new ArrayList<>();
+    for (final DocumentType type : types) {
+      final com.arcadedb.query.postgresql.catalog.Table table = tables.get(type.getName());
+      if (table == null)
+        continue;
+      for (final com.arcadedb.query.postgresql.catalog.Table.ForeignKey key : table.foreignKeys()) {
+        final com.arcadedb.query.postgresql.catalog.Table referenced = tables.get(key.referencedTable());
+        if (referenced == null)
+          continue;
+        final String[] columns = key.columns().toArray(new String[0]);
+        final String[] referencedColumns = key.referencedColumns().toArray(new String[0]);
+        final int[] attnums = numbersOf(table, columns);
+        final int[] referencedAttnums = numbersOf(referenced, referencedColumns);
+        final Info target = keyIndexes.getOrDefault(referenced.name(), Map.of()).get(key.referencedColumns());
+        references.add(new Reference(key.name(), type, tableOid.applyAsInt(type), CatalogOids.free("constraint:" + key.name(), used),
+            columns, attnums, referenced.documentType(), tableOid.applyAsInt(referenced.documentType()),
+            referencedColumns, referencedAttnums, target == null ? 0 : target.oid(), key.deleteRule(), key.updateRule(),
+            key.enforced(), key.deferral()));
+      }
+    }
+
+    final List<Check> checks = new ArrayList<>();
+    for (final DocumentType type : types) {
+      final com.arcadedb.query.postgresql.catalog.Table table = tables.get(type.getName());
+      if (table == null)
+        continue;
+      for (final CheckClause.Declared check : CheckClause.declaredOn(type))
+        checks.add(new Check(tableOid.applyAsInt(type),
+            CatalogOids.free("check:" + type.getName() + ":" + check.name(), used),
+            numbersOf(table, check.columns().toArray(new String[0])), type, check));
+    }
+    final List<NotNull> notNulls = new ArrayList<>();
+    for (final DocumentType type : types) {
+      final com.arcadedb.query.postgresql.catalog.Table table = tables.get(type.getName());
+      if (table == null)
+        continue;
+      for (final NotNullConstraints.NotNull notNull : NotNullConstraints.of(table))
+        notNulls.add(new NotNull(tableOid.applyAsInt(type),
+            CatalogOids.free("notnull:" + type.getName() + ":" + notNull.name(), used),
+            numbersOf(table, new String[] { notNull.column() })[0], type, notNull));
+    }
+    return new Keys(infos, references, checks, notNulls);
+  }
+
+  private static int[] numbersOf(final com.arcadedb.query.postgresql.catalog.Table table, final String[] names) {
+    final int[] numbers = new int[names.length];
+    for (int k = 0; k < names.length; k++) {
+      int ordinal = 0;
+      for (final com.arcadedb.query.postgresql.catalog.Column column : table.listedColumns()) {
+        ++ordinal;
+        if (column.name().equals(names[k]))
+          numbers[k] = ordinal;
+      }
+    }
+    return numbers;
+  }
+
+  /** What a row of the catalog says of an index of the relational view, {@code null} for one that is being dropped. */
+  private static Info describeRelational(final CatalogOids.Index index, final int tableOid, final Map<String, Integer> numbers,
+      final com.arcadedb.query.postgresql.catalog.Table table) {
+    final DeclaredIndexes.Index declared = index.declared();
+    final String[] columns = index.shown().toArray(new String[0]);
+    final int[] attnums = new int[columns.length];
+    for (int k = 0; k < columns.length; k++)
+      attnums[k] = numbers.getOrDefault(columns[k], 0);
+    boolean unique = true;
+    boolean ready = true;
+    AccessMethod method = BTREE;
+    if (index.key() != null) {
+      if (index.index() != null)
+        try {
+          ready = index.index().isOnline();
+          method = accessMethodOf(index.index().getType());
+        } catch (final RuntimeException e) {
+          // being dropped: the key stays, as a plain one
+        }
+    } else if (index.index() == null) {
+      unique = false;
+      method = GIN;
+    } else
+      try {
+        unique = index.index().isUniqueIfPresent();
+        ready = index.index().isOnline();
+        method = accessMethodOf(index.index().getType());
+      } catch (final RuntimeException e) {
+        LogManager.instance().log(PostgresCatalogIndexes.class, Level.FINE, "Index of type '%s' left out of the catalog: %s", null,
+            index.type().getName(), e.getMessage());
+        return null;
+      }
+    final boolean primary = index.key() != null && index.key() == table.primaryKey();
+    return new Info(index.name(), index.type(), tableOid, index.oid(), index.constraintOid(), unique, ready, method, columns, attnums,
+        attributeNames(columns, attnums), primary, index.index() == null,
+        declared);
   }
 
   /**
@@ -275,13 +524,6 @@ final class PostgresCatalogIndexes {
     return expressions.toString();
   }
 
-  private static int freeOid(final String key, final Set<Integer> used, final int firstOid, final int oidSpace) {
-    int oid = firstOid + Math.floorMod(key.hashCode(), oidSpace);
-    while (!used.add(oid))
-      oid = firstOid + (oid - firstOid + 1) % oidSpace;
-    return oid;
-  }
-
   static AccessMethod accessMethodOf(final Schema.INDEX_TYPE type) {
     return switch (type) {
       case LSM_TREE -> BTREE;
@@ -315,17 +557,24 @@ final class PostgresCatalogIndexes {
     if (!pretty)
       definition.append(quoteIdentifier(schema)).append('.');
     definition.append(quoteIdentifier(index.type().getName())).append(" USING ").append(index.method().name()).append(" (");
+    final DeclaredIndexes.Index declared = index.declared();
     for (int k = 0; k < index.columns().length; k++) {
       if (k > 0)
         definition.append(", ");
       definition.append(quoteIdentifier(index.columns()[k]));
+      if (declared != null && !declared.options().get(k).isEmpty())
+        definition.append(' ').append(declared.options().get(k));
     }
-    return definition.append(')').toString();
+    definition.append(')');
+    // the condition of a partial index as PostgreSQL writes it back, which the engine keeps with the name (fork issue #380)
+    if (declared != null && declared.predicate() != null)
+      definition.append(" WHERE ").append(new PredicateBin(index).written(pretty));
+    return definition.toString();
   }
 
-  /** {@code pg_get_constraintdef}: {@code UNIQUE (a, b)}, the only constraint this catalog has. */
+  /** {@code pg_get_constraintdef} of a unique or primary key constraint: {@code UNIQUE (a, b)} or {@code PRIMARY KEY (a)}. */
   static String constraintDefinition(final Info index) {
-    final StringBuilder definition = new StringBuilder("UNIQUE (");
+    final StringBuilder definition = new StringBuilder(index.primary() ? "PRIMARY KEY (" : "UNIQUE (");
     for (int k = 0; k < index.columns().length; k++) {
       if (k > 0)
         definition.append(", ");
@@ -362,13 +611,22 @@ final class PostgresCatalogIndexes {
     final int[] zeros = new int[index.columns().length];
     return new Object[] { "indexrelid", index.oid(), "indrelid", index.tableOid(), "indnatts", index.columns().length,
         "indnkeyatts", index.columns().length, "indisunique", index.unique(), "indnullsnotdistinct", Boolean.FALSE,
-        // ArcadeDB has no primary key: a unique index is not one, and says so
-        "indisprimary", Boolean.FALSE, "indisexclusion", Boolean.FALSE, "indimmediate", Boolean.TRUE, "indisclustered",
+        // only the index of the primary key of the relational view is one (see ofRelational): a unique index is not
+        "indisprimary", index.primary(), "indisexclusion", Boolean.FALSE, "indimmediate", Boolean.TRUE, "indisclustered",
         Boolean.FALSE, "indisvalid", index.ready(), "indcheckxmin", Boolean.FALSE, "indisready", index.ready(), "indislive",
         Boolean.TRUE, "indisreplident", Boolean.FALSE, "indkey", new Vector(index.attnums()),
         // the operator classes PostgreSQL numbers have no equivalent here
-        "indcollation", new Vector(collations), "indclass", new Vector(zeros), "indoption", new Vector(zeros), "indexprs", expressions(index),
-        "indpred", null };
+        "indcollation", new Vector(collations), "indclass", new Vector(zeros), "indoption", new Vector(options(index)),
+        "indexprs", expressions(index),
+        "indpred", index.declared() != null && index.declared().predicate() != null ? new PredicateBin(index) : null };
+  }
+
+  /** {@code pg_index.indoption}: 3 for a column written {@code DESC}, which sorts nulls first, and 0 for the others. */
+  private static int[] options(final Info index) {
+    final int[] options = new int[index.columns().length];
+    for (int k = 0; k < options.length; k++)
+      options[k] = index.declared() != null && index.declared().descending(k) ? 3 : 0;
+    return options;
   }
 
   /** The {@code pg_class} columns of the relation an index is, name and value in turn. */
@@ -377,14 +635,16 @@ final class PostgresCatalogIndexes {
         "relpersistence", "p", "relnatts", index.columns().length, "relhasindex", Boolean.FALSE, "relhasrules", Boolean.FALSE,
         "relhastriggers", Boolean.FALSE, "relhassubclass", Boolean.FALSE, "relispartition", Boolean.FALSE, "relisshared",
         Boolean.FALSE, "relispopulated", Boolean.TRUE, "relrowsecurity", Boolean.FALSE, "relforcerowsecurity", Boolean.FALSE,
-        "relchecks", 0, "reltuples", -1, "relpages", 0, "relam", index.method().oid(), "reltype", 0, "relfilenode", index.oid(),
+        "relchecks", 0, "reltuples", -1, "relpages", 0, "relallfrozen", 0, "relam", index.method().oid(), "reltype", 0, "relfilenode", index.oid(),
         "reltablespace", 0, "reloftype", 0, "reltoastrelid", 0, "relreplident", "n", "relrewrite", 0 };
   }
 
   /** The {@code pg_constraint} columns of the unique constraint of an index, name and value in turn. */
   static Object[] constraintValues(final Info index, final int schemaOid) {
-    return new Object[] { "oid", index.constraintOid(), "conname", index.name(), "connamespace", schemaOid, "contype", "u",
-        "condeferrable", Boolean.FALSE, "condeferred", Boolean.FALSE, "convalidated", Boolean.TRUE, "conrelid", index.tableOid(),
+    return new Object[] { "oid", index.constraintOid(), "conname", index.name(), "connamespace", schemaOid, "contype",
+        index.primary() ? "p" : "u",
+        "condeferrable", Boolean.FALSE, "condeferred", Boolean.FALSE, "conenforced", Boolean.TRUE, "conperiod", Boolean.FALSE, "convalidated", Boolean.TRUE,
+        "conrelid", index.tableOid(),
         "contypid", 0, "conindid", index.oid(), "conparentid", 0, "confrelid", 0, "confupdtype", " ", "confdeltype", " ",
         "confmatchtype", " ", "conislocal", Boolean.TRUE, "coninhcount", 0, "connoinherit", Boolean.TRUE, "conkey",
         keyNumbers(index) };
@@ -399,17 +659,84 @@ final class PostgresCatalogIndexes {
   }
 
   /** The {@code information_schema.table_constraints} columns of the unique constraint of an index. */
-  static Object[] tableConstraintValues(final Info index, final String schema) {
-    return new Object[] { "constraint_catalog", schema, "constraint_schema", schema, "constraint_name", index.name(),
-        "table_catalog", schema, "table_schema", schema, "table_name", index.type().getName(), "constraint_type", "UNIQUE",
-        "is_deferrable", "NO", "initially_deferred", "NO", "enforced", "YES", "nulls_distinct", "YES" };
+  static Object[] tableConstraintValues(final Info index, final String catalog, final String schema) {
+    return new Object[] { "constraint_catalog", catalog, "constraint_schema", schema, "constraint_name", index.name(),
+        "table_catalog", catalog, "table_schema", schema, "table_name", index.type().getName(), "constraint_type",
+        index.primary() ? "PRIMARY KEY" : "UNIQUE", "is_deferrable", "NO", "initially_deferred", "NO", "enforced", "YES", "nulls_distinct", "YES" };
   }
 
   /** The {@code information_schema.key_column_usage} columns of the {@code position}th key (from 1) of a unique constraint. */
-  static Object[] keyColumnValues(final Info index, final String schema, final int position) {
-    return new Object[] { "constraint_catalog", schema, "constraint_schema", schema, "constraint_name", index.name(),
-        "table_catalog", schema, "table_schema", schema, "table_name", index.type().getName(), "column_name",
+  static Object[] keyColumnValues(final Info index, final String catalog, final String schema, final int position) {
+    return new Object[] { "constraint_catalog", catalog, "constraint_schema", schema, "constraint_name", index.name(),
+        "table_catalog", catalog, "table_schema", schema, "table_name", index.type().getName(), "column_name",
         index.columns()[position - 1], "ordinal_position", position, "position_in_unique_constraint", null };
+  }
+
+  /**
+   * The {@code pg_constraint} columns of a foreign key, name and value in turn. The match type is SIMPLE ({@code s}). The actions
+   * and {@code conenforced} say what the engine and the language do, as the {@code referential_constraints} and
+   * {@code table_constraints} views of the language do, and the key of a {@code LINK} property is not enforced, which PostgreSQL
+   * also marks as not validated.
+   */
+  static Object[] referenceValues(final Reference key, final int schemaOid) {
+    return new Object[] { "oid", key.oid(), "conname", key.name(), "connamespace", schemaOid, "contype", "f", "condeferrable",
+        key.deferral() != ForeignKey.Deferral.NOT_DEFERRABLE, "condeferred",
+        key.deferral() == ForeignKey.Deferral.INITIALLY_DEFERRED, "conenforced", key.enforced(), "conperiod", Boolean.FALSE, "convalidated",
+        key.enforced() && validated(key.type(), key.name()), "conrelid",
+        key.tableOid(), "contypid", 0, "conindid", key.referencedIndex(), "conparentid", 0, "confrelid", key.referencedTableOid(),
+        "confupdtype", actionCode(key.updateRule()), "confdeltype", actionCode(key.deleteRule()), "confmatchtype", "s",
+        "conislocal", Boolean.TRUE,
+        "coninhcount", 0, "connoinherit", Boolean.TRUE, "conkey", numbers(key.attnums()), "confkey",
+        numbers(key.referencedAttnums()) };
+  }
+
+  /** Whether the rows that were there when the constraint was added have been read against it (fork issue #971). */
+  static boolean validated(final DocumentType type, final String name) {
+    return NotValidConstraints.holder(type, name) == null;
+  }
+
+  private static List<Integer> numbers(final int[] attnums) {
+    final List<Integer> numbers = new ArrayList<>(attnums.length);
+    for (final int attnum : attnums)
+      numbers.add(attnum);
+    return numbers;
+  }
+
+  /**
+   * {@code pg_get_constraintdef} of a foreign key, as PostgreSQL prints it: {@code FOREIGN KEY (a) REFERENCES t(id)}, followed by
+   * {@code ON UPDATE} and {@code ON DELETE} with their actions other than NO ACTION, by {@code DEFERRABLE} and
+   * {@code INITIALLY DEFERRED} as declared, and by {@code NOT ENFORCED} for a {@code LINK} property.
+   */
+  static String referenceDefinition(final Reference key, final String schema) {
+    final StringBuilder definition = new StringBuilder("FOREIGN KEY (");
+    for (int k = 0; k < key.columns().length; k++) {
+      if (k > 0)
+        definition.append(", ");
+      definition.append(quoteIdentifier(key.columns()[k]));
+    }
+    definition.append(") REFERENCES ");
+    if (schema != null)
+      definition.append(quoteIdentifier(schema)).append('.');
+    definition.append(quoteIdentifier(key.referencedType().getName())).append('(');
+    for (int k = 0; k < key.referencedColumns().length; k++) {
+      if (k > 0)
+        definition.append(", ");
+      definition.append(quoteIdentifier(key.referencedColumns()[k]));
+    }
+    definition.append(')');
+    if (!"NO ACTION".equals(key.updateRule()))
+      definition.append(" ON UPDATE ").append(key.updateRule());
+    if (!"NO ACTION".equals(key.deleteRule()))
+      definition.append(" ON DELETE ").append(key.deleteRule());
+    if (key.deferral() != ForeignKey.Deferral.NOT_DEFERRABLE)
+      definition.append(" DEFERRABLE");
+    if (key.deferral() == ForeignKey.Deferral.INITIALLY_DEFERRED)
+      definition.append(" INITIALLY DEFERRED");
+    if (!key.enforced())
+      definition.append(" NOT ENFORCED");
+    else if (!validated(key.type(), key.name()))
+      definition.append(" NOT VALID");
+    return definition.toString();
   }
 
   /** The {@code pg_am} columns of an access method. */

@@ -32,6 +32,7 @@ import com.arcadedb.serializer.json.JSONObject;
 import java.util.*;
 import java.util.function.BiConsumer;
 import java.util.function.LongSupplier;
+import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
@@ -215,6 +216,18 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
     return setDefaultValue(defaultValue, declared.toJSON().getString(DEFAULT_CREATOR, null), false);
   }
 
+  /** Captures the declaration before ALTER changes it in place. Undo can find a recreated property under the old name. */
+  public Consumer<Property> snapshotDefault() {
+    final DefaultValue captured = defaultValue;
+    final Object value = captured.value() == DEFAULT_NOT_SET ? null : captured.value();
+    return target -> {
+      if (target instanceof LocalProperty local)
+        local.setDefaultValue(value, captured.creator(), false);
+      else
+        target.setDefaultValue(value);
+    };
+  }
+
   /** Sets the default the schema file holds, with the creator it holds. */
   Property restoreDefaultValue(final Object defaultValue, final String creator) {
     return setDefaultValue(defaultValue, creator, true);
@@ -352,6 +365,9 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
   static String resolveOfType(final LocalSchema schema, final String ownerName, final String propertyName, final Type type,
       final String ofType) {
     String resolved = ofType;
+    if (type == Type.JSON || (type == Type.LIST || type == Type.MAP) && Type.getTypeByName(ofType) == Type.JSON)
+      throw new SchemaException("Error on set property " + ownerName + "." + propertyName
+          + ": a JSON property takes no OF, and JSON is no element type. Declare the property as JSON");
     if (type == Type.LIST || type == Type.MAP) {
       // a scalar is normalised whenever it is set, the load included: the load depends on it
       if (Type.getTypeByName(ofType) != null)
@@ -761,6 +777,9 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
           // Again under the lock: the value it replaces may be another one by now
           if (!owner.getSchema().getEmbedded().isReadingFromFile())
             requireCustomValueSize(key, value, custom.get(key));
+          // inside the schema frame, which the walk of the hierarchy needs
+          if (TypeModifier.CUSTOM_KEY.equals(key))
+            checkModifierFitsTheHierarchy(value);
           return replaceCustomValue(key, value);
         },
         () -> SchemaValueSize.ofEntry(key, value) - SchemaValueSize.ofEntry(key, custom.get(key)));
@@ -831,20 +850,54 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
         break;
       }
 
-    if (changed)
+    final Map<String, Object> applied = new LinkedHashMap<>(accepted);
+    if (changed) {
+      // what the handler throws for the refused modifier is its answer, not a refusal of the change to hand it again
+      final RuntimeException[] thrownByHandler = new RuntimeException[1];
       try {
         owner.getSchema().getEmbedded().recordFileChanges(() -> {
           if (checkValue)
             for (final Map.Entry<String, Object> entry : accepted.entrySet())
               requireCustomValueSize(entry.getKey(), entry.getValue(), custom.get(entry.getKey()));
-          replaceCustomValues(accepted);
+          // as setCustomValue, which asks nothing about a value that does not change
+          if (applied.containsKey(TypeModifier.CUSTOM_KEY)
+              && !Objects.equals(custom.get(TypeModifier.CUSTOM_KEY), applied.get(TypeModifier.CUSTOM_KEY)))
+            try {
+              checkModifierFitsTheHierarchy(applied.get(TypeModifier.CUSTOM_KEY));
+            } catch (final SchemaException e) {
+              // a refusal of this value alone, as those of the loop above: the others are set
+              if (onRefused == null)
+                throw e;
+              try {
+                onRefused.accept(TypeModifier.CUSTOM_KEY, e);
+              } catch (final RuntimeException thrown) {
+                thrownByHandler[0] = thrown;
+                throw thrown;
+              }
+              applied.remove(TypeModifier.CUSTOM_KEY);
+            }
+          replaceCustomValues(applied);
           return null;
         }, () -> growthOfCustomValues(custom, accepted));
       } catch (final RuntimeException e) {
-        refuseAll(accepted.keySet(), e, onRefused);
+        if (thrownByHandler[0] != null)
+          throw thrownByHandler[0];
+        refuseAll(applied.keySet(), e, onRefused);
         return;
       }
-    forgetUnrestoredCustomValues(accepted.keySet());
+    }
+    forgetUnrestoredCustomValues(applied.keySet());
+  }
+
+  /**
+   * Refuses a new type modifier that differs from the one of another declaration of the name in the hierarchy (fork issue #642).
+   * Removing the modifier is always accepted.
+   */
+  private void checkModifierFitsTheHierarchy(final Object value) {
+    final TypeModifier modifier = TypeModifier.parse(type, value);
+    if (modifier != null && owner instanceof LocalDocumentType localOwner)
+      localOwner.checkDeclarationsKeepTheirModifier(name, modifier, this,
+          "Cannot give the property '" + owner.getName() + "." + name + "' " + LocalDocumentType.describeModifier(modifier));
   }
 
   /** Throws {@code refusal} without a handler, otherwise hands it to {@code onRefused} once per key of {@code keys}. */

@@ -150,6 +150,7 @@ import java.util.function.Function;
 import java.util.function.LongPredicate;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 
 /**
@@ -688,6 +689,11 @@ public class LocalSchema implements Schema {
   private             boolean                                recordingSavePending          = false;
   private final       AtomicLong                             versionSerial                 = new AtomicLong();
   private final       AtomicLong                             saveRequests                  = new AtomicLong();
+  /** The foreign keys as the types last declared them, see {@link #getForeignKeys()}. */
+  private volatile    ForeignKeys                            foreignKeys;
+  private final       Object                                 foreignKeysLock               = new Object();
+  /** The check constraints as the types last declared them, see {@link #getCheckConstraints()}. */
+  private volatile    CheckConstraints                       checkConstraints;
   private volatile    UnidirectionalFlag                     unidirectionalFlag;
   private final       AtomicLong                             typesChangeSerial             = new AtomicLong();
   // Tells the types whose records hold properties a module computes (issue #12592), null while no module does
@@ -2018,7 +2024,7 @@ public class LocalSchema implements Schema {
    */
   private void reportIncompleteTypeIndexes(final Map<String, LocalDocumentType> graph) {
     for (final LocalDocumentType type : graph.values())
-      for (final TypeIndex typeIndex : type.getAllIndexes(false)) {
+      for (final TypeIndex typeIndex : type.getMaintainedIndexes(false)) {
         if (typeIndex.isDropped() || !typeIndex.getTypeName().equals(type.getName()))
           continue;
         final List<Bucket> missing = typeIndex.getBucketsWithoutIndex();
@@ -2207,17 +2213,20 @@ public class LocalSchema implements Schema {
         }
         final List<String> properties = definition.getJSONArray("properties", new JSONArray()).toListOfStrings();
 
+        final boolean partial = definition.getString("where", null) != null;
+        final String manualName = definition.getString("typeIndexName", null);
         UnavailableIndex sameIndex = null;
         for (int i = firstOfType; i < result.size() && sameIndex == null; i++)
-          if (result.get(i).isSameIndexAs(typeName, properties, indexType))
+          if (result.get(i).isSameIndexAs(manualName, partial, typeName, properties, indexType))
             sameIndex = result.get(i);
         if (sameIndex != null) {
           sameIndex.definitionsByFile().put(entry.getKey(), definition);
           continue;
         }
 
-        final TypeIndex served = getType(typeName).getIndexByProperties(properties, indexType);
-        final String manualName = definition.getString("typeIndexName", null);
+        final TypeIndex served = partial ?
+            lookupIndex(manualName) instanceof TypeIndex typeIndex ? typeIndex : null :
+            getType(typeName).getIndexByProperties(properties, indexType);
         final String indexName = served != null ?
             served.getName() :
             manualName != null ? manualName : LocalDocumentType.defaultIndexName(typeName, properties, indexType);
@@ -2248,6 +2257,8 @@ public class LocalSchema implements Schema {
 
   /** The type index that serves the buckets {@code unavailable} was not lost on, or null when it was lost on all of them. */
   public TypeIndex servedPartOf(final UnavailableIndex unavailable) {
+    if (unavailable.isPartial())
+      return lookupIndex(unavailable.name()) instanceof TypeIndex typeIndex ? typeIndex : null;
     final LocalDocumentType type = getTypeOrNull(unavailable.typeName());
     return type != null ? type.getIndexByProperties(unavailable.propertyNames(), unavailable.indexType()) : null;
   }
@@ -2348,7 +2359,8 @@ public class LocalSchema implements Schema {
       return;
     final List<UnavailableIndex> replaced = new ArrayList<>(1);
     for (final UnavailableIndex unavailable : getUnavailableIndexes())
-      if (unavailable.isSameIndexAs(index.getTypeName(), index.getPropertyNames(), index.getType()))
+      if (unavailable.isSameIndexAs(index.getName(), index.getCondition() != null, index.getTypeName(), index.getPropertyNames(),
+          index.getType()))
         replaced.add(unavailable);
     if (!replaced.isEmpty())
       recordFileChanges(() -> {
@@ -3199,7 +3211,7 @@ public class LocalSchema implements Schema {
       return;
     final Thread current = Thread.currentThread();
     for (final PendingIndexRebuild definition : getPendingIndexRebuilds()) {
-      if (!definition.typeName().equals(type.getName()) || !definition.propertyNames().equals(propertyNames)
+      if (definition.isPartial() || !definition.typeName().equals(type.getName()) || !definition.propertyNames().equals(propertyNames)
           || !sameIndexFamily(definition.indexType(), indexType))
         continue;
       final Thread holder = runningTruncates.get(definition.name());
@@ -3573,6 +3585,8 @@ public class LocalSchema implements Schema {
     }
     // replaced: a definition of the same type and properties whose family the type now answers with this index
     changePendingIndexRebuilds(pending -> pending.removeReplacedBy(definition -> {
+      if (definition.isPartial())
+        return definition.name().equals(index.getName());
       if (!definition.typeName().equals(index.getTypeName()) || !definition.propertyNames().equals(index.getPropertyNames()))
         return false;
       final LocalDocumentType type = getTypeOrNull(definition.typeName());
@@ -3593,7 +3607,8 @@ public class LocalSchema implements Schema {
   /** The index of the family of {@code definition} its type holds on its properties, the one a create would be refused for, or null. */
   private TypeIndex replacingIndex(final PendingIndexRebuild definition) {
     final LocalDocumentType type = getTypeOrNull(definition.typeName());
-    return type != null ? type.getIndexByProperties(definition.propertyNames(), definition.indexType()) : null;
+    return type != null && !definition.isPartial() ? type.getIndexByProperties(definition.propertyNames(), definition.indexType())
+        : null;
   }
 
   private boolean isRetryableRebuildFailure(final Throwable failure) {
@@ -4158,7 +4173,7 @@ public class LocalSchema implements Schema {
       // (TypeIndexBuilder.create wraps every bucket's build in a database.transaction(..., joinCurrent=false, ...)) and
       // has to both see the copied records and commit its own entries. Run from inside an enclosing transaction it did
       // neither, so every index on the copy came out EMPTY - a copy whose indexed queries silently answer nothing.
-      for (final Index index : oldType.getAllIndexes(false))
+      for (final Index index : oldType.getMaintainedIndexes(false))
         copyIndexDefinition((IndexInternal) index, newTypeName);
 
     } catch (final Exception e) {
@@ -4214,7 +4229,8 @@ public class LocalSchema implements Schema {
     if (sourceMetadata != null) {
       // bucketId -1: the per-bucket builder binds each sub-index during create().
       final IndexMetadata metadata = sourceMetadata.copy(newTypeName, properties, -1);
-      metadata.typeIndexName = null;
+      // an index with a condition cannot go without a name, and two indexes cannot share one
+      metadata.typeIndexName = metadata.where == null ? null : index.getName() + "_" + newTypeName;
       builder.withMetadata(metadata);
     }
 
@@ -5457,6 +5473,7 @@ public class LocalSchema implements Schema {
       // UNDER THE WRITE LOCK EVERY VIEW AND AGGREGATE REGISTRATION TAKES TOO, SO NOTHING CAN COME TO DEPEND ON THE TYPE
       // BETWEEN THIS VERDICT AND THE DROP (#9978). Before anything below changes, so a refusal leaves the type intact
       final String canonicalTypeName = checkTypeHasNoDependants(typeName);
+      getForeignKeys().checkDroppable(canonicalTypeName);
 
       boolean setMultipleUpdate = !multipleUpdate;
       if (!multipleUpdate)
@@ -5585,8 +5602,8 @@ public class LocalSchema implements Schema {
       toVisit.addAll(sub.subTypes);
 
       final Set<String> before = sub.getPolymorphicPropertyNames();
-      for (final TypeIndex index : sub.getAllIndexes(false))
-        for (final String indexProperty : index.getPropertyNames()) {
+      for (final TypeIndex index : sub.getMaintainedIndexes(false))
+        for (final String indexProperty : LocalDocumentType.namesReadBy(sub, index)) {
           final String property = Index.basePropertyName(indexProperty);
           if (before.contains(property) && !propertyNamesWithout(sub, type, memo).contains(property))
             throw new SchemaException(
@@ -5642,7 +5659,7 @@ public class LocalSchema implements Schema {
     // calls TypeIndex.drop() makes back into dropIndex() for each bucket sub-index. Reporting here would
     // describe a type that no longer exists by the time anyone reads it (issue #5646 review follow-up on
     // PR #5946).
-    for (final Index m : new ArrayList<>(type.getAllIndexes(true)))
+    for (final Index m : new ArrayList<>(type.getMaintainedIndexes(true)))
       dropIndexInternal(m.getName());
 
     if (type instanceof LocalVertexType vertexType)
@@ -5725,8 +5742,8 @@ public class LocalSchema implements Schema {
   private void collectFilesOfTheDrop(final LocalDocumentType type, final List<Integer> files, final List<Integer> indexFiles,
       final List<IndexInternal> subIndexes) {
     final Set<Integer> ownBucketIds = new HashSet<>(type.getBucketIds(false));
-    final Collection<TypeIndex> declared = type.getAllIndexes(false);
-    for (final TypeIndex index : type.getAllIndexes(true)) {
+    final Collection<TypeIndex> declared = type.getMaintainedIndexes(false);
+    for (final TypeIndex index : type.getMaintainedIndexes(true)) {
       boolean declaredHere = false;
       for (final TypeIndex candidate : declared)
         // BY IDENTITY: TypeIndex.equals() is content-based and asks the wrapper for its property names
@@ -5877,15 +5894,20 @@ public class LocalSchema implements Schema {
   }
 
   private boolean wroteToSourceBefore(final TransactionContext tx, final MaterializedViewImpl view, final long registeredAt) {
-    for (final String sourceTypeName : view.getSourceTypeNames()) {
-      final LocalDocumentType sourceType = getTypeOrNull(sourceTypeName);
-      if (sourceType == null)
-        continue;
+    for (final String sourceTypeName : view.getSourceTypeNames())
       // polymorphic, as the listeners are: a record of a subtype fires them
-      for (final Bucket bucket : sourceType.getBuckets(true))
+      if (wroteToTypeBefore(tx, sourceTypeName, registeredAt))
+        return true;
+    return false;
+  }
+
+  /** Whether the transaction wrote to the type, or to a subtype, before the registration of that sequence. */
+  private boolean wroteToTypeBefore(final TransactionContext tx, final String typeName, final long registeredAt) {
+    final LocalDocumentType type = getTypeOrNull(typeName);
+    if (type != null)
+      for (final Bucket bucket : type.getBuckets(true))
         if (tx.wroteToBucketBefore(bucket.getFileId(), registeredAt))
           return true;
-    }
     return false;
   }
 
@@ -10734,6 +10756,10 @@ public class LocalSchema implements Schema {
     // Copy collation settings from builder metadata to the index
     if (metadata != null && metadata.collations != null)
       index.getMetadata().collations = metadata.collations;
+    if (metadata != null && metadata.nullsDistinct)
+      index.getMetadata().nullsDistinct = true;
+    if (metadata != null)
+      index.getMetadata().where = metadata.where;
     // Copy the user-supplied TypeIndex name through to the bucket-level metadata so the
     // upcoming addIndexInternal mints the TypeIndex under the manual name (issue #4139).
     if (metadata != null && metadata.typeIndexName != null)
@@ -11024,6 +11050,67 @@ public class LocalSchema implements Schema {
     // (LocalBucket.fireBeforeReadEvents). A REGISTRY OF ITS OWN WOULD COUNT ITS LISTENERS WHERE NO READ LOOKS, AND THE
     // READS WOULD SKIP THEM
     return ((RecordEventsRegistry) database.getEmbedded().getEvents()).newTypeRegistry();
+  }
+
+  /** The check constraints of the schema (fork issue #227), read again after a change of the types. */
+  public CheckConstraints getCheckConstraints() {
+    final long serial = typesChangeSerial.get();
+    CheckConstraints current = checkConstraints;
+    if (current == null || current.serial() != serial) {
+      current = CheckConstraints.of(serial, this, typeMap().values());
+      checkConstraints = current;
+    }
+    return current;
+  }
+
+  /** The foreign keys of the schema (fork issue #228), resolved again after a change of the types. */
+  public ForeignKeys getForeignKeys() {
+    final long serial = typesChangeSerial.get();
+    ForeignKeys current = foreignKeys;
+    if (current == null || current.serial() != serial)
+      synchronized (foreignKeysLock) {
+        // one at a time: a key is new against what the change before it left, and takes its sequence once
+        final long now = typesChangeSerial.get();
+        current = foreignKeys;
+        if (current == null || current.serial() != now) {
+          current = ForeignKeys.of(now, typeMap().values(), current, database.getTransactionManager()::foreignKeyAdded);
+          foreignKeys = current;
+        }
+      }
+    return current;
+  }
+
+  /**
+   * To be called around a change of the foreign keys of a type, under the write lock: the transaction that makes the change checks what
+   * it wrote before by itself, so its own commit is not refused for the key.
+   */
+  <T> T changingForeignKeys(final Supplier<T> change) {
+    final long before = getForeignKeys().lastAddedAt();
+    final T result = change.get();
+    typesChanged();
+    final long added = getForeignKeys().lastAddedAt();
+    final TransactionContext tx = database.getTransactionIfExists();
+    if (tx != null && tx.isActive() && added != 0L && added != before)
+      tx.foreignKeysAdded(added);
+    return result;
+  }
+
+  /**
+   * Refuses, with a conflict, the commit of a transaction that wrote to a table of a foreign key before another session added the key, or
+   * changed what it says (fork issue #1017). The session that added it did not see those records, and the transaction noted nothing to
+   * check for them. It can run again, under the key.
+   *
+   * @param sequence the registration sequence the transaction took when it began
+   */
+  public void refuseForeignKeysAddedSince(final TransactionContext tx, final long sequence) {
+    final ForeignKeys keys = getForeignKeys();
+    if (keys.isEmpty())
+      return;
+    final String type = keys.firstTypeWrittenBefore(sequence,
+        (typeName, addedAt) -> !tx.hasAddedForeignKeys(addedAt) && wroteToTypeBefore(tx, typeName, addedAt));
+    if (type != null)
+      throw new ConcurrentModificationException("A foreign key of type '" + type
+          + "' was added or changed while this transaction was writing to it. Please retry the transaction");
   }
 
   /**

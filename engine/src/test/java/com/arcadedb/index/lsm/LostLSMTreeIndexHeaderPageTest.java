@@ -456,6 +456,32 @@ class LostLSMTreeIndexHeaderPageTest extends TestHelper {
     assertServed(1, "Doc_0_999999999", "Doc[code]", true);
   }
 
+  /** A partial index is known by its name alone: it shares its type and property with other indexes (fork issue #978). */
+  @ParameterizedTest
+  @ValueSource(ints = { 1, 3 })
+  void checkDatabaseFixRepairsTheLostPartialIndex(final int buckets) throws Exception {
+    database.getSchema().buildDocumentType().withName(TYPE).withTotalBuckets(buckets).create().createProperty("code", Type.STRING);
+    database.getSchema().getType(TYPE).createProperty("live", Type.BOOLEAN);
+    database.transaction(() -> database.getSchema().buildTypeIndex(TYPE, new String[] { "code" }).withCondition("live")
+        .withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(true).withPageSize(65_536).withIndexName("doc_live").create());
+    database.transaction(() -> {
+      for (int i = 0; i < RECORDS; i++)
+        database.newDocument(TYPE).set("code", "c" + i).set("live", true).save();
+    });
+    loseAndReopen("doc_live", true);
+
+    assertThat(sql("CHECK DATABASE").<Collection<String>>getProperty("incompleteIndexes")).containsExactly("doc_live");
+    assertThat(sql("CHECK DATABASE FIX").<Collection<String>>getProperty("rebuiltIndexes")).contains("doc_live");
+
+    final TypeIndex rebuilt = (TypeIndex) database.getSchema().getIndexByName("doc_live");
+    assertThat(rebuilt.getCondition()).isEqualTo("live");
+    assertThat(rebuilt.getIndexesOnBuckets()).hasSize(buckets);
+    assertThat(sql("CHECK DATABASE").<Collection<String>>getProperty("incompleteIndexes")).isEmpty();
+    assertThatThrownBy(() -> database.transaction(() -> database.newDocument(TYPE).set("code", "c1").set("live", true).save()))
+        .isInstanceOf(DuplicatedKeyException.class);
+    database.transaction(() -> database.newDocument(TYPE).set("code", "c1").set("live", false).save());
+  }
+
   private File createLeftover() throws IOException {
     final File leftover = new File(getDatabasePath(),
         "Doc_0_999999999.77.262144.v" + LSMTreeIndexMutable.CURRENT_VERSION + "." + LSMTreeIndexMutable.UNIQUE_INDEX_EXT);

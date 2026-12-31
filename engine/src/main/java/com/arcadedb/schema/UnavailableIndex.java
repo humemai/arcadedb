@@ -38,9 +38,19 @@ import java.util.Map;
  */
 public record UnavailableIndex(String name, String typeName, List<String> propertyNames, Schema.INDEX_TYPE indexType, boolean unique,
                                Map<String, JSONObject> definitionsByFile) {
-  /** Whether {@code index} is this very index: of the same family, on the same properties of the same type. */
-  boolean isSameIndexAs(final String otherTypeName, final List<String> otherPropertyNames, final Schema.INDEX_TYPE otherType) {
-    return typeName.equals(otherTypeName) && propertyNames.equals(otherPropertyNames)
-        && LocalSchema.sameIndexFamily(indexType, otherType);
+  /** Whether the index has a condition: it is then known by its name alone, not by its properties (fork issue #978). */
+  boolean isPartial() {
+    return definitionsByFile.values().iterator().next().getString("where", null) != null;
+  }
+
+  /**
+   * Whether {@code index} is this very index: of the same family, on the same properties of the same type. A partial index is the very
+   * index of the same name only, and is never the same as one without a condition.
+   */
+  boolean isSameIndexAs(final String otherName, final boolean otherPartial, final String otherTypeName,
+      final List<String> otherPropertyNames, final Schema.INDEX_TYPE otherType) {
+    if (!typeName.equals(otherTypeName) || otherPartial != isPartial() || otherPartial && !name.equals(otherName))
+      return false;
+    return propertyNames.equals(otherPropertyNames) && LocalSchema.sameIndexFamily(indexType, otherType);
   }
 }

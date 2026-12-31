@@ -1,0 +1,9 @@
+# The cases of corpus.txt whose output differs from what PostgreSQL 18 prints, one per line: case | reason.
+# The list may only shrink: a case that is equal again fails the run until it is taken off.
+describe-person | the record id column is GENERATED ALWAYS AS IDENTITY here and psql prints that in the Default column; the tables of the PostgreSQL 18 reference have a plain text column there, because PostgreSQL has identity for integers only (fork issue #70)
+describe-company | the record id column is GENERATED ALWAYS AS IDENTITY here and psql prints that in the Default column; the tables of the PostgreSQL 18 reference have a plain text column there, because PostgreSQL has identity for integers only (fork issue #70)
+describe-works-at | the record id column is GENERATED ALWAYS AS IDENTITY here and psql prints that in the Default column; the tables of the PostgreSQL 18 reference have a plain text column there, because PostgreSQL has identity for integers only (fork issue #70)
+describe-orders | the record id column is GENERATED ALWAYS AS IDENTITY here and psql prints that in the Default column; the tables of the PostgreSQL 18 reference have a plain text column there, because PostgreSQL has identity for integers only (fork issue #70)
+describe-plus-person | the record id column is GENERATED ALWAYS AS IDENTITY here and psql prints that in the Default column (fork issue #70), and pg_constraint has no row for a NOT NULL, so psql 18 prints no Not-null constraints block (fork issue #289)
+describe-plus-orders | the record id column is GENERATED ALWAYS AS IDENTITY here and psql prints that in the Default column (fork issue #70), and pg_constraint has no row for a NOT NULL, so psql 18 prints no Not-null constraints block (fork issue #289)
+list-databases | the list has the databases of this server, with the owner and the C locale that the catalog reports, not the databases of the PostgreSQL 18 reference (fork issue #289)

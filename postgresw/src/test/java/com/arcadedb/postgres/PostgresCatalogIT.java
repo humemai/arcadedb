@@ -1192,7 +1192,7 @@ class PostgresCatalogIT extends PostgresWireProtocolTestBase {
           assertThat(metaData.getColumnTypeName(1)).as(relname).isEqualTo("int4");
           assertThat(metaData.getColumnTypeName(2)).as(relname).isEqualTo("int4");
           assertThat(metaData.getColumnTypeName(3)).as(relname).isEqualTo("bool");
-          assertThat(metaData.getColumnTypeName(4)).as(relname).isEqualTo("varchar");
+          assertThat(metaData.getColumnTypeName(4)).as(relname).isEqualTo("char");
         }
     }
   }

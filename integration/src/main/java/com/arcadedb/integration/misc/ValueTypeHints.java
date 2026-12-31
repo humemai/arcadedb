@@ -128,6 +128,9 @@ public final class ValueTypeHints {
   /** The scalar declarations whose value the declaration cannot read back from the JSON of the graph serializer. */
   private static final Set<Type> NOT_READ_BACK_AS_SCALAR = EnumSet.of(Type.ZONED_DATETIME);
 
+  /** The hint of the JSON null of a {@code JSON} property. */
+  private static final String JSON_NULL = "JSON_NULL";
+
   private ValueTypeHints() {
   }
 
@@ -179,7 +182,8 @@ public final class ValueTypeHints {
     if (property == null)
       return false;
     final Type type = property.getType();
-    if (type == Type.EMBEDDED)
+    // a JSON declaration says nothing about the class of a value, nor tells the JSON null from a missing one
+    if (type == Type.EMBEDDED || type == Type.JSON)
       return false;
     if (type == Type.LIST || type == Type.MAP) {
       final String ofType = property.getOfType();
@@ -234,6 +238,9 @@ public final class ValueTypeHints {
    *                    the target database holds at the source RID
    */
   public static Encoded encode(final Object value, final boolean linksAsText) {
+    // the JSON null of a JSON property, which a bare JSON null would read back as a missing value
+    if (value == JSONObject.NULL)
+      return new Encoded(value, JSON_NULL);
     return switch (value) {
       case null -> new Encoded(null, null);
       case String s -> new Encoded(s, null);
@@ -350,6 +357,9 @@ public final class ValueTypeHints {
    */
   public static Object decode(final DatabaseInternal database, final Object json, final Object hint,
       final Function<Object, Object> untyped) {
+    // before the check for a missing value: the parser reads the JSON null as one
+    if (JSON_NULL.equals(hint))
+      return JSONObject.NULL;
     if (hint == null || json == null)
       return untyped.apply(json);
 

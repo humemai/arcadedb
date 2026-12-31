@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 /**
  * The structure of a catalog query, read off its tokens alone (issue #10228): the clauses of a SELECT, the
@@ -505,8 +506,12 @@ final class PostgresCatalogSyntax {
     String                           function;
     /** The tokens between the parentheses of the table function's call. */
     List<PostgresCatalogToken>       functionArguments;
+    boolean                          withOrdinality;
     /** The names an alias list gave the columns, as in {@code AS s(r)}, null without one. */
     List<String>                     columnAliases;
+    /** Array-valued outputs of a resolved derived table, including renamed columns. */
+    Set<String>                      derivedArrays;
+    boolean                          derivedFiltersExactly;
 
     FromEntry(final String relation, final String writtenAs, final String alias,
         final List<PostgresCatalogToken> derived, final Join join) {
@@ -626,6 +631,10 @@ final class PostgresCatalogSyntax {
         final List<PostgresCatalogToken> arguments = called ? new ArrayList<>(tokens.subList(i + 1, close)) : null;
         if (called)
           i = close + 1;
+        final boolean withOrdinality = called && i + 1 < tokens.size() && tokens.get(i).isKeyword("WITH")
+            && tokens.get(i + 1).isKeyword("ORDINALITY");
+        if (withOrdinality)
+          i += 2;
 
         String alias = null;
         if (i < tokens.size() && tokens.get(i).isKeyword("AS")) {
@@ -641,10 +650,11 @@ final class PostgresCatalogSyntax {
 
         if (called) {
           final String function = written.toString().toLowerCase(Locale.ENGLISH);
-          final FromEntry entry = new FromEntry(alias != null ? alias : function, null, alias != null ? alias : function, null,
+          final FromEntry entry = new FromEntry(alias != null ? alias : function, name, alias != null ? alias : function, null,
               join);
           entry.function = function;
           entry.functionArguments = arguments;
+          entry.withOrdinality = withOrdinality;
           if (alias != null && i < tokens.size() && tokens.get(i).isSymbol("(")) {
             final int[] end = new int[1];
             entry.columnAliases = readNames(tokens, i, end);

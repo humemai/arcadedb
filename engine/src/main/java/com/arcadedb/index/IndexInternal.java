@@ -18,6 +18,7 @@
  */
 package com.arcadedb.index;
 
+import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
@@ -358,6 +359,14 @@ public interface IndexInternal extends Index {
     return getMetadata();
   }
 
+  /**
+   * Whether a unique index takes more than one record with {@code keys}: a key that is {@code NULL} in every column, or, for an index
+   * with {@link IndexMetadata#nullsDistinct}, in any of them.
+   */
+  default boolean isExemptFromUniqueness(final Object[] keys) {
+    return LSMTreeIndexAbstract.isKeyNull(keys);
+  }
+
   boolean isCompacting();
 
   /**
@@ -531,5 +540,13 @@ public interface IndexInternal extends Index {
    */
   default String getUpgradeWarning() {
     return null;
+  }
+  /**
+   * The condition of a partial index, {@code null} for an index of every record. An index with a condition is maintained as any
+   * other and is no index of its type for a lookup: {@link com.arcadedb.schema.DocumentType#getAllIndexes} does not list it.
+   */
+  default String getCondition() {
+    final IndexMetadata metadata = getMetadata();
+    return metadata == null ? null : metadata.where;
   }
 }

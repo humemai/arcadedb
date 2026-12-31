@@ -21,6 +21,7 @@ package com.arcadedb.index;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DeferredReadEvents;
+import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
@@ -36,6 +37,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 
@@ -112,18 +114,18 @@ public final class ConsistentKeyLookup {
    * the state that was read is dropped as dangling. {@code null} when there are more than {@link #MAX_ENTRIES} entries
    */
   public static List<IndexCursorEntry> lookup(final DatabaseInternal database, final Index index, final List<Object[]> keys) {
-    return lookup(database, index, keys, false, false);
+    return lookup(database, index, keys, false, index::get, true);
   }
 
   private static List<IndexCursorEntry> lookup(final DatabaseInternal database, final Index index, final List<Object[]> keys,
-      final boolean forQuery, final boolean prefix) {
+      final boolean forQuery, final Function<Object[], IndexCursor> open, final boolean exactKeys) {
     // The read events run code of the application, which may commit: not while the lookup compares commits or holds them off
     final DeferredReadEvents events = new DeferredReadEvents(database);
-    final List<Object[]> allKeys = forQuery && index instanceof TypeIndex typeIndex ? withEqualNumbers(typeIndex, keys) : keys;
+    final List<Object[]> allKeys = forQuery && exactKeys && index instanceof TypeIndex typeIndex ? withEqualNumbers(typeIndex, keys) : keys;
     final List<IndexCursorEntry> loaded;
     events.begin();
     try {
-      loaded = lookupConsistently(database, index, allKeys, forQuery, prefix);
+      loaded = lookupConsistently(database, index, allKeys, open, exactKeys);
       if (loaded != null && allKeys != keys) {
         // a list indexed BY ITEM can hold both spellings of one number
         final Set<RID> found = new HashSet<>();
@@ -171,7 +173,7 @@ public final class ConsistentKeyLookup {
   }
 
   private static List<IndexCursorEntry> lookupConsistently(final DatabaseInternal database, final Index index,
-      final List<Object[]> keys, final boolean forQuery, final boolean prefix) {
+      final List<Object[]> keys, final Function<Object[], IndexCursor> open, final boolean exactKeys) {
     final PageManager pageManager = database.getPageManager();
     final TransactionContext tx = database.getTransactionIfExists();
     boolean unpinnedForDangling = false;
@@ -188,7 +190,7 @@ public final class ConsistentKeyLookup {
       // are the snapshot of its earlier statements, and a second read of one record must keep answering what the first did (#14558)
       final int mark = beginPinRecording(tx);
       try {
-        final Read read = readAndLoad(database, index, keys, forQuery, prefix);
+        final Read read = readAndLoad(database, index, keys, open, exactKeys);
         if (read == null)
           return null;
         final boolean overlapped = pageManager.getPublicationSequence() != before;
@@ -226,7 +228,7 @@ public final class ConsistentKeyLookup {
         // the read may run twice (under the hold, then under the lock): the pages of a run that was refused must not serve the next
         if (tx != null)
           tx.releasePinsSince(mark);
-        Read held = readAndLoad(database, index, keys, forQuery, prefix);
+        Read held = readAndLoad(database, index, keys, open, exactKeys);
         while (held != null && isRepeatableRead(tx)) {
           final boolean stalePins = held.dangling != null && !unpinned[0];
           final boolean staleIndex = held.replaced && !unpinned[1];
@@ -241,7 +243,7 @@ public final class ConsistentKeyLookup {
             unpinned[1] = true;
             unpinIndex(tx, index);
           }
-          held = readAndLoad(database, index, keys, forQuery, prefix);
+          held = readAndLoad(database, index, keys, open, exactKeys);
         }
         return held;
       }, "Lookup on index '" + index.getName() + "'");
@@ -279,7 +281,7 @@ public final class ConsistentKeyLookup {
   public static IndexCursor lookupCursorForQuery(final Database database, final TypeIndex index, final List<Object[]> keys) {
     if (!(database instanceof DatabaseInternal internal))
       return null;
-    final List<IndexCursorEntry> entries = lookup(internal, index, keys, true, false);
+    final List<IndexCursorEntry> entries = lookup(internal, index, keys, true, index::getOneKeyForQuery, true);
     return entries == null ? null : new TempIndexCursor(entries);
   }
 
@@ -300,7 +302,7 @@ public final class ConsistentKeyLookup {
    */
   public static IndexCursor getForQuery(final Database database, final TypeIndex index, final Object[] key) {
     if (database instanceof DatabaseInternal internal) {
-      final List<IndexCursorEntry> entries = lookup(internal, index, List.<Object[]>of(key), true, false);
+      final List<IndexCursorEntry> entries = lookup(internal, index, List.<Object[]>of(key), true, index::getOneKeyForQuery, true);
       if (entries != null)
         return new TempIndexCursor(entries);
     }
@@ -315,11 +317,36 @@ public final class ConsistentKeyLookup {
    */
   public static IndexCursor prefixForQuery(final Database database, final TypeIndex index, final Object[] prefix) {
     if (database instanceof DatabaseInternal internal) {
-      final List<IndexCursorEntry> entries = lookup(internal, index, List.<Object[]>of(prefix), true, true);
+      final List<IndexCursorEntry> entries = lookup(internal, index, List.<Object[]>of(prefix), true, index::onePrefixForQuery, true);
       if (entries != null)
         return new TempIndexCursor(entries);
     }
     return index.prefixForQuery(prefix);
+  }
+
+  /**
+   * {@link #prefixForQuery} for several prefixes, none of which another one starts with: their entries read against one committed state,
+   * in the order of the prefixes. {@code null} when there are more than {@link #MAX_ENTRIES} of them, or for a database with no page
+   * manager to sample: the caller then reads each prefix on its own.
+   */
+  public static IndexCursor prefixesForQuery(final Database database, final TypeIndex index, final List<Object[]> prefixes) {
+    final List<IndexCursorEntry> entries = database instanceof DatabaseInternal internal ? lookup(internal, index, prefixes, true, index::onePrefixForQuery, true) : null;
+    return entries == null ? null : new TempIndexCursor(entries);
+  }
+
+  /**
+   * The entries from the keys {@code from} to the keys {@code to}, both included, read as {@link #prefixForQuery} reads those of a
+   * prefix: against one committed state when there are at most {@link #MAX_ENTRIES} of them, otherwise streamed from the index. The
+   * two may be shorter than the keys of the index. The streamed cursor can answer {@code null} where the keys that are left are deleted.
+   */
+  public static IndexCursor betweenForQuery(final Database database, final TypeIndex index, final Object[] from, final Object[] to) {
+    if (database instanceof DatabaseInternal internal) {
+      final List<IndexCursorEntry> entries = lookup(internal, index, List.<Object[]>of(from),
+          true, key -> index.rangeForQuery(true, key, true, to, true), false);
+      if (entries != null)
+        return new TempIndexCursor(entries);
+    }
+    return index.rangeForQuery(true, from, true, to, true);
   }
 
   /**
@@ -425,25 +452,29 @@ public final class ConsistentKeyLookup {
   private record Read(List<IndexCursorEntry> entries, List<RID> dangling, boolean replaced) {
   }
 
+  /**
+   * @param exactKeys whether {@code keys} are what the entries are filed under (a key, or its leading columns). A range is looked up
+   *                  by its bound, which says nothing about the key of an entry, so its records are not checked against it
+   */
   private static Read readAndLoad(final DatabaseInternal database, final Index index, final List<Object[]> keys,
-      final boolean forQuery, final boolean prefix) {
+      final Function<Object[], IndexCursor> open, final boolean exactKeys) {
     // what this read finds pinned already may be older than what it reads now
     final TransactionContext tx = database.getTransactionIfExists();
-    final boolean olderPins = isRepeatableRead(tx) && tx.holdsPages();
+    final boolean olderPins = exactKeys && isRepeatableRead(tx) && tx.holdsPages();
     final List<Object[]> entryKeys = new ArrayList<>(keys.size());
     final List<RID> rids = new ArrayList<>(keys.size());
     for (final Object[] key : keys) {
-      final IndexCursor cursor;
-      if (prefix)
-        cursor = ((TypeIndex) index).onePrefixForQuery(key);
-      else
-        cursor = forQuery && index instanceof TypeIndex typeIndex ? typeIndex.getOneKeyForQuery(key) : index.get(key);
+      final IndexCursor cursor = open.apply(key);
       try {
         while (cursor.hasNext()) {
           if (rids.size() >= MAX_ENTRIES)
             return null;
-          rids.add(cursor.next().getIdentity());
-          entryKeys.add(key);
+          // a range answers null at its end when the keys that are left are all deleted
+          final Identifiable entry = cursor.next();
+          if (entry != null) {
+            rids.add(entry.getIdentity());
+            entryKeys.add(key);
+          }
         }
       } finally {
         cursor.close();

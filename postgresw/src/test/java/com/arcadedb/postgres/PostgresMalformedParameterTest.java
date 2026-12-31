@@ -87,6 +87,20 @@ class PostgresMalformedParameterTest {
   }
 
   @Test
+  void aRefusalWithASqlStateOfItsOwnKeepsIt() {
+    // the sign of NaN and of the two infinities: a value of numeric that this server does not hold, not a malformed one
+    for (final int sign : new int[] { 0xC000, 0xD000, 0xF000 }) {
+      final byte[] special = ByteBuffer.allocate(8).putShort((short) 0).putShort((short) 0).putShort((short) sign).putShort((short) 0).array();
+      final Throwable refused = catchThrowable(() -> PostgresType.deserialize(1700, BINARY_FORMAT, special));
+      assertThat(refused).as("sign %x", sign).isNotNull();
+      assertThat(PostgresNetworkExecutor.sqlStateFor(refused)).as("sign %x", sign).isEqualTo("0A000");
+    }
+    // one digit announced and none sent
+    final byte[] cut = ByteBuffer.allocate(8).putShort((short) 1).putShort((short) 0).putShort((short) 0).putShort((short) 0).array();
+    assertThat(PostgresNetworkExecutor.sqlStateFor(catchThrowable(() -> PostgresType.deserialize(1700, BINARY_FORMAT, cut)))).isEqualTo("08P01");
+  }
+
+  @Test
   void anArrayElementOfAnotherWidthThanItsTypeIsInvalidBinaryRepresentation() {
     // int4[] {x}: the element is 2 bytes, then 8 bytes
     for (final int elementWidth : new int[] { 2, 8 }) {

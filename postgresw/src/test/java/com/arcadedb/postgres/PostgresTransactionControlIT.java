@@ -213,12 +213,8 @@ class PostgresTransactionControlIT extends PostgresWireProtocolTestBase {
   }
 
   /*
-   * Regression tests for issue #7846: {@code ROLLBACK TO <savepoint>} used to be accepted as a silent no-op,
-   * the same way {@code SAVEPOINT} and {@code RELEASE} harmlessly are, even though this server has no
-   * savepoint checkpoint to roll back to. That let a client believe a rollback-to-savepoint had discarded
-   * some of its pending writes when every one of them was still going to be persisted by the next
-   * {@code COMMIT}. {@code ROLLBACK TO} must now fail instead, aborting the transaction so nothing commits
-   * silently.
+   * Issue #7846: {@code ROLLBACK TO <savepoint>} must never be answered as done while the writes since the savepoint stay
+   * pending. Since fork issue #968 it takes them back.
    *
    * @author Luca Garulli (l.garulli@arcadedata.com)
    */
@@ -233,7 +229,7 @@ class PostgresTransactionControlIT extends PostgresWireProtocolTestBase {
 
   // Regression: #7846
   @Test
-  void rollbackToSavepointFailsAndAbortsTheTransaction() throws Exception {
+  void rollbackToSavepointTakesBackTheWritesSinceIt() throws Exception {
     try (var conn = getConnection()) {
       try (var st = conn.createStatement()) {
         st.execute("CREATE VERTEX TYPE Issue7846Test IF NOT EXISTS");
@@ -244,36 +240,22 @@ class PostgresTransactionControlIT extends PostgresWireProtocolTestBase {
         st.execute("INSERT INTO Issue7846Test SET name = 'beforeSavepoint'");
         final Savepoint sp = conn.setSavepoint("issue7846sp");
         st.execute("INSERT INTO Issue7846Test SET name = 'afterSavepoint'");
-
-        // A real PostgreSQL server would discard only 'afterSavepoint' here. This server cannot, so it must
-        // refuse the rollback rather than pretend it happened: pgjdbc's Savepoint API runs over the extended
-        // query protocol, where refusing a statement aborts the whole pipelined request and the transaction
-        // it belongs to (mirrored by the simple-query-protocol case below) - so neither write survives, which
-        // is the safe outcome given this server cannot undo only the one the client actually asked to discard.
-        assertThatThrownBy(() -> conn.rollback(sp)).isInstanceOf(PSQLException.class);
-      } catch (final SQLException ignored) {
-        // pgjdbc surfaces the aborted transaction to further statements on this Connection as an exception
-        // too, depending on how much of the Execute pipeline it had already queued - either way is fine here.
-      }
-
-      try {
-        conn.rollback();
-      } catch (final SQLException ignored) {
-        // Already rolled back server-side by the failed statement above; a client-side ROLLBACK on top of
-        // that is a no-op it's fine for pgjdbc to reject.
+        conn.rollback(sp);
+        conn.commit();
       }
       conn.setAutoCommit(true);
 
-      try (var st = conn.createStatement(); ResultSet rs = st.executeQuery("SELECT FROM Issue7846Test")) {
-        assertThat(rs.next()).as("neither the pre- nor the post-savepoint write may survive a rollback this server could not honor")
-            .isFalse();
+      try (var st = conn.createStatement(); ResultSet rs = st.executeQuery("SELECT name FROM Issue7846Test")) {
+        assertThat(rs.next()).isTrue();
+        assertThat(rs.getString("name")).isEqualTo("beforeSavepoint");
+        assertThat(rs.next()).isFalse();
       }
     }
   }
 
   // Regression: #7846
   @Test
-  void savepointAndReleaseStillSucceedAsHarmlessNoOps() throws Exception {
+  void releasingASavepointKeepsTheWrites() throws Exception {
     try (var conn = getConnection()) {
       try (var st = conn.createStatement()) {
         st.execute("CREATE VERTEX TYPE Issue7846ReleaseTest IF NOT EXISTS");
@@ -295,12 +277,13 @@ class PostgresTransactionControlIT extends PostgresWireProtocolTestBase {
 
   // Regression: #7846
   @Test
-  void rollbackToOnTheSimpleQueryProtocolReportsTheFeatureNotSupportedSqlState() throws Exception {
+  void rollbackToAfterASchemaChangeReportsTheFeatureNotSupportedSqlState() throws Exception {
     try (var conn = getConnection()) {
       conn.setAutoCommit(false);
       try (var st = conn.createStatement()) {
         st.execute("BEGIN");
         st.execute("SAVEPOINT plainsp");
+        st.execute("CREATE VERTEX TYPE Issue7846Schema");
         assertThatThrownBy(() -> st.execute("ROLLBACK TO plainsp"))
             .isInstanceOf(PSQLException.class)
             .satisfies(e -> assertThat(((PSQLException) e).getSQLState()).isEqualTo("0A000"));
@@ -1398,10 +1381,6 @@ class PostgresTransactionControlIT extends PostgresWireProtocolTestBase {
    * ADBC driver, whose DB-API connections start with autocommit off) fails with
    * {@code [libpq] Failed to begin transaction}.
    * <p>
-   * {@code ROLLBACK TO <savepoint>} is the one exception (issue #7846): unlike {@code BEGIN}/{@code COMMIT}/
-   * {@code ROLLBACK}/{@code SAVEPOINT}/{@code RELEASE}, which this server can honor and so may answer with a
-   * bare {@code CommandComplete}, it has no savepoint checkpoint to roll back to - answering success there
-   * would silently keep writes the client asked to discard, so it is refused instead.
    */
   @Test
   @DisplayName("BEGIN, COMMIT and ROLLBACK on the simple query protocol are answered with CommandComplete only")
@@ -1463,8 +1442,8 @@ class PostgresTransactionControlIT extends PostgresWireProtocolTestBase {
   }
 
   @Test
-  @DisplayName("[#7846] ROLLBACK TO is refused, not answered with CommandComplete, and aborts the transaction")
-  void rollbackToIsRefusedRatherThanAcceptedAsANoOp() throws Exception {
+  @DisplayName("[#7846] ROLLBACK TO of a name that is not set is an error, and a set one brings the failed block back")
+  void rollbackToOfAnUnknownNameAbortsUntilAKnownOneIsNamed() throws Exception {
     try (final Socket socket = new Socket()) {
       socket.connect(new InetSocketAddress("localhost", getServerPostgresPort()), 2000);
       final DataOutputStream out = new DataOutputStream(socket.getOutputStream());
@@ -1477,20 +1456,20 @@ class PostgresTransactionControlIT extends PostgresWireProtocolTestBase {
         sendSimpleQuery(out, "SAVEPOINT sp1");
         readUntilReadyForQuery(in);
 
-        // This server has no savepoint checkpoint to roll back to: a CommandComplete here would tell the
-        // client its rollback succeeded while every write made since the savepoint is still pending.
-        sendSimpleQuery(out, "ROLLBACK TO sp1");
+        sendSimpleQuery(out, "ROLLBACK TO nothing");
         final List<WireMessage> response = readUntilReadyForQuery(in);
-        assertThat(messageTypesOf(response)).as("ROLLBACK TO is refused, not silently accepted").contains('E');
-        assertThat(messageTypesOf(response)).as("a refused statement is not acknowledged by a command tag").doesNotContain('C');
-        assertThat(readyForQueryStatusOf(response)).as("the transaction is left aborted").isEqualTo('E');
+        assertThat(messageTypesOf(response)).contains('E').doesNotContain('C');
+        assertThat(readyForQueryStatusOf(response)).isEqualTo('E');
 
-        // Once aborted, every statement but COMMIT/ROLLBACK/END is refused (issue #6457) - including a
-        // client that ignores the ErrorResponse and tries to keep using the transaction.
         sendSimpleQuery(out, "SELECT 1");
         assertThat(readyForQueryStatusOf(readUntilReadyForQuery(in))).isEqualTo('E');
 
-        sendSimpleQuery(out, "ROLLBACK");
+        sendSimpleQuery(out, "ROLLBACK TO sp1");
+        final List<WireMessage> back = readUntilReadyForQuery(in);
+        assertThat(bareCommandTagOf(back)).isEqualTo("ROLLBACK");
+        assertThat(readyForQueryStatusOf(back)).isEqualTo('T');
+
+        sendSimpleQuery(out, "COMMIT");
         readUntilReadyForQuery(in);
       });
     }

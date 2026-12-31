@@ -167,6 +167,9 @@ final class SchemaDocumentSize {
         size += 4L * SchemaValueSize.of(propertyName);
     for (final String key : metadata.getUserSettingKeys())
       size += SchemaValueSize.ofEntry(key, metadata.getUserMetadataValue(key));
+    // the condition of a partial index
+    if (metadata.where != null)
+      size += SchemaValueSize.ofEntry("where", metadata.where);
     return size * buckets;
   }
 }

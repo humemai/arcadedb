@@ -57,6 +57,9 @@ public final class PageUndoLog {
   private       int               usedWords;
   private       GrainBudget       budget;
   private       boolean           overflowed;
+  // what the page journaled to and which journal had it, before this log: given back when the log ends
+  private       PageUndoLog       previous;
+  private       long              previousEpoch;
 
   /**
    * Starts logging the writes of {@code target}. The page has to be one the transaction modified before the statement: its state at
@@ -64,6 +67,8 @@ public final class PageUndoLog {
    */
   public void begin(final MutablePage target, final GrainBudget grainBudget) {
     this.page = target;
+    this.previous = target.getUndoLog();
+    this.previousEpoch = target.getUndoEpoch();
     this.budget = grainBudget;
     this.overflowed = false;
     target.captureState(state);
@@ -81,8 +86,10 @@ public final class PageUndoLog {
   /** Stops logging and lets go of the page: what was logged stays until the next {@link #begin}. */
   public void end() {
     if (page != null) {
-      page.setUndoLog(null);
+      page.setUndoLog(previous);
+      page.setUndoEpoch(previousEpoch);
       page = null;
+      previous = null;
     }
     budget = null;
     // A bulk statement must not leave its buffers behind for the next one
@@ -96,6 +103,46 @@ public final class PageUndoLog {
 
   public MutablePage getPage() {
     return page;
+  }
+
+  public PageUndoLog getPrevious() {
+    return previous;
+  }
+
+  public long getPreviousEpoch() {
+    return previousEpoch;
+  }
+
+  /** The log changes hands: from a journal that ends to the one below it. */
+  public void setBudget(final GrainBudget grainBudget) {
+    this.budget = grainBudget;
+  }
+
+  /**
+   * Takes over what {@code newer}, a log of the same page begun after this one, holds and this one does not. A granule this log
+   * missed was not written between the two {@link #begin} calls, so the newer image of it is the image this log owes.
+   */
+  public void absorb(final PageUndoLog newer) {
+    final byte[] array = page.content.getContent();
+    final int base = page.content.getContentBeginOffset();
+    int offset = 0;
+    for (int i = 0; i < newer.granuleCount; i++) {
+      final int granule = newer.granules[i];
+      final int length = Math.min(GRANULE_SIZE, array.length - base - (granule << GRANULE_SHIFT));
+      final int word = granule >>> 6;
+      final long bit = 1L << (granule & 63);
+      if ((logged[word] & bit) == 0L) {
+        logged[word] |= bit;
+        if (dataSize + length > data.length)
+          data = Arrays.copyOf(data, Math.max(data.length << 1, dataSize + length));
+        if (granuleCount == granules.length)
+          granules = Arrays.copyOf(granules, granuleCount << 1);
+        System.arraycopy(newer.data, offset, data, dataSize, length);
+        granules[granuleCount++] = granule;
+        dataSize += length;
+      }
+      offset += length;
+    }
   }
 
   /** Whether the budget ran out: what was logged does not describe the page any more, and {@link #restore()} must not be used. */

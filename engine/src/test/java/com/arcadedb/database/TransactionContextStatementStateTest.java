@@ -74,6 +74,8 @@ class TransactionContextStatementStateTest {
     CLASSIFICATION.put("registeredCallbackKeys", JOURNALED);
     CLASSIFICATION.put("indexChanges", JOURNALED);
     CLASSIFICATION.put("scannedBuckets", CAPTURED);
+    // Issue #958: the modes of SET CONSTRAINTS, copied with the mark of the checks that wait (markConstraints)
+    CLASSIFICATION.put("constraintModes", CAPTURED);
     CLASSIFICATION.put("newRecords", MARKED);
     CLASSIFICATION.put("afterCommitCallbacks", MARKED);
     // Issue #15819: what the commit owes to the linked databases, in the order the statements asked for it
@@ -87,6 +89,9 @@ class TransactionContextStatementStateTest {
     // The heap the transaction is accounted for: one count, cut back to what it was when the statement began. What a record is accounted
     // for on its own is journaled with the record
     CLASSIFICATION.put("heap", MARKED);
+    // Fork issue #292: the checks of a query language at the commit. They only take things in: the savepoint takes the mark of each
+    // when the statement begins, drops the checks the statement registered, and cuts the others back to their marks
+    CLASSIFICATION.put("commitChecks", MARKED);
     CLASSIFICATION.put("immutableRecordsCache", REBUILT);
     CLASSIFICATION.put("newRecordRIDs", REBUILT);
     CLASSIFICATION.put("unidirectionalEdgeChanges", REBUILT);
@@ -126,10 +131,6 @@ class TransactionContextStatementStateTest {
     // Issue #12483: the type of the last new relationship asked whether it has an exact-key index, a cache of that answer. The commit
     // reads the relationships it marks from newRecords, which a statement taken back truncates
     CLASSIFICATION.put("lastNewEdgeType", NOT_STATEMENT_STATE);
-    // Issue #13490: where the removal walks of long edge lists found the entries, a cache of candidate chunks. Nothing in it is trusted:
-    // the caller reads the chunk it names and checks it holds the entry before taking it out, and walks as before otherwise, so what a
-    // statement taken back did to a list cannot make an answer wrong
-    CLASSIFICATION.put("edgeEntryLocator", NOT_STATEMENT_STATE);
     // Issue #12612: the values the second write of a record a restore creates gave its READONLY properties, filled only inside a
     // readonly deferral, which the restore opens around its own saves and no statement opens. A value a write taken back left could only
     // allow the value that write completed the record with, never a value nobody was allowed to write
@@ -166,6 +167,9 @@ class TransactionContextStatementStateTest {
     CLASSIFICATION.put("pooledStatement", NOT_STATEMENT_STATE);
     // Only where an appending transaction looks for room first: the page is read before it is used, see LocalBucket.findAvailableSpace
     CLASSIFICATION.put("lastAppendedPage", NOT_STATEMENT_STATE);
+    CLASSIFICATION.put("running", NOT_STATEMENT_STATE);
+    CLASSIFICATION.put("savepoints", NOT_STATEMENT_STATE);
+    CLASSIFICATION.put("spareJournals", NOT_STATEMENT_STATE);
     // The array of the page image a commit-time rebase just dropped, set and cleared inside that rebase: it exists only while the commit
     // runs, when no statement is open (a rebase with one open leaves it null), so a statement taken back never meets it
     CLASSIFICATION.put("spareBuffer", NOT_STATEMENT_STATE);
@@ -181,6 +185,9 @@ class TransactionContextStatementStateTest {
     CLASSIFICATION.put("indexesReconciled", NOT_STATEMENT_STATE);
     // Issue #16118: filled only by the commit, once no statement can be taken back, and emptied when the transaction ends
     CLASSIFICATION.put("misplacedIn", NOT_STATEMENT_STATE);
+    // Fork issue #1017: the sequences of the foreign keys this transaction added itself. Taking an ALTER TABLE back declares the keys
+    // of before again through the same door, which notes their sequence too, and the sequence of a key that is gone matches no key
+    CLASSIFICATION.put("foreignKeysAdded", NOT_STATEMENT_STATE);
     // Issue #11234: where a walk goes on past an edge-list segment the transaction deleted. An entry is followed only while
     // deletedRecordsInTx (journaled) holds its segment, so the entry of a delete taken back is inert, and a later delete of the same
     // segment writes its own entry over it

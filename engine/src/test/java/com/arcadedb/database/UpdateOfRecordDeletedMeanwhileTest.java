@@ -20,6 +20,7 @@ package com.arcadedb.database;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database.TRANSACTION_ISOLATION_LEVEL;
+import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
@@ -42,6 +43,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  */
 class UpdateOfRecordDeletedMeanwhileTest extends TestHelper {
   private RID record;
+  private RID neighbour;
 
   @BeforeEach
   void oneBucket() {
@@ -138,10 +140,27 @@ class UpdateOfRecordDeletedMeanwhileTest extends TestHelper {
     assertThat(names()).containsExactlyInAnyOrder("neighbour", "new");
   }
 
+  /** The change of the record waits for the commit when its page is read again for a row that the transaction locked. */
+  @Test
+  void aPageThatIsReadAgainWithoutTheRecordIsRefused() {
+    twoRecords(10);
+    database.begin();
+    try {
+      database.lookupByRID(record, true).asDocument().modify().set("name", "changed").save();
+      inAnotherTransaction(() -> database.lookupByRID(record, true).delete());
+      final LocalBucket bucket = (LocalBucket) database.getSchema().getBucketById(record.getBucketId());
+      assertThatThrownBy(() -> ((DatabaseInternal) database).getTransaction().refreshPage(bucket, neighbour))
+          .isInstanceOf(ConcurrentModificationException.class).hasMessageContaining("deleted by a concurrent transaction");
+    } finally {
+      database.rollback();
+    }
+    assertThat(names()).containsExactly("neighbour");
+  }
+
   private void twoRecords(final int length) {
     database.transaction(() -> {
       record = insert("old", length);
-      insert("neighbour", 10);
+      neighbour = insert("neighbour", 10);
     });
   }
 

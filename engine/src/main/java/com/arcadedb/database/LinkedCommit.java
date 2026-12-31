@@ -214,9 +214,38 @@ public final class LinkedCommit {
     register(database, new Change(Operation.ADD, edge, vertex, source, checkedDestination(database, vertex).getEmbedded()));
   }
 
+  private record ScheduledDelete(RID edge, RID destination) {
+  }
+
+  private record RecoveringLink(DatabaseInternal holder, DatabaseInternal other, int link) {
+    boolean pointerAbsent(final RID edge, final RID vertex) {
+      if (link <= 0 || RID.linkOf(vertex.getBucketId()) != link)
+        return false;
+      final CrossEdge sibling = new CrossEdge(holder, other, edge, local(other, vertex), true);
+      // Link use can start recovery inside an unrelated transaction on the other database.
+      // Only a committed removal of the pointer lets this delete proceed.
+      return Boolean.FALSE.equals(inTransaction(other, () -> pointedBack(sibling)));
+    }
+  }
+
+  private static final class UnplannedDeleteException extends TransactionException {
+    private UnplannedDeleteException(final RID edge) {
+      super("Cannot delete another linked edge " + edge + " while applying a linked commit");
+    }
+  }
+
   public static void edgeDeleted(final DatabaseInternal database, final RID edge, final RID vertex) {
-    if (database.getTransactionIfExists() instanceof TransactionContext tx && tx.isApplyingLinkedChanges())
-      return;
+    if (database.getTransactionIfExists() instanceof TransactionContext tx && tx.isApplyingLinkedChanges()) {
+      // A listener can get to another edge of the vertex before the loop in apply does.
+      if (tx.getAttachment(ScheduledDelete.class.getName()) instanceof Set<?> scheduled
+          && scheduled.contains(new ScheduledDelete(edge, vertex)))
+        return;
+      // Recovery handles one edge at a time under the linked commit lock. A listener can reach a sibling whose pointer
+      // was removed by the same commit, even if its destination was a different vertex or the vertex id was reused.
+      if (tx.getAttachment(RecoveringLink.class.getName()) instanceof RecoveringLink recovery && recovery.pointerAbsent(edge, vertex))
+        return;
+      throw new UnplannedDeleteException(edge);
+    }
     final DatabaseInternal target = DatabaseLinks.targetOfDelete(database, RID.linkOf(vertex.getBucketId()));
     if (target == null)
       return;
@@ -646,6 +675,14 @@ public final class LinkedCommit {
         // A DELETE GOES THROUGH A DROPPED LINK TOO. WITH NONE EVER, NOTHING OF THIS DATABASE IS THERE
         final int linkBack = DatabaseLinks.linkEverTo(target, database.getName());
         final boolean canAdd = DatabaseLinks.linkTo(target, database.getName()) > 0;
+        if (linkBack != 0) {
+          final Set<ScheduledDelete> scheduled = new LinkedHashSet<>();
+          for (final Change change : changes)
+            if (change.operation() == Operation.DELETE_EDGE)
+              scheduled.add(new ScheduledDelete(local(target, change.edge()), linked(target, linkBack, change.vertex())));
+          if (!scheduled.isEmpty())
+            tx.setAttachmentOutsideStatements(ScheduledDelete.class.getName(), scheduled);
+        }
         for (final Change change : changes) {
           if (change.operation() == Operation.ADD && !canAdd)
             throw DatabaseLinks.noLinkBack(database, target);
@@ -784,7 +821,8 @@ public final class LinkedCommit {
 
   private static void deleteEdge(final DatabaseInternal database, final RID rid, final RID destination) {
     final Edge edge = edgeInto(database, rid, destination);
-    if (edge != null && !database.deleteRecordReportingVeto(edge))
+    // The destination is gone or its pointer is missing. Skip only this edge's incoming entry.
+    if (edge != null && !database.deleteEdgeSkippingEndpoint(edge, destination, Vertex.DIRECTION.IN))
       // AS THE DELETE OF A VERTEX WITH A LOCAL EDGE A LISTENER REFUSES TO DELETE
       throw RecordVetoedException.ofDelete(edge.getIdentity());
   }
@@ -972,7 +1010,7 @@ public final class LinkedCommit {
         else if (previous.fromHolder() != note.fromHolder())
           tied.add(note.edge());
     }
-    HiddenRecordException hidden = null;
+    RuntimeException pending = null;
     final Set<CrossEdge> unsettled = new HashSet<>();
     for (final Map.Entry<CrossEdge, Noted> entry : edges.entrySet())
       try {
@@ -980,13 +1018,13 @@ public final class LinkedCommit {
         final boolean fromHolder = tied.contains(entry.getKey()) ? existsDestination(entry.getKey()) : entry.getValue().fromHolder();
         if (!settleEdge(entry.getKey(), fromHolder))
           unsettled.add(entry.getKey());
-      } catch (final HiddenRecordException e) {
-        // IT KEEPS NONE OF THE OTHERS FROM BEING SETTLED
-        hidden = e;
+      } catch (final HiddenRecordException | UnplannedDeleteException e) {
+        // A hidden record or a cascade into a third database does not block unrelated edges.
+        pending = e;
       }
-    if (hidden != null)
-      // THE NOTES STAY, FOR WHEN IT CAN BE READ
-      throw hidden;
+    if (pending != null)
+      // Keep the notes for a retry.
+      throw pending;
 
     // LAST: INTERRUPTED HERE, THE NEXT TIME STARTS OVER
     deleteNotes(database, other, notesHere, unsettled);
@@ -1034,12 +1072,18 @@ public final class LinkedCommit {
         return present != null && inTransaction(noted.other(),
             () -> addPointer(noted.other(), noted.vertex(), pointer, linked(noted.other(), linkToHolder, source)));
       // THE NOTE IS OF THE COMMIT THAT DELETED THE VERTEX
-      inTransaction(noted.holder(), () -> {
-        deleteEdge(noted.holder(), noted.edge(), destination);
-        return null;
-      });
+      recoverDeletion(noted, destination);
     }
     return true;
+  }
+
+  private static void recoverDeletion(final CrossEdge edge, final RID destination) {
+    inTransaction(edge.holder(), () -> {
+      edge.holder().getTransaction().setAttachmentOutsideStatements(RecoveringLink.class.getName(),
+          new RecoveringLink(edge.holder(), edge.other(), RID.linkOf(destination.getBucketId())));
+      deleteEdge(edge.holder(), edge.edge(), destination);
+      return null;
+    });
   }
 
   // ------------------------------------------------------------------------------------------------------------------------------
@@ -1109,13 +1153,17 @@ public final class LinkedCommit {
     });
   }
 
-  /** What is missing of the edge as the two databases are now, null when nothing is. */
-  public static BrokenSide brokenSideOf(final CrossEdge edge) {
-    final boolean exists = existsEdge(edge);
-    final Boolean pointedBack = isPointedBack(edge, (vertex, pointer) -> {
+  private static Boolean pointedBack(final CrossEdge edge) {
+    return isPointedBack(edge, (vertex, pointer) -> {
       final EdgeLinkedList list = edge.other.getGraphEngine().getEdgeHeadChunk(vertex, Vertex.DIRECTION.IN);
       return list != null && list.containsEdge(pointer);
     });
+  }
+
+  /** What is missing of the edge as the two databases are now, null when nothing is. */
+  public static BrokenSide brokenSideOf(final CrossEdge edge) {
+    final boolean exists = existsEdge(edge);
+    final Boolean pointedBack = pointedBack(edge);
     if (!exists)
       return edge.bidirectional && Boolean.TRUE.equals(pointedBack) ? BrokenSide.EDGE : null;
     if (!existsVertex(edge.other, edge.vertex))
@@ -1149,10 +1197,7 @@ public final class LinkedCommit {
       if (broken != null)
         beforeWriting.accept(broken == BrokenSide.DESTINATION ? edge.holder : edge.other);
       if (broken == BrokenSide.DESTINATION)
-        inTransaction(edge.holder, () -> {
-          deleteEdge(edge.holder, edge.edge, destinationOf(edge));
-          return null;
-        });
+        recoverDeletion(edge, destinationOf(edge));
       else if (broken != null)
         settleEdge(edge, true);
       return brokenSideOf(edge) == null;

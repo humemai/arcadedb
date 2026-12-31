@@ -18,6 +18,7 @@
  */
 package com.arcadedb.postgres;
 
+import com.arcadedb.query.postgresql.catalog.ArrayTypeNames;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -187,7 +188,7 @@ public class PostgresTypeCatalog {
   /**
    * The {@link #COLUMNS} of the row type of a relation, PostgreSQL's composite type of the same name (issue #10873): what
    * {@code pg_class.reltype} names, and what {@code typrelid} leads back from. A row type converts with the generic record
-   * functions and has no array type here, since this protocol never produces a value of either.
+   * functions. Its {@code typarray} is 0 here: the catalog, which lists the array type (fork issue #952), sets it.
    */
   static Map<String, Object> rowTypeColumns(final int oid, final String name, final int namespaceOid, final int relationOid) {
     final Map<String, Object> columns = new LinkedHashMap<>(COLUMNS.size() * 2);
@@ -217,6 +218,52 @@ public class PostgresTypeCatalog {
   }
 
   /**
+   * The {@code pg_type} columns of the array type of a row type or an enum type (fork issue #952), as PostgreSQL makes one for
+   * each: {@code typelem} naming the element, whose {@code typarray} is {@code oid}.
+   *
+   * @param name as {@link ArrayTypeNames#of} gives it
+   */
+  static Map<String, Object> arrayTypeColumns(final int oid, final Map<String, Object> element, final String name) {
+    final Map<String, Object> columns = new LinkedHashMap<>(element);
+    columns.put("oid", oid);
+    columns.put("typname", name);
+    columns.put("typelem", element.get("oid"));
+    columns.put("typarray", 0);
+    columns.put("typtype", "b");
+    columns.put("typcategory", "A");
+    columns.put("typlen", -1);
+    columns.put("typbyval", Boolean.FALSE);
+    columns.put("typrelid", 0);
+    columns.put("typinput", "array_in");
+    columns.put("typoutput", "array_out");
+    columns.put("typreceive", "array_recv");
+    columns.put("typsend", "array_send");
+    // the alignment of the element, which is int for an enum and double for a row
+    columns.put("typalign", element.get("typalign"));
+    columns.put("typstorage", "x");
+    return columns;
+  }
+
+  /**
+   * The {@code pg_type} columns of an enum type of the {@code postgresql} language (fork issue #492): kind {@code e}, category
+   * {@code E}, four bytes passed by value, read and written by {@code enum_in} and {@code enum_out}.
+   */
+  static Map<String, Object> enumTypeColumns(final int oid, final String name, final int namespaceOid) {
+    final Map<String, Object> columns = rowTypeColumns(oid, name, namespaceOid, 0);
+    columns.put("typlen", 4);
+    columns.put("typbyval", Boolean.TRUE);
+    columns.put("typtype", "e");
+    columns.put("typcategory", "E");
+    columns.put("typinput", "enum_in");
+    columns.put("typoutput", "enum_out");
+    columns.put("typreceive", "enum_recv");
+    columns.put("typsend", "enum_send");
+    columns.put("typalign", "i");
+    columns.put("typstorage", "p");
+    return columns;
+  }
+
+  /**
    * Answers the driver lookup {@code SELECT e.typdelim, e.typname FROM pg_type t, pg_type e WHERE t.oid = ?
    * AND t.typelem = e.oid}: the projected columns describe the <i>element</i> type of the array whose OID
    * was given, which is what the join in the client's query asks for. Returns null when the query is not
@@ -236,10 +283,19 @@ public class PostgresTypeCatalog {
     final List<String> aliases = join.aliases;
 
     final PostgresType element;
-    if (type == null && rowTypeOf(oid, rowTypes.get()) != null)
-      // a row type has no element, as a scalar has none - under the columns it projected
-      return answer(requested, aliases, List.of());
-    else if (type == null)
+    // made once: each call walks the schema
+    final List<Map<String, Object>> ofSchema = type == null ? rowTypes.get() : List.of();
+    final Map<String, Object> own = type == null ? rowTypeOf(oid, ofSchema) : null;
+    if (own != null) {
+      // the array type of a row type or an enum type has that as its element; the element type itself has none
+      final Map<String, Object> of = own.get("typelem") instanceof Integer elementOid ? rowTypeOf(elementOid, ofSchema) : null;
+      if (of == null)
+        return answer(requested, aliases, List.of());
+      final Map<String, Object> row = new LinkedHashMap<>(requested.size());
+      for (int i = 0; i < requested.size(); i++)
+        row.put(aliases.get(i), of.get(requested.get(i)));
+      return answer(requested, aliases, List.of(row));
+    } else if (type == null)
       // An OID this protocol does not produce is still answered as text, as it always has been: a driver
       // that asks about an unknown array is better served by the delimiter and element of the most common
       // one than by an empty result it has no fallback for.
@@ -541,7 +597,8 @@ public class PostgresTypeCatalog {
       case "typelem" -> type.elementCode;
       case "typarray" -> type.arrayCode;
       case "typdelim" -> ",";
-      case "typtype" -> "b";           // base type: none of these is a composite, a domain or an enum
+      // base type: none of these is a composite, a domain or an enum; void is a pseudo-type (fork issue #422)
+      case "typtype" -> type == PostgresType.VOID ? "p" : "b";
       case "typcategory" -> category(type);
       case "typlen" -> type.size;
       case "typinput" -> ioFunction(type, "in");
@@ -570,7 +627,8 @@ public class PostgresTypeCatalog {
    * The name of the C function PostgreSQL converts the type with: {@code typinput}/{@code typoutput} for its
    * text representation, {@code typreceive}/{@code typsend} for its binary one. Spelled out rather than
    * synthesised from the type name alone, because PostgreSQL is not consistent about it: most are
-   * {@code <name><suffix>}, but the date/time types, interval, json, jsonb and numeric take an underscore.
+   * {@code <name><suffix>}, but the date/time types, interval, json, jsonb, numeric, uuid and the void
+   * pseudo-type take an underscore.
    * <p>
    * The receive function is what the Apache Arrow ADBC driver reads to decide how to decode a column, so it
    * has to be PostgreSQL's own name and not something plausible: a name the driver does not know leaves the
@@ -587,7 +645,7 @@ public class PostgresTypeCatalog {
     if (type.isArrayType())
       return "array_" + suffix;
     return switch (type) {
-      case DATE, TIME, TIMETZ, TIMESTAMP, TIMESTAMPTZ, INTERVAL, JSON, JSONB, NUMERIC -> type.typeName + "_" + suffix;
+      case DATE, TIME, TIMETZ, TIMESTAMP, TIMESTAMPTZ, INTERVAL, JSON, JSONB, JSONPATH, NUMERIC, UUID, VOID, BIT, VECTOR -> type.typeName + "_" + suffix;
       default -> type.typeName + suffix;
     };
   }
@@ -610,7 +668,7 @@ public class PostgresTypeCatalog {
    * which TOAST may compress and move out of line; {@code m} for numeric, the one variable-width type
    * PostgreSQL keeps in the main table and only compresses.
    */
-  private static String storage(final PostgresType type) {
+  static String storage(final PostgresType type) {
     if (type == PostgresType.NUMERIC)
       return "m";
     if (type == PostgresType.INT2VECTOR)
@@ -625,12 +683,13 @@ public class PostgresTypeCatalog {
    * ({@code Catalog.pm}, {@code GenerateArrayTypes}) - so {@code _int8} and {@code _float8} are {@code d}
    * while every other array is {@code i}.
    */
-  private static String align(final PostgresType type) {
+  static String align(final PostgresType type) {
     if (type.isArrayType()) {
       final PostgresType element = PostgresType.byCode(type.elementCode);
       return element != null && "d".equals(align(element)) ? "d" : "i";
     }
-    if (type == PostgresType.NAME)
+    // name and uuid are sequences of bytes
+    if (type == PostgresType.NAME || type == PostgresType.UUID)
       return "c";
     return switch (type.size) {
       case 1 -> "c";
@@ -667,12 +726,14 @@ public class PostgresTypeCatalog {
       return "A";
     return switch (type) {
       case BOOLEAN -> "B";
-      case SMALLINT, INTEGER, LONG, REAL, DOUBLE, NUMERIC, OID -> "N";
+      case SMALLINT, INTEGER, LONG, REAL, DOUBLE, NUMERIC, OID, REGCLASS, REGTYPE, REGNAMESPACE -> "N";
       case DATE, TIME, TIMETZ, TIMESTAMP, TIMESTAMPTZ -> "D";
       case INTERVAL -> "T";
       case VARCHAR, TEXT, BPCHAR, NAME -> "S";
       case CHAR -> "Z"; // the single-byte internal "char", which PostgreSQL files as an internal-use type
       case INT2VECTOR -> "A";
+      case BIT -> "V"; // the bit-string types
+      case VOID -> "P"; // a pseudo-type
       default -> "U"; // user-defined, which is where PostgreSQL itself files json, jsonb and bytea
     };
   }

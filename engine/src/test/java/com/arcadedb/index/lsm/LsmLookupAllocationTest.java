@@ -26,6 +26,7 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.BasePage;
 import com.arcadedb.engine.PageId;
+import com.arcadedb.engine.PageManager;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
@@ -39,8 +40,10 @@ import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.function.IntFunction;
 
@@ -115,6 +118,204 @@ class LsmLookupAllocationTest extends TestHelper {
       cursor.close();
     }
     return (threads.getThreadAllocatedBytes(threadId) - before) / GET_LOOKUPS;
+  }
+
+  // ===== The key after a range (fork issue #869) =====
+  /*
+   * A scan of a range compares the key after its end to see that it is over. It read all the RIDs of that key for that, and several
+   * threads that read a range in parts did so once for each part.
+   */
+  @Test
+  @DisplayName("fork #869 a range scan does not read the RIDs of the key after its end")
+  void aRangeScanDoesNotReadTheValuesOfTheKeyAfterItsEnd() throws Exception {
+    final int few = 10;
+    final int many = 20_000;
+    database.transaction(() -> {
+      database.getSchema().createDocumentType("Neighbour", 1).createProperty("k", Type.INTEGER);
+      database.getSchema().buildTypeIndex("Neighbour", new String[] { "k" }).withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(false)
+          .withPageSize(65_536).create();
+    });
+    // the key with few rows has one with many on both sides, whose RIDs are on several pages
+    final int part = 5_000;
+    for (int first = 0; first < 2 * many + few; first += part) {
+      final int from = first;
+      database.transaction(() -> {
+        for (int i = from; i < Math.min(from + part, 2 * many + few); i++)
+          database.newDocument("Neighbour").set("k", i < many ? 1_000 : i < many + few ? 1_001 : 1_002).save();
+      });
+    }
+
+    final TypeIndex index = (TypeIndex) database.getSchema().getIndexByName("Neighbour[k]");
+    assertOneKeyIsRead(index, few, many, "mutable pages");
+    assertThat(index.scheduleCompaction()).isTrue();
+    assertThat(index.compact()).isTrue();
+    assertOneKeyIsRead(index, few, many, "compacted pages");
+  }
+
+  private static void assertOneKeyIsRead(final TypeIndex index, final int few, final int many, final String where) {
+    final ThreadMXBean threads = (ThreadMXBean) ManagementFactory.getThreadMXBean();
+    final long threadId = Thread.currentThread().threadId();
+    final Object[] key = { 1_001 };
+    for (final boolean ascending : new boolean[] { true, false }) {
+      long allocated = 0;
+      // the first scan loads the pages
+      for (int round = 0; round < 2; round++) {
+        final long before = threads.getThreadAllocatedBytes(threadId);
+        int found = 0;
+        try (final IndexCursor cursor = index.range(ascending, key, true, key, true)) {
+          for (; cursor.hasNext(); cursor.next())
+            ++found;
+        }
+        allocated = threads.getThreadAllocatedBytes(threadId) - before;
+        assertThat(found).as("rows, %s, ascending %s", where, ascending).isEqualTo(few);
+      }
+      // a RID is at least 16 bytes
+      assertThat(allocated).as("bytes, %s, ascending %s", where, ascending).isLessThan(many * 8L);
+    }
+  }
+
+  @Test
+  @DisplayName("fork #869 a range scan does not load the pages of the key after its end")
+  void aRangeScanDoesNotLoadThePagesOfTheKeyAfterItsEnd() throws Exception {
+    final int rows = 20_000;
+    database.transaction(() -> {
+      database.getSchema().createDocumentType("Hot", 1).createProperty("k", Type.INTEGER);
+      database.getSchema().buildTypeIndex("Hot", new String[] { "k" }).withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(false)
+          .withPageSize(4_096).create();
+    });
+    // one key with one row between two keys on many pages each
+    for (int first = 0; first < 2 * rows; first += 200) {
+      final int from = first;
+      database.transaction(() -> {
+        for (int i = from; i < from + 200; i++)
+          database.newDocument("Hot").set("k", i < rows ? 1_000 : 1_002).save();
+      });
+    }
+    database.transaction(() -> database.newDocument("Hot").set("k", 1_001).save());
+    final TypeIndex index = (TypeIndex) database.getSchema().getIndexByName("Hot[k]");
+    assertThat(index.scheduleCompaction()).isTrue();
+    assertThat(index.compact()).isTrue();
+
+    final PageManager pages = ((DatabaseInternal) database).getPageManager();
+    final Object[] key = { 1_001 };
+    for (final boolean ascending : new boolean[] { true, false }) {
+      final Object[] neighbour = { ascending ? 1_002 : 1_000 };
+      assertThat(pagesRead(pages, index, ascending, neighbour, rows)).as("pages of the neighbour, ascending %s", ascending)
+          .isGreaterThan(20);
+      assertThat(pagesRead(pages, index, ascending, key, 1)).as("pages of the range, ascending %s", ascending).isLessThan(15);
+    }
+  }
+
+  private static long pagesRead(final PageManager pages, final TypeIndex index, final boolean ascending, final Object[] key,
+      final int expected) {
+    final long before = pages.getStats().cacheHits + pages.getStats().cacheMiss;
+    int found = 0;
+    try (final IndexCursor cursor = index.range(ascending, key, true, key, true)) {
+      for (; cursor.hasNext(); cursor.next())
+        ++found;
+    }
+    assertThat(found).isEqualTo(expected);
+    return pages.getStats().cacheHits + pages.getStats().cacheMiss - before;
+  }
+
+  /** What is kept to read the values late costs nothing for a key with one entry on one page, which is every key of a unique index. */
+  @Test
+  @DisplayName("fork #869 a scan of a unique compacted index makes no object of its own for each key")
+  void aScanOfAUniqueCompactedIndexMakesNothingForEachKey() throws Exception {
+    final int rows = 20_000;
+    database.transaction(() -> {
+      database.getSchema().createDocumentType("Single", 1).createProperty("k", Type.INTEGER);
+      database.getSchema().buildTypeIndex("Single", new String[] { "k" }).withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(true)
+          .withPageSize(65_536).create();
+    });
+    database.transaction(() -> {
+      for (int i = 0; i < rows; i++)
+        database.newDocument("Single").set("k", 1_000 + i).save();
+    });
+    final TypeIndex index = (TypeIndex) database.getSchema().getIndexByName("Single[k]");
+    assertThat(index.scheduleCompaction()).isTrue();
+    assertThat(index.compact()).isTrue();
+
+    final LSMTreeIndexCompacted compacted = bucketMutableOf("Single[k]").getSubIndex();
+    final ThreadMXBean threads = (ThreadMXBean) ManagementFactory.getThreadMXBean();
+    final long threadId = Thread.currentThread().threadId();
+    long least = Long.MAX_VALUE;
+    int found = 0;
+    for (int round = 0; round < 20; round++) {
+      found = 0;
+      final long before = threads.getThreadAllocatedBytes(threadId);
+      for (final LSMTreeIndexUnderlyingCompactedSeriesCursor cursor : compacted.newIterators(true, null, null)) {
+        while (cursor.hasNext()) {
+          cursor.next();
+          if (cursor.getKeys().length == 1)
+            found += cursor.getValue().length;
+        }
+        cursor.close();
+      }
+      least = Math.min(least, threads.getThreadAllocatedBytes(threadId) - before);
+    }
+    // the last page is not compacted
+    assertThat(found).isGreaterThan(rows / 2);
+    // the key, its number, the array of its values, and the RID took 136 bytes before; one more object has 16 at least
+    assertThat(least / found).as("bytes for each key").isLessThan(152L);
+  }
+
+  /** The values are read late, so they must still be those of the key when {@code hasNext()} has gone on to the next page before. */
+  @Test
+  @DisplayName("fork #869 the values of a key are its own after hasNext has moved to the next page")
+  void theValuesOfAKeyAreItsOwnAfterHasNext() throws Exception {
+    final int keys = 6_000;
+    final int hot = 3_000;
+    database.transaction(() -> {
+      database.getSchema().createDocumentType("Late", 1).createProperty("k", Type.INTEGER);
+      database.getSchema().buildTypeIndex("Late", new String[] { "k" }).withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(false)
+          .withPageSize(4_096).create();
+    });
+    // keys with one value, and one in the middle with values on several pages
+    final Map<Integer, List<RID>> expected = new HashMap<>();
+    for (int first = 0; first < keys + hot; first += 200) {
+      final int from = first;
+      database.transaction(() -> {
+        for (int i = from; i < from + 200; i++) {
+          final int k = i < keys ? 1_000 + i : 1_000 + keys / 2;
+          expected.computeIfAbsent(k, x -> new ArrayList<>()).add(database.newDocument("Late").set("k", k).save().getIdentity());
+        }
+      });
+    }
+    final TypeIndex index = (TypeIndex) database.getSchema().getIndexByName("Late[k]");
+    assertThat(index.scheduleCompaction()).isTrue();
+    assertThat(index.compact()).isTrue();
+
+    final LSMTreeIndexCompacted compacted = bucketMutableOf("Late[k]").getSubIndex();
+    for (final boolean ascending : new boolean[] { true, false }) {
+      int found = 0;
+      int hotValues = 0;
+      int pageChanges = 0;
+      for (final LSMTreeIndexUnderlyingCompactedSeriesCursor cursor : compacted.newIterators(ascending, null, null)) {
+        boolean more = cursor.hasNext();
+        PageId page = cursor.getCurrentPageId();
+        while (more) {
+          cursor.next();
+          final int k = (Integer) cursor.getKeys()[0];
+          more = cursor.hasNext();
+          final RID[] values = cursor.getValue();
+          if (!cursor.getCurrentPageId().equals(page))
+            ++pageChanges;
+          page = cursor.getCurrentPageId();
+          assertThat(expected.get(k)).as("values of key %d, ascending %s", k, ascending).contains(values);
+          if (k == 1_000 + keys / 2)
+            hotValues += values.length;
+          else
+            assertThat(values).as("values of key %d, ascending %s", k, ascending).hasSize(1);
+          ++found;
+        }
+        cursor.close();
+      }
+      // the last page is not compacted
+      assertThat(found).as("keys, ascending %s", ascending).isGreaterThan(keys / 2);
+      assertThat(hotValues).as("values of the key on several pages, ascending %s", ascending).isGreaterThan(hot / 2);
+      assertThat(pageChanges).as("times hasNext went on to the next page, ascending %s", ascending).isGreaterThan(5);
+    }
   }
 
   // ===== Issue #13021 =====

@@ -1267,6 +1267,16 @@ public class ServerControlPlane {
    * @throws OperationInProgressException when a backup, restore, import or export of the same database is running
    */
   public void dropDatabase(final String databaseName) {
+    dropDatabase(databaseName, () -> {
+    });
+  }
+
+  /**
+   * {@link #dropDatabase(String)} with a step of the caller's that runs once the drop holds the maintenance slot and the
+   * database is known to exist: what it undoes, such as ending the sessions of a transport, is not lost to a drop the slot
+   * refuses. What it throws leaves the database as it is.
+   */
+  public void dropDatabase(final String databaseName, final Runnable beforeDrop) {
     requireDatabaseName(databaseName);
 
     beginExclusive(databaseName, Operation.DROP);
@@ -1277,6 +1287,7 @@ public class ServerControlPlane {
       if (!server.isDatabaseOfServer(databaseName))
         throw new IllegalArgumentException("Database '" + databaseName + "' does not exist");
 
+      beforeDrop.run();
       dropOpenedOrUnreadable(databaseName);
     } finally {
       server.getBackupCoordinator().end(databaseName, Operation.DROP);

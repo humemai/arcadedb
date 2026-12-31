@@ -23,6 +23,9 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
+import com.arcadedb.engine.Bucket;
+import com.arcadedb.exception.CauseChain;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.index.Index;
@@ -30,6 +33,7 @@ import com.arcadedb.integration.exporter.Exporter;
 import com.arcadedb.integration.importer.Importer;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
+import com.arcadedb.query.postgresql.catalog.TablesSetAside;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalEdgeType;
@@ -42,6 +46,8 @@ import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ClusterCapabilityNotReadyException;
 import com.arcadedb.server.ServerControlPlane;
 import com.arcadedb.utility.FileUtils;
+import org.apache.ratis.thirdparty.com.google.protobuf.ByteString;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
@@ -51,9 +57,11 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.time.Duration;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashSet;
 import java.util.List;
@@ -68,6 +76,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.logging.Level;
+import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -1013,6 +1022,118 @@ class HaSchemaDdlReplicationIT extends SharedClusterRaftHATest {
   @FunctionalInterface
   private interface NodeCheck<T> {
     void accept(int serverIndex, T value) throws Exception;
+  }
+
+  /** Fork issue #831: DROP TABLE of the postgresql language, committed from Java with no statement after it. */
+  @Test
+  void aDropTableCommittedFromJavaRemovesTheTableOnEveryNode() throws Exception {
+    final Database leader = leader();
+    final String t = uniqueName("dropped");
+    leader.command("postgresql", "CREATE TABLE " + t + " (id integer)").close();
+
+    leader.transaction(() -> leader.command("postgresql", "DROP TABLE " + t).close());
+
+    assertOnEveryNode(schema -> {
+      assertThat(schema.existsType(t)).isFalse();
+      assertThat(schema.getTypes()).noneMatch(
+          type -> TablesSetAside.isSetAside(type.getName()) && !TablesSetAside.MARKS.equals(type.getName()));
+    }, file -> assertThat(file.getJSONObject("types").has(t)).isFalse());
+  }
+
+  /** Fork issue #839: CREATE TABLE of the postgresql language, rolled back from Java with no statement after it. */
+  @Test
+  void aCreateTableRolledBackFromJavaIsGoneOnEveryNode() throws Exception {
+    final Database leader = leader();
+    final String t = uniqueName("rolledback");
+
+    leader.begin();
+    leader.command("postgresql", "CREATE TABLE " + t + " (id integer)").close();
+    leader.rollback();
+
+    assertOnEveryNode(schema -> assertThat(schema.existsType(t)).isFalse(),
+        file -> assertThat(file.getJSONObject("types").has(t)).isFalse());
+  }
+
+  /** Fork issue #864: a commit that the cluster refuses takes back its schema changes on every node, with no statement after it. */
+  @Test
+  void aRefusedCommitTakesBackItsSchemaChangesOnEveryNode() throws Exception {
+    final Database leader = leader();
+    final String made = uniqueName("refused");
+    final String dropped = uniqueName("kept");
+    leader.command("postgresql", "CREATE TABLE " + dropped + " (id integer)").close();
+    leader.command("postgresql", "INSERT INTO " + dropped + " VALUES (7)").close();
+
+    leader.begin();
+    leader.command("postgresql", "CREATE TABLE " + made + " (id integer)").close();
+    leader.command("postgresql", "INSERT INTO " + made + " VALUES (1)").close();
+    leader.command("postgresql", "DROP TABLE " + dropped).close();
+    final AtomicBoolean refused = new AtomicBoolean();
+    RaftReplicatedDatabase.TEST_PRE_DISPATCH_HOOK = name -> {
+      if (refused.compareAndSet(false, true))
+        throw new ConcurrentModificationException("refused");
+    };
+    try {
+      assertThatThrownBy(leader::commit).isInstanceOf(ConcurrentModificationException.class);
+    } finally {
+      RaftReplicatedDatabase.TEST_PRE_DISPATCH_HOOK = null;
+    }
+
+    assertOnEveryNode(schema -> {
+      assertThat(schema.existsType(made)).isFalse();
+      assertThat(schema.existsType(dropped)).isTrue();
+    }, file -> assertThat(file.getJSONObject("types").has(made)).isFalse());
+    for (int i = 0; i < getServerCount(); i++)
+      assertThat(getServerDatabase(i, getDatabaseName()).countType(dropped, false)).isOne();
+  }
+
+  /** Fork issue #864: the rows of a COMMIT that got no answer arrive in their table on every node. */
+  @Test
+  void theRowsOfACommitWithoutAnAnswerFindTheirTable() throws Exception {
+    final Database leader = leader();
+    final String made = uniqueName("unanswered");
+    leader.command("postgresql", "BEGIN").close();
+    leader.command("postgresql", "CREATE TABLE " + made + " (id integer)").close();
+    leader.command("postgresql", "INSERT INTO " + made + " VALUES (1)").close();
+    // a take-back would leave a table that has rows, so one without tells whether it ran
+    final String madeEmpty = uniqueName("unanswered_empty");
+    leader.command("postgresql", "CREATE TABLE " + madeEmpty + " (id integer)").close();
+    // The reply is lost after the cluster has applied the commit, which is told apart by what it writes: a COMMIT may send other
+    // entries too. Not by giving up on the entry while it is on its way: the leader refuses such an entry when the schema has changed
+    // since the transaction began, as here, and whether it sees the entry before or after that is a matter of timing.
+    final Set<Integer> rows = leader.getSchema().getType(made).getBuckets(false).stream().map(Bucket::getFileId)
+        .collect(Collectors.toSet());
+    final AtomicBoolean sending = new AtomicBoolean();
+    final AtomicBoolean lost = new AtomicBoolean();
+    RaftGroupCommitter.TEST_FORCE_DISPATCHED_TIMEOUT = entry -> {
+      final RaftLogEntryCodec.DecodedEntry decoded = RaftLogEntryCodec.decode(ByteString.copyFrom(entry));
+      if (decoded.type() == RaftLogEntryType.TX_ENTRY && !Collections.disjoint(decoded.bucketRecordDelta().keySet(), rows))
+        sending.set(true);
+      return false;
+    };
+    RaftReplicatedDatabase.TEST_POST_REPLICATION_HOOK = name -> {
+      if (sending.compareAndSet(true, false)) {
+        lost.set(true);
+        // as the commit does itself when it gives up on an entry: the transaction of this thread ends, its locks with it
+        ((DatabaseInternal) leader).getTransaction().rollback();
+        throw new ReplicationDispatchedTimeoutException("TEST: the reply is lost");
+      }
+    };
+    try {
+      assertThatThrownBy(() -> leader.command("postgresql", "COMMIT").close())
+          .matches(e -> CauseChain.contains(e, ReplicationDispatchedTimeoutException.class));
+    } finally {
+      RaftGroupCommitter.TEST_FORCE_DISPATCHED_TIMEOUT = null;
+      RaftReplicatedDatabase.TEST_POST_REPLICATION_HOOK = null;
+    }
+    assertThat(lost).isTrue();
+    leader.command("postgresql", "SELECT 1").close();
+
+    Awaitility.await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> {
+      for (int i = 0; i < getServerCount(); i++) {
+        assertThat(getServerDatabase(i, getDatabaseName()).countType(made, false)).isOne();
+        assertThat(getServerDatabase(i, getDatabaseName()).getSchema().existsType(madeEmpty)).isTrue();
+      }
+    });
   }
 
   private Database leader() {

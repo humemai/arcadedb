@@ -21,12 +21,32 @@ package com.arcadedb.postgres;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.postgres.PostgresCatalogExpression.ArgumentKind;
 import com.arcadedb.postgres.PostgresCatalogSyntax.FromEntry;
 import com.arcadedb.postgres.PostgresCatalogSyntax.Join;
 import com.arcadedb.postgres.PostgresCatalogSyntax.SetOperation;
 import com.arcadedb.postgres.PostgresCatalogSyntax.Statement;
+import com.arcadedb.query.postgresql.catalog.CatalogOids;
+import com.arcadedb.query.postgresql.ast.TypeName;
+import com.arcadedb.query.postgresql.eval.ObjectText;
+import com.arcadedb.query.postgresql.parser.StatementParser;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.WorkGuard;
+import com.arcadedb.query.postgresql.plan.CheckClause;
+import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
+import com.arcadedb.query.postgresql.PostgreSQLUndefinedDatabaseException;
+import com.arcadedb.query.postgresql.catalog.ArrayTypeNames;
+import com.arcadedb.query.postgresql.catalog.Comments;
+import com.arcadedb.query.postgresql.catalog.EnumTypes;
+import com.arcadedb.query.postgresql.catalog.Sequences;
+import com.arcadedb.query.postgresql.catalog.Views;
+import com.arcadedb.query.postgresql.catalog.RelationSizes;
+import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
+import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.postgresql.catalog.Table;
+import com.arcadedb.query.postgresql.eval.RegClass;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.parser.FromItem;
 import com.arcadedb.query.sql.parser.SelectStatement;
 import com.arcadedb.schema.ContinuousAggregate;
@@ -36,8 +56,16 @@ import com.arcadedb.schema.MaterializedViewStatus;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.TypeHierarchy;
+import com.arcadedb.schema.TypeModifier;
 import com.arcadedb.security.SecurityHelper;
 
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.math.BigDecimal;
+import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -51,9 +79,13 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.logging.Level;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static com.arcadedb.postgres.PostgresCatalogRowSets.aggregateOf;
 import static com.arcadedb.postgres.PostgresCatalogRowSets.combine;
@@ -130,10 +162,16 @@ import static com.arcadedb.postgres.PostgresCatalogSyntax.unwrapParentheses;
  */
 public class PostgresCatalog {
   /** The OID PostgreSQL gives the {@code public} schema, reused for the one schema this catalog emulates. */
-  private static final int SCHEMA_OID = 2200;
+  private static final int SCHEMA_OID = CatalogOids.PUBLIC_NAMESPACE;
+  /** The OID of {@code information_schema} in PostgreSQL 18.7, the schema the language lists beside the two others (fork issue #247). */
+  private static final int INFORMATION_SCHEMA_OID = CatalogOids.INFORMATION_NAMESPACE;
   /** PostgreSQL's own first user OID: everything below it is a system object. */
-  private static final int FIRST_USER_OID = 16384;
-  private static final int OID_SPACE      = 1_000_000;
+  private static final int FIRST_USER_OID = CatalogOids.FIRST_USER_OID;
+  private static final int OID_SPACE      = CatalogOids.SPACE;
+  /** Told of each build of the array type names of a statement, for the tests. */
+  static volatile Runnable TEST_ARRAY_NAMES_BUILD;
+  /** Told of each walk of the schema by {@link #schemaArrayOids}, for the tests. */
+  static volatile Runnable TEST_SCHEMA_ARRAY_OIDS_BUILD;
   /** The OID PostgreSQL gives the {@code heap} table access method, which every table here is. */
   private static final int      HEAP_ACCESS_METHOD_OID    = 2;
   /** The {@code pg_am} row of that access method, the same on a relation's row and among the rows of pg_am (issue #10745). */
@@ -143,6 +181,8 @@ public class PostgresCatalog {
   private static final String RELKIND_TABLE             = "r";
   /** {@code pg_class.relkind} of a materialized view: the backing type of one, or of a continuous aggregate (issue #10691). */
   private static final String RELKIND_MATERIALIZED_VIEW = "m";
+  /** {@code pg_class.relkind} of a view of the language (fork issue #491): not a type, so {@link Context#relkindOf} never answers it. */
+  private static final String RELKIND_VIEW              = "v";
 
   /**
    * What the catalog says of a type that holds the rows of a materialized view or a continuous aggregate (issue #10691), and the
@@ -158,8 +198,70 @@ public class PostgresCatalog {
    * A column of a relation: a {@code pg_attribute} row, numbered by its position in the list {@link Context#columnsOf} answers - a
    * declared property of a table, or what the query of a materialized view projects (issue #10799).
    */
-  private record Column(String name, PostgresType type, boolean notNull, Object defaultValue) {
+  private record Column(String name, PostgresType type, boolean notNull, Object defaultValue, Identity identity,
+      TypeModifier modifier, String enumName, String generation) {
+    Column(final String name, final PostgresType type, final boolean notNull, final Object defaultValue) {
+      this(name, type, notNull, defaultValue, Identity.NONE, null, null, null);
+    }
+
+    Column(final String name, final PostgresType type, final boolean notNull, final Object defaultValue, final Identity identity,
+        final TypeModifier modifier) {
+      this(name, type, notNull, defaultValue, identity, modifier, null, null);
+    }
   }
+
+  /** What PostgreSQL adds to a length, or to a precision and a scale, to make a type modifier. */
+  private static final int TYPMOD_HEADER = 4;
+
+  /** {@code pg_attribute.atttypmod}: -1 for none, else as PostgreSQL encodes a length or a precision and a scale (fork #226). */
+  private static int typeModifierOf(final TypeModifier modifier) {
+    if (modifier == null)
+      return -1;
+    return TYPMOD_HEADER + (modifier.isNumeric() ? modifier.size() << 16 | modifier.scale() & 0x7ff : modifier.size());
+  }
+
+  /** {@code information_schema.columns.character_maximum_length}: the length of a {@code varchar(n)}, else NULL. */
+  private static Integer maximumLength(final TypeModifier modifier) {
+    return modifier == null || modifier.isNumeric() ? null : modifier.size();
+  }
+
+  /**
+   * Whether a column is an identity column, and which: {@code attidentity} of {@code pg_attribute}. The record id of the
+   * {@code postgresql} language is one of its own kind, since {@code pg_attrdef} has a row for it (fork issue #137); an identity
+   * column that {@code CREATE TABLE} declared has none, as in PostgreSQL (fork issue #221).
+   */
+  private enum Identity {
+    NONE(""), RECORD_ID("a"), ALWAYS("a"), BY_DEFAULT("d");
+
+    private final String code;
+
+    Identity(final String code) {
+      this.code = code;
+    }
+
+    private static Identity of(final com.arcadedb.query.postgresql.catalog.Column column) {
+      if (column.kind() == com.arcadedb.query.postgresql.catalog.Column.Kind.IDENTITY)
+        return RECORD_ID;
+      if (column.identityGeneration() == null)
+        return NONE;
+      return column.isGeneratedAlways() ? ALWAYS : BY_DEFAULT;
+    }
+
+    /** {@code information_schema.columns.identity_generation}. */
+    private String generation() {
+      return this == NONE ? null : this == BY_DEFAULT ? "BY DEFAULT" : "ALWAYS";
+    }
+  }
+
+  /**
+   * The text {@code pg_attrdef} holds for the record id of the {@code postgresql} language (fork issue #137). It names where the
+   * value comes from and is no function a statement can call. An ORM reads a new key back with {@code RETURNING} when the column
+   * has a default or an identity it can use, and SQLAlchemy cannot use an identity on a text column. PostgreSQL has no
+   * {@code pg_attrdef} row for an identity column, so this is the only place that differs: {@code attidentity} and
+   * {@code information_schema.columns} say of the column what PostgreSQL says of an identity.
+   */
+  private static final String RECORD_ID_DEFAULT = "arcadedb_record_id()";
+
   /**
    * How much work one statement may do, in rows read, values projected, sub-select tokens re-read and the nodes of the
    * expressions evaluated (see {@link PostgresCatalogExpression#NODES_PER_UNIT}). Nesting depth alone does not
@@ -198,11 +300,11 @@ public class PostgresCatalog {
   static final int OWNER_OID = 10;
   /** The {@code pg_collation} row of the default collation, which the text types name: on every row, as the one of a text type. */
   private static final Object[] DEFAULT_COLLATION_VALUES = { "oid", PostgresTypeCatalog.DEFAULT_COLLATION_OID, "collname", "default",
-      "collnamespace", PostgresTypeCatalog.PG_CATALOG_OID, "collowner", OWNER_OID, "collprovider", "d" };
+      "collnamespace", PostgresTypeCatalog.PG_CATALOG_OID, "collowner", OWNER_OID, "collprovider", "d", "collencoding", -1 };
   /** The {@code pg_collation} row of the {@code C} collation, which {@code name} names in typcollation (issue #12449). */
   private static final Object[] C_COLLATION_VALUES       = { "oid", PostgresTypeCatalog.C_COLLATION_OID, "collname", "C",
       "collnamespace", PostgresTypeCatalog.PG_CATALOG_OID, "collowner", OWNER_OID, "collprovider", "c", "collcollate", "C", "collctype",
-      "C" };
+      "C", "collencoding", -1 };
   /**
    * The schema PostgreSQL's own built-in objects live in, which is what {@code pg_type.typnamespace} answers here
    * (issue #7224). It is deliberately NOT the one schema this catalog emulates for the user's own types: a
@@ -220,11 +322,166 @@ public class PostgresCatalog {
    * the user called one of these names is theirs, as it is for every relation this catalog does not model.
    */
   private static final Set<String> JOINED_RELATIONS = Set.of("pg_index", "pg_indexes", "pg_constraint", "pg_inherits", "pg_policy",
-      "pg_statistic_ext", "pg_publication", "pg_publication_rel", "pg_publication_namespace", "pg_range", "pg_enum",
+      "pg_policies", "pg_statistic_ext", "pg_publication", "pg_publication_rel", "pg_publication_namespace", "pg_range", "pg_enum",
       "information_schema.table_constraints", "information_schema.key_column_usage", "pg_proc", "pg_trigger", "pg_auth_members",
       "pg_depend", "pg_rewrite", "pg_sequence", "pg_shdescription", "pg_default_acl", "pg_foreign_table", "pg_tablespace",
       "pg_settings", "pg_event_trigger", "pg_foreign_data_wrapper", "pg_foreign_server", "pg_user_mappings", "pg_subscription",
-      "pg_db_role_setting", "pg_largeobject_metadata", "pg_parameter_acl");
+      "pg_db_role_setting", "pg_largeobject_metadata", "pg_parameter_acl", "pg_transform", "pg_partitioned_table",
+      "pg_seclabels", "pg_init_privs");
+
+  /**
+   * The relations that only a statement of the {@code postgresql} language (fork issue #64) reads, with their columns:
+   * {@code pg_opclass}, which SQLAlchemy reads to name the operator class of an index column. Its rows are the operator classes of
+   * PostgreSQL 18.7 (fork issue #247), as pg_type's are the built-in types, while every {@code pg_index.indclass} is 0. And
+   * {@code pg_extension}, which tools read to learn whether {@code vector} is there: it lists {@code vector} alone, which the
+   * language has built in, and not PostgreSQL's {@code plpgsql}, a language that it does not have (fork issue #247, decided). A
+   * statement of another language keeps the refusal.
+   */
+  private static final Map<String, List<String>> LANGUAGE_RELATIONS = withStatistics(Map.of("pg_opclass",
+      List.of("oid", "opcmethod", "opcname", "opcnamespace", "opcowner", "opcfamily", "opcintype", "opcdefault", "opckeytype"),
+      "pg_extension",
+      List.of("oid", "extname", "extowner", "extnamespace", "extrelocatable", "extversion", "extconfig", "extcondition"),
+      // what DBeaver lists under a database: the languages (the three PostgreSQL has without an extension, not plpgsql, as for
+      // pg_extension) and the extensions that can be installed (vector alone), fork issue #141
+      "pg_language", List.of("oid", "lanname", "lanowner", "lanispl", "lanpltrusted", "lanplcallfoid", "laninline", "lanvalidator",
+          "lanacl"),
+      "pg_available_extensions", List.of("name", "default_version", "installed_version", "comment")));
+
+  /**
+   * The statistics views of PostgreSQL 18 that benchmark and monitoring programs read (fork issue #946), with their columns, which a
+   * statement of the {@code postgresql} language reads. A counter that the server does not keep is NULL: see {@link #statisticsRows}.
+   */
+  private static Map<String, List<String>> statisticsViews() {
+    final List<String> tableKeys = List.of("relid", "schemaname", "relname");
+    final List<String> indexKeys = List.of("relid", "indexrelid", "schemaname", "relname", "indexrelname");
+    return Map.of(
+        "pg_stat_archiver", List.of("archived_count", "last_archived_wal", "last_archived_time", "failed_count", "last_failed_wal",
+            "last_failed_time", "stats_reset"),
+        "pg_stat_bgwriter", List.of("buffers_clean", "maxwritten_clean", "buffers_alloc", "stats_reset"),
+        "pg_stat_database", List.of("datid", "datname", "numbackends", "xact_commit", "xact_rollback", "blks_read", "blks_hit",
+            "tup_returned", "tup_fetched", "tup_inserted", "tup_updated", "tup_deleted", "conflicts", "temp_files", "temp_bytes",
+            "deadlocks", "checksum_failures", "checksum_last_failure", "blk_read_time", "blk_write_time", "session_time",
+            "active_time", "idle_in_transaction_time", "sessions", "sessions_abandoned", "sessions_fatal", "sessions_killed",
+            "parallel_workers_to_launch", "parallel_workers_launched", "stats_reset"),
+        "pg_stat_database_conflicts", List.of("datid", "datname", "confl_tablespace", "confl_lock", "confl_snapshot",
+            "confl_bufferpin", "confl_deadlock", "confl_active_logicalslot"),
+        "pg_stat_user_tables", joined(tableKeys, "seq_scan", "last_seq_scan", "seq_tup_read", "idx_scan", "last_idx_scan",
+            "idx_tup_fetch", "n_tup_ins", "n_tup_upd", "n_tup_del", "n_tup_hot_upd", "n_tup_newpage_upd", "n_live_tup",
+            "n_dead_tup", "n_mod_since_analyze", "n_ins_since_vacuum", "last_vacuum", "last_autovacuum", "last_analyze",
+            "last_autoanalyze", "vacuum_count", "autovacuum_count", "analyze_count", "autoanalyze_count", "total_vacuum_time",
+            "total_autovacuum_time", "total_analyze_time", "total_autoanalyze_time"),
+        "pg_statio_user_tables", joined(tableKeys, "heap_blks_read", "heap_blks_hit", "idx_blks_read", "idx_blks_hit",
+            "toast_blks_read", "toast_blks_hit", "tidx_blks_read", "tidx_blks_hit"),
+        "pg_stat_user_indexes", joined(indexKeys, "idx_scan", "last_idx_scan", "idx_tup_read", "idx_tup_fetch"),
+        "pg_statio_user_indexes", joined(indexKeys, "idx_blks_read", "idx_blks_hit"));
+  }
+
+  private static List<String> joined(final List<String> first, final String... rest) {
+    final List<String> columns = new ArrayList<>(first);
+    Collections.addAll(columns, rest);
+    return Collections.unmodifiableList(columns);
+  }
+
+  private static Map<String, List<String>> withStatistics(final Map<String, List<String>> relations) {
+    final Map<String, List<String>> all = new HashMap<>(relations);
+    all.putAll(statisticsViews());
+    return Collections.unmodifiableMap(all);
+  }
+
+  /** The rows of pg_opclass, generated on PostgreSQL 18.7: see {@link #operatorClassRows}. */
+  private static final String OPERATOR_CLASSES_RESOURCE = "postgresql-operator-classes.txt";
+
+  private static final List<Map<String, Object>> OPERATOR_CLASS_ROWS = operatorClassRows();
+
+  /**
+   * The version of pgvector that {@code pg_extension} names for {@code vector}: the one of the image that the side by side tests run
+   * against ({@code pgvector/pgvector:pg18}), whose answers the language's vectors are compared with.
+   */
+  static final String VECTOR_EXTENSION_VERSION = "0.8.7";
+
+  /**
+   * The one row of pg_extension: {@code vector} in the schema {@code public}, relocatable, as {@code CREATE EXTENSION vector} makes it
+   * on PostgreSQL 18. Its oid is below the first of a user object, as the language has it built in, so that no table shares it.
+   */
+  private static final List<Map<String, Object>> EXTENSION_ROWS = List.of(extensionRow());
+
+  private static Map<String, Object> extensionRow() {
+    final Map<String, Object> row = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+    row.put("oid", FIRST_USER_OID - 1);
+    row.put("extname", "vector");
+    row.put("extowner", OWNER_OID);
+    row.put("extnamespace", SCHEMA_OID);
+    row.put("extrelocatable", true);
+    row.put("extversion", VECTOR_EXTENSION_VERSION);
+    row.put("extconfig", null);
+    row.put("extcondition", null);
+    return Collections.unmodifiableMap(row);
+  }
+
+  /** The rows of each relation of {@link #LANGUAGE_RELATIONS}. */
+  private static final Map<String, List<Map<String, Object>>> LANGUAGE_ROWS = Map.of("pg_opclass", OPERATOR_CLASS_ROWS,
+      "pg_extension", EXTENSION_ROWS, "pg_language", languageRows(), "pg_available_extensions", availableExtensionRows());
+
+  /** {@code pg_language} of PostgreSQL 18 without {@code plpgsql}: {@code internal}, {@code c} and {@code sql}, with their oids. */
+  private static List<Map<String, Object>> languageRows() {
+    final List<Map<String, Object>> rows = new ArrayList<>(3);
+    for (final Object[] language : new Object[][] { { 12, "internal", false, false }, { 13, "c", false, false },
+        { 14, "sql", false, true } }) {
+      final Map<String, Object> row = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+      row.put("oid", language[0]);
+      row.put("lanname", language[1]);
+      row.put("lanowner", OWNER_OID);
+      row.put("lanispl", language[2]);
+      row.put("lanpltrusted", language[3]);
+      row.put("lanplcallfoid", 0);
+      row.put("laninline", 0);
+      row.put("lanvalidator", (Integer) language[0] == 12 ? 0 : (Integer) language[0] == 13 ? 2247 : 2248);
+      row.put("lanacl", null);
+      rows.add(Collections.unmodifiableMap(row));
+    }
+    return Collections.unmodifiableList(rows);
+  }
+
+  /** {@code pg_available_extensions}: {@code vector}, installed, as its row of {@code pg_extension} says. */
+  private static List<Map<String, Object>> availableExtensionRows() {
+    final Map<String, Object> row = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+    row.put("name", "vector");
+    row.put("default_version", VECTOR_EXTENSION_VERSION);
+    row.put("installed_version", VECTOR_EXTENSION_VERSION);
+    row.put("comment", "vector data type and ivfflat and hnsw access methods");
+    return List.of(Collections.unmodifiableMap(row));
+  }
+
+  /** Reads {@link #OPERATOR_CLASSES_RESOURCE}: a line of nine cells for each class, in the column order of pg_opclass. */
+  private static List<Map<String, Object>> operatorClassRows() {
+    final List<String> columns = LANGUAGE_RELATIONS.get("pg_opclass");
+    final List<Map<String, Object>> rows = new ArrayList<>(200);
+    try (final InputStream in = PostgresCatalog.class.getResourceAsStream(OPERATOR_CLASSES_RESOURCE)) {
+      if (in == null)
+        throw new IllegalStateException("Missing resource " + OPERATOR_CLASSES_RESOURCE);
+      final BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
+      for (String line; (line = reader.readLine()) != null; ) {
+        if (line.isBlank() || line.charAt(0) == '#')
+          continue;
+        final String[] cells = line.trim().split(" ");
+        if (cells.length != columns.size())
+          throw new IllegalStateException("A line of " + OPERATOR_CLASSES_RESOURCE + " has no " + columns.size() + " cells: " + line);
+        final Map<String, Object> row = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        for (int i = 0; i < cells.length; i++) {
+          final String column = columns.get(i);
+          row.put(column, switch (column) {
+            case "opcname" -> cells[i];
+            case "opcdefault" -> "t".equals(cells[i]);
+            default -> Integer.valueOf(cells[i]);
+          });
+        }
+        rows.add(Collections.unmodifiableMap(row));
+      }
+    } catch (final IOException e) {
+      throw new IllegalStateException("Cannot read " + OPERATOR_CLASSES_RESOURCE, e);
+    }
+    return Collections.unmodifiableList(rows);
+  }
 
   /**
    * The relations of {@link #JOINED_RELATIONS} that hold no row in this catalog, whatever the schema: the honest answer to a
@@ -238,7 +495,13 @@ public class PostgresCatalog {
    * names, not a default.
    */
   private static final Map<String, String> NEVER_HAVE_ROWS = Map.ofEntries(//
+      Map.entry("pg_transform", "transforms (CREATE TRANSFORM): ArcadeDB has none, nor a stock PostgreSQL"),
+      Map.entry("pg_partitioned_table", "partitioned tables: ArcadeDB partitions no table, nor does a stock PostgreSQL"),
+      Map.entry("pg_seclabels", "security labels (SECURITY LABEL): ArcadeDB has none, nor a stock PostgreSQL"),
+      Map.entry("pg_init_privs", "the privileges that system objects had when the server was initialized: PostgreSQL's rows are "
+          + "about its own catalogs and functions, and no object here has an ACL (fork issue #991)"),
       Map.entry("pg_policy", "row-level security policies (CREATE POLICY): ArcadeDB has none, and a stock PostgreSQL holds none"),
+      Map.entry("pg_policies", "the view of pg_policy: no policy, and a stock PostgreSQL holds none"),
       Map.entry("pg_statistic_ext", "extended planner statistics (CREATE STATISTICS): ArcadeDB has none, nor a stock PostgreSQL"),
       Map.entry("pg_publication", "logical-replication publications: ArcadeDB replicates through its own HA protocol, with no "
           + "publication object, and a stock PostgreSQL holds none"),
@@ -246,7 +509,6 @@ public class PostgresCatalog {
       Map.entry("pg_publication_namespace", "the schemas of a publication: there is no publication"),
       Map.entry("pg_range", "the range types: PostgreSQL's built-in ones (int4range, tsrange, ...) are rows of its pg_type, and the "
           + "pg_type of this catalog models no range type, so no row here could name one"),
-      Map.entry("pg_enum", "the labels of the enum types (CREATE TYPE ... AS ENUM): ArcadeDB has no enum type, and none is built in"),
       Map.entry("pg_proc", "the functions: PostgreSQL's rows are its built-in functions, all in pg_catalog, which psql's \\df "
           + "leaves out, and the pg_type of this catalog names its I/O functions by name only (typinput 'int4in'), never by an oid a "
           + "join could miss; the functions a user defines in ArcadeDB are not PostgreSQL routines (issue #10591)"),
@@ -254,7 +516,7 @@ public class PostgresCatalog {
           + "with no trigger function in pg_proc for tgfoid to name (issue #10591)"),
       Map.entry("pg_auth_members", "role memberships: PostgreSQL's built-in rows join its predefined roles (pg_monitor and the "
           + "pg_read_all_* it includes), which the pg_roles of this catalog does not list, and ArcadeDB has no role in a role"),
-      Map.entry("pg_sequence", "sequences: ArcadeDB has none (a record id is allocated by its bucket), and a stock PostgreSQL holds none"),
+      Map.entry("pg_sequence", "sequences: a stock PostgreSQL holds none, and a sequence of this language is a row only after CREATE SEQUENCE"),
       Map.entry("pg_shdescription", "comments on shared objects: PostgreSQL's built-in rows describe its template databases, which "
           + "the pg_database of this catalog does not list, and nothing in ArcadeDB carries a comment"),
       Map.entry("pg_default_acl", "default privileges (ALTER DEFAULT PRIVILEGES): ArcadeDB has none, nor a stock PostgreSQL"),
@@ -269,6 +531,33 @@ public class PostgresCatalog {
       Map.entry("pg_largeobject_metadata", "large objects (lo_create): ArcadeDB has none, nor a stock PostgreSQL"),
       Map.entry("pg_parameter_acl", "privileges granted on configuration parameters (GRANT SET ON PARAMETER): ArcadeDB has none, nor "
           + "a stock PostgreSQL"));
+
+  /** The default privileges of each object type of {@code acldefault}: those of the public, then those of the owner. */
+  private static final Map<String, String[]> ACL_DEFAULTS = Map.ofEntries(//
+      Map.entry("c", new String[] { null, null }), Map.entry("r", new String[] { null, "arwdDxtm" }),
+      Map.entry("s", new String[] { null, "rwU" }), Map.entry("d", new String[] { "Tc", "CTc" }),
+      Map.entry("f", new String[] { "X", "X" }), Map.entry("l", new String[] { "U", "U" }),
+      Map.entry("L", new String[] { null, "rw" }), Map.entry("n", new String[] { null, "UC" }),
+      Map.entry("p", new String[] { null, "sA" }), Map.entry("t", new String[] { null, "C" }),
+      Map.entry("F", new String[] { null, "U" }), Map.entry("S", new String[] { null, "U" }),
+      Map.entry("T", new String[] { "U", "U" }));
+
+  /** The OIDs PostgreSQL 18 gives its catalogs, which {@code tableoid} of a row of each answers. */
+  private static final Map<String, Integer> CATALOG_RELATION_OIDS = Map.ofEntries(Map.entry("pg_type", 1247),
+      Map.entry("pg_auth_members", 1261), Map.entry("pg_database", 1262), Map.entry("pg_db_role_setting", 2964),
+      Map.entry("pg_depend", 2608), Map.entry("pg_description", 2609), Map.entry("pg_foreign_table", 3118),
+      Map.entry("pg_inherits", 2611), Map.entry("pg_init_privs", 3394), Map.entry("pg_largeobject_metadata", 2995),
+      Map.entry("pg_parameter_acl", 6243), Map.entry("pg_partitioned_table", 3350), Map.entry("pg_range", 3541),
+      Map.entry("pg_sequence", 2224), Map.entry("pg_shdescription", 2396), Map.entry("pg_tablespace", 1213),
+      Map.entry("pg_attribute", 1249), Map.entry("pg_proc", 1255), Map.entry("pg_class", 1259), Map.entry("pg_attrdef", 2604),
+      Map.entry("pg_constraint", 2606), Map.entry("pg_namespace", 2615), Map.entry("pg_extension", 3079),
+      Map.entry("pg_language", 2612), Map.entry("pg_am", 2601), Map.entry("pg_opclass", 2616), Map.entry("pg_index", 2610),
+      Map.entry("pg_collation", 3456), Map.entry("pg_rewrite", 2618), Map.entry("pg_trigger", 2620), Map.entry("pg_enum", 3501),
+      Map.entry("pg_policy", 3256), Map.entry("pg_publication", 6104), Map.entry("pg_publication_rel", 6106),
+      Map.entry("pg_publication_namespace", 6237), Map.entry("pg_subscription", 6100), Map.entry("pg_default_acl", 826),
+      Map.entry("pg_foreign_data_wrapper", 2328), Map.entry("pg_foreign_server", 1417), Map.entry("pg_event_trigger", 3466),
+      Map.entry("pg_statistic_ext", 3381), Map.entry("pg_opfamily", 2753), Map.entry("pg_operator", 2617),
+      Map.entry("pg_transform", 3576));
 
   /** The OID of {@code pg_class} itself, which {@code pg_depend.classid} names for a dependency of an index (issue #10842). */
   private static final int PG_CLASS_RELATION_OID      = 1259;
@@ -285,9 +574,7 @@ public class PostgresCatalog {
    * d.classid = 'pg_catalog.pg_class'::regclass} is how psql and pgjdbc filter it. PostgreSQL searches {@code pg_catalog} first,
    * so the name means the catalog even where a type of the same name exists.
    */
-  private static final Map<String, Integer> SYSTEM_CATALOG_OIDS = Map.of("pg_class", PG_CLASS_RELATION_OID, "pg_constraint",
-      PG_CONSTRAINT_RELATION_OID, "pg_namespace", PG_NAMESPACE_RELATION_OID, "pg_type", PG_TYPE_RELATION_OID, "pg_rewrite",
-      PG_REWRITE_RELATION_OID);
+  private static final Map<String, Integer> SYSTEM_CATALOG_OIDS = CATALOG_RELATION_OIDS;
 
   /** The OID and name of the two tablespaces every PostgreSQL has, the only ones this catalog's relations can be in (issue #10591). */
   private static final Object[][] TABLESPACES = { { 1663, "pg_default" }, { 1664, "pg_global" } };
@@ -368,6 +655,9 @@ public class PostgresCatalog {
    * varchar, which is also what a column every row answers NULL in is.
    */
   private static final Map<String, Map<String, PostgresType>> COLUMN_TYPES = new HashMap<>();
+  /** The functions that answer text, not varchar (fork issue #502). */
+  private static final Set<String> TEXT_FUNCTIONS = Set.of("format_type", "pg_get_constraintdef", "pg_get_indexdef", "pg_get_expr",
+      "pg_get_viewdef", "version", "current_setting", PostgresCatalogExpression.KEYS_AS_TEXT);
 
   /**
    * The answer to a catalog query: the columns to announce, in the order the client projected them, and the
@@ -385,6 +675,10 @@ public class PostgresCatalog {
      * the strictness exists to close.
      */
     final boolean filtersExactly;
+    // Index vectors travel as text and all-NULL expressions can have no sample. Preserve their SQL shape separately.
+    final Set<String> arrayColumns = new HashSet<>();
+    final Map<String, String> arrayOrigins = new HashMap<>();
+    final Set<String> untypedNulls = new HashSet<>();
 
     private Answer(final LinkedHashMap<String, PostgresType> columns, final List<Map<String, Object>> rows,
         final boolean filtersExactly) {
@@ -419,7 +713,7 @@ public class PostgresCatalog {
         "default_character_set_catalog", "default_character_set_schema", "default_character_set_name", "sql_path");
 
     relation("pg_class", Family.CLASSES, "oid", "relname", "relnamespace", "reltype", "reloftype", "relowner", "relam",
-        "relfilenode", "reltablespace", "relpages", "reltuples", "relallvisible", "reltoastrelid", "relhasindex",
+        "relfilenode", "reltablespace", "relpages", "reltuples", "relallvisible", "relallfrozen", "reltoastrelid", "relhasindex",
         "relisshared", "relpersistence", "relkind", "relnatts", "relchecks", "relhasrules", "relhastriggers",
         "relhassubclass", "relrowsecurity", "relforcerowsecurity", "relispopulated", "relreplident", "relispartition",
         "relacl", "reloptions", "relhasoids", "relrewrite", "relfrozenxid", "relminmxid", "relpartbound");
@@ -440,7 +734,7 @@ public class PostgresCatalog {
         "generation_expression", "is_updatable");
 
     relation("pg_database", Family.DATABASES, "oid", "datname", "datdba", "encoding", "datcollate", "datctype",
-        "datistemplate", "datallowconn", "datconnlimit", "dattablespace", "datacl");
+        "datistemplate", "datallowconn", "datconnlimit", "dattablespace", "datacl", "datlocprovider", "datlocale", "daticurules");
 
     relation("pg_roles", Family.ROLES, "oid", "rolname", "rolsuper", "rolinherit", "rolcreaterole", "rolcreatedb",
         "rolcanlogin", "rolreplication", "rolconnlimit", "rolpassword", "rolvaliduntil", "rolbypassrls", "rolconfig");
@@ -484,7 +778,7 @@ public class PostgresCatalog {
     // The collations pg_type names in typcollation: the default every text type names (issue #10711), and C, the collation of name
     // (issue #12449). A family of its own, as pg_am is: each type row carries the one its typcollation names
     relation("pg_collation", Family.COLLATIONS, "oid", "collname", "collnamespace", "collowner", "collprovider", "collcollate",
-        "collctype");
+        "collctype", "collencoding");
 
     // The relations a statement joins instead of reading one row per entity (issue #10473): the indexes and constraints of the
     // types, and what psql's \d asks about a table besides its columns. None has a family, so none of them decides what a statement
@@ -492,9 +786,9 @@ public class PostgresCatalog {
     relation("pg_index", null, "indexrelid", "indrelid", "indnatts", "indnkeyatts", "indisunique", "indnullsnotdistinct",
         "indisprimary", "indisexclusion", "indimmediate", "indisclustered", "indisvalid", "indcheckxmin", "indisready",
         "indislive", "indisreplident", "indkey", "indcollation", "indclass", "indoption", "indexprs", "indpred");
-    relation("pg_constraint", null, "oid", "conname", "connamespace", "contype", "condeferrable", "condeferred", "convalidated",
-        "conrelid", "contypid", "conindid", "conparentid", "confrelid", "confupdtype", "confdeltype", "confmatchtype",
-        "conislocal", "coninhcount", "connoinherit", "conkey", "confkey", "conpfeqop", "conppeqop", "conffeqop", "confdelsetcols",
+    relation("pg_constraint", null, "oid", "conname", "connamespace", "contype", "condeferrable", "condeferred", "conenforced",
+        "convalidated", "conrelid", "contypid", "conindid", "conparentid", "confrelid", "confupdtype", "confdeltype", "confmatchtype",
+        "conislocal", "coninhcount", "connoinherit", "conperiod", "conkey", "confkey", "conpfeqop", "conppeqop", "conffeqop", "confdelsetcols",
         "conexclop", "conbin");
     relation("pg_indexes", null, "schemaname", "tablename", "indexname", "tablespace", "indexdef");
     relation("information_schema.table_constraints", null, "constraint_catalog", "constraint_schema", "constraint_name",
@@ -507,6 +801,7 @@ public class PostgresCatalog {
     // ArcadeDB has no row-level security policy, extended statistics object or publication: these have no rows, which is the
     // answer to "which does this table have". psql's \d asks all three of every table it describes.
     relation("pg_policy", null, "oid", "polname", "polrelid", "polcmd", "polpermissive", "polroles", "polqual", "polwithcheck");
+    relation("pg_policies", null, "schemaname", "tablename", "policyname", "permissive", "roles", "cmd", "qual", "with_check");
     relation("pg_statistic_ext", null, "oid", "stxrelid", "stxname", "stxnamespace", "stxowner", "stxkeys", "stxstattarget",
         "stxkind", "stxexprs");
     relation("pg_publication", null, "oid", "pubname", "pubowner", "puballtables", "pubinsert", "pubupdate", "pubdelete",
@@ -550,6 +845,11 @@ public class PostgresCatalog {
     // foreign-data wrapper, a foreign server and its user mappings, a logical-replication subscription, a per-role or per-database
     // setting, a large object, a parameter privilege. They are what psql's \dy, \dew, \des, \deu, \dRs, \drds, \lo_list and
     // \dconfig+ read, and "none" is their true answer. Columns as of PostgreSQL 17.
+    relation("pg_transform", null, "oid", "trftype", "trflang", "trffromsql", "trftosql");
+    relation("pg_partitioned_table", null, "partrelid", "partstrat", "partnatts", "partdefid", "partattrs", "partclass",
+        "partcollation", "partexprs");
+    relation("pg_seclabels", null, "objoid", "classoid", "objsubid", "objtype", "objnamespace", "objname", "provider", "label");
+    relation("pg_init_privs", null, "objoid", "classoid", "objsubid", "privtype", "initprivs");
     relation("pg_event_trigger", null, "oid", "evtname", "evtevent", "evtowner", "evtfoid", "evtenabled", "evttags");
     relation("pg_foreign_data_wrapper", null, "oid", "fdwname", "fdwowner", "fdwhandler", "fdwvalidator", "fdwacl", "fdwoptions");
     relation("pg_foreign_server", null, "oid", "srvname", "srvowner", "srvfdw", "srvtype", "srvversion", "srvacl", "srvoptions");
@@ -571,7 +871,7 @@ public class PostgresCatalog {
     // PostgresCatalogColumnsTest.ColumnTypes over every modelled relation
     columnTypes("pg_namespace", PostgresType.INTEGER, "oid", "nspowner");
     columnTypes("pg_class", PostgresType.INTEGER, "oid", "relnamespace", "reltype", "reloftype", "relowner", "relam", "relfilenode",
-        "reltablespace", "relpages", "reltuples", "reltoastrelid", "relnatts", "relchecks", "relrewrite");
+        "reltablespace", "relpages", "reltuples", "relallfrozen", "reltoastrelid", "relnatts", "relchecks", "relrewrite");
     columnTypes("pg_class", PostgresType.BOOLEAN, "relhasindex", "relisshared", "relhasrules", "relhastriggers", "relhassubclass",
         "relrowsecurity", "relforcerowsecurity", "relispopulated", "relispartition");
     columnTypes("pg_tables", PostgresType.BOOLEAN, "hasindexes", "hasrules", "hastriggers", "rowsecurity");
@@ -592,16 +892,54 @@ public class PostgresCatalog {
     columnTypes("pg_type", PostgresType.INTEGER, "oid", "typnamespace", "typowner", "typlen", "typrelid", "typelem", "typarray",
         "typbasetype", "typtypmod", "typndims", "typcollation");
     columnTypes("pg_type", PostgresType.BOOLEAN, "typbyval", "typispreferred", "typisdefined", "typnotnull");
-    columnTypes("pg_attrdef", PostgresType.INTEGER, "adrelid", "adnum");
+    columnTypes("pg_attrdef", PostgresType.INTEGER, "oid", "adrelid", "adnum");
+    columnTypes("pg_sequence", PostgresType.INTEGER, "seqrelid", "seqtypid");
+    columnTypes("pg_sequence", PostgresType.LONG, "seqstart", "seqincrement", "seqmax", "seqmin", "seqcache");
+    columnTypes("pg_sequence", PostgresType.BOOLEAN, "seqcycle");
+    columnTypes("pg_collation", PostgresType.INTEGER, "collencoding");
     columnTypes("pg_am", PostgresType.INTEGER, "oid");
+    // pg_extension and pg_opclass are read by the language only, and are no modelled relations (fork issue #247)
+    final Map<String, PostgresType> extensionTypes = COLUMN_TYPES.computeIfAbsent("pg_extension", r -> new HashMap<>());
+    for (final String column : List.of("oid", "extowner", "extnamespace"))
+      extensionTypes.put(column, PostgresType.INTEGER);
+    extensionTypes.put("extrelocatable", PostgresType.BOOLEAN);
+    final Map<String, PostgresType> operatorClassTypes = COLUMN_TYPES.computeIfAbsent("pg_opclass", r -> new HashMap<>());
+    for (final String column : List.of("oid", "opcmethod", "opcnamespace", "opcowner", "opcfamily", "opcintype", "opckeytype"))
+      operatorClassTypes.put(column, PostgresType.INTEGER);
+    operatorClassTypes.put("opcdefault", PostgresType.BOOLEAN);
+    for (final Map.Entry<String, List<String>> view : statisticsViews().entrySet()) {
+      final Map<String, PostgresType> types = COLUMN_TYPES.computeIfAbsent(view.getKey(), r -> new HashMap<>());
+      for (final String column : view.getValue())
+        types.put(column, statisticType(column));
+    }
+    final Map<String, PostgresType> languageTypes = COLUMN_TYPES.computeIfAbsent("pg_language", r -> new HashMap<>());
+    for (final String column : List.of("oid", "lanowner", "lanplcallfoid", "laninline", "lanvalidator"))
+      languageTypes.put(column, PostgresType.INTEGER);
+    languageTypes.put("lanispl", PostgresType.BOOLEAN);
+    languageTypes.put("lanpltrusted", PostgresType.BOOLEAN);
     columnTypes("pg_collation", PostgresType.INTEGER, "oid", "collnamespace", "collowner");
     columnTypes("pg_index", PostgresType.INTEGER, "indexrelid", "indrelid", "indnatts", "indnkeyatts");
     columnTypes("pg_index", PostgresType.BOOLEAN, "indisunique", "indnullsnotdistinct", "indisprimary", "indisexclusion",
         "indimmediate", "indisclustered", "indisvalid", "indcheckxmin", "indisready", "indislive", "indisreplident");
     columnTypes("pg_constraint", PostgresType.INTEGER, "oid", "connamespace", "conrelid", "contypid", "conindid", "conparentid",
         "confrelid", "coninhcount");
-    columnTypes("pg_constraint", PostgresType.BOOLEAN, "condeferrable", "condeferred", "convalidated", "conislocal", "connoinherit");
-    columnTypes("pg_constraint", PostgresType.ARRAY_INT, "conkey");
+    columnTypes("pg_constraint", PostgresType.BOOLEAN, "condeferrable", "condeferred", "conenforced", "convalidated", "conislocal",
+        "connoinherit", "conperiod");
+    columnTypes("pg_constraint", PostgresType.ARRAY_SMALLINT, "conkey", "confkey");
+    // The identifier columns are name and the one-letter codes "char" (fork issue #502); the printed definitions are text
+    columnTypes("pg_namespace", PostgresType.NAME, "nspname");
+    columnTypes("pg_class", PostgresType.NAME, "relname");
+    columnTypes("pg_class", PostgresType.CHAR, "relpersistence", "relkind", "relreplident");
+    columnTypes("pg_tables", PostgresType.NAME, "schemaname", "tablename", "tableowner");
+    columnTypes("pg_indexes", PostgresType.NAME, "schemaname", "tablename", "indexname");
+    columnTypes("pg_indexes", PostgresType.TEXT, "indexdef");
+    columnTypes("pg_views", PostgresType.NAME, "schemaname", "viewname", "viewowner");
+    columnTypes("pg_views", PostgresType.TEXT, "definition");
+    columnTypes("pg_attribute", PostgresType.NAME, "attname");
+    columnTypes("pg_database", PostgresType.NAME, "datname");
+    columnTypes("pg_roles", PostgresType.NAME, "rolname");
+    columnTypes("pg_constraint", PostgresType.NAME, "conname");
+    columnTypes("pg_constraint", PostgresType.CHAR, "contype", "confupdtype", "confdeltype", "confmatchtype");
     columnTypes("information_schema.key_column_usage", PostgresType.INTEGER, "ordinal_position");
     columnTypes("pg_inherits", PostgresType.INTEGER, "inhrelid", "inhparent", "inhseqno");
     columnTypes("pg_inherits", PostgresType.BOOLEAN, "inhdetachpending");
@@ -622,6 +960,12 @@ public class PostgresCatalog {
     columnTypes("pg_largeobject_metadata", PostgresType.INTEGER, "oid", "lomowner");
     columnTypes("pg_parameter_acl", PostgresType.INTEGER, "oid");
     columnTypes("pg_settings", PostgresType.BOOLEAN, "pending_restart");
+    columnTypes("pg_transform", PostgresType.INTEGER, "oid", "trftype", "trflang");
+    columnTypes("pg_partitioned_table", PostgresType.INTEGER, "partrelid", "partnatts", "partdefid");
+    columnTypes("pg_partitioned_table", PostgresType.CHAR, "partstrat");
+    columnTypes("pg_seclabels", PostgresType.INTEGER, "objoid", "classoid", "objsubid", "objnamespace");
+    columnTypes("pg_init_privs", PostgresType.INTEGER, "objoid", "classoid", "objsubid");
+    columnTypes("pg_init_privs", PostgresType.CHAR, "privtype");
 
     // The three lists name the same relations in three places: a relation answered with no rows must be read by the join path,
     // and the join path must know its columns. A drift fails the class here rather than as a refusal in a client.
@@ -641,6 +985,17 @@ public class PostgresCatalog {
         throw new IllegalStateException("Catalog relation '" + relation + "' has no column '" + column + "' to type");
       types.put(column, type);
     }
+  }
+
+  /** The type that PostgreSQL 18 gives a column of a statistics view, {@code name} aside, which is announced as a varchar here. */
+  private static PostgresType statisticType(final String column) {
+    if (column.endsWith("name") || column.endsWith("_wal"))
+      return PostgresType.VARCHAR;
+    if (column.endsWith("relid") || "datid".equals(column) || "numbackends".equals(column))
+      return PostgresType.INTEGER;
+    if (column.startsWith("last_") || "stats_reset".equals(column) || "checksum_last_failure".equals(column))
+      return PostgresType.TIMESTAMPTZ;
+    return column.endsWith("_time") ? PostgresType.DOUBLE : PostgresType.LONG;
   }
 
   private PostgresCatalog() {
@@ -788,6 +1143,19 @@ public class PostgresCatalog {
    */
   static Answer resolveForSession(final String query, final Database database, final String userName,
       final PostgresSessionSettings settings, final Object... parameters) {
+    return resolveForStatement(query, database, userName, settings, false, parameters);
+  }
+
+  /**
+   * {@link #resolveForSession} for a statement that runs in a given language (fork issue #10, decision of 2026-11-24): the
+   * relational names are seen per statement, by the language it runs in. A statement of the {@code postgresql} language
+   * ({@code relational}) sees the tables, columns, keys and indexes of the relational view of the engine (the columns of
+   * {@code SELECT *}, {@code id} or {@code rid}, {@code source_id} and {@code target_id}, a primary key, foreign keys), and reads
+   * {@code information_schema} from the language: such a statement is not answered here, it goes on to the language, whose seven
+   * views come from the same view. Every other statement is answered as it always was, from the types and their properties.
+   */
+  static Answer resolveForStatement(final String query, final Database database, final String userName,
+      final PostgresSessionSettings settings, final boolean relational, final Object... parameters) {
     if (query == null || database == null)
       return null;
 
@@ -808,22 +1176,158 @@ public class PostgresCatalog {
       tokens.remove(tokens.size() - 1);
 
     substituteParameters(tokens, parameters);
-    tokens = plainSpellings(tokens);
+    tokens = withoutPartitionAncestors(plainSpellings(tokens));
+
+    // the information_schema of a statement of the language is the language's own, one source for the columns and the keys. A
+    // statement that also reads the catalog, which the language does not have (the join of information_schema.columns with
+    // pg_attribute and pg_attrdef that an ORM sends, C26 of the agent measure, fork issue #247), is answered here, with the rows of
+    // the language's views (see languageView); one that this catalog cannot answer goes on to the language as before
+    if (relational && namesInformationSchema(tokens)) {
+      if (!namesCatalog(tokens))
+        return null;
+      requireRelations(tokens, database, userName, settings);
+      final Answer answer = resolveBounded(tokens, context(database, userName, settings, true), false);
+      return answer == null || answer == DECLINED ? null : textOfVectors(answer);
+    }
+    if (relational)
+      requireRelations(tokens, database, userName, settings);
+    // a statement of the language that names nothing of the catalog is the language's, a set operation of constants among them
+    // (fork issue #278): this catalog reads a literal by its text and passes over its casts
+    if (relational && !namesCatalog(tokens))
+      return null;
 
     if (!catalogNamed) {
       // Reached only for being a set operation: anything this catalog cannot evaluate is the SQL engine's to
       // answer - with its own error, rather than with the empty result set a declined catalog query gets.
       if (!containsSetOperation(tokens))
         return null;
-      final Answer answer = resolveBounded(tokens, context(database, userName, settings), true);
+      final Answer answer = resolveBounded(tokens, context(database, userName, settings, relational), true);
       return answer == DECLINED ? null : textOfVectors(answer);
     }
 
-    return textOfVectors(resolveBounded(tokens, context(database, userName, settings), false));
+    return textOfVectors(resolveBounded(tokens, context(database, userName, settings, relational), false));
   }
 
-  private static Context context(final Database database, final String userName, final PostgresSessionSettings settings) {
-    return new Context(database, userName, settings != null ? settings : new PostgresSessionSettings());
+  /**
+   * psql lists the constraints that refer to a table (the "Referenced by" of {@code \d}) with
+   * {@code confrelid IN (SELECT pg_partition_ancestors('oid') UNION ALL VALUES ('oid'::regclass))}. No relation of this catalog is a
+   * partition, so the first arm has no row: it is dropped, and the {@code VALUES} of one column is read as the {@code SELECT} of
+   * its expression, which this catalog evaluates. Without it the filter was unreadable, which keeps every row, and the list had every
+   * foreign key of the database (a foreign key is the first constraint of kind {@code f} to be listed).
+   */
+  private static List<PostgresCatalogToken> withoutPartitionAncestors(final List<PostgresCatalogToken> tokens) {
+    final List<PostgresCatalogToken> result = new ArrayList<>(tokens.size());
+    int i = 0;
+    while (i < tokens.size()) {
+      // the function name follows SELECT, with or without its schema
+      final int name = i + 3 < tokens.size() && tokens.get(i + 1).isKeyword("pg_catalog") && tokens.get(i + 2).isSymbol(".") ? i + 3 : i + 1;
+      if (tokens.get(i).isKeyword("SELECT") && name + 1 < tokens.size() && tokens.get(name).isKeyword("pg_partition_ancestors")
+          && tokens.get(name + 1).isSymbol("(")) {
+        final int close = closingParenthesis(tokens, name + 1);
+        if (close > 0 && close + 3 < tokens.size() && tokens.get(close + 1).isKeyword("UNION") && tokens.get(close + 2).isKeyword("ALL")
+            && tokens.get(close + 3).isKeyword("VALUES") && close + 4 < tokens.size() && tokens.get(close + 4).isSymbol("(")) {
+          final int valuesClose = closingParenthesis(tokens, close + 4);
+          if (valuesClose > 0) {
+            result.add(tokens.get(i));
+            result.addAll(tokens.subList(close + 5, valuesClose));
+            i = valuesClose + 1;
+            continue;
+          }
+        }
+      }
+      result.add(tokens.get(i));
+      ++i;
+    }
+    return result;
+  }
+
+  /** The position of the parenthesis that closes the one at {@code open}, or -1. */
+  private static int closingParenthesis(final List<PostgresCatalogToken> tokens, final int open) {
+    int depth = 0;
+    for (int i = open; i < tokens.size(); i++) {
+      if (tokens.get(i).isSymbol("("))
+        ++depth;
+      else if (tokens.get(i).isSymbol(")") && --depth == 0)
+        return i;
+    }
+    return -1;
+  }
+
+  private static Context context(final Database database, final String userName, final PostgresSessionSettings settings,
+      final boolean relational) {
+    return new Context(database, userName, settings != null ? settings : new PostgresSessionSettings(), relational);
+  }
+
+  /**
+   * PostgreSQL reads {@code 'name'::regclass} when it reads the statement and fails for a name that no relation has
+   * ({@code 42P01}), whether or not a row is ever compared with it. A statement of the {@code postgresql} language answers the
+   * same, and not with the empty result that reads as "the table has no such rows".
+   */
+  private static void requireRelations(final List<PostgresCatalogToken> tokens, final Database database, final String userName,
+      final PostgresSessionSettings settings) {
+    Context context = null;
+    for (int i = 0; i < tokens.size(); i++) {
+      if (tokens.get(i).type != PostgresCatalogToken.Type.STRING)
+        continue;
+      final boolean cast = i + 1 < tokens.size() && tokens.get(i + 1).isSymbol("::") && isRegclass(tokens, i + 2);
+      final boolean function = i >= 2 && tokens.get(i - 2).isKeyword("CAST") && tokens.get(i - 1).isSymbol("(")
+          && i + 1 < tokens.size() && tokens.get(i + 1).isKeyword("AS") && isRegclass(tokens, i + 2);
+      if (cast || function) {
+        if (context == null)
+          context = context(database, userName, settings, true);
+        RowResolver.regClass(List.of(tokens.get(i).text), context, true);
+      }
+    }
+  }
+
+  /** Whether the tokens from {@code start} name the type {@code regclass}, bare or in {@code pg_catalog}, and no array of it. */
+  private static boolean isRegclass(final List<PostgresCatalogToken> tokens, final int start) {
+    int i = start;
+    if (i + 2 < tokens.size() && tokens.get(i).isKeyword("pg_catalog") && tokens.get(i + 1).isSymbol("."))
+      i += 2;
+    return i < tokens.size() && tokens.get(i).isKeyword("regclass")
+        && (i + 1 >= tokens.size() || !tokens.get(i + 1).isSymbol("["));
+  }
+
+  /**
+   * Whether the statement names the catalog outside its string literals: a name, quoted or not, that starts with {@code pg_}.
+   * The {@code pg_catalog} in front of the type of a cast is the exception, see {@link #qualifiesCastType}.
+   */
+  private static boolean namesCatalog(final List<PostgresCatalogToken> tokens) {
+    for (int i = 0; i < tokens.size(); i++) {
+      final PostgresCatalogToken token = tokens.get(i);
+      if ((token.type == PostgresCatalogToken.Type.IDENTIFIER || token.type == PostgresCatalogToken.Type.QUOTED_IDENTIFIER)
+          && token.text.regionMatches(true, 0, "pg_", 0, 3) && !qualifiesCastType(tokens, i))
+        return true;
+    }
+    return false;
+  }
+
+  /**
+   * Whether the token at {@code i} is the {@code pg_catalog} of {@code ::pg_catalog.t} or {@code CAST(x AS pg_catalog.t)}, which
+   * names a type and reads nothing of the catalog. Not for a {@code reg} type, such as {@code regclass}, which looks a name up.
+   */
+  private static boolean qualifiesCastType(final List<PostgresCatalogToken> tokens, final int i) {
+    return i > 0 && i + 2 < tokens.size() && tokens.get(i).isKeyword(PG_CATALOG_SCHEMA) && tokens.get(i + 1).isSymbol(".")
+        && (tokens.get(i - 1).isSymbol("::") || tokens.get(i - 1).isKeyword("AS"))
+        && !tokens.get(i + 2).text.regionMatches(true, 0, "reg", 0, 3);
+  }
+
+  /**
+   * Whether the statement reads a relation of {@code information_schema}: the word as a schema name (not a string literal, not part
+   * of a longer name) in front of a name that is no function call. The function {@code information_schema._pg_expandarray(...)} is
+   * not a view of the language: the JDBC driver calls it in {@code getPrimaryKeys} and {@code getIndexInfo}, over {@code pg_index}.
+   */
+  private static boolean namesInformationSchema(final List<PostgresCatalogToken> tokens) {
+    for (int i = 0; i < tokens.size(); i++) {
+      if (!tokens.get(i).isKeyword("information_schema"))
+        continue;
+      final boolean qualified = i + 2 < tokens.size() && tokens.get(i + 1).isSymbol(".");
+      final boolean call = qualified && i + 3 < tokens.size() && tokens.get(i + 3).isSymbol("(");
+      if (!call)
+        return true;
+    }
+    return false;
   }
 
   /**
@@ -843,6 +1347,12 @@ public class PostgresCatalog {
    */
   public static Answer resolveProbe(final String query, final Database database, final String userName,
       final PostgresSessionSettings settings, final Object... parameters) {
+    return resolveProbeForStatement(query, database, userName, settings, false, parameters);
+  }
+
+  /** {@link #resolveProbe} for a statement of a language: a {@code relational} one is answered as the {@code postgresql} language. */
+  static Answer resolveProbeForStatement(final String query, final Database database, final String userName,
+      final PostgresSessionSettings settings, final boolean relational, final Object[] parameters) {
     // The substrings are only a cheap pre-filter; the tokens decide. Not startsAsQuery: a probe may open with a comment
     if (query == null || database == null || !(containsIgnoreCase(query, PG_CATALOG_SCHEMA) || containsIgnoreCase(query,
         "pg_type")))
@@ -866,7 +1376,9 @@ public class PostgresCatalog {
 
     final Answer answer;
     try {
-      answer = project(statement, List.of(), List.of(new Row()), context(database, userName, settings), Map.of(), true, null);
+      answer = project(statement, List.of(), List.of(new Row()), context(database, userName, settings, relational), Map.of(), true, null);
+    } catch (final HiddenRelation e) {
+      return DECLINED;
     } catch (final PostgresCatalogExpression.BudgetExceeded e) {
       throw new WorkLimitExceeded();
     }
@@ -881,6 +1393,23 @@ public class PostgresCatalog {
     return new UnsupportedCatalogQuery(
         "This session probe calls a catalog function, or passes it an argument, that this server does not evaluate");
   }
+
+  /**
+   * Whether the statement calls a function of a sequence by its full name, as {@code pg_dump} writes
+   * {@code SELECT pg_catalog.setval('public.t_id_seq', 3, true)}: the {@code postgresql} language runs it (fork issue #828).
+   */
+  static boolean callsSequenceFunction(final String query) {
+    final List<PostgresCatalogToken> tokens = PostgresCatalogToken.tokenize(query);
+    for (int i = 0; tokens != null && i + 3 < tokens.size(); i++)
+      if (tokens.get(i).isKeyword(PG_CATALOG_SCHEMA) && tokens.get(i + 1).isSymbol(".") && tokens.get(i + 3).isSymbol("("))
+        for (final String function : SEQUENCE_FUNCTIONS)
+          if (tokens.get(i + 2).isKeyword(function))
+            return true;
+    return false;
+  }
+
+  private static final List<String> SEQUENCE_FUNCTIONS = List.of("nextval", "setval", "currval", "lastval",
+      "pg_get_serial_sequence");
 
   /** Whether {@code pg_catalog} or {@code pg_type} is a word of the statement, rather than part of a string literal or a longer name. */
   private static boolean namesCatalogSchema(final List<PostgresCatalogToken> tokens) {
@@ -900,8 +1429,10 @@ public class PostgresCatalog {
       return answer;
     for (final Map<String, Object> row : answer.rows)
       for (final Map.Entry<String, Object> column : row.entrySet())
-        if (column.getValue() instanceof PostgresCatalogIndexes.Vector vector)
-          column.setValue(vector.toString());
+        if (column.getValue() instanceof PostgresCatalogIndexes.Vector
+            || column.getValue() instanceof PostgresCatalogIndexes.CheckBin
+            || column.getValue() instanceof PostgresCatalogIndexes.PredicateBin)
+          column.setValue(column.getValue().toString());
     return answer;
   }
 
@@ -914,6 +1445,8 @@ public class PostgresCatalog {
       final boolean nested) {
     try {
       return resolveStatement(tokens, context, null, nested);
+    } catch (final HiddenRelation e) {
+      return DECLINED;
     } catch (final PostgresCatalogExpression.BudgetExceeded e) {
       if (nested)
         return null;
@@ -1013,7 +1546,8 @@ public class PostgresCatalog {
       return namesAnEmulatedRelation(tokens) ? DECLINED : null;
 
     if (statement.from == null) {
-      if (!nested)
+      // a relation that only the language lists is read through a sub-select too (fork issue #946): the engine has no such relation
+      if (!nested && !(context.relational && namesALanguageRelation(tokens)))
         // A FROM-less SELECT reads a catalog relation only through a sub-select's FROM; a column alias such as
         // SELECT 1 AS pg_type reads none (issue #10695)
         return namesAnEmulatedRelation(tokens, true) ? DECLINED : null;
@@ -1027,7 +1561,7 @@ public class PostgresCatalog {
 
     if (shadowedByUserType(from, context))
       return null;
-    if (readsJoinedRelation(from, nested) || readsNoEntry(statement, from))
+    if (readsJoinedRelation(from, nested, context.relational) || readsNoEntry(statement, from))
       return resolveJoined(statement, from, context, outer);
 
     final Map<String, Collection<String>> columnsByRelation = new LinkedHashMap<>();
@@ -1050,7 +1584,10 @@ public class PostgresCatalog {
       for (final Map<String, Object> innerRow : inner.rows)
         rows.add(new Row().withAll(name, innerRow));
       columnsByRelation.put(name, inner.columns.keySet());
-      from.set(0, new FromEntry(name, null, from.get(0).alias, null, Join.FIRST));
+      final FromEntry derived = new FromEntry(name, null, from.get(0).alias, null, Join.FIRST);
+      derived.derivedArrays = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+      derived.derivedArrays.addAll(inner.arrayColumns);
+      from.set(0, derived);
     } else {
       Family family = null;
       for (final FromEntry entry : from) {
@@ -1278,7 +1815,7 @@ public class PostgresCatalog {
    */
   private static boolean shadowedByUserType(final List<FromEntry> from, final Context context) {
     for (final FromEntry entry : from)
-      if (entry.derived == null && JOINED_RELATIONS.contains(entry.relation) && (context.database().getSchema()
+      if (entry.derived == null && entry.function == null && JOINED_RELATIONS.contains(entry.relation) && (context.database().getSchema()
           .existsType(entry.relation) || entry.writtenAs != null && context.database().getSchema().existsType(entry.writtenAs)))
         return true;
     return false;
@@ -1289,7 +1826,7 @@ public class PostgresCatalog {
    * is one this catalog models. It is, when it reads:
    * <ul>
    * <li>a relation of {@link #JOINED_RELATIONS};</li>
-   * <li>a table function ({@code generate_series}, {@code unnest}), or a derived table that is joined to something else or has an
+   * <li>a table function ({@code generate_series}, {@code unnest}, {@code generate_subscripts}), or a derived table that is joined to something else or has an
    * alias list for its columns - the shapes a driver's type lookup is written with (issue #10495);</li>
    * <li>one relation through two aliases, read or not, which the one-row-per-entity model cannot represent:
    * {@code pg_type t LEFT JOIN pg_type arr ON arr.oid = t.typarray} (see {@link #readsOneRelationTwice}).</li>
@@ -1298,7 +1835,7 @@ public class PostgresCatalog {
    * as it was. A statement that reads no emulated relation at all is the join path's only when {@code nested}: a derived table or a
    * sub-select of a catalog query, whose rows come from a table function.
    */
-  private static boolean readsJoinedRelation(final List<FromEntry> from, final boolean nested) {
+  private static boolean readsJoinedRelation(final List<FromEntry> from, final boolean nested, final boolean relational) {
     boolean joined = false;
     boolean modelled = false;
     for (final FromEntry entry : from) {
@@ -1306,16 +1843,40 @@ public class PostgresCatalog {
         joined = true;
       else if (entry.derived != null)
         joined |= from.size() > 1 || entry.columnAliases != null;
-      else if (!RELATIONS.containsKey(entry.relation))
+      else if (relational && (LANGUAGE_RELATIONS.containsKey(entry.relation) || isInformationSchemaView(entry.relation))) {
+        modelled = true;
+        joined = true;
+      } else if (!RELATIONS.containsKey(entry.relation))
         return false;
       else {
         modelled = true;
-        joined |= JOINED_RELATIONS.contains(entry.relation);
+        // the comments are rows of their own, which the ON condition of a join tells apart (fork issue #852)
+        joined |= JOINED_RELATIONS.contains(entry.relation) || relational && "pg_description".equals(entry.relation);
       }
     }
     if (!joined)
       joined = readsOneRelationTwice(from);
-    return joined && (modelled || nested);
+    if (!joined)
+      joined = typesLeftJoinedToClasses(from);
+    // A subscript generator may read the only catalog relation through a derived table.
+    // Leave ordinary queries over a single derived table on their original resolution path.
+    return joined && (modelled || nested || from.stream().anyMatch(e -> "generate_subscripts".equals(e.function))
+        && from.stream().anyMatch(e -> e.derived != null && namesAnEmulatedRelation(e.derived, true)));
+  }
+
+  /**
+   * Whether the statement lists the types and reads the class of each from a {@code LEFT JOIN} to {@code pg_class}: {@code FROM
+   * pg_type t LEFT OUTER JOIN pg_class c ON c.oid = t.typrelid}, which DBeaver writes for every type it reads (fork issue #141). The
+   * one-row-per-entity path answers it with a row per class, because a class outranks a type there, so a type that has no class
+   * (all but the row types of tables) is lost; the join path keeps every type and gives it the class it names, or none.
+   */
+  private static boolean typesLeftJoinedToClasses(final List<FromEntry> from) {
+    if (from.isEmpty() || from.get(0).derived != null || !"pg_type".equals(from.get(0).relation))
+      return false;
+    for (final FromEntry entry : from)
+      if (entry.derived == null && "pg_class".equals(entry.relation) && entry.join == Join.LEFT)
+        return true;
+    return false;
   }
 
   /**
@@ -1335,10 +1896,12 @@ public class PostgresCatalog {
     if (size > PostgresCatalogJoin.MAX_ENTRIES)
       throw new PostgresCatalogExpression.BudgetExceeded();
 
-    // What each entry reads, built once: the rows of a relation, or of a derived table or a table function
+    // Build static inputs once. A table function may also depend on earlier inputs.
     final JoinedEntry[] entries = new JoinedEntry[size];
     for (int i = 0; i < size; i++) {
-      entries[i] = joinedEntry(from.get(i), from, context, outer);
+      final FromEntry entry = from.get(i);
+      entries[i] = entry.function == null ? joinedEntry(entry, context, outer)
+          : tableFunction(entry, from.subList(0, i), entries, context, outer);
       if (entries[i] == null)
         return DECLINED;
     }
@@ -1350,6 +1913,7 @@ public class PostgresCatalog {
     for (int i = 0; i < size; i++) {
       final FromEntry entry = from.get(i);
       columnsByRelation.put(entry.relation, entries[i].columns());
+      tolerant &= !entry.derivedFiltersExactly;
       if (entry.derived == null && entry.function == null) {
         tolerant &= FAMILIES.get(entry.relation) != Family.TYPES;
         neverHasRows |= NEVER_HAVE_ROWS.containsKey(entry.relation) && entry.join != Join.LEFT;
@@ -1371,6 +1935,10 @@ public class PostgresCatalog {
     for (int i = 0; i < size; i++)
       for (final String column : entries[i].columns())
         owners.putIfAbsent(column.toLowerCase(Locale.ENGLISH), i);
+    // a system column is in no entry's columns, and is read at the level of its relation as any other
+    final int tableOidSource = soleRelation(from);
+    if (tableOidSource >= 0)
+      owners.putIfAbsent("tableoid", tableOidSource);
 
     final List<PostgresCatalogExpression> where = new ArrayList<>();
     if (!readConjuncts(statement.where, where, tolerant))
@@ -1409,7 +1977,8 @@ public class PostgresCatalog {
       final List<PostgresCatalogJoin.Access> accesses = new ArrayList<>();
       for (final PostgresCatalogExpression condition : candidates)
         accessesOf(condition, i, from, owners, accesses);
-      sources[i] = new PostgresCatalogJoin.Source(entries[i].rows(), entries[i].nullRow(), outerJoin, matching.get(i), accesses);
+      sources[i] = new PostgresCatalogJoin.Source(entries[i].rows(), entries[i].nullRow(), outerJoin, matching.get(i), accesses,
+          entries[i].perBinding());
     }
 
     final PostgresCatalogJoin.Evaluator evaluator = (expression, bound, nulled) -> {
@@ -1449,17 +2018,59 @@ public class PostgresCatalog {
    * @param rows    the rows it can be bound to, one map of its columns each
    * @param nullRow what it reads when an outer join matched nothing: the same columns, all NULL
    */
-  private record JoinedEntry(Collection<String> columns, List<Map<String, Object>> rows, Map<String, Object> nullRow) {
+  private record JoinedEntry(Collection<String> columns, List<Map<String, Object>> rows, Map<String, Object> nullRow,
+                             PostgresCatalogJoin.PerBinding perBinding) {
+    JoinedEntry(final Collection<String> columns, final List<Map<String, Object>> rows, final Map<String, Object> nullRow) {
+      this(columns, rows, nullRow, null);
+    }
   }
 
-  /** The rows of a FROM entry: those of the relation, the answer of the derived table, or the rows the table function produces. */
-  private static JoinedEntry joinedEntry(final FromEntry entry, final List<FromEntry> from, final Context context,
-      final RowResolver outer) {
-    if (entry.function != null)
-      return tableFunction(entry, from, context, outer);
+  /** Rows of a relation or the answer of a derived table. */
+  private static JoinedEntry joinedEntry(final FromEntry entry, final Context context, final RowResolver outer) {
     if (entry.derived != null)
       return derivedTable(entry, context, outer);
+    if (context.relational && LANGUAGE_RELATIONS.containsKey(entry.relation)) {
+      final List<String> columns = LANGUAGE_RELATIONS.get(entry.relation);
+      final List<Map<String, Object>> fixed = LANGUAGE_ROWS.get(entry.relation);
+      return new JoinedEntry(columns, fixed != null ? fixed : context.statisticsViewRows(entry.relation), nullColumns(columns));
+    }
+    if (context.relational && isInformationSchemaView(entry.relation))
+      return languageView(entry.relation, context);
     return new JoinedEntry(RELATIONS.get(entry.relation), context.joinRows(entry.relation), nullRow(entry.relation));
+  }
+
+  /** Whether a relation of a FROM clause is a view of {@code information_schema}, which a statement of the language reads from the language. */
+  private static boolean isInformationSchemaView(final String relation) {
+    return relation != null && relation.regionMatches(true, 0, "information_schema.", 0, "information_schema.".length());
+  }
+
+  /**
+   * A view of {@code information_schema} in a statement of the language that also reads the catalog (fork issue #247): its rows are
+   * the ones the language's own view answers, so that {@code information_schema.columns} says the same whether or not the statement
+   * joins it with {@code pg_attribute}.
+   *
+   * @return null when the language cannot read the view, which declines the statement
+   */
+  private static JoinedEntry languageView(final String relation, final Context context) {
+    final List<String> columns = new ArrayList<>();
+    final List<Map<String, Object>> rows = new ArrayList<>();
+    try (final ResultSet result = context.database.query(PostgreSQLQueryEngine.ENGINE_NAME, "SELECT * FROM " + relation)) {
+      while (result.hasNext()) {
+        final Result record = result.next();
+        final Map<String, Object> row = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        for (final String name : record.getPropertyNames()) {
+          if (rows.isEmpty())
+            columns.add(name);
+          row.put(name, record.getProperty(name));
+        }
+        rows.add(row);
+      }
+    } catch (final RuntimeException e) {
+      return null;
+    }
+    if (columns.isEmpty() && RELATIONS.containsKey(relation))
+      columns.addAll(RELATIONS.get(relation));
+    return new JoinedEntry(columns, rows, nullColumns(columns));
   }
 
   /**
@@ -1486,6 +2097,18 @@ public class PostgresCatalog {
         names.set(i, entry.columnAliases.get(i));
     }
 
+    entry.derivedFiltersExactly = inner.filtersExactly;
+    entry.derivedArrays = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+    // Duplicate output names are legal. Never bind an array through an ambiguous name, but leave
+    // unrelated columns and the existing row keys alone, including after a partial alias list.
+    final Set<String> seen = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+    for (int i = 0; i < names.size(); i++) {
+      final String name = announcedName(names.get(i));
+      if (!seen.add(name))
+        entry.derivedArrays.remove(name);
+      else if (inner.arrayColumns.contains(announced.get(i)))
+        entry.derivedArrays.add(name);
+    }
     final List<Map<String, Object>> rows = new ArrayList<>(inner.rows.size());
     for (final Map<String, Object> innerRow : inner.rows) {
       final Map<String, Object> row = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
@@ -1496,52 +2119,228 @@ public class PostgresCatalog {
     return new JoinedEntry(names, rows, nullColumns(names));
   }
 
-  /**
-   * A table function in FROM: {@code generate_series(start, stop [, step])} over integers and {@code unnest(array)}, each a relation
-   * of one column, named by the alias list ({@code AS s(r)}), else after the alias, else after the function, as PostgreSQL names it.
-   * The arguments are evaluated once, with no earlier entry of the FROM clause in sight (an implicit LATERAL join is not read); an
-   * argument this catalog cannot evaluate, a function it does not know, and a series PostgreSQL itself refuses (a step of zero)
-   * decline the statement. A series is charged to the work budget before it is built, so that a statement cannot ask for a billion
-   * rows.
-   *
-   * @return null when the statement cannot be answered
-   */
-  private static JoinedEntry tableFunction(final FromEntry entry, final List<FromEntry> from, final Context context,
-      final RowResolver outer) {
-    final List<List<PostgresCatalogToken>> argumentTokens = splitTopLevel(entry.functionArguments);
-    if (argumentTokens == null)
+  // The wire type alone does not distinguish an always-NULL array from a varchar. Index vectors are
+  // also rendered as text on the wire, while expressions see their elements.
+  private static boolean acceptsColumn(final FromEntry source, final String name, final ArgumentKind kind) {
+    if (source.derivedArrays != null)
+      return kind.isArray() && source.derivedArrays.contains(name);
+    if (source.function != null) {
+      if (kind == ArgumentKind.DIMENSION) {
+        final String valueColumn = source.columnAliases == null ? source.alias : source.columnAliases.getFirst();
+        return "generate_subscripts".equals(source.function) && valueColumn.equalsIgnoreCase(name);
+      }
+      return kind == ArgumentKind.INTEGER && ("generate_series".equals(source.function)
+          || "generate_subscripts".equals(source.function));
+    }
+    final PostgresType type = declaredType(source.relation, name);
+    // The catalog's INTEGER wire type also carries OIDs. A dimension accepts only SQL int2 and int4.
+    if (kind == ArgumentKind.DIMENSION)
+      return switch (source.relation) {
+        case "pg_type" -> Set.of("typlen", "typtypmod", "typndims").contains(name);
+        case "pg_class" -> Set.of("relpages", "relallfrozen", "relnatts", "relchecks").contains(name);
+        case "pg_attribute" -> Set.of("attstattarget", "attlen", "attnum", "attndims", "atttypmod", "attinhcount").contains(name);
+        case "pg_index" -> Set.of("indnatts", "indnkeyatts").contains(name);
+        case "pg_constraint" -> "coninhcount".equals(name);
+        case "pg_database" -> Set.of("encoding", "datconnlimit").contains(name);
+        case "pg_roles" -> "rolconnlimit".equals(name);
+        case "pg_attrdef" -> "adnum".equals(name);
+        default -> false;
+      };
+    if (kind == ArgumentKind.INTEGER)
+      return type == PostgresType.INTEGER || type == PostgresType.SMALLINT || type == PostgresType.LONG;
+    return type.isArrayType() || switch (source.relation) {
+      case "pg_index" -> Set.of("indkey", "indoption", "indclass", "indcollation").contains(name);
+      case "pg_class" -> Set.of("reloptions", "relacl").contains(name);
+      case "pg_attribute" -> Set.of("attacl", "attoptions", "attfdwoptions").contains(name);
+      case "pg_proc" -> Set.of("proargtypes", "proallargtypes", "proargmodes", "proargnames", "protrftypes", "proconfig",
+          "proacl").contains(name);
+      case "pg_constraint" -> Set.of("confdelsetcols", "conexclop").contains(name)
+          || kind == ArgumentKind.ARRAY && Set.of("conpfeqop", "conppeqop", "conffeqop").contains(name);
+      case "pg_trigger" -> "tgattr".equals(name);
+      case "pg_policy" -> "polroles".equals(name);
+      default -> false;
+    };
+  }
+
+  /** Table functions in FROM see the rows bound on their left, including the outer query in a correlated subquery. */
+  private static JoinedEntry tableFunction(final FromEntry entry, final List<FromEntry> left, final JoinedEntry[] entries,
+      final Context context, final RowResolver outer) {
+    final List<List<PostgresCatalogToken>> tokens = splitTopLevel(entry.functionArguments);
+    if (tokens == null || tokens.isEmpty())
+      return null;
+    final boolean unnest = "unnest".equals(entry.function);
+    final boolean subscripts = "generate_subscripts".equals(entry.function);
+    if (!entry.writtenAs.equals(entry.function) && !entry.writtenAs.equalsIgnoreCase(context.catalog() + ".pg_catalog." + entry.function))
+      return null;
+    if (subscripts && tokens.size() != 2)
+      return null;
+    if (!subscripts && !unnest && (!"generate_series".equals(entry.function) || tokens.size() < 2 || tokens.size() > 3))
       return null;
 
-    final RowResolver resolver = new RowResolver(new Row(), null, from, context, outer);
-    final List<Object> arguments = new ArrayList<>(argumentTokens.size());
-    for (final List<PostgresCatalogToken> tokens : argumentTokens) {
-      final PostgresCatalogExpression expression = tokens.isEmpty() ? null : PostgresCatalogExpression.parse(tokens);
+    final List<PostgresCatalogExpression> arguments = new ArrayList<>(tokens.size());
+    for (final List<PostgresCatalogToken> argument : tokens) {
+      final PostgresCatalogExpression expression = argument.isEmpty() ? null : PostgresCatalogExpression.parse(argument);
       if (expression == null)
         return null;
-      final Object value = expression.evaluateCharged(resolver);
-      if (value == PostgresCatalogExpression.UNKNOWN)
+      arguments.add(expression);
+    }
+
+    final int width = unnest ? arguments.size() : 1;
+    final List<String> columns = new ArrayList<>(width + 1);
+    for (int i = 0; i < width; i++)
+      columns.add(width == 1 ? entry.alias : entry.function);
+    if (entry.withOrdinality)
+      columns.add("ordinality");
+    if (entry.columnAliases != null) {
+      if (entry.columnAliases.size() > columns.size())
         return null;
-      arguments.add(value);
+      for (int i = 0; i < entry.columnAliases.size(); i++)
+        columns.set(i, entry.columnAliases.get(i));
+    }
+    final Map<String, Object> nullRow = nullColumns(columns);
+    if (nullRow.size() != columns.size())
+      return null;
+
+    // Evaluate constants and uncorrelated subqueries once, so the join can index them. A subquery
+    // referring back to this same FROM clause is outside the supported slice. Never infer a series
+    // bound from a synthetic row of NULLs.
+    final class NeedsBinding extends RuntimeException {
+      NeedsBinding() {
+        super(null, null, false, false);
+      }
+    }
+    final NeedsBinding needsBinding = new NeedsBinding();
+    final class Inputs extends RowResolver {
+
+      Inputs() {
+        super(new Row(), null, left, context, outer);
+      }
+
+      int owner(final String qualifier, final String name) {
+        if (qualifier != null)
+          return entryIndex(left, qualifier);
+        for (int i = 0; i < left.size(); i++)
+          if (entries[i].nullRow().containsKey(name))
+            return i;
+        return -1;
+      }
+
+      boolean accepts(final PostgresCatalogExpression.ColumnReference ref, final ArgumentKind kind) {
+        final int index = owner(ref.qualifier, ref.name);
+        if (index < 0)
+          return outer != null && (subscripts ? outer.acceptsColumnArgument(ref, kind)
+              : kind.accepts(outer.column(ref.qualifier, ref.name)));
+        final Map<String, Object> columns = entries[index].nullRow();
+        return columns.containsKey(ref.name) && !columns.containsKey(ref.name + "\0" + 2)
+            && acceptsColumn(left.get(index), ref.name, kind);
+      }
+
+      @Override
+      public Object column(final String qualifier, final String name) {
+        if (owner(qualifier, name) >= 0)
+          throw needsBinding;
+        return outerColumn(left, outer, qualifier, name);
+      }
+    }
+    final Inputs inputs = new Inputs();
+    final ArgumentKind[] kinds = new ArgumentKind[arguments.size()];
+    final Object[] constants = new Object[arguments.size()];
+    final List<Integer> dependent = new ArrayList<>();
+    for (int i = 0; i < arguments.size(); i++) {
+      if (unnest)
+        arguments.set(i, arguments.get(i).asArray());
+      final PostgresCatalogExpression argument = arguments.get(i);
+      final ArgumentKind kind = unnest ? ArgumentKind.ARRAY : !subscripts ? ArgumentKind.INTEGER
+          : i == 0 ? ArgumentKind.SUBSCRIPT_ARRAY : ArgumentKind.DIMENSION;
+      if (subscripts && !(kind == ArgumentKind.DIMENSION ? argument.canBind(kind, inputs::accepts)
+          : argument.projectsArray(inputs::accepts)))
+        return null;
+      kinds[i] = kind;
+      try {
+        constants[i] = argument.evaluateCharged(inputs);
+        if (!kind.accepts(constants[i]))
+          return null;
+      } catch (final NeedsBinding lookup) {
+        // A nested query can bind its own table functions as well.
+        if (lookup != needsBinding)
+          throw lookup;
+        if (kind != ArgumentKind.DIMENSION && !argument.canBind(kind, inputs::accepts))
+          return null;
+        dependent.add(i);
+      }
     }
 
-    final List<Object> elements = switch (entry.function) {
-      case "generate_series" -> generateSeries(arguments, context);
-      case "unnest" -> arguments.size() == 1 ? unnest(arguments.get(0)) : null;
-      default -> null;
+    final String[] keys = new String[left.size()];
+    for (int i = 0; i < keys.length; i++)
+      keys[i] = Integer.toString(i);
+    final PostgresCatalogJoin.PerBinding expand = (bound, nulled) -> {
+      final Row rowIn = new Row();
+      rowIn.keys = keys;
+      if (bound != null) {
+        context.evaluated(JOIN_ROW_NODES + left.size());
+        for (int i = 0; i < left.size(); i++)
+          rowIn.relations.put(keys[i], bound[i]);
+      }
+      // A later alias in this FROM clause cannot shadow a column from the outer query here.
+      final RowResolver resolver = new RowResolver(rowIn, nulled, left, context, outer);
+      final List<Object> values = Arrays.asList(constants.clone());
+      for (final int i : dependent) {
+        final Object value = arguments.get(i).evaluateCharged(resolver);
+        if (!kinds[i].accepts(value))
+          throw new PostgresCatalogJoin.Declined();
+        values.set(i, value);
+      }
+      final List<List<?>> arrays = new ArrayList<>(width);
+      if (unnest) {
+        for (final Object value : values) {
+          arrays.add(value == null ? List.of() : (List<?>) value);
+        }
+      } else if (subscripts) {
+        final List<?> array = (List<?>) values.getFirst();
+        final Number dimension = (Number) values.get(1);
+        // All catalog arrays have one dimension. A missing dimension or a NULL argument yields no rows.
+        if (array == null || dimension == null || dimension.longValue() != 1)
+          arrays.add(List.of());
+        else {
+          final int first = PostgresCatalogExpression.GenerateSubscripts.firstSubscript(array);
+          context.charge(array.size());
+          final List<Integer> positions = new ArrayList<>(array.size());
+          for (int i = 0; i < array.size(); ++i)
+            positions.add(first + i);
+          arrays.add(positions);
+        }
+      } else {
+        final List<Object> series = generateSeries(values, context);
+        if (series == null)
+          throw new PostgresCatalogJoin.Declined();
+        arrays.add(series);
+      }
+      // Multi-argument unnest pads shorter inputs with NULL. Ordinality starts at one for every binding.
+      int count = 0;
+      for (final List<?> array : arrays)
+        count = Math.max(count, array.size());
+      // generateSeries has already charged for the series or subscripts before allocating them.
+      context.charge(unitsOf((long) count * (columns.size() - (unnest ? 0 : 1))));
+      final List<Map<String, Object>> rows = new ArrayList<>(count);
+      for (int i = 0; i < count; i++) {
+        final Map<String, Object> row = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        for (int j = 0; j < width; j++) {
+          final List<?> array = arrays.get(j);
+          row.put(columns.get(j), i < array.size() ? array.get(i) : null);
+        }
+        if (entry.withOrdinality)
+          row.put(columns.get(width), i + 1L);
+        rows.add(row);
+      }
+      return rows;
     };
-    if (elements == null)
+    if (!dependent.isEmpty())
+      return new JoinedEntry(columns, List.of(), nullRow, expand);
+    try {
+      return new JoinedEntry(columns, expand.rows(null, null), nullRow);
+    } catch (final PostgresCatalogJoin.Declined e) {
       return null;
-
-    if (entry.columnAliases != null && entry.columnAliases.size() != 1)
-      return null;
-    final String column = entry.columnAliases != null ? entry.columnAliases.get(0) : entry.alias;
-    final List<Map<String, Object>> rows = new ArrayList<>(elements.size());
-    for (final Object element : elements) {
-      final Map<String, Object> row = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
-      row.put(column, element);
-      rows.add(row);
     }
-    return new JoinedEntry(List.of(column), rows, nullColumns(List.of(column)));
   }
 
   /**
@@ -1585,13 +2384,6 @@ public class PostgresCatalog {
       value += step;
     }
     return values;
-  }
-
-  /** {@code unnest(array)}: the elements of an array, none for a NULL one; null when the argument is no array this catalog reads. */
-  private static List<Object> unnest(final Object array) {
-    if (array == null)
-      return new ArrayList<>();
-    return array instanceof List<?> list ? new ArrayList<>(list) : null;
   }
 
   private static Map<String, Object> nullColumns(final Collection<String> names) {
@@ -1664,6 +2456,21 @@ public class PostgresCatalog {
     return false;
   }
 
+  /**
+   * The one entry of the FROM clause that is a relation, -1 for none or several. A derived table and a table function have no
+   * {@code tableoid}, so an unqualified one is that of this entry.
+   */
+  private static int soleRelation(final List<FromEntry> from) {
+    int sole = -1;
+    for (int i = 0; i < from.size(); i++)
+      if (from.get(i).derived == null && from.get(i).function == null) {
+        if (sole >= 0)
+          return -1;
+        sole = i;
+      }
+    return sole;
+  }
+
   /** The index of the last FROM entry a condition reads, which is the level it can be evaluated at; the last entry when unknown. */
   private static int lastEntryRead(final PostgresCatalogExpression condition, final List<FromEntry> from,
       final Map<String, Integer> owners) {
@@ -1719,8 +2526,9 @@ public class PostgresCatalog {
       final PostgresCatalogExpression.ColumnReference column = PostgresCatalogExpression.columnOf(
           side == 0 ? equality.left() : equality.right());
       final PostgresCatalogExpression key = side == 0 ? equality.right() : equality.left();
+      // the system column tableoid of a relation is in none of its rows, which the lookup reads: the resolver supplies it
       if (column != null && entryOf(column.qualifier, column.name, from, owners) == entry && readsOnlyBefore(key, entry, from,
-          owners))
+          owners) && !("tableoid".equalsIgnoreCase(column.name) && from.get(entry).derived == null && from.get(entry).function == null))
         into.add(new PostgresCatalogJoin.Access(column.name, key));
     }
   }
@@ -1774,7 +2582,23 @@ public class PostgresCatalog {
     if (operation.limit != null && rows.size() > operation.limit)
       rows = new ArrayList<>(rows.subList(0, operation.limit));
 
-    return new Answer(unionColumns(keys, answers, rows), rows, filtersExactly);
+    final Answer result = new Answer(unionColumns(keys, answers, rows), rows, filtersExactly);
+    // A longer chain needs PostgreSQL type resolution in set-operation precedence order. Do not
+    // infer a subscriptable array from it. For one pair, match by position, using the exact output keys.
+    if (answers.size() == 2) {
+      final Answer left = answers.getFirst();
+      final Answer right = answers.getLast();
+      int i = 0;
+      for (final String other : right.columns.keySet()) {
+        final String key = keys.get(i++);
+        final String origin = left.arrayOrigins.get(key);
+        if (left.arrayColumns.contains(key) && right.untypedNulls.contains(other)
+            || left.untypedNulls.contains(key) && right.arrayColumns.contains(other)
+            || origin != null && origin.equals(right.arrayOrigins.get(other)))
+          result.arrayColumns.add(key);
+      }
+    }
+    return result;
   }
 
   /**
@@ -1951,6 +2775,19 @@ public class PostgresCatalog {
     return false;
   }
 
+  /** Whether a relation of {@link #LANGUAGE_RELATIONS} stands in a relation's place. */
+  private static boolean namesALanguageRelation(final List<PostgresCatalogToken> tokens) {
+    for (int i = 1; i < tokens.size(); i++) {
+      if (!isRelationKeyword(tokens.get(i - 1)))
+        continue;
+      final int name = i + 2 < tokens.size() && tokens.get(i).isKeyword(PG_CATALOG_SCHEMA) && tokens.get(i + 1).isSymbol(".") ? i + 2 : i;
+      if (tokens.get(name).type == PostgresCatalogToken.Type.IDENTIFIER
+          && LANGUAGE_RELATIONS.containsKey(tokens.get(name).text.toLowerCase(Locale.ENGLISH)))
+        return true;
+    }
+    return false;
+  }
+
   private static boolean isRelationKeyword(final PostgresCatalogToken token) {
     return token.isKeyword("FROM") || token.isKeyword("JOIN") || token.isKeyword("INTO") || token.isKeyword("UPDATE")
         || token.isKeyword("TABLE") || token.isKeyword("ONLY");
@@ -1970,14 +2807,31 @@ public class PostgresCatalog {
     private final Database database;
     private final String   userName;
     private final PostgresSessionSettings settings;
+    /** Whether the statement runs in the {@code postgresql} language, which sees the relational view (see {@link #resolveForStatement}). */
+    private final boolean  relational;
+    /** The tables of the relational view by the name of their type, built at most once per statement, for a relational one only. */
+    private Map<String, Table> tablesByName;
+    private List<PostgresCatalogIndexes.Reference>                  references = List.of();
+    private List<PostgresCatalogIndexes.Check>                      checks     = List.of();
+    private List<PostgresCatalogIndexes.NotNull>                    notNulls   = List.of();
 
     /** The types the session's principal may read, in name order: every relation of this catalog is built off it, once per statement. */
     private List<DocumentType>        readableTypes;
     private Map<Integer, String>      namesByOid;
+    private Map<Integer, String>      constraintComments;
+    private Map<String, String>       sequenceComments;
+    private List<Sequence>            sequences;
     private Map<Integer, String>      namesByRowTypeOid;
+    private Map<Integer, String>      namesByArrayTypeOid;
+    /** The element of each array type of the schema by the name of that type, see {@link #elementOfArrayName}. */
+    private Map<String, String>       elementsByArrayName;
+    private List<Views>               views;
+    private List<EnumTypes>           enums;
     private Map<String, DocumentType> typesByFoldedName;
     /** The types that hold the rows of a materialized view or a continuous aggregate, by name (issue #10691). */
     private Map<String, MaterializedRelation> materializedRelations;
+    // the type names of the statement as the parser read them, for regtype
+    private final Map<String, Optional<TypeName>> typeNames = new HashMap<>();
     /** Whether the principal may be given the defining query of each materialized view asked for, see {@link #definitionOf}. */
     private final Map<String, Boolean>        readableDefinitions = new HashMap<>();
     /** The columns of each relation, by type name: built at most once per statement, see {@link #columnsOf}. */
@@ -2014,11 +2868,47 @@ public class PostgresCatalog {
     /** The rows of each relation a join reads, built at most once per statement for the same reason {@link #rowsByFamily} is. */
     private final Map<String, List<Map<String, Object>>> joinRows = new HashMap<>();
 
-    Context(final Database database, final String userName, final PostgresSessionSettings settings) {
+    Context(final Database database, final String userName, final PostgresSessionSettings settings, final boolean relational) {
       this.database = database;
       this.userName = userName;
       this.settings = settings;
       this.guard = WorkGuard.forCommandDeadline(new BasicCommandContext().setDatabase(database));
+      this.relational = relational;
+    }
+
+    /** The table of the relational view that a type is, or null: a statement that is not relational has none, and a time series type is no table. */
+    Table tableOf(final String typeName) {
+      return tables().get(typeName);
+    }
+
+    /** The tables of the relational view by the name of their type: none for a statement that is not relational. */
+    Map<String, Table> tables() {
+      if (tablesByName == null) {
+        final Map<String, Table> tables = new HashMap<>();
+        if (relational)
+          for (final Table table : RelationalCatalog.of(database).readableBy(database).tables())
+            tables.put(table.name(), table);
+        tablesByName = tables;
+      }
+      return tablesByName;
+    }
+
+    /** The foreign keys of the relational view, which have no index: none for a statement that is not relational. */
+    List<PostgresCatalogIndexes.Reference> references() {
+      indexes();
+      return references;
+    }
+
+    /** The {@code NOT NULL} constraints of the relational view (fork issue #519): none for a statement that is not relational. */
+    List<PostgresCatalogIndexes.NotNull> notNulls() {
+      indexes();
+      return notNulls;
+    }
+
+    /** The check constraints of the relational view (fork issue #297): none for a statement that is not relational. */
+    List<PostgresCatalogIndexes.Check> checks() {
+      indexes();
+      return checks;
     }
 
     /** The run-time parameters of the connection that asked, which {@code pg_settings} lists (issue #10591). */
@@ -2042,8 +2932,16 @@ public class PostgresCatalog {
         final Set<Integer> typeOids = new HashSet<>();
         for (final DocumentType type : types)
           typeOids.add(oidOf(type.getName()));
-        indexes = PostgresCatalogIndexes.of(types, type -> oidOf(type.getName()), this::columnNames, typeOids, FIRST_USER_OID,
-            OID_SPACE);
+        if (relational) {
+          // the keys of the relational view: the primary key and the unique keys as indexes, the foreign keys beside them
+          final PostgresCatalogIndexes.Keys keys = PostgresCatalogIndexes.ofRelational(types, tables(),
+              type -> oidOf(type.getName()), typeOids);
+          indexes = keys.indexes();
+          references = keys.references();
+          checks = keys.checks();
+          notNulls = keys.notNulls();
+        } else
+          indexes = PostgresCatalogIndexes.of(types, type -> oidOf(type.getName()), this::columnNames, typeOids);
 
         indexedTypes = new HashSet<>();
         indexesByOid = new HashMap<>();
@@ -2107,7 +3005,8 @@ public class PostgresCatalog {
       List<Column> columns = columnsByType.get(type.getName());
       if (columns == null) {
         final MaterializedRelation view = materializedRelation(type.getName());
-        columns = view != null ? viewColumns(this, type, view) : tableColumns(type);
+        final Table table = view == null ? tableOf(type.getName()) : null;
+        columns = view != null ? viewColumns(this, type, view) : table != null ? relationalColumns(table) : tableColumns(type);
         columnsByType.put(type.getName(), columns);
       }
       return columns;
@@ -2131,6 +3030,70 @@ public class PostgresCatalog {
       return indexedTypes.contains(typeName);
     }
 
+    /** {@code obj_description(oid [, 'pg_class'])} and {@code col_description(oid, number)} (fork issue #852). */
+    Object comment(final String function, final List<Object> arguments) {
+      if (arguments.isEmpty() || arguments.contains(PostgresCatalogExpression.UNKNOWN))
+        return PostgresCatalogExpression.UNKNOWN;
+      if (!(arguments.get(0) instanceof Number oid) || arguments.size() == 2 && arguments.get(1) == null)
+        return null;
+      if ("obj_description".equals(function) && arguments.size() == 2 && "pg_constraint".equals(arguments.get(1)))
+        return constraintComments().get(oid.intValue());
+      final PostgresCatalogIndexes.Info index = indexWithOid(oid.intValue());
+      final String name = index == null ? relationNamed(oid.intValue()) : null;
+      final Table table = name == null ? null : tableOf(name);
+      if ("col_description".equals(function)) {
+        if (arguments.size() != 2 || table == null || !(arguments.get(1) instanceof Number number) || number.intValue() < 1
+            || number.intValue() > table.listedColumns().size())
+          return null;
+        return Comments.ofColumn(table, table.listedColumns().get(number.intValue() - 1));
+      }
+      if (arguments.size() == 2 && !"pg_class".equals(arguments.get(1)))
+        return null;
+      if (index != null)
+        return index.hasConstraint() ? null : Comments.ofIndex(index.type(), index.name());
+      if (table != null)
+        return Comments.ofTable(table.documentType());
+      for (final Views view : Views.all(database))
+        if (oidOf(view.name()) == oid.intValue())
+          return Comments.ofView(database, view.name());
+      for (final Sequence sequence : sequences())
+        if (sequence.oid() == oid.intValue())
+          return sequenceComment(sequence.name());
+      // without a catalog, the one argument finds an object of any
+      return arguments.size() == 1 ? constraintComments().get(oid.intValue()) : null;
+    }
+
+    String sequenceComment(final String name) {
+      if (sequenceComments == null)
+        sequenceComments = relational && Comments.hasSequenceComments(database)
+            ? RegClass.sequenceComments(RelationalCatalog.of(database).readableBy(database)) : Map.of();
+      return sequenceComments.get(name);
+    }
+
+    /** The comments on constraints, by the OID of the constraint. */
+    Map<Integer, String> constraintComments() {
+      if (constraintComments == null) {
+        final Map<Integer, String> found = new LinkedHashMap<>();
+        for (final PostgresCatalogIndexes.Info index : indexes())
+          if (index.hasConstraint())
+            comment(found, index.constraintOid(), index.type(), index.name());
+        for (final PostgresCatalogIndexes.Reference key : references())
+          comment(found, key.oid(), key.type(), key.name());
+        for (final PostgresCatalogIndexes.Check check : checks())
+          comment(found, check.oid(), check.type(), check.constraint().name());
+        for (final PostgresCatalogIndexes.NotNull notNull : notNulls())
+          comment(found, notNull.oid(), notNull.type(), notNull.constraint().name());
+        constraintComments = found;
+      }
+      return constraintComments;
+    }
+
+    private static void comment(final Map<Integer, String> found, final int oid, final DocumentType type, final String name) {
+      final String comment = Comments.ofConstraint(type, name);
+      if (comment != null)
+        found.put(oid, comment);
+    }
+
     PostgresCatalogIndexes.Info indexWithOid(final int oid) {
       indexes();
       return indexesByOid.get(oid);
@@ -2146,6 +3109,16 @@ public class PostgresCatalog {
       if (rows == null) {
         rows = buildJoinRows(relation, this);
         joinRows.put(relation, rows);
+      }
+      return rows;
+    }
+
+    /** The rows of a statistics view, made once for a statement, as {@link #joinRows} are. */
+    List<Map<String, Object>> statisticsViewRows(final String view) {
+      List<Map<String, Object>> rows = joinRows.get(view);
+      if (rows == null) {
+        rows = statisticsRows(view, this);
+        joinRows.put(view, rows);
       }
       return rows;
     }
@@ -2215,8 +3188,35 @@ public class PostgresCatalog {
       return userName;
     }
 
+    /** The one schema: the name of the database, and {@code public} for a statement of the language, which names its tables so. */
     String schema() {
+      return relational ? RelationalCatalog.SCHEMA : database.getName();
+    }
+
+    /**
+     * The name of the database, which the {@code *_catalog} columns of {@code information_schema} and {@code pg_database.datname}
+     * hold and {@code current_database()} answers, so that a filter on one of them with it finds its rows.
+     */
+    String catalog() {
       return database.getName();
+    }
+
+    /** What {@code current_schema()} answers: null when the {@code search_path} of a session of the language names no schema. */
+    String currentSchema() {
+      return relational ? settings.currentSchema(RelationalCatalog.SCHEMA) : schema();
+    }
+
+    /** What {@code current_schemas(false)} answers. */
+    List<String> currentSchemas() {
+      return relational ? settings.currentSchemas(RelationalCatalog.SCHEMA) : List.of(schema());
+    }
+
+    /**
+     * Whether the {@code search_path} of a session of the {@code postgresql} language leaves out the schema of the tables: a name
+     * without it finds no table then, and a table is printed with it (fork issue #840).
+     */
+    boolean searchPathSkips() {
+      return relational && settings.forLanguage.searchPathLeavesOut(RelationalCatalog.SCHEMA, database.getName());
     }
 
     /** The materialized view whose {@code _RETURN} rule has {@code oid} (issue #10976), or null for an OID that names no rule. */
@@ -2233,8 +3233,27 @@ public class PostgresCatalog {
         namesByRowTypeOid = new HashMap<>();
         for (final DocumentType type : sortedTypes(this))
           namesByRowTypeOid.putIfAbsent(rowTypeOidOf(type.getName()), type.getName());
+        // an enum type is named as format_type prints it too (fork issue #492)
+        for (final EnumTypes enumType : relationalEnums(this))
+          namesByRowTypeOid.putIfAbsent(enumTypeOidOf(enumType.name()), enumType.name());
+        for (final Views view : relationalViews(this))
+          namesByRowTypeOid.putIfAbsent(rowTypeOidOf(view.name()), view.name());
       }
       return namesByRowTypeOid.get(oid);
+    }
+
+    /** The relation or enum type whose array type has {@code oid} (fork issue #952), or null. */
+    String elementOfArrayTypeNamed(final int oid) {
+      if (namesByArrayTypeOid == null) {
+        namesByArrayTypeOid = new HashMap<>();
+        for (final DocumentType type : sortedTypes(this))
+          namesByArrayTypeOid.putIfAbsent(arrayTypeOidOf(rowTypeOidOf(type.getName())), type.getName());
+        for (final Views view : relationalViews(this))
+          namesByArrayTypeOid.putIfAbsent(arrayTypeOidOf(rowTypeOidOf(view.name())), view.name());
+        for (final EnumTypes enumType : relationalEnums(this))
+          namesByArrayTypeOid.putIfAbsent(arrayTypeOidOf(enumTypeOidOf(enumType.name())), enumType.name());
+      }
+      return namesByArrayTypeOid.get(oid);
     }
 
     /**
@@ -2249,8 +3268,52 @@ public class PostgresCatalog {
         namesByOid = new HashMap<>();
         for (final DocumentType type : sortedTypes(this))
           namesByOid.putIfAbsent(oidOf(type.getName()), type.getName());
+        for (final Sequence sequence : sequences())
+          namesByOid.putIfAbsent(sequence.oid(), sequence.name());
+        for (final Views view : relationalViews(this))
+          namesByOid.putIfAbsent(oidOf(view.name()), view.name());
       }
       return namesByOid.get(oid);
+    }
+
+    /**
+     * The sequence of each {@code serial} column of the language's tables (fork issue #247), numbered as {@code pg_attribute}
+     * numbers the column. A type that {@code sql} or openCypher made has no {@code serial} column, so none of its own.
+     */
+    List<Sequence> sequences() {
+      if (sequences == null) {
+        final List<Sequence> list = new ArrayList<>();
+        // the table and the number of the column that OWNED BY named, by the key of the sequence (fork issue #828)
+        final Map<Object, int[]> owners = new HashMap<>();
+        if (relational)
+          for (final DocumentType type : sortedTypes(this)) {
+            int attnum = 0;
+            for (final Column column : columnsOf(type)) {
+              ++attnum;
+              final Property property = type.getPropertyIfExists(column.name());
+              String name = sequenceOf(column.defaultValue());
+              final boolean identity = name == null && property != null
+                  && Sequences.keyOf(property.getDefaultValueDefinition()) != null;
+              if (identity)
+                name = Sequences.identityName(property, type.getName(), column.name());
+              if (name != null)
+                list.add(new Sequence(name, sequenceOidOf(name), oidOf(type.getName()), attnum, identity));
+              if (property != null)
+                owners.put(property.getCustomValue(Sequences.OWNED_KEY),
+                    new int[] { oidOf(type.getName()), attnum });
+            }
+          }
+        // the sequences that CREATE SEQUENCE made (fork issue #477): in the schema, owned by no column unless
+        // OWNED BY names one
+        if (relational)
+          for (final Sequences.Named named
+              : Sequences.named(database())) {
+            final int[] owner = owners.getOrDefault(named.key(), new int[2]);
+            list.add(new Sequence(named.name(), sequenceOidOf(named.name()), owner[0], owner[1], false));
+          }
+        sequences = list;
+      }
+      return sequences;
     }
 
     /**
@@ -2379,7 +3442,8 @@ public class PostgresCatalog {
       case ATTRDEFS -> defaultRows(context);
       // pg_views and information_schema.views list the relations of kind 'v', a view that stores nothing, and ArcadeDB has none:
       // a materialized view is kind 'm', which PostgreSQL lists in pg_matviews and in neither of these (issue #10691)
-      case VIEWS -> List.of();
+      // the views of the postgresql language are the only ones there are (fork issue #491)
+      case VIEWS -> viewRows(context);
     };
   }
 
@@ -2417,11 +3481,41 @@ public class PostgresCatalog {
       rows.add(inSchema(row, row.of("pg_type").get("typnamespace"), PG_CATALOG_SCHEMA).complete());
     }
 
-    // The row type of every relation (issue #10873), in the relation's own schema, carrying the relation typrelid names
+    // the names of the types of the schema, for those of their array types
+    final Set<String> taken = new HashSet<>();
     for (final DocumentType type : sortedTypes(context))
+      taken.add(type.getName());
+    for (final Views view : relationalViews(context))
+      taken.add(view.name());
+    for (final EnumTypes type : relationalEnums(context))
+      taken.add(type.name());
+
+    final Map<String, String> arrayNames = ArrayTypeNames.of(taken);
+
+    // The row type of every relation (issue #10873), in the relation's own schema, carrying the relation typrelid names
+    for (final DocumentType type : sortedTypes(context)) {
       rows.add(relationRow(context, type).complete());
+      rows.add(typeRow(context, arrayTypeColumns(rowTypeColumns(type.getName()), arrayNames)));
+    }
+    for (final Views view : relationalViews(context)) {
+      rows.add(typeRow(context, rowTypeColumns(view.name())));
+      rows.add(typeRow(context, arrayTypeColumns(rowTypeColumns(view.name()), arrayNames)));
+    }
+
+    // the enum types of the postgresql language (fork issue #492), in the schema of the database
+    for (final EnumTypes type : relationalEnums(context)) {
+      rows.add(typeRow(context, enumTypeColumns(type.name())));
+      rows.add(typeRow(context, arrayTypeColumns(enumTypeColumns(type.name()), arrayNames)));
+    }
 
     return rows;
+  }
+
+  /** A row of {@code pg_type} for a type of the schema of the database that no relation's row describes. */
+  private static Row typeRow(final Context context, final Map<String, Object> columns) {
+    final Row row = singletonRow(context);
+    row.of("pg_type").putAll(columns);
+    return row.complete();
   }
 
   /**
@@ -2483,25 +3577,27 @@ public class PostgresCatalog {
     final String schema = context.schema();
     return new Row()//
         .with("pg_namespace", "oid", SCHEMA_OID, "nspname", schema, "nspowner", OWNER_OID)//
-        .with("information_schema.schemata", "catalog_name", schema, "schema_name", schema, "schema_owner",
+        .with("information_schema.schemata", "catalog_name", context.catalog(), "schema_name", schema, "schema_owner",
             context.userName())//
         .with("pg_roles", "oid", OWNER_OID, "rolname", context.userName(), "rolsuper", Boolean.FALSE, "rolinherit",
             Boolean.TRUE, "rolcreaterole", Boolean.FALSE, "rolcreatedb", Boolean.FALSE, "rolcanlogin", Boolean.TRUE,//
             "rolreplication", Boolean.FALSE, "rolconnlimit", -1, "rolbypassrls", Boolean.FALSE)//
         .with("pg_user", "usename", context.userName(), "usesysid", OWNER_OID, "usecreatedb", Boolean.FALSE,//
             "usesuper", Boolean.FALSE, "userepl", Boolean.FALSE, "usebypassrls", Boolean.FALSE)//
-        .with("pg_database", "oid", FIRST_USER_OID, "datname", schema, "datdba", OWNER_OID,//
+        // the database is named by the database, and not by its schema, which is public for a statement of the postgresql
+        // language: DBeaver finds its own row by datname (fork issue #141)
+        .with("pg_database", "oid", FIRST_USER_OID, "datname", context.catalog(), "datdba", OWNER_OID,//
             // 6 is UTF8 in PostgreSQL's pg_encoding table, which is the only encoding this protocol speaks.
             "encoding", 6, "datcollate", "C", "datctype", "C", "datistemplate", Boolean.FALSE, "datallowconn",
-            Boolean.TRUE, "datconnlimit", -1, "dattablespace", 0)//
+            Boolean.TRUE, "datconnlimit", -1, "dattablespace", 0, "datlocprovider", "c")//
         .with("information_schema.usage_privileges", "grantor", context.userName(), "grantee", context.userName(),//
-            "object_catalog", schema, "object_schema", schema, "object_name", schema, "object_type", "SCHEMA",//
+            "object_catalog", context.catalog(), "object_schema", schema, "object_name", schema, "object_type", "SCHEMA",//
             "privilege_type", "USAGE", "is_grantable", "NO")//
         .with("information_schema.character_sets", "character_set_catalog", null, "character_set_schema", null,//
             "character_set_name", "UTF8", "character_repertoire", "UCS", "form_of_use", "UTF8",//
-            "default_collate_catalog", schema, "default_collate_schema", PG_CATALOG_SCHEMA, "default_collate_name",
+            "default_collate_catalog", context.catalog(), "default_collate_schema", PG_CATALOG_SCHEMA, "default_collate_name",
             "default")//
-        .with("information_schema.collations", "collation_catalog", schema, "collation_schema", PG_CATALOG_SCHEMA,//
+        .with("information_schema.collations", "collation_catalog", context.catalog(), "collation_schema", PG_CATALOG_SCHEMA,//
             "collation_name", "default", "pad_attribute", "NO PAD")//
         // the collation every text type names in pg_type.typcollation, with PostgreSQL's own OID and provider (issue #10711)
         .with("pg_collation", DEFAULT_COLLATION_VALUES);
@@ -2523,9 +3619,29 @@ public class PostgresCatalog {
    * statement reads them, alone or through a join (issue #10745): read alone, the relation had only the second one, so a client that
    * loads the schemas up front and resolves {@code typnamespace} against them resolved nothing.
    */
+  /** {@code pg_views} and {@code information_schema.views}: the views of the language, none for any other (fork issue #491). */
+  private static List<Row> viewRows(final Context context) {
+    final List<Row> rows = new ArrayList<>();
+    if (!context.relational)
+      return rows;
+    final String schema = context.schema();
+    for (final Views view : Views.all(context.database()))
+      rows.add(singletonRow(context)//
+          .with("pg_views", "schemaname", schema, "viewname", view.name(), "viewowner", context.userName(), "definition",
+              view.query() + ";")//
+          .with("information_schema.views", "table_catalog", context.catalog(), "table_schema", schema, "table_name", view.name(),
+              "view_definition", view.query() + ";", "check_option", "NONE", "is_updatable", "NO", "is_insertable_into", "NO")
+          .complete());
+    return rows;
+  }
+
   private static List<Row> schemaRows(final Context context) {
-    return List.of(inSchema(singletonRow(context), PostgresTypeCatalog.PG_CATALOG_OID, PG_CATALOG_SCHEMA).complete(),
-        singletonRow(context).complete());
+    final Row catalog = inSchema(singletonRow(context), PostgresTypeCatalog.PG_CATALOG_OID, PG_CATALOG_SCHEMA).complete();
+    // the language lists information_schema too, as PostgreSQL does: SQLAlchemy's get_schema_names reads it (fork issue #247)
+    if (context.relational)
+      return List.of(catalog, singletonRow(context).complete(),
+          inSchema(singletonRow(context), INFORMATION_SCHEMA_OID, "information_schema").complete());
+    return List.of(catalog, singletonRow(context).complete());
   }
 
   /**
@@ -2535,8 +3651,13 @@ public class PostgresCatalog {
   private static List<Row> accessMethodRows(final Context context) {
     final List<Row> rows = new ArrayList<>();
     rows.add(singletonRow(context).with("pg_am", HEAP_ACCESS_METHOD_VALUES).complete());
-    for (final PostgresCatalogIndexes.AccessMethod method : PostgresCatalogIndexes.ACCESS_METHODS)
+    for (final PostgresCatalogIndexes.AccessMethod method : PostgresCatalogIndexes.ACCESS_METHODS) {
+      // the language lists spgist too, which operator classes of its pg_opclass name (fork issue #247)
+      if (context.relational && method == PostgresCatalogIndexes.HNSW)
+        rows.add(singletonRow(context).with("pg_am", PostgresCatalogIndexes.accessMethodValues(PostgresCatalogIndexes.SPGIST))
+            .complete());
       rows.add(singletonRow(context).with("pg_am", PostgresCatalogIndexes.accessMethodValues(method)).complete());
+    }
     return rows;
   }
 
@@ -2578,11 +3699,13 @@ public class PostgresCatalog {
             "relhasindex", hasIndexes, "relhasrules", view != null,//
             "relhastriggers", Boolean.FALSE, "relhassubclass", !type.getSubTypes().isEmpty(),//
             "relispartition", Boolean.FALSE, "relisshared", Boolean.FALSE, "relispopulated", view == null || view.populated(),//
-            "relrowsecurity", Boolean.FALSE, "relforcerowsecurity", Boolean.FALSE, "relchecks", 0,//
+            "relrowsecurity", Boolean.FALSE, "relforcerowsecurity", Boolean.FALSE,//
+            // psql asks for the check constraints of a table only when this is not zero (fork issue #297)
+            "relchecks", (int) context.checks().stream().filter(check -> check.type().getName().equals(type.getName())).count(),//
             // -1 is PostgreSQL's own "never analysed, count unknown", which is honest here: counting the
             // records of every type to answer a table list would turn a metadata query into a full scan.
             // reltype names the relation's row type, which pg_type has (issue #10873): 0 is PostgreSQL's answer for an index alone
-            "reltuples", -1, "relpages", 0, "relam", HEAP_ACCESS_METHOD_OID, "reltype", rowTypeOidOf(name), "relfilenode", oid,
+            "reltuples", -1, "relpages", 0, "relallfrozen", 0, "relam", HEAP_ACCESS_METHOD_OID, "reltype", rowTypeOidOf(name), "relfilenode", oid,
             "reltablespace", 0, "reloftype", 0, "reltoastrelid", 0, "relreplident", "d", "relrewrite", 0)//
         .with("pg_am", HEAP_ACCESS_METHOD_VALUES);
     // the type row a join on reltype reads, and the one pg_type itself lists for the relation
@@ -2596,7 +3719,7 @@ public class PostgresCatalog {
         .with("pg_tables", "schemaname", schema, "tablename", name, "tableowner", context.userName(),//
             "hasindexes", hasIndexes, "hasrules", Boolean.FALSE, "hastriggers", Boolean.FALSE,//
             "rowsecurity", Boolean.FALSE)//
-        .with("information_schema.tables", "table_catalog", schema, "table_schema", schema, "table_name",
+        .with("information_schema.tables", "table_catalog", context.catalog(), "table_schema", schema, "table_name",
             name, "table_type", "BASE TABLE", "is_insertable_into", "YES", "is_typed", "NO");
   }
 
@@ -2618,39 +3741,70 @@ public class PostgresCatalog {
         ++ordinal;
         final PostgresType pgType = column.type();
         final Object defaultValue = column.defaultValue();
+        // what atthasdef and pg_attrdef say: the declared default, or the one of the record id, which information_schema lacks
+        final Identity identity = column.identity();
+        // a generated column keeps its expression in pg_attrdef, and has no column_default (fork issue #972)
+        final Object attributeDefault = identity == Identity.RECORD_ID ? RECORD_ID_DEFAULT
+            : column.generation() != null ? column.generation() : defaultValue;
         final boolean notNull = column.notNull();
 
         // a column no parent has is the relation's own: a property it declares, or a column the query of a view projects
         final int inheritedCount = inheritedCount(type, column.name());
         final boolean local = inheritedCount == 0 || type.existsProperty(column.name());
 
+        final Object printedDefault = printedDefault(context, column, attributeDefault);
+
         final Row row = relationRow(context, type)//
             .with("pg_attribute", attributeValues(oidOf(type.getName()), column.name(), ordinal, pgType, notNull,
-                defaultValue != null, local, inheritedCount));
+                attributeDefault != null, local, inheritedCount, identity, typeModifierOf(column.modifier())));
+        if (column.generation() != null)
+          row.with("pg_attribute", "attgenerated", "s");
+        if (column.enumName() != null)
+          // a column of an enum type is of that type: its OID, its size of four bytes (fork issue #492)
+          row.with("pg_attribute", "atttypid", enumTypeOidOf(column.enumName()), "attlen", 4, "attbyval", Boolean.TRUE);
         if (table)
-          row.with("information_schema.columns", "table_catalog", schema, "table_schema", schema, "table_name",
+          row.with("information_schema.columns", "table_catalog", context.catalog(), "table_schema", schema, "table_name",
                 type.getName(), "column_name", column.name(), "ordinal_position", ordinal,//
                 "column_default", defaultValue == null ? null : defaultValue.toString(),//
                 // data_type is the SQL standard name and udt_name the pg_type one: PostgreSQL keeps the two apart, and an
                 // array is the literal ARRAY in the first (its element type is another relation's business) - issue #10370
-                "is_nullable", notNull ? "NO" : "YES", "data_type", pgType.isArrayType() ? "ARRAY" : pgType.sqlName(),
-                "udt_catalog", schema, "udt_schema", PG_CATALOG_SCHEMA, "udt_name", pgType.typeName, "is_identity", "NO",
-                "is_generated", "NEVER", "is_updatable", "YES",//
-                // no column here declares a length, a precision or a scale, which is PostgreSQL's typmod -1: the figures below
-                // are the ones it answers for a built-in type declared bare
-                "character_octet_length", characterOctetLength(pgType), "numeric_precision", numericPrecision(pgType),
-                "numeric_precision_radix", numericPrecisionRadix(pgType), "numeric_scale", numericScale(pgType),
+                "is_nullable", notNull ? "NO" : "YES", "data_type",
+                column.enumName() != null ? "USER-DEFINED" : pgType.isArrayType() ? "ARRAY" : pgType.sqlName(),
+                "udt_catalog", context.catalog(), "udt_schema", column.enumName() != null ? schema : PG_CATALOG_SCHEMA, "udt_name",
+                column.enumName() != null ? column.enumName() : pgType.typeName,
+                // the record id of the language is GENERATED ALWAYS AS IDENTITY: the engine gives it and a statement cannot
+                "is_identity", identity == Identity.NONE ? "NO" : "YES", "identity_generation",
+                identity.generation(), "is_generated", column.generation() == null ? "NEVER" : "ALWAYS", "generation_expression",
+                column.generation(), "is_updatable", "YES",//
+                // a column without a length, a precision or a scale has PostgreSQL's typmod -1, and the figures below are the
+                // ones it answers for a built-in type declared bare; a varchar(n) and a numeric(p,s) have their own (fork issue #226)
+                "character_maximum_length", maximumLength(column.modifier()), "character_octet_length",
+                column.modifier() != null && !column.modifier().isNumeric() ? Integer.valueOf(column.modifier().size() * 4)
+                    : characterOctetLength(pgType),
+                "numeric_precision", column.modifier() != null && column.modifier().isNumeric()
+                    ? Integer.valueOf(column.modifier().size()) : numericPrecision(pgType),
+                "numeric_precision_radix", numericPrecisionRadix(pgType), "numeric_scale",
+                column.modifier() != null && column.modifier().isNumeric()
+                    ? Integer.valueOf(column.modifier().scale() & 0x7ff) : numericScale(pgType),
                 "datetime_precision", datetimePrecision(pgType));
 
-        if (defaultValue != null)
+        if (attributeDefault != null)
           // pg_attrdef's adbin is a parsed expression that pg_get_expr() prints; here it holds the text
-          // pg_get_expr() is to print, the same text information_schema.columns reports.
-          row.with("pg_attrdef", "adrelid", oidOf(type.getName()), "adnum", ordinal, "adbin", defaultValue.toString(),
-              "adsrc", defaultValue.toString());
+          // pg_get_expr() is to print, which for a declared default is the one information_schema.columns reports.
+          row.with("pg_attrdef", "oid", CatalogOids.attributeDefault(type.getName(), column.name()), "adrelid",
+              oidOf(type.getName()), "adnum", ordinal, "adbin", printedDefault,
+              "adsrc", printedDefault);
 
         // The type row a client joins pg_attribute to in order to name the column's type. It describes the
         // column's own type, which is the only reading of that join that makes sense.
-        rows.add(describeType(row, pgType).complete());
+        describeType(row, pgType);
+        if (column.enumName() != null)
+          row.of("pg_type").putAll(enumTypeColumns(column.enumName()));
+          // and its attribute is stored and aligned as the enum is, with no collation
+          row.of("pg_attribute").put("attstorage", row.of("pg_type").get("typstorage"));
+          row.of("pg_attribute").put("attalign", row.of("pg_type").get("typalign"));
+          row.of("pg_attribute").put("attcollation", row.of("pg_type").get("typcollation"));
+        rows.add(row.complete());
       }
     }
 
@@ -2664,16 +3818,17 @@ public class PostgresCatalog {
    * column itself, and from how many of its direct parents it inherits it (issue #10594).
    */
   private static Object[] attributeValues(final int relationOid, final String name, final int ordinal, final PostgresType pgType,
-      final boolean notNull, final boolean hasDefault, final boolean local, final int inheritedCount) {
+      final boolean notNull, final boolean hasDefault, final boolean local, final int inheritedCount, final Identity identity,
+      final int typmod) {
     return new Object[] { "attrelid", relationOid, "attname", name, "attnum", ordinal, "atttypid", pgType.code, "attlen",
-        pgType.size, "atttypmod", -1, "attnotnull", notNull, "atthasdef", hasDefault, "attisdropped", Boolean.FALSE, "attislocal",
+        pgType.size, "atttypmod", typmod, "attnotnull", notNull, "atthasdef", hasDefault, "attisdropped", Boolean.FALSE, "attislocal",
         local, "attinhcount", inheritedCount, "attndims", pgType.isArrayType() ? 1 : 0,
         // the collation of the column's type, as PostgreSQL stores it, so a join to pg_type reads one answer (issue #10873)
         "attcollation", PostgresTypeCatalog.collation(pgType), "attstattarget", -1,
-        "attidentity", "", "attgenerated", "", "atthasmissing", Boolean.FALSE, "attbyval", pgType.size > 0 && pgType.size <= 8,
-        "attalign", "i", "attcompression", "",
-        // A variable-length value is stored "extended" in PostgreSQL, a fixed-length one "plain".
-        "attstorage", pgType.size > 0 ? "p" : "x" };
+        "attidentity", identity.code, "attgenerated", "", "atthasmissing", Boolean.FALSE, "attbyval", pgType.size > 0 && pgType.size <= 8,
+        // as the column's type has them: pg_dump writes an ALTER TABLE for a storage that differs from typstorage
+        "attalign", PostgresTypeCatalog.align(pgType), "attcompression", "",
+        "attstorage", PostgresTypeCatalog.storage(pgType) };
   }
 
   /** One row per column that declares a default: pg_attrdef's rows, each carrying its column's (issue #10228). */
@@ -2709,7 +3864,9 @@ public class PostgresCatalog {
    */
   private static List<Map<String, Object>> buildJoinRows(final String relation, final Context context) {
     return switch (relation) {
-      case "pg_range", "pg_enum" -> List.of();
+      case "pg_range" -> List.of();
+      case "pg_description" -> descriptionRows(context);
+      case "pg_enum" -> enumRows(context);
       case "pg_index" -> indexRows(context);
       case "pg_indexes" -> indexListRows(context);
       case "pg_constraint" -> constraintRows(context);
@@ -2718,10 +3875,79 @@ public class PostgresCatalog {
       case "pg_inherits" -> inheritanceRows(context);
       case "pg_depend" -> dependRows(context);
       case "pg_rewrite" -> rewriteRows(context);
+      case "pg_sequence" -> sequenceRows(context);
       case "pg_tablespace" -> tablespaceRows();
       case "pg_settings" -> settingRows(context);
       default -> familyRows(relation, context);
     };
+  }
+
+  /**
+   * The rows of a statistics view (fork issue #946): the one of the server or of this database, or one for each table or index. The
+   * server keeps none of the counters, so they are NULL, except for {@code n_live_tup}, which is the number of records of the table.
+   */
+  private static List<Map<String, Object>> statisticsRows(final String view, final Context context) {
+    final List<Map<String, Object>> rows = new ArrayList<>();
+    switch (view) {
+      case "pg_stat_archiver", "pg_stat_bgwriter" -> rows.add(statisticsRow(view));
+      case "pg_stat_database", "pg_stat_database_conflicts" ->
+          rows.add(statisticsRow(view, "datid", FIRST_USER_OID, "datname", context.catalog()));
+      case "pg_stat_user_tables", "pg_statio_user_tables" -> {
+        for (final DocumentType type : sortedTypes(context)) {
+          final Map<String, Object> row = statisticsRow(view, "relid", oidOf(type.getName()), "schemaname", context.schema(),
+              "relname", type.getName());
+          if (row.containsKey("n_live_tup"))
+            row.put("n_live_tup", context.database().countType(type.getName(), false));
+          rows.add(row);
+        }
+      }
+      default -> {
+        for (final PostgresCatalogIndexes.Info index : context.indexes())
+          rows.add(statisticsRow(view, "relid", index.tableOid(), "indexrelid", index.oid(), "schemaname", context.schema(),
+              "relname", index.type().getName(), "indexrelname", index.name()));
+      }
+    }
+    return rows;
+  }
+
+  private static Map<String, Object> statisticsRow(final String view, final Object... namesAndValues) {
+    final Map<String, Object> row = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+    for (final String column : LANGUAGE_RELATIONS.get(view))
+      row.put(column, null);
+    for (int i = 0; i < namesAndValues.length; i += 2)
+      row.put((String) namesAndValues[i], namesAndValues[i + 1]);
+    return row;
+  }
+
+  /**
+   * {@code pg_description}: the comments on the tables, their columns, indexes, and constraints, on the views, and on the
+   * sequences (fork issue #852).
+   */
+  private static List<Map<String, Object>> descriptionRows(final Context context) {
+    final List<Map<String, Object>> rows = new ArrayList<>();
+    for (final Table table : context.tables().values()) {
+      final int oid = oidOf(table.name());
+      describe(rows, oid, 0, Comments.ofTable(table.documentType()));
+      int number = 0;
+      for (final com.arcadedb.query.postgresql.catalog.Column column : table.listedColumns())
+        describe(rows, oid, ++number, Comments.ofColumn(table, column));
+    }
+    if (context.relational)
+      for (final PostgresCatalogIndexes.Info index : context.indexes())
+        if (!index.hasConstraint())
+          describe(rows, index.oid(), 0, Comments.ofIndex(index.type(), index.name()));
+    for (final Views view : relationalViews(context))
+      describe(rows, oidOf(view.name()), 0, Comments.ofView(context.database(), view.name()));
+    context.constraintComments().forEach((oid, comment) -> rows.add(completeMap("pg_description", "objoid", oid, "classoid",
+        PG_CONSTRAINT_RELATION_OID, "objsubid", 0, "description", comment)));
+    for (final Sequence sequence : context.sequences())
+      describe(rows, sequence.oid(), 0, context.sequenceComment(sequence.name()));
+    return rows;
+  }
+
+  private static void describe(final List<Map<String, Object>> rows, final int oid, final int number, final String comment) {
+    if (comment != null)
+      rows.add(completeMap("pg_description", "objoid", oid, "classoid", PG_CLASS_RELATION_OID, "objsubid", number, "description", comment));
   }
 
   /** {@code pg_tablespace}: the two tablespaces of every PostgreSQL, owned by the bootstrap superuser. */
@@ -2765,9 +3991,45 @@ public class PostgresCatalog {
    */
   private static List<Row> classRows(final Context context) {
     final List<Row> rows = new ArrayList<>(relationRows(context, null));
+    for (final Views view : relationalViews(context))
+      rows.add(viewClassRow(context, view).complete());
     for (final PostgresCatalogIndexes.Info index : context.indexes())
       rows.add(indexRow(context, index).complete());
+    for (final Sequence sequence : context.sequences())
+      rows.add(singletonRow(context).with("pg_class", sequenceClassValues(sequence)).complete());
     return rows;
+  }
+
+  /** The views of the language, none for any other (fork issue #491): what {@code pg_class} and {@code pg_attribute} add to the types. */
+  // read once for a statement: ::regtype asks for them row by row
+  private static List<Views> relationalViews(final Context context) {
+    if (context.views == null)
+      context.views = context.relational ? Views.all(context.database()) : List.of();
+    return context.views;
+  }
+
+  /** The type of a column of a view, from the type name its plan recorded; text for one this protocol has no name for. */
+  private static PostgresType viewColumnType(final String typeName) {
+    final PostgresType type = PostgresType.byName(typeName);
+    return type == null ? PostgresType.TEXT : type;
+  }
+
+  /**
+   * The row of a view as a relation, as PostgreSQL 18 lists one: {@code relkind v}, a {@code _RETURN} rule, no storage and no access
+   * method, and the {@code pg_type} row of its row type. It is in {@code pg_class} and {@code pg_attribute} only: {@code pg_tables}
+   * and the table half of {@code information_schema} leave a view out, as PostgreSQL does.
+   */
+  private static Row viewClassRow(final Context context, final Views view) {
+    final String name = view.name();
+    final Row row = singletonRow(context)//
+        .with("pg_class", "oid", oidOf(name), "relname", name, "relnamespace", SCHEMA_OID, "relowner", OWNER_OID, "relkind",
+            RELKIND_VIEW, "relpersistence", "p", "relnatts", view.columns().size(), "relhasindex", Boolean.FALSE, "relhasrules",
+            Boolean.TRUE, "relhastriggers", Boolean.FALSE, "relhassubclass", Boolean.FALSE, "relispartition", Boolean.FALSE,
+            "relisshared", Boolean.FALSE, "relispopulated", Boolean.TRUE, "relrowsecurity", Boolean.FALSE, "relforcerowsecurity",
+            Boolean.FALSE, "relchecks", 0, "reltuples", 0, "relpages", 0, "relallfrozen", 0, "relam", 0, "reltype", rowTypeOidOf(name), "relfilenode", 0,
+            "reltablespace", 0, "reloftype", 0, "reltoastrelid", 0, "relreplident", "n", "relrewrite", 0);
+    row.of("pg_type").putAll(rowTypeColumns(name));
+    return row;
   }
 
   /** The row of an index as a relation: the schema it lives in and its owner, its {@code pg_class} and its access method. */
@@ -2784,13 +4046,22 @@ public class PostgresCatalog {
    */
   private static List<Row> attributeRows(final Context context) {
     final List<Row> rows = new ArrayList<>(columnRows(context, false));
+    for (final Views view : relationalViews(context))
+      for (int i = 0; i < view.columns().size(); i++) {
+        final PostgresType pgType = viewColumnType(view.types().get(i));
+        rows.add(describeType(viewClassRow(context, view)//
+            .with("pg_attribute", attributeValues(oidOf(view.name()), view.columns().get(i), i + 1, pgType, false, false, true, 0,
+                Identity.NONE, -1)),
+            pgType).complete());
+      }
     for (final PostgresCatalogIndexes.Info index : context.indexes()) {
       final PostgresType[] keyTypes = keyTypes(context, index);
       for (int k = 0; k < index.columns().length; k++) {
         final PostgresType pgType = keyTypes[k];
         rows.add(describeType(indexRow(context, index)//
             // an index's key columns are its own, as in PostgreSQL: an index inherits nothing
-            .with("pg_attribute", attributeValues(index.oid(), index.attributeNames()[k], k + 1, pgType, false, false, true, 0)),
+            .with("pg_attribute", attributeValues(index.oid(), index.attributeNames()[k], k + 1, pgType, false, false, true, 0,
+                Identity.NONE, -1)),
                 pgType)
             .complete());
       }
@@ -2849,6 +4120,13 @@ public class PostgresCatalog {
     for (final PostgresCatalogIndexes.Info index : context.indexes())
       if (index.hasConstraint())
         rows.add(completeMap("pg_constraint", PostgresCatalogIndexes.constraintValues(index, SCHEMA_OID)));
+    // the foreign keys of the relational view have no index to be read from: a second source of constraints (fork issue #10)
+    for (final PostgresCatalogIndexes.Reference key : context.references())
+      rows.add(completeMap("pg_constraint", PostgresCatalogIndexes.referenceValues(key, SCHEMA_OID)));
+    for (final PostgresCatalogIndexes.Check check : context.checks())
+      rows.add(completeMap("pg_constraint", PostgresCatalogIndexes.checkValues(check, SCHEMA_OID)));
+    for (final PostgresCatalogIndexes.NotNull notNull : context.notNulls())
+      rows.add(completeMap("pg_constraint", PostgresCatalogIndexes.notNullValues(notNull, SCHEMA_OID)));
     return rows;
   }
 
@@ -2857,7 +4135,7 @@ public class PostgresCatalog {
     for (final PostgresCatalogIndexes.Info index : context.indexes())
       if (index.hasConstraint())
         rows.add(completeMap("information_schema.table_constraints",
-            PostgresCatalogIndexes.tableConstraintValues(index, context.schema())));
+            PostgresCatalogIndexes.tableConstraintValues(index, context.catalog(), context.schema())));
     return rows;
   }
 
@@ -2867,7 +4145,7 @@ public class PostgresCatalog {
       if (index.hasConstraint())
         for (int position = 1; position <= index.columns().length; position++)
           rows.add(completeMap("information_schema.key_column_usage",
-              PostgresCatalogIndexes.keyColumnValues(index, context.schema(), position)));
+              PostgresCatalogIndexes.keyColumnValues(index, context.catalog(), context.schema(), position)));
     return rows;
   }
 
@@ -2888,6 +4166,13 @@ public class PostgresCatalog {
       final String name = type.getName();
       rows.add(dependRow(PG_CLASS_RELATION_OID, oidOf(name), PG_NAMESPACE_RELATION_OID, SCHEMA_OID, 0, "n"));
       rows.add(dependRow(PG_TYPE_RELATION_OID, rowTypeOidOf(name), PG_CLASS_RELATION_OID, oidOf(name), 0, "i"));
+    }
+    // the sequence of a serial column is in the schema, and belongs to its column (fork issue #247): Alembic reads this row
+    for (final Sequence sequence : context.sequences()) {
+      rows.add(dependRow(PG_CLASS_RELATION_OID, sequence.oid(), PG_NAMESPACE_RELATION_OID, SCHEMA_OID, 0, "n"));
+      if (sequence.tableOid() != 0)
+        rows.add(dependRow(PG_CLASS_RELATION_OID, sequence.oid(), PG_CLASS_RELATION_OID, sequence.tableOid(), sequence.attnum(),
+            sequence.identity() ? "i" : "a"));
     }
     for (final PostgresCatalogIndexes.Info index : context.indexes()) {
       final int dependentClass = index.hasConstraint() ? PG_CONSTRAINT_RELATION_OID : PG_CLASS_RELATION_OID;
@@ -3013,7 +4298,7 @@ public class PostgresCatalog {
   private static Integer datetimePrecision(final PostgresType pgType) {
     return switch (pgType) {
       case DATE -> 0;
-      case TIMESTAMP -> 6;
+      case TIMESTAMP, TIMESTAMPTZ -> 6;
       default -> null;
     };
   }
@@ -3035,6 +4320,9 @@ public class PostgresCatalog {
   private static List<DocumentType> sortedTypes(final Context context) {
     if (context.readableTypes == null) {
       final List<DocumentType> types = new ArrayList<>(readableTypes(context.database()));
+      // a statement of the language sees the tables of the relational view, and a type that is none (time series) is not one
+      if (context.relational)
+        types.removeIf(type -> context.tableOf(type.getName()) == null);
       types.sort(Comparator.comparing(DocumentType::getName));
       context.readableTypes = Collections.unmodifiableList(types);
     }
@@ -3045,13 +4333,47 @@ public class PostgresCatalog {
     return SecurityHelper.readableTypes((DatabaseInternal) database);
   }
 
+  /**
+   * The columns of a table of the relational view, which is what {@code SELECT *} of the language answers: the record id, the ends
+   * of an edge, then the declared properties, typed as the language types them and NOT NULL as it says (fork issue #10).
+   */
+  private static List<Column> relationalColumns(final Table table) {
+    final List<Column> columns = new ArrayList<>(table.columns().size());
+    for (final com.arcadedb.query.postgresql.catalog.Column column : table.listedColumns())
+      // pg_attrdef holds the default that information_schema.columns of the language shows, whatever the type (fork issues
+      // #221 and #378): a client that reads none concludes that the column has none
+      columns.add(new Column(column.name(), PostgresLanguageAnswer.wireType(column.type().typeName()), !column.nullable(),
+          column.defaultText(), Identity.of(column), column.modifier(),
+          column.type() == com.arcadedb.query.postgresql.catalog.ColumnType.ENUM ? column.typeName() : null, column.generation()));
+    return columns;
+  }
+
+  /**
+   * A default as PostgreSQL prints it: the sequence it reads and the enum type it is cast to are named with their schema when the
+   * {@code search_path} leaves that out, as under {@code pg_dump}, else the restored statement does not find them.
+   */
+  private static String printedDefault(final Context context, final Column column, final Object defaultValue) {
+    if (defaultValue == null)
+      return null;
+    final String text = defaultValue.toString();
+    final String schema = context.searchPathSkips() ? context.schema() + "." : "";
+    final String enumName = column.enumName();
+    if (enumName != null && text.endsWith("::" + enumName))
+      return text.substring(0, text.length() - enumName.length()) + schema + PostgresCatalogIndexes.quoteIdentifier(enumName);
+    final Matcher serial = SERIAL_DEFAULT.matcher(text);
+    return serial.matches() ? "nextval('" + schema + serial.group(1) + "'::regclass)" : text;
+  }
+
   /** The columns of a table: its {@link #sortedProperties}, each typed and constrained as it is declared. */
   private static List<Column> tableColumns(final DocumentType type) {
     final List<Property> properties = sortedProperties(type);
     final List<Column> columns = new ArrayList<>(properties.size());
-    for (final Property property : properties)
-      columns.add(new Column(property.getName(), PostgresType.getTypeFromArcade(property.getType(), property.getOfType()),
-          property.isNotNull() || property.isMandatory(), property.getDefaultValueDefinition()));
+    for (final Property property : properties) {
+      final TypeModifier modifier = TypeModifier.of(property);
+      columns.add(new Column(property.getName(), modifier != null && modifier.blank() ? PostgresType.BPCHAR
+          : PostgresType.getTypeFromArcade(property.getType(), property.getOfType()),
+          property.isNotNull() || property.isMandatory(), property.getDefaultValueDefinition(), Identity.NONE, modifier));
+    }
     return columns;
   }
 
@@ -3164,8 +4486,8 @@ public class PostgresCatalog {
    * matters is that the same name yields the same number for the life of the schema, not which number.
    * Deriving it from the name rather than from a position keeps it stable when another type is created.
    */
-  private static int oidOf(final String typeName) {
-    return FIRST_USER_OID + Math.floorMod(typeName.hashCode(), OID_SPACE);
+  static int oidOf(final String typeName) {
+    return CatalogOids.relation(typeName);
   }
 
   /**
@@ -3174,24 +4496,28 @@ public class PostgresCatalog {
    * to match.
    */
   private static int rowTypeOidOf(final String typeName) {
-    return FIRST_USER_OID + Math.floorMod(("pg_type:" + typeName).hashCode(), OID_SPACE);
+    return CatalogOids.rowType(typeName);
   }
 
   /**
-   * The name of the relation row type {@code oid} is, as {@code format_type} prints it, among the relations the user bound to
+   * The name of the row type or array type {@code oid} is, as {@code format_type} prints it, among the types that the user bound to
    * {@code database}'s context may read (issue #13978), or null for an OID that is none: what a refused Bind parameter is named by.
    * Name order decides a collision, as in {@link Context#rowTypeNamed}. Walks the schema, so it is for an error path only.
    */
   static String rowTypeNameOf(final Database database, final long oid) {
     if (database == null || oid < FIRST_USER_OID || oid >= FIRST_USER_OID + OID_SPACE)
       return null;
-    String found = null;
-    for (final DocumentType type : readableTypes(database)) {
-      final String name = type.getName();
-      if (rowTypeOidOf(name) == oid && (found == null || name.compareTo(found) < 0))
-        found = name;
-    }
-    return found == null ? null : PostgresCatalogIndexes.quoteIdentifier(found);
+    final List<Map<String, Object>> types = rowTypes(database);
+    for (final Map<String, Object> type : types)
+      if ((Integer) type.get("oid") == oid) {
+        final int element = (Integer) type.get("typelem");
+        if (element == 0)
+          return PostgresCatalogIndexes.quoteIdentifier((String) type.get("typname"));
+        for (final Map<String, Object> of : types)
+          if ((Integer) of.get("oid") == element)
+            return PostgresCatalogIndexes.quoteIdentifier((String) of.get("typname")) + "[]";
+      }
+    return null;
   }
 
   /**
@@ -3199,12 +4525,162 @@ public class PostgresCatalog {
    * {@link #oidOf} is, and drawn apart from the view's own OID and its row type's.
    */
   private static int ruleOidOf(final String typeName) {
-    return FIRST_USER_OID + Math.floorMod(("pg_rewrite:" + typeName).hashCode(), OID_SPACE);
+    return CatalogOids.rule(typeName);
+  }
+
+  /**
+   * The sequence of a {@code serial} column of the {@code postgresql} language (fork issue #247): the relation of {@code relkind 'S'}
+   * that PostgreSQL makes for the column, under the name its {@code column_default} shows, and the column it belongs to. The engine
+   * has no sequence (a counter record holds the value), so this is only what the catalog lists.
+   */
+  private record Sequence(String name, int oid, int tableOid, int attnum, boolean identity) {
+  }
+
+  /** The default PostgreSQL shows for a {@code serial} column, {@code nextval('tags_t_id_seq'::regclass)}. */
+  private static final Pattern SERIAL_DEFAULT = Pattern.compile("nextval\\('((?:[^']|'')+)'::regclass\\)");
+
+  /** The name of the sequence a column default reads, without quotes, or null for any other default. */
+  private static String sequenceOf(final Object defaultValue) {
+    if (!(defaultValue instanceof String text))
+      return null;
+    final Matcher matcher = SERIAL_DEFAULT.matcher(text);
+    if (!matcher.matches())
+      return null;
+    final String written = matcher.group(1).replace("''", "'");
+    return written.length() > 1 && written.startsWith("\"") && written.endsWith("\"") ?
+        written.substring(1, written.length() - 1).replace("\"\"", "\"") : written;
+  }
+
+  /** The OID of a sequence: stable for the same reason {@link #oidOf} is, and drawn apart from the OIDs of the relations. */
+  private static int sequenceOidOf(final String name) {
+    return CatalogOids.sequence(name);
+  }
+
+  /** The catalog names ({@code pg_type.typname}) of the built-in types of PostgreSQL 18. */
+  private static final Set<String> POSTGRESQL_TYPE_NAMES = Set.of(
+      ("aclitem,any,anyarray,anycompatible,anycompatiblearray,anycompatiblemultirange,anycompatiblenonarray,"
+      + "anycompatiblerange,anyelement,anyenum,anymultirange,anynonarray,anyrange,bit,bool,box,bpchar,bytea,char,cid,"
+      + "cidr,circle,cstring,date,datemultirange,daterange,event_trigger,fdw_handler,float4,float8,gtsvector,"
+      + "index_am_handler,inet,int2,int2vector,int4,int4multirange,int4range,int8,int8multirange,int8range,internal,"
+      + "interval,json,jsonb,jsonpath,language_handler,line,lseg,macaddr,macaddr8,money,name,numeric,nummultirange,"
+      + "numrange,oid,oidvector,path,pg_brin_bloom_summary,pg_brin_minmax_multi_summary,pg_ddl_command,pg_dependencies,"
+      + "pg_lsn,pg_mcv_list,pg_ndistinct,pg_node_tree,pg_snapshot,point,polygon,record,refcursor,regclass,regcollation,"
+      + "regconfig,regdictionary,regnamespace,regoper,regoperator,regproc,regprocedure,regrole,regtype,table_am_handler,"
+      + "text,tid,time,timestamp,timestamptz,timetz,trigger,tsm_handler,tsmultirange,tsquery,tsrange,tstzmultirange,"
+      + "tstzrange,tsvector,txid_snapshot,unknown,uuid,varbit,varchar,void,xid,xid8,xml")
+      .split(","));
+
+  /** The enum types of the language (fork issue #492), none for any other. */
+  private static List<EnumTypes> relationalEnums(final Context context) {
+    if (context.enums == null)
+      context.enums = context.relational ? EnumTypes.all(context.database()) : List.of();
+    return context.enums;
+  }
+
+  /** The OID of an enum type: stable for the same reason {@link #oidOf} is, and drawn apart from the OIDs of the relations. */
+  private static int enumTypeOidOf(final String name) {
+    return CatalogOids.enumType(name);
+  }
+
+  /** The OID of the label of an enum type, its {@code pg_enum.oid}. */
+  private static int enumLabelOidOf(final String type, final String label) {
+    return CatalogOids.enumLabel(type, label);
+  }
+
+  /** The {@code pg_type} columns of an enum type (fork issue #492), the one answer of every path that reads it. */
+  private static Map<String, Object> enumTypeColumns(final String name) {
+    return withArray(PostgresTypeCatalog.enumTypeColumns(enumTypeOidOf(name), name, SCHEMA_OID));
+  }
+
+  /** {@code pg_sequence}: one row per sequence that {@code CREATE SEQUENCE} made (fork issue #477). */
+  private static List<Map<String, Object>> sequenceRows(final Context context) {
+    final List<Map<String, Object>> rows = new ArrayList<>();
+    if (context.relational) {
+      for (final Sequences.Named named : Sequences.named(context.database()))
+        rows.add(sequenceRow(named));
+      // the sequences of serial and identity columns, which count from their start in steps of 1
+      for (final DocumentType type : sortedTypes(context))
+        for (final Column column : context.columnsOf(type)) {
+          final Property property = type.getPropertyIfExists(column.name());
+          if (property == null || Sequences.keyOf(property.getDefaultValueDefinition()) == null)
+            continue;
+          final String name = sequenceOf(column.defaultValue());
+          rows.add(sequenceRow(Sequences.ofColumn(context.database(), property,
+              name != null ? name : Sequences.identityName(property, type.getName(), column.name()))));
+        }
+    }
+    return rows;
+  }
+
+  private static Map<String, Object> sequenceRow(final Sequences.Named named) {
+    return completeMap("pg_sequence", "seqrelid", sequenceOidOf(named.name()), "seqtypid",
+        "smallint".equals(named.type()) ? 21 : "integer".equals(named.type()) ? 23 : 20, "seqstart", named.start(), "seqincrement",
+        named.increment(), "seqmax", named.maximum(), "seqmin", named.minimum(), "seqcache", 1L, "seqcycle", named.cycle());
+  }
+
+  /** {@code pg_enum}: one row per label, numbered in the order of the type (fork issue #492). */
+  private static List<Map<String, Object>> enumRows(final Context context) {
+    final List<Map<String, Object>> rows = new ArrayList<>();
+    for (final EnumTypes type : relationalEnums(context))
+      for (int i = 0; i < type.labels().size(); i++)
+        rows.add(completeMap("pg_enum", "oid", enumLabelOidOf(type.name(), type.labels().get(i)), "enumtypid",
+            enumTypeOidOf(type.name()), "enumsortorder", (float) (i + 1), "enumlabel", type.labels().get(i)));
+    return rows;
+  }
+
+  /** The {@code pg_class} columns of a sequence, as PostgreSQL 18 lists one that was never analysed. */
+  private static Object[] sequenceClassValues(final Sequence sequence) {
+    return new Object[] { "oid", sequence.oid(), "relname", sequence.name(), "relnamespace", SCHEMA_OID, "relowner", OWNER_OID,
+        "relkind", "S", "relpersistence", "p", "relnatts", 3, "relhasindex", Boolean.FALSE, "relhasrules", Boolean.FALSE,
+        "relhastriggers", Boolean.FALSE, "relhassubclass", Boolean.FALSE, "relispartition", Boolean.FALSE, "relisshared",
+        Boolean.FALSE, "relispopulated", Boolean.TRUE, "relrowsecurity", Boolean.FALSE, "relforcerowsecurity", Boolean.FALSE,
+        "relchecks", 0, "reltuples", -1, "relpages", 0, "relallfrozen", 0, "relam", 0, "reltype", 0, "relfilenode", sequence.oid(), "reltablespace", 0,
+        "reloftype", 0, "reltoastrelid", 0, "relreplident", "n", "relrewrite", 0 };
   }
 
   /** The {@code pg_type} columns of the row type of a relation (issue #10873), the one answer of every path that reads it. */
   private static Map<String, Object> rowTypeColumns(final String typeName) {
-    return PostgresTypeCatalog.rowTypeColumns(rowTypeOidOf(typeName), typeName, SCHEMA_OID, oidOf(typeName));
+    return withArray(PostgresTypeCatalog.rowTypeColumns(rowTypeOidOf(typeName), typeName, SCHEMA_OID, oidOf(typeName)));
+  }
+
+  /** {@code typarray} of a row type or an enum type (fork issue #952). */
+  private static Map<String, Object> withArray(final Map<String, Object> columns) {
+    columns.put("typarray", arrayTypeOidOf((Integer) columns.get("oid")));
+    return columns;
+  }
+
+  /** The OID of the array type of the row type or enum type with {@code elementOid}. */
+  private static int arrayTypeOidOf(final int elementOid) {
+    return CatalogOids.arrayType(elementOid);
+  }
+
+  private static Map<String, Object> arrayTypeColumns(final Map<String, Object> element, final Map<String, String> names) {
+    return PostgresTypeCatalog.arrayTypeColumns((Integer) element.get("typarray"), element, names.get((String) element.get("typname")));
+  }
+
+  /** Whether {@code oid} can be that of a type of the schema, which spares the walk of the schema for any other. */
+  static boolean mayBeSchemaTypeOid(final long oid) {
+    return oid >= FIRST_USER_OID && oid < FIRST_USER_OID + OID_SPACE && PostgresType.byCode((int) oid) == null;
+  }
+
+  /**
+   * The array types of the enum types, tables, and views of {@code database} by their OID, each with the name of its enum type, or
+   * an empty text for that of a table or view. It walks the whole schema, so a statement asks once (fork issue #993).
+   */
+  static Map<Long, String> schemaArrayOids(final Database database) {
+    final Runnable hook = TEST_SCHEMA_ARRAY_OIDS_BUILD;
+    if (hook != null)
+      hook.run();
+    final Map<Integer, String> enums = new HashMap<>();
+    for (final EnumTypes type : EnumTypes.all(database))
+      enums.put(enumTypeOidOf(type.name()), type.name());
+    final Map<Long, String> oids = new HashMap<>();
+    for (final Map<String, Object> type : rowTypes(database)) {
+      final int element = (Integer) type.get("typelem");
+      if (element != 0)
+        oids.put(((Integer) type.get("oid")).longValue(), enums.getOrDefault(element, ""));
+    }
+    return oids;
   }
 
   /**
@@ -3217,11 +4693,23 @@ public class PostgresCatalog {
       return List.of();
     final List<String> names = new ArrayList<>();
     for (final DocumentType type : readableTypes(database))
-      names.add(type.getName());
+      if (!Views.TYPE_NAME.equals(type.getName()))
+        names.add(type.getName());
+    // a view has a row type too: pg_class.reltype of a view names it, so a read of pg_type has to list it (fork issue #491)
+    for (final Views view : Views.all(database))
+      names.add(view.name());
     names.sort(null);
-    final List<Map<String, Object>> rowTypes = new ArrayList<>(names.size());
+    final List<Map<String, Object>> rowTypes = new ArrayList<>(2 * names.size());
     for (final String name : names)
       rowTypes.add(rowTypeColumns(name));
+    for (final EnumTypes type : EnumTypes.all(database))
+      rowTypes.add(enumTypeColumns(type.name()));
+    final Set<String> taken = new HashSet<>();
+    for (final Map<String, Object> rowType : rowTypes)
+      taken.add((String) rowType.get("typname"));
+    final Map<String, String> arrayNames = ArrayTypeNames.of(taken);
+    for (int i = 0, elements = rowTypes.size(); i < elements; i++)
+      rowTypes.add(arrayTypeColumns(rowTypes.get(i), arrayNames));
     return rowTypes;
   }
 
@@ -3334,7 +4822,7 @@ public class PostgresCatalog {
         int projections = 1;
         if (!projection.expansions.isEmpty()) {
           projections = 0;
-          for (final PostgresCatalogExpression.ExpandArray expansion : projection.expansions) {
+          for (final PostgresCatalogExpression.SetReturning expansion : projection.expansions) {
             final int rows = expansion.rows(resolver);
             if (rows < 0)
               return DECLINED;
@@ -3380,15 +4868,136 @@ public class PostgresCatalog {
       result = distinct;
     }
 
-    if (statement.orderBy != null)
-      result = sort(context, statement.orderBy, result, projection);
+    if (statement.orderBy != null) {
+      // an ORDER BY of a column the projection does not carry sorts the rows it was projected from (fork issue: ORDER BY conname)
+      final List<Joined> inputOrder = projection.aggregated || statement.groupBy != null || statement.distinct
+          || !projection.expansions.isEmpty() || !windows.isEmpty() ? null :
+          sortedInput(context, statement.orderBy, projection, surviving, from, outer);
+      if (inputOrder != null) {
+        result = new ArrayList<>(inputOrder.size());
+        for (int i = 0; i < inputOrder.size(); i++) {
+          final Joined joined = inputOrder.get(i);
+          final Map<String, Object> projected = projectRow(projection,
+              new RowResolver(joined.row(), joined.nulled(), from, context, outer).withWindows(windows, i).withExpansion(0));
+          if (projected == null)
+            return DECLINED;
+          result.add(projected);
+        }
+      } else
+        result = sort(context, statement.orderBy, result, projection);
+    }
     if (result == null)
       return DECLINED;
 
     if (statement.limit != null && result.size() > statement.limit)
       result = new ArrayList<>(result.subList(0, statement.limit));
 
-    return new Answer(columnsOf(projection, from, columnsByRelation, result), result, !toleratesUnreadableFilter);
+    final Answer answer = new Answer(columnsOf(projection, from, columnsByRelation, result), result, !toleratesUnreadableFilter);
+    for (final ProjectionItem item : projection.items)
+      if (item.expression.isUntypedNull())
+        answer.untypedNulls.add(item.alias);
+      else if (item.expression.projectsArray((ref, kind) -> {
+        final FromEntry source = sourceOf(ref, from, columnsByRelation);
+        return source != null ? acceptsColumn(source, ref.name, kind)
+            : outer != null && outer.acceptsColumnArgument(ref, kind);
+      })) {
+        answer.arrayColumns.add(item.alias);
+        final var reference = PostgresCatalogExpression.columnOf(item.expression);
+        if (reference != null && item.expression.isUncast()) {
+          final FromEntry source = sourceOf(reference, from, columnsByRelation);
+          if (source != null && source.derivedArrays == null && source.derived == null && source.function == null)
+            answer.arrayOrigins.put(item.alias, source.relation + "." + reference.name);
+        }
+      }
+    return answer;
+  }
+
+  /**
+   * The rows in the order of an ORDER BY that names a column the projection does not carry ({@code SELECT pg_get_constraintdef(oid)
+   * FROM pg_constraint ORDER BY conname}), or null when every item names an output column, which {@link #sort} sorts, or when an
+   * item cannot be read as an expression.
+   */
+  private static List<Joined> sortedInput(final Context context, final List<PostgresCatalogToken> orderBy, final Projection projection,
+      final List<Joined> surviving, final List<FromEntry> from, final RowResolver outer) {
+    final List<List<PostgresCatalogToken>> items = splitTopLevel(orderBy);
+    if (items == null || items.isEmpty())
+      return null;
+    final List<PostgresCatalogExpression> keys = new ArrayList<>();
+    final List<Boolean> descending = new ArrayList<>();
+    boolean outside = false;
+    for (final List<PostgresCatalogToken> item : items) {
+      final List<PostgresCatalogToken> key = new ArrayList<>(item);
+      boolean desc = false;
+      while (!key.isEmpty()) {
+        final PostgresCatalogToken last = key.get(key.size() - 1);
+        if (last.isKeyword("ASC") || last.isKeyword("DESC") || last.isKeyword("NULLS") || last.isKeyword("FIRST")
+            || last.isKeyword("LAST")) {
+          desc |= last.isKeyword("DESC");
+          key.remove(key.size() - 1);
+        } else
+          break;
+      }
+      if (key.isEmpty())
+        return null;
+      PostgresCatalogExpression expression = null;
+      if (key.size() == 1 && key.get(0).type == PostgresCatalogToken.Type.NUMBER) {
+        try {
+          final int position = Integer.parseInt(key.get(0).text) - 1;
+          if (position < 0 || position >= projection.items.size())
+            return null;
+          expression = projection.items.get(position).expression;
+        } catch (final NumberFormatException e) {
+          return null;
+        }
+      } else {
+        if (key.size() == 1)
+          for (final ProjectionItem projected : projection.items)
+            if (announcedName(projected.alias).equalsIgnoreCase(key.get(0).text)) {
+              expression = projected.expression;
+              break;
+            }
+        if (expression == null) {
+          final boolean carried = key.size() == 1 ? projectedColumn(projection, null, key.get(0).text) >= 0
+              : key.size() == 3 && key.get(1).isSymbol(".")
+                  && projectedColumn(projection, key.get(0).text.toLowerCase(Locale.ENGLISH), key.get(2).text.toLowerCase(Locale.ENGLISH)) >= 0;
+          if (!carried)
+            outside = true;
+          expression = PostgresCatalogExpression.parse(key);
+        }
+      }
+      if (expression == null)
+        return null;
+      keys.add(expression);
+      descending.add(desc);
+    }
+    if (!outside)
+      return null;
+    context.charge(sortCost(surviving.size(), keys.size()));
+    final Map<Joined, List<Object>> values = new java.util.IdentityHashMap<>();
+    for (final Joined joined : surviving) {
+      final RowResolver resolver = new RowResolver(joined.row(), joined.nulled(), from, context, outer);
+      final List<Object> row = new ArrayList<>(keys.size());
+      for (final PostgresCatalogExpression expression : keys) {
+        final Object value = expression.evaluateCharged(resolver);
+        if (value == PostgresCatalogExpression.UNKNOWN)
+          return null;
+        row.add(value);
+      }
+      values.put(joined, row);
+    }
+    final List<Joined> sorted = new ArrayList<>(surviving);
+    sorted.sort((left, right) -> {
+      context.charge(0);
+      for (int i = 0; i < keys.size(); i++) {
+        final Object a = values.get(left).get(i);
+        final Object b = values.get(right).get(i);
+        final int order = a == null ? b == null ? 0 : 1 : b == null ? -1 : compareValues(a, b);
+        if (order != 0)
+          return descending.get(i) ? -order : order;
+      }
+      return 0;
+    });
+    return sorted;
   }
 
   /** The projected row, or null when one of its columns cannot be computed. */
@@ -3605,8 +5214,7 @@ public class PostgresCatalog {
   /**
    * The columns to announce. A projected column of a modelled relation is announced with the type its relation declares for it
    * (issue #10869), so the answer is described the same way whether the filter matched a row or none. Any other projected
-   * expression - a function call, a literal, a column of a derived table - is typed from its first value that is not null, exactly
-   * as the executor types a column from a sample row.
+   * expression is typed from its values. Integer expressions must accommodate the widest value across all bindings.
    */
   private static LinkedHashMap<String, PostgresType> columnsOf(final Projection projection, final List<FromEntry> from,
       final Map<String, Collection<String>> columnsByRelation, final List<Map<String, Object>> rows) {
@@ -3614,11 +5222,66 @@ public class PostgresCatalog {
     for (final ProjectionItem item : projection.items) {
       final String relation = item.expression instanceof PostgresCatalogExpression.ColumnReference reference ?
           relationOf(reference, from, columnsByRelation) : null;
-      columns.put(item.alias, relation != null ?
+      columns.put(item.alias, item.expression instanceof PostgresCatalogExpression.ColumnReference column
+          && isSystemTableOid(column, from, columnsByRelation) ? PostgresType.OID : relation != null ?
           declaredType(relation, ((PostgresCatalogExpression.ColumnReference) item.expression).name) :
-          sampledType(item.alias, rows));
+          declaredResultType(item.expression, from, columnsByRelation) != null ?
+              declaredResultType(item.expression, from, columnsByRelation) :
+          item.expression instanceof PostgresCatalogExpression.FunctionCall call && TEXT_FUNCTIONS.contains(call.name.toLowerCase(Locale.ENGLISH)) ?
+              PostgresType.TEXT : sampledType(item.alias, rows));
     }
     return columns;
+  }
+
+  /**
+   * The type of an expression whose values do not tell it: {@code unnest} of a typed array literal, {@code sum} of a
+   * {@code bigint}, and a constant cast to {@code oid}. A cast written on it wins. Null for any other expression.
+   */
+  private static PostgresType declaredResultType(final PostgresCatalogExpression expression, final List<FromEntry> from,
+      final Map<String, Collection<String>> columnsByRelation) {
+    final String elementType = expression.unnestedElementType();
+    final boolean sum = isSumOfBigint(expression, from, columnsByRelation);
+    if (elementType == null && !sum && !expression.isOidConstant())
+      return null;
+    if (expression.castType() != null)
+      return typeOfCast(expression.castType());
+    return sum ? PostgresType.NUMERIC : typeOfCast(elementType);
+  }
+
+  /** The type a cast to an integer type, {@code oid}, {@code numeric} or {@code text} announces, else null. */
+  private static PostgresType typeOfCast(final String name) {
+    return switch (name) {
+      case "int2", "smallint" -> PostgresType.SMALLINT;
+      case "int", "int4", "integer" -> PostgresType.INTEGER;
+      case "int8", "bigint" -> PostgresType.LONG;
+      case "oid" -> PostgresType.OID;
+      case "numeric", "decimal" -> PostgresType.NUMERIC;
+      case "text" -> PostgresType.TEXT;
+      default -> null;
+    };
+  }
+
+  /** PostgreSQL answers {@code numeric} for the sum of a {@code bigint}, however small the sum is. */
+  private static boolean isSumOfBigint(final PostgresCatalogExpression expression, final List<FromEntry> from,
+      final Map<String, Collection<String>> columnsByRelation) {
+    if (!(expression instanceof PostgresCatalogExpression.AggregateCall call) || !"sum".equals(call.name) || call.argument == null)
+      return false;
+    if (call.argument.isCastToBigint())
+      return true;
+    if (!call.argument.isUncast() || !(call.argument instanceof PostgresCatalogExpression.ColumnReference reference))
+      return false;
+    final String relation = relationOf(reference, from, columnsByRelation);
+    return relation != null && declaredType(relation, reference.name) == PostgresType.LONG;
+  }
+
+  /** Whether the reference reads the system column {@code tableoid}, and not a column of its source that has that name. */
+  private static boolean isSystemTableOid(final PostgresCatalogExpression.ColumnReference reference, final List<FromEntry> from,
+      final Map<String, Collection<String>> columnsByRelation) {
+    if (!"tableoid".equalsIgnoreCase(reference.name))
+      return false;
+    final FromEntry owner = sourceOf(reference, from, columnsByRelation);
+    final Collection<String> columns = owner == null ? null : columnsByRelation.get(owner.relation);
+    return columns == null || !columns.contains(reference.name);
   }
 
   /**
@@ -3629,37 +5292,53 @@ public class PostgresCatalog {
    */
   private static String relationOf(final PostgresCatalogExpression.ColumnReference reference, final List<FromEntry> from,
       final Map<String, Collection<String>> columnsByRelation) {
-    FromEntry owner = null;
-    if (reference.qualifier != null)
-      owner = entryFor(from, reference.qualifier);
-    else
-      for (final FromEntry entry : from) {
-        final Collection<String> columns = columnsByRelation.get(entry.relation);
-        if (columns != null && columns.contains(reference.name)) {
-          owner = entry;
-          break;
-        }
-      }
-
+    final FromEntry owner = sourceOf(reference, from, columnsByRelation);
     if (owner == null || owner.derived != null || owner.function != null)
       return null;
-    final Set<String> declared = RELATIONS.get(owner.relation);
-    return declared != null && columnsByRelation.get(owner.relation) == declared && declared.contains(reference.name) ?
-        owner.relation : null;
+    final Collection<String> declared = columnsByRelation.get(owner.relation);
+    // a relation of this catalog, or one that only a statement of the language reads
+    return declared != null && (declared == RELATIONS.get(owner.relation) || declared == LANGUAGE_RELATIONS.get(owner.relation))
+        && declared.contains(reference.name) ? owner.relation : null;
   }
 
-  /** The type of a column from its first value that is not null; a varchar when every row is NULL in it, or there is no row. */
+  private static FromEntry sourceOf(final PostgresCatalogExpression.ColumnReference reference, final List<FromEntry> from,
+      final Map<String, Collection<String>> columnsByRelation) {
+    if (reference.qualifier != null)
+      return entryFor(from, reference.qualifier);
+    for (final FromEntry entry : from) {
+      final Collection<String> columns = columnsByRelation.get(entry.relation);
+      if (columns != null && (columns.contains(reference.name)
+          || entry.derivedArrays != null && entry.derivedArrays.contains(reference.name)))
+        return entry;
+    }
+    return null;
+  }
+
+  /** Sample the first non-null value, widening integral columns before the binary writer commits to a width. */
   private static PostgresType sampledType(final String key, final List<Map<String, Object>> rows) {
+    PostgresType type = null;
+    PostgresType fallback = PostgresType.VARCHAR;
     for (final Map<String, Object> row : rows) {
       final Object value = row.get(key);
-      if (value != null) {
-        // an int2vector or oidvector travels as text, see textOfVectors
-        final PostgresType sampled = value instanceof PostgresCatalogIndexes.Vector ? PostgresType.VARCHAR :
-            PostgresType.getTypeForValue(value);
-        return sampled.isArrayType() || sampled.isNativeScalarType() ? sampled : PostgresType.VARCHAR;
+      if (value == null)
+        continue;
+      // An int2vector or oidvector travels as text, see textOfVectors.
+      final PostgresType sampled = value instanceof PostgresCatalogIndexes.Vector ? PostgresType.VARCHAR :
+          PostgresType.getTypeForValue(value);
+      // An empty array or one containing only NULLs gives no evidence about the element type.
+      if (sampled == PostgresType.ARRAY_TEXT && value instanceof Collection<?> elements
+          && elements.stream().allMatch(java.util.Objects::isNull)) {
+        fallback = PostgresType.ARRAY_TEXT;
+        continue;
       }
+      final PostgresType next = sampled.isArrayType() || sampled.isNativeScalarType() ? sampled : PostgresType.VARCHAR;
+      type = type == null ? next : PostgresType.mergeTypes(type, next, false);
+      // A later binding can widen an integer or an array of integers. getTypeForValue
+      // samples arrays of short and byte elements as ARRAY_INT too.
+      if (type != PostgresType.SMALLINT && type != PostgresType.INTEGER && type != PostgresType.LONG && type != PostgresType.ARRAY_INT)
+        return type;
     }
-    return PostgresType.VARCHAR;
+    return type == null ? fallback : type;
   }
 
   /**
@@ -3731,6 +5410,8 @@ public class PostgresCatalog {
       }
 
       int index = -1;
+      if (key.size() == 5 && key.get(0).text.equalsIgnoreCase("pg_catalog") && key.get(1).isSymbol("."))
+        key.subList(0, 2).clear();
       if (key.size() == 3 && key.get(1).isSymbol(".") && projection != null)
         index = projectedColumn(projection, key.get(0).text.toLowerCase(Locale.ENGLISH), key.get(2).text.toLowerCase(Locale.ENGLISH));
       else if (key.size() != 1)
@@ -3817,7 +5498,7 @@ public class PostgresCatalog {
    * @param expansions the set-returning calls it holds, each of which turns a row into one for every element of its array
    */
   private record Projection(List<ProjectionItem> items, boolean aggregated,
-                            List<PostgresCatalogExpression.ExpandArray> expansions) {
+                            List<PostgresCatalogExpression.SetReturning> expansions) {
     List<String> keys() {
       final List<String> keys = new ArrayList<>(items.size());
       for (final ProjectionItem item : items)
@@ -3841,7 +5522,7 @@ public class PostgresCatalog {
       throw new PostgresCatalogExpression.BudgetExceeded();
 
     final List<ProjectionItem> projection = new ArrayList<>(items.size());
-    final List<PostgresCatalogExpression.ExpandArray> expansions = new ArrayList<>();
+    final List<PostgresCatalogExpression.SetReturning> expansions = new ArrayList<>();
     final ColumnKeys keys = new ColumnKeys();
     boolean aggregated = false;
 
@@ -3930,8 +5611,12 @@ public class PostgresCatalog {
   private static String defaultAlias(final PostgresCatalogExpression expression) {
     if (expression instanceof PostgresCatalogExpression.ColumnReference reference)
       return reference.name;
-    if (expression instanceof PostgresCatalogExpression.FunctionCall call)
+    if (expression instanceof PostgresCatalogExpression.FunctionCall call) {
+      // conkey::text is named conkey, as a cast of a column is in PostgreSQL
+      if (PostgresCatalogExpression.KEYS_AS_TEXT.equals(call.name) && call.arguments.get(0) instanceof PostgresCatalogExpression.ColumnReference key)
+        return key.name;
       return call.name;
+    }
     if (expression instanceof PostgresCatalogExpression.WindowCall call)
       // PostgreSQL names an un-aliased window column after its function, exactly as it does a plain call.
       return call.name;
@@ -3952,11 +5637,38 @@ public class PostgresCatalog {
     return index < 0 ? null : from.get(index);
   }
 
+  private static final class HiddenRelation extends RuntimeException {
+  }
+
+  /** An alias hides the original relation name in this scope. An outer query may still own it.
+   * If no scope does, decline the entire statement: a tolerant filter would otherwise keep every row. */
+  private static Object outerColumn(final List<FromEntry> from, final RowResolver outer, final String qualifier, final String name) {
+    if (qualifier != null)
+      for (final FromEntry entry : from)
+        if (entry.alias != null && (qualifier.equals(entry.relation) || endsWithQualified(entry.relation, qualifier))) {
+          // A visible outer relation can own an unmodelled column, such as pg_class.tableoid.
+          // UNKNOWN describes the value, so determine ownership from the FROM clauses instead.
+          for (RowResolver scope = outer; scope != null; scope = scope.outer)
+            if (entryIndex(scope.from, qualifier) >= 0)
+              return scope.column(qualifier, name);
+          throw new HiddenRelation();
+        }
+    return outer == null ? PostgresCatalogExpression.UNKNOWN : outer.column(qualifier, name);
+  }
+
   private static int entryIndex(final List<FromEntry> from, final String qualifier) {
+    // An entry goes by its alias, and one without an alias by the name of its relation: in "pg_namespace AS n_ref ... JOIN
+    // pg_namespace ON pg_namespace.oid = ..." the qualified name is the second entry, whose alias does not hide it
+    for (int i = 0; i < from.size(); i++)
+      if (qualifier.equals(from.get(i).alias))
+        return i;
+    for (int i = 0; i < from.size(); i++)
+      if (from.get(i).alias == null && qualifier.equals(from.get(i).relation))
+        return i;
     for (int i = 0; i < from.size(); i++) {
       final FromEntry entry = from.get(i);
-      if (qualifier.equals(entry.alias) || qualifier.equals(entry.relation) || endsWithQualified(entry.relation, qualifier)
-          || (entry.alias == null && entry.relation.equals(qualifier)))
+      // An alias hides the original relation name, including its unqualified spelling.
+      if (entry.alias == null && endsWithQualified(entry.relation, qualifier))
         return i;
     }
     return -1;
@@ -4054,12 +5766,28 @@ public class PostgresCatalog {
     }
 
     @Override
+    public boolean acceptsColumnArgument(final PostgresCatalogExpression.ColumnReference reference, final ArgumentKind kind) {
+      final int qualified = reference.qualifier == null ? -1 : entryIndex(from, reference.qualifier);
+      for (int i = 0; i < from.size(); ++i) {
+        if (reference.qualifier != null && qualified != i)
+          continue;
+        final Map<String, Object> columns = row.columnsOf(from, i);
+        if (columns != null && columns.containsKey(reference.name))
+          return !columns.containsKey(reference.name + "\0" + 2) && acceptsColumn(from.get(i), reference.name, kind);
+      }
+      return outer != null && outer.acceptsColumnArgument(reference, kind);
+    }
+
+    @Override
     public Object column(final String qualifier, final String name) {
+      final boolean systemColumn = "tableoid".equalsIgnoreCase(name);
       if (qualifier != null) {
         final int index = entryIndex(from, qualifier);
         if (index < 0)
-          return outer != null ? outer.column(qualifier, name) : PostgresCatalogExpression.UNKNOWN;
+          return outerColumn(from, outer, qualifier, name);
         final Map<String, Object> columns = row.columnsOf(from, index);
+        if (systemColumn && (columns == null || !columns.containsKey(name)))
+          return tableOid(index);
         if (columns == null || !columns.containsKey(name) || row.isAmbiguous(columns, name))
           return PostgresCatalogExpression.UNKNOWN;
         return nulled != null && nulled[index] ? null : columns.get(name);
@@ -4075,7 +5803,27 @@ public class PostgresCatalog {
           return nulled != null && nulled[i] ? null : columns.get(name);
         }
       }
+      if (systemColumn) {
+        final int relation = soleRelation(from);
+        if (relation >= 0) {
+          final Object oid = tableOid(relation);
+          if (oid != PostgresCatalogExpression.UNKNOWN)
+            return oid;
+        }
+      }
       return outer != null ? outer.column(null, name) : PostgresCatalogExpression.UNKNOWN;
+    }
+
+    /**
+     * {@code tableoid} of a catalog relation: the OID of the relation itself, which {@code pg_dump} reads beside every
+     * {@code oid}. A system column, so no {@code *} lists it. UNKNOWN for an entry that is no catalog relation.
+     */
+    private Object tableOid(final int index) {
+      final FromEntry entry = from.get(index);
+      final Integer oid = entry.derived != null || entry.function != null ? null : CATALOG_RELATION_OIDS.get(entry.relation);
+      if (oid == null)
+        return PostgresCatalogExpression.UNKNOWN;
+      return nulled != null && nulled[index] ? null : oid;
     }
 
     @Override
@@ -4111,7 +5859,10 @@ public class PostgresCatalog {
       final List<Object> values = new ArrayList<>(group.size());
       final Set<PostgresCatalogRowKey> seen = call.distinct ? new HashSet<>() : null;
       final List<Object> separators = "string_agg".equals(call.name) ? new ArrayList<>(group.size()) : null;
-      for (final Joined joined : group) {
+      final List<Joined> collected = call.orderBy.isEmpty() ? group : ordered(group, call);
+      if (collected == null)
+        return PostgresCatalogExpression.UNKNOWN;
+      for (final Joined joined : collected) {
         if (call.argument == null) {
           // count(*): every row counts, whatever it holds.
           values.add(Boolean.TRUE);
@@ -4139,10 +5890,42 @@ public class PostgresCatalog {
       return aggregateOf(call.name, values, separators, context::charge, this);
     }
 
+    /**
+     * The rows of a group in the order of the {@code ORDER BY} of an aggregate call, a NULL key after every value, and before
+     * every value for a key written {@code DESC}, as PostgreSQL orders them. Null when a key cannot be computed.
+     */
+    private List<Joined> ordered(final List<Joined> rows, final PostgresCatalogExpression.AggregateCall call) {
+      context.charge(rows.size());
+      final List<Map.Entry<List<Object>, Joined>> keyed = new ArrayList<>(rows.size());
+      for (final Joined joined : rows) {
+        final RowResolver resolver = new RowResolver(joined.row(), joined.nulled(), from, context, outer);
+        final List<Object> key = new ArrayList<>(call.orderBy.size());
+        for (final PostgresCatalogExpression expression : call.orderBy) {
+          final Object value = expression.evaluate(resolver);
+          if (value == PostgresCatalogExpression.UNKNOWN)
+            return null;
+          key.add(value);
+        }
+        keyed.add(new AbstractMap.SimpleImmutableEntry<>(key, joined));
+      }
+      keyed.sort((left, right) -> {
+        for (int i = 0; i < call.orderBy.size(); i++) {
+          final Object a = left.getKey().get(i);
+          final Object b = right.getKey().get(i);
+          final int order = a == null ? b == null ? 0 : 1 : b == null ? -1 : compareValues(a, b);
+          if (order != 0)
+            return call.descending.get(i) ? -order : order;
+        }
+        return 0;
+      });
+      return keyed.stream().map(Map.Entry::getValue).toList();
+    }
+
     @Override
     public Object function(final String name, final List<Object> arguments) {
       return switch (name) {
-        case "current_schema", "current_database", "current_catalog" -> context.schema();
+        case "current_schema" -> context.currentSchema();
+        case "current_database", "current_catalog" -> context.catalog();
         case "current_user", "session_user", "user", "current_role" -> context.userName();
         case "current_schemas" -> currentSchemas(arguments, context);
         case "version" -> "PostgreSQL " + PostgresNetworkExecutor.PG_SERVER_VERSION;
@@ -4155,6 +5938,9 @@ public class PostgresCatalog {
         case "pg_is_other_temp_schema" -> arguments.size() != 1 || arguments.get(0) == PostgresCatalogExpression.UNKNOWN ?
             PostgresCatalogExpression.UNKNOWN : arguments.get(0) == null ? null : Boolean.FALSE;
         case "pg_encoding_to_char" -> "UTF8";
+        // the one setting a catalog query reads: every table is a heap table, see pg_am (SQLAlchemy's table options)
+        case "current_setting" -> arguments.size() == 1 && "default_table_access_method".equals(arguments.get(0)) ? "heap" :
+            PostgresCatalogExpression.UNKNOWN;
         // Both tablespaces there are live in the data directory, which PostgreSQL answers with an empty location (issue #10591)
         case "pg_tablespace_location" -> arguments.size() != 1 || arguments.get(0) == PostgresCatalogExpression.UNKNOWN ?
             PostgresCatalogExpression.UNKNOWN : arguments.get(0) == null ? null : "";
@@ -4162,21 +5948,62 @@ public class PostgresCatalog {
         // PostgreSQL's OID-alias types, reached either as a cast ('Article'::regclass) or as the function
         // spelling of the same lookup (to_regclass('Article')). See regClass for which direction each
         // argument type means.
-        case "regclass", "to_regclass" -> regClass(arguments, context);
-        case "regtype", "to_regtype" -> regType(arguments, context);
+        case "regclass" -> regClass(arguments, context, true);
+        case "to_regclass" -> regClass(arguments, context, false);
+        case "regtype" -> regType(arguments, context, true);
+        case "to_regtype" -> regType(arguments, context, false);
         case "regproc" -> regProc(arguments);
-        // The one expression this catalog stores is a column default, whose text pg_attrdef.adbin holds
-        // (issue #10228). Anything else - a partition bound, a policy - has no ArcadeDB equivalent, and NULL is
-        // what PostgreSQL answers for an object that has none.
+        case "regnamespace" -> regNamespace(arguments, context);
+        // The expressions this catalog stores are a column default, whose text pg_attrdef.adbin holds (issue #10228), and a
+        // check constraint of the postgresql language (pg_constraint.conbin, fork issue #297), and the condition of a partial
+        // index (pg_index.indpred, fork issue #413). Anything else - a partition bound, a policy - has no ArcadeDB equivalent,
+        // and NULL is what PostgreSQL answers for an object that has none.
         case "pg_get_expr" -> arguments.isEmpty() || arguments.get(0) == null
             || arguments.get(0) == PostgresCatalogExpression.UNKNOWN ? null :
-            PostgresCatalogExpression.asString(arguments.get(0));
+            arguments.get(0) instanceof PostgresCatalogIndexes.CheckBin bin ?
+                bin.check().written(arguments.size() == 3 && Boolean.TRUE.equals(arguments.get(2))) :
+            arguments.get(0) instanceof PostgresCatalogIndexes.PredicateBin predicate ?
+                predicate.written(arguments.size() == 3 && Boolean.TRUE.equals(arguments.get(2))) :
+                PostgresCatalogExpression.asString(arguments.get(0));
+        // quote_ident(text): the name as a statement must write it, which an ORM joins with its schema's and casts to regclass
+        // (fork issue #247, C26 of the agent measure)
+        case "quote_ident" -> arguments.size() != 1 || arguments.get(0) == PostgresCatalogExpression.UNKNOWN ?
+            PostgresCatalogExpression.UNKNOWN : arguments.get(0) == null ? null :
+            PostgresCatalogIndexes.quoteIdentifier(PostgresCatalogExpression.asString(arguments.get(0)));
         case "array_to_string" -> arrayToString(arguments);
-        // Comments, defaults and ACLs have no ArcadeDB equivalent, and NULL is what PostgreSQL answers for an
-        // object that has none.
-        case "obj_description", "col_description", "shobj_description" -> null;
+        // array_remove(array, element): NULL for a NULL array, as pg_class.reloptions is here, which is all pg_dump asks for
+        case "array_remove" -> arguments.size() == 2 && arguments.get(0) == null && arguments.get(1) != PostgresCatalogExpression.UNKNOWN ?
+            null : PostgresCatalogExpression.UNKNOWN;
+        // NULL is what PostgreSQL answers for an object with no comment. Only the language keeps comments (fork issue #852).
+        case "shobj_description" -> null;
+        case "obj_description", "col_description" -> context.relational ? context.comment(name, arguments) : null;
+        // Nothing is partitioned here, so no relation has a partition key. The size of a relation and the scan count of an index are
+        // statistics that this server does not keep per relation: NULL, which says "not known", and not a made-up number (a client
+        // that reads a size reads NULL as none: DBeaver asks for both of every table and index, fork issue #141).
+        case "pg_get_partkeydef" -> arguments.size() != 1 || arguments.get(0) == PostgresCatalogExpression.UNKNOWN ?
+            PostgresCatalogExpression.UNKNOWN : null;
+        // The language answers the bytes of the files (fork issue #852); any other statement still reads NULL
+        case "pg_relation_size", "pg_total_relation_size", "pg_table_size", "pg_indexes_size" ->
+            arguments.isEmpty() || arguments.size() > 2 || arguments.get(0) == PostgresCatalogExpression.UNKNOWN ?
+                PostgresCatalogExpression.UNKNOWN : context.relational ? relationSize(name, arguments) : null;
+        case "pg_database_size" -> {
+          if (!context.relational || arguments.size() != 1 || arguments.get(0) == PostgresCatalogExpression.UNKNOWN)
+            yield PostgresCatalogExpression.UNKNOWN;
+          // a number is the OID of the one row of pg_database
+          if (arguments.get(0) instanceof String asked && !asked.equals(context.catalog()))
+            throw new PostgreSQLUndefinedDatabaseException(asked, context.catalog());
+          yield arguments.get(0) == null ? null : RelationSizes.ofDatabase(context.database());
+        }
+        case "pg_size_pretty" -> !context.relational || arguments.size() != 1
+            || arguments.get(0) != null && !(arguments.get(0) instanceof Number) ? PostgresCatalogExpression.UNKNOWN
+            : arguments.get(0) == null ? null : RelationSizes.pretty(new BigDecimal(arguments.get(0).toString()));
+        case "pg_stat_get_numscans" ->
+            arguments.isEmpty() || arguments.size() > 2 || arguments.get(0) == PostgresCatalogExpression.UNKNOWN ?
+                PostgresCatalogExpression.UNKNOWN : null;
         // The query of a materialized view (issue #10691), which psql's \d+ prints under the view's columns
         case "pg_get_viewdef" -> definition(viewDefinition(arguments));
+        // the privileges an object has while its ACL is NULL, which pg_dump compares the ACL with
+        case "acldefault" -> aclDefault(arguments, context);
         // The _RETURN rule of a materialized view, the one rule pg_rewrite lists (issue #10976)
         case "pg_get_ruledef" -> definition(ruleDefinition(arguments));
         // The statement that creates an index, and the constraint a unique index is (issue #10473)
@@ -4189,12 +6016,66 @@ public class PostgresCatalog {
         }
         // No server here is ever replaying a WAL for a client to wait on: a replica takes and forwards writes
         case "pg_is_in_recovery" -> arguments.isEmpty() ? Boolean.FALSE : PostgresCatalogExpression.UNKNOWN;
-        // set_config(name, value, is_local) answers the value it set; ArcadeDB has no such session settings to change, so the
-        // value is acknowledged as PostgreSQL would and nothing else happens, which is what the empty answer used to mean
-        case "set_config" -> arguments.size() != 3 || arguments.get(1) == PostgresCatalogExpression.UNKNOWN ?
-            PostgresCatalogExpression.UNKNOWN : arguments.get(1) == null ? null : PostgresCatalogExpression.asString(arguments.get(1));
+        // set_config(name, value, is_local) is a SET of the session (or, with is_local, of the open transaction) that answers the
+        // value it set, so current_setting and SHOW read it back (fork issue #547)
+        case "set_config" -> setConfig(arguments, context);
         default -> PostgresCatalogExpression.UNKNOWN;
       };
+    }
+
+    /**
+     * {@code set_config(name, value, is_local)}: applies the setting as {@code SET} or {@code SET LOCAL} does and answers the value
+     * it now has. A NULL value or flag answers NULL and changes nothing; a name or value the setting refuses is declined, so that
+     * the statement is refused and never answered as if it had worked.
+     */
+    private static Object setConfig(final List<Object> arguments, final Context context) {
+      if (arguments.size() != 3 || arguments.contains(PostgresCatalogExpression.UNKNOWN) || arguments.get(0) == null)
+        return PostgresCatalogExpression.UNKNOWN;
+      if (arguments.get(1) == null || arguments.get(2) == null)
+        return null;
+      final String name = PostgresCatalogExpression.asString(arguments.get(0));
+      try {
+        if (!context.settings().preparing)
+          context.settings().set(name, PostgresCatalogExpression.asString(arguments.get(1)),
+              PostgresCatalogExpression.truth(arguments.get(2)));
+      } catch (final PostgresSessionSettings.SettingException e) {
+        return PostgresCatalogExpression.UNKNOWN;
+      }
+      // the value as it was given: SHOW spells some settings in the language's own way (search_path is the name of the database)
+      return PostgresCatalogExpression.asString(arguments.get(1));
+    }
+
+    /**
+     * {@code acldefault(type, owner)} as PostgreSQL 18 answers it: what the public and the owner may do with an object of the
+     * type. Only for the one owner this catalog names, the connected user.
+     */
+    private static Object aclDefault(final List<Object> arguments, final Context context) {
+      if (arguments.size() != 2 || arguments.contains(PostgresCatalogExpression.UNKNOWN))
+        return PostgresCatalogExpression.UNKNOWN;
+      if (arguments.get(0) == null || arguments.get(1) == null)
+        return null;
+      if (!(arguments.get(1) instanceof Number owner) || owner.longValue() != OWNER_OID)
+        return PostgresCatalogExpression.UNKNOWN;
+      final String[] privileges = ACL_DEFAULTS.get(PostgresCatalogExpression.asString(arguments.get(0)));
+      if (privileges == null)
+        return PostgresCatalogExpression.UNKNOWN;
+      // a role name that is not all letters, digits and underscores is quoted, as PostgreSQL's putid() writes it
+      final String user = context.userName();
+      final String role = user.chars().allMatch(c -> Character.isLetterOrDigit(c) || c == '_') ? user
+          : '"' + user.replace("\"", "\"\"") + '"';
+      // the item of an array is quoted again when it holds a quote
+      final StringBuilder acl = new StringBuilder("{");
+      if (privileges[0] != null)
+        acl.append(arrayItem("=" + privileges[0] + "/" + role)).append(',');
+      if (privileges[1] != null)
+        acl.append(arrayItem(role + "=" + privileges[1] + "/" + role)).append(',');
+      if (acl.length() > 1)
+        acl.setLength(acl.length() - 1);
+      return acl.append('}').toString();
+    }
+
+    private static String arrayItem(final String item) {
+      return item.indexOf('"') < 0 ? item : '"' + item.replace("\\", "\\\\").replace("\"", "\\\"") + '"';
     }
 
     /**
@@ -4208,8 +6089,32 @@ public class PostgresCatalog {
         return PostgresCatalogExpression.UNKNOWN;
       if (arguments.get(0) == null)
         return null;
-      return PostgresCatalogExpression.truth(arguments.get(0)) ? List.of(PG_CATALOG_SCHEMA, context.schema()) :
-          List.of(context.schema());
+      final List<String> schemas = new ArrayList<>(2);
+      schemas.addAll(context.currentSchemas());
+      if (PostgresCatalogExpression.truth(arguments.get(0)) && !schemas.contains(PG_CATALOG_SCHEMA))
+        schemas.addFirst(PG_CATALOG_SCHEMA);
+      return schemas;
+    }
+
+    /** What a size function answers for the relation with an OID or a name (fork issue #852). */
+    private Object relationSize(final String function, final List<Object> arguments) {
+      if (!((arguments.get(0) instanceof Number ? arguments.get(0) : regClass(arguments.subList(0, 1), context, true)) instanceof Number oid))
+        return null;
+      if (arguments.size() == 2 && arguments.get(1) == null)
+        return null;
+      final PostgresCatalogIndexes.Info index = context.indexWithOid(oid.intValue());
+      final String name = context.relationNamed(oid.intValue());
+      // no relation has the OID: NULL, as in PostgreSQL, before it reads the name of the fork
+      if (index == null && name == null)
+        return null;
+      if (arguments.size() == 2 && !RelationSizes.isMainFork(PostgresCatalogExpression.asString(arguments.get(1))))
+        return 0L;
+      if (index != null)
+        return RelationSizes.ofIndex(context.database(), function,
+            index.virtual() ? null : index.type().getPolymorphicIndexByProperties(index.columns()));
+      final DocumentType type = context.typeNamed(name);
+      // a view and a sequence take no file here
+      return type == null ? 0L : RelationSizes.ofTable(context.database(), function, type);
     }
 
     /**
@@ -4223,12 +6128,20 @@ public class PostgresCatalog {
       final Object relation = arguments.get(0);
       final String name;
       if (relation instanceof Number oid)
-        name = context.relationNamed(oid.intValue());
+        name = oid.longValue() == oid.intValue() ? viewNamed(oid.intValue(), context) : null;
       else if (relation instanceof String text)
-        name = text;
+        // a name, or what a cast to regclass printed, which has its schema under a search_path that leaves it out
+        name = regClass(List.of(text), context, false) instanceof Integer oid ? viewNamed(oid, context) : null;
       else
         return null;
-      return name == null ? null : context.definitionOf(name);
+      if (name == null)
+        return null;
+      for (final Views view : relationalViews(context))
+        if (view.name().equals(name))
+          // as pg_views answers it, which holds the query as it was written. PostgreSQL qualifies the names under a search_path
+          // that leaves their schema out (pg_dump's), so there the written text would name other tables than the view reads
+          return context.searchPathSkips() ? PostgresCatalogExpression.UNKNOWN : view.query() + ";";
+      return context.definitionOf(name);
     }
 
     /**
@@ -4275,7 +6188,19 @@ public class PostgresCatalog {
       if (!(arguments.get(0) instanceof Number oid))
         return null;
       final PostgresCatalogIndexes.Info index = context.constraintWithOid(oid.intValue());
-      return index == null ? null : PostgresCatalogIndexes.constraintDefinition(index);
+      if (index != null)
+        return PostgresCatalogIndexes.constraintDefinition(index);
+      for (final PostgresCatalogIndexes.Reference key : context.references())
+        if (key.oid() == oid.intValue())
+          return PostgresCatalogIndexes.referenceDefinition(key, context.searchPathSkips() ? context.schema() : null);
+      for (final PostgresCatalogIndexes.Check check : context.checks())
+        if (check.oid() == oid.intValue())
+          return "CHECK (" + check.written(arguments.size() == 2 && Boolean.TRUE.equals(arguments.get(1))) + ")"
+              + (PostgresCatalogIndexes.validated(check.type(), check.constraint().name()) ? "" : " NOT VALID");
+      for (final PostgresCatalogIndexes.NotNull notNull : context.notNulls())
+        if (notNull.oid() == oid.intValue())
+          return "NOT NULL " + CheckClause.written(notNull.constraint().column());
+      return null;
     }
 
     /**
@@ -4303,6 +6228,13 @@ public class PostgresCatalog {
         buffer.append(text);
       }
       return buffer.toString();
+    }
+
+    private static String viewNamed(final int oid, final Context context) {
+      for (final Views view : relationalViews(context))
+        if (oidOf(view.name()) == oid)
+          return view.name();
+      return context.relationNamed(oid);
     }
 
     /**
@@ -4333,6 +6265,15 @@ public class PostgresCatalog {
       if (type == PostgresType.BPCHAR && (arguments.size() < 2 || !(arguments.get(1) instanceof Number typmod)
           || typmod.intValue() < 0))
         return type.typeName;
+      // the length of a varchar(n) or a char(n), and the precision and scale of a numeric(p,s), are in the type modifier (fork issues
+      // #226 and #872)
+      if (arguments.size() > 1 && arguments.get(1) instanceof Number modifier && modifier.intValue() >= TYPMOD_HEADER) {
+        final int value = modifier.intValue() - TYPMOD_HEADER;
+        if (type == PostgresType.VARCHAR || type == PostgresType.BPCHAR)
+          return type.sqlName() + "(" + value + ")";
+        if (type == PostgresType.NUMERIC)
+          return type.sqlName() + "(" + (value >> 16) + "," + (((value & 0x7ff) ^ 1024) - 1024) + ")";
+      }
       return type.sqlName();
     }
 
@@ -4351,8 +6292,11 @@ public class PostgresCatalog {
      * raises in PostgreSQL. That matters for the WHERE clause: NULL makes the equality false and the query
      * selects nothing, which is the honest answer to "describe the table that is not there", whereas
      * declining to read the cast would leave the permissive-filter rule describing <b>every</b> table.
+     * <p>
+     * A statement of the {@code postgresql} language resolves the name of an index too, and its cast ({@code required})
+     * fails as PostgreSQL's does, with {@code 42P01}, for a name that neither PostgreSQL's catalog nor the database has.
      */
-    private static Object regClass(final List<Object> arguments, final Context context) {
+    private static Object regClass(final List<Object> arguments, final Context context, final boolean required) {
       if (arguments.size() != 1)
         return PostgresCatalogExpression.UNKNOWN;
 
@@ -4360,8 +6304,13 @@ public class PostgresCatalog {
       if (value == null || value == PostgresCatalogExpression.UNKNOWN)
         return value;
 
-      if (value instanceof Number oid)
-        return relationNamed(oid.intValue(), context);
+      if (value instanceof Number oid) {
+        final long number = oid.longValue();
+        if (number == (int) number)
+          return relationNamed((int) number, context);
+        // an OID is unsigned 32-bit: one above the int range names nothing here, and one above 32 bits is no OID
+        return number > 0 && number <= 0xFFFF_FFFFL ? Long.toString(number) : PostgresCatalogExpression.UNKNOWN;
+      }
 
       final String written = PostgresCatalogExpression.asString(value).trim();
       if (isDigits(written))
@@ -4379,8 +6328,39 @@ public class PostgresCatalog {
       final Integer systemCatalog = SYSTEM_CATALOG_OIDS.get(name);
       if (systemCatalog != null && (written.equals(name) || written.toLowerCase(Locale.ENGLISH).equals("pg_catalog." + name)))
         return systemCatalog;
-      final DocumentType type = context.typeNamed(name);
-      return type == null ? null : oidOf(type.getName());
+      if (!context.relational) {
+        final DocumentType type = context.typeNamed(name);
+        return type == null ? null : oidOf(type.getName());
+      }
+      final String qualified = written.replace("\"", "").toLowerCase(Locale.ENGLISH);
+      final String folded = name.toLowerCase(Locale.ENGLISH);
+      if (qualified.equals(folded) && !context.searchPathSkips() || qualified.equals(context.schema() + "." + folded)) {
+        // a quoted name is itself; one that is not quoted finds a relation in another case too, as the language does
+        final boolean quoted = written.indexOf('"') >= 0;
+        final DocumentType type = context.typeNamed(name);
+        if (type != null && (!quoted || type.getName().equals(name)))
+          return oidOf(type.getName());
+        for (final PostgresCatalogIndexes.Info index : context.indexes())
+          if (quoted ? index.name().equals(name) : index.name().equalsIgnoreCase(name))
+            return index.oid();
+        for (final Sequence sequence : context.sequences())
+          if (quoted ? sequence.name().equals(name) : sequence.name().equalsIgnoreCase(name))
+            return sequence.oid();
+        for (final Views view : relationalViews(context))
+          if (quoted ? view.name().equals(name) : view.name().equalsIgnoreCase(name))
+            return oidOf(view.name());
+      }
+      // a relation of PostgreSQL's own catalog that this one gives no OID
+      final boolean ofPostgreSQL = qualified.startsWith("information_schema.") ? RELATIONS.containsKey(qualified)
+          : (qualified.equals(folded) || qualified.equals("pg_catalog." + folded)) && RELATIONS.containsKey(folded);
+      if (required && !ofPostgreSQL) {
+        // the name as PostgreSQL reads it: lower case where it is not quoted
+        final String read = written.indexOf('"') >= 0 ? written.replace("\"", "") : written.toLowerCase(Locale.ENGLISH);
+        throw PostgreSQLEvaluationException.withHint("42P01", "relation \"" + read + "\" does not exist",
+            "List the tables with SELECT table_name FROM information_schema.tables, or write to_regclass('" + read.replace("'", "''")
+                + "'), which answers NULL for a relation that does not exist");
+      }
+      return null;
     }
 
     /**
@@ -4388,22 +6368,70 @@ public class PostgresCatalog {
      * collide: every OID this catalog gives a type or an index is at least {@link #FIRST_USER_OID}, as in PostgreSQL.
      */
     private static String relationNamed(final int oid, final Context context) {
-      return switch (oid) {
-        case PG_CLASS_RELATION_OID -> "pg_class";
-        case PG_CONSTRAINT_RELATION_OID -> "pg_constraint";
-        case PG_NAMESPACE_RELATION_OID -> "pg_namespace";
-        case PG_TYPE_RELATION_OID -> "pg_type";
-        case PG_REWRITE_RELATION_OID -> "pg_rewrite";
-        default -> context.relationNamed(oid);
-      };
+      for (final Map.Entry<String, Integer> catalog : SYSTEM_CATALOG_OIDS.entrySet())
+        if (catalog.getValue() == oid)
+          return catalog.getKey();
+      // the OID 0 stands for no object
+      if (oid == 0)
+        return "-";
+      final String table = context.relationNamed(oid);
+      final PostgresCatalogIndexes.Info index = table == null ? context.indexWithOid(oid) : null;
+      // any other OID that names no relation prints as the number, as in PostgreSQL: NULL would read as "no object"
+      if (table == null && index == null)
+        return Integer.toUnsignedString(oid);
+      final String schema = context.searchPathSkips() ? context.schema() + "." : "";
+      // the name of an index is quoted as an identifier needs it, a keyword too
+      if (index != null)
+        return schema + PostgresCatalogIndexes.quoteIdentifier(index.name());
+      return schema.isEmpty() ? table : schema + ObjectText.printed(table);
+    }
+
+    /** {@code regnamespace}: the OID of the schema of a name, and the name of an OID, as {@link #regClass} reads either. */
+    private static Object regNamespace(final List<Object> arguments, final Context context) {
+      if (arguments.size() != 1)
+        return PostgresCatalogExpression.UNKNOWN;
+      final Object value = arguments.get(0);
+      if (value == null || value == PostgresCatalogExpression.UNKNOWN)
+        return value;
+      if (value instanceof Number oid)
+        return switch (oid.intValue()) {
+          case SCHEMA_OID -> context.schema();
+          case INFORMATION_SCHEMA_OID -> "information_schema";
+          case PostgresTypeCatalog.PG_CATALOG_OID -> "pg_catalog";
+          default -> Integer.toUnsignedString(oid.intValue());
+        };
+      final String written = PostgresCatalogExpression.asString(value).trim();
+      // the OID 0 and a number, as regclass reads them
+      if ("-".equals(written))
+        return 0;
+      if (isDigits(written))
+        try {
+          return Integer.valueOf(written);
+        } catch (final NumberFormatException e) {
+          return null;
+        }
+      final String name = written.length() > 1 && written.startsWith("\"") && written.endsWith("\"") ?
+          written.substring(1, written.length() - 1) : written.toLowerCase(Locale.ENGLISH);
+      if ("pg_catalog".equals(name))
+        return PostgresTypeCatalog.PG_CATALOG_OID;
+      if ("information_schema".equals(name))
+        return INFORMATION_SCHEMA_OID;
+      if (name.equals(context.schema()))
+        return SCHEMA_OID;
+      throw new PostgreSQLEvaluationException("3F000", "schema \"" + name + "\" does not exist");
     }
 
     /**
      * {@code regtype}: the same two directions as {@link #regClass}, over the types this protocol can
      * produce. {@code atttypid::regtype} is how a client prints a column's type; {@code 'int4'::regtype} is
      * how it names one to filter by.
+     * <p>
+     * A statement of the {@code postgresql} language reads the name of a row type as PostgreSQL does (fork issue #867): the schema
+     * of the tables and quotes leave out the SQL spellings of the built-in types, and a name without the schema finds no row type
+     * that the {@code search_path} leaves out, which the cast ({@code required}) refuses with {@code 42704}. A connection of another
+     * language is refused nothing.
      */
-    private static Object regType(final List<Object> arguments, final Context context) {
+    private static Object regType(final List<Object> arguments, final Context context, final boolean required) {
       if (arguments.size() != 1)
         return PostgresCatalogExpression.UNKNOWN;
 
@@ -4412,7 +6440,8 @@ public class PostgresCatalog {
         return value;
 
       if (value instanceof Number oid)
-        return typeNamed(oid.intValue(), context);
+        // a negative one is an OID above the int range, which names no type and prints as the unsigned number
+        return oid.intValue() < 0 ? Integer.toUnsignedString(oid.intValue()) : typeNamed(oid.intValue(), context);
 
       final String written = PostgresCatalogExpression.asString(value).trim();
       if (isDigits(written))
@@ -4422,13 +6451,139 @@ public class PostgresCatalog {
           return null;
         }
 
-      final String name = unqualify(written);
+      // the OID 0, as PostgreSQL reads it
+      if ("-".equals(written))
+        return 0;
+      // a connection of another language: a type of the protocol or a type of the schema, and no error
+      if (!context.relational) {
+        final String name = unqualify(written);
+        final PostgresType type = PostgresType.byName(name);
+        if (type != null)
+          return type.code;
+        // the row type of a relation is a type of the same name (issue #10873)
+        final DocumentType relation = context.typeNamed(name);
+        return relation == null ? null : rowTypeOidOf(relation.getName());
+      }
+
+      // a text that is no type name to the parser of the language answers no row: PostgreSQL may still read it
+      // read once for a statement, not once for each row it looks at
+      final TypeName read = context.typeNames.computeIfAbsent(written, w -> Optional.ofNullable(StatementParser.parseTypeName(w)))
+          .orElse(null);
+      if (read == null || read.name().size() > 2)
+        return null;
+      final String schema = read.name().size() == 2 ? read.name().getFirst() : null;
+      final String name = read.name().getLast();
+      final boolean array = read.arrayDimensions() > 0;
+      final boolean ofTables = context.schema().equals(schema);
+
+      // pg_catalog is searched first, and PostgreSQL has pgvector's type in public. The parser gives the catalog's own name for
+      // an SQL spelling that is not quoted, so a name is compared as it stands
       final PostgresType type = PostgresType.byName(name);
-      if (type != null)
-        return type.code;
-      // the row type of a relation is a type of the same name (issue #10873)
-      final DocumentType relation = context.typeNamed(name);
-      return relation == null ? null : rowTypeOidOf(relation.getName());
+      if (type != null && type.typeName.equals(name) && (type == PostgresType.VECTOR ?
+          ofTables || schema == null && !context.searchPathSkips() :
+          schema == null || "pg_catalog".equals(schema)) && !(array && type.isArrayType()))
+        return !array ? type.code : type.arrayCode == 0 ? null : (Object) type.arrayCode;
+
+      final boolean quoted = written.indexOf('"') >= 0;
+      Integer own = schema == null || ofTables ? ownTypeOid(name, quoted, context) : null;
+      // the array type of a type of the tables under its own name (fork issue #952)
+      boolean ownIsArray = false;
+      if (own == null && name.startsWith("_") && (schema == null || ofTables)) {
+        final Integer element = elementOfArrayName(name, quoted, context);
+        if (element != null) {
+          own = arrayTypeOidOf(element);
+          ownIsArray = true;
+        }
+      }
+      // PostgreSQL has no array of an array type
+      if (own != null && !(array && ownIsArray) && (ofTables || !context.searchPathSkips()))
+        return array ? arrayTypeOidOf(own) : own;
+      // as the cast of PostgreSQL, and unlike to_regtype (fork issue #927), also for a type that the search_path leaves out
+      if (required && schema != null && !ofTables && !"pg_catalog".equals(schema) && !"information_schema".equals(schema))
+        throw new PostgreSQLEvaluationException("3F000", "schema \"" + schema + "\" does not exist");
+      // PostgreSQL has no array of an array type
+      if (required && (own != null || array && name.startsWith("_") || !mayBeTypeOfPostgreSQL(schema, name)))
+        throw new PostgreSQLEvaluationException("42704",
+            "type \"" + (schema == null ? name : schema + "." + name) + (array ? "[]" : "") + "\" does not exist");
+      return null;
+    }
+
+    /**
+     * The OID of the row type of the table or view of this name, or of the enum type, {@code null} without one. The row type of a
+     * relation is a type of the same name (issue #10873). The exact name comes first; a name that is not quoted then finds the
+     * only one that differs in case.
+     */
+    private static Integer ownTypeOid(final String name, final boolean quoted, final Context context) {
+      final DocumentType table = context.typeNamed(name);
+      if (table != null && table.getName().equals(name))
+        return rowTypeOidOf(name);
+      final List<Integer> inAnotherCase = new ArrayList<>(1);
+      if (table != null)
+        inAnotherCase.add(rowTypeOidOf(table.getName()));
+      for (final Views view : relationalViews(context)) {
+        if (view.name().equals(name))
+          return rowTypeOidOf(name);
+        if (view.name().equalsIgnoreCase(name))
+          inAnotherCase.add(rowTypeOidOf(view.name()));
+      }
+      for (final EnumTypes enumType : relationalEnums(context)) {
+        if (enumType.name().equals(name))
+          return enumTypeOidOf(name);
+        if (enumType.name().equalsIgnoreCase(name))
+          inAnotherCase.add(enumTypeOidOf(enumType.name()));
+      }
+      // two tables that differ only in case answer nothing, and so no third type beside them
+      if (table == null && context.typesByFoldedName != null && context.typesByFoldedName.containsKey(name.toLowerCase(Locale.ENGLISH)))
+        return null;
+      return !quoted && inAnotherCase.size() == 1 ? inAnotherCase.getFirst() : null;
+    }
+
+    /**
+     * The OID of the type of the schema whose array type has {@code name} (fork issue #952), {@code null} without one: the name that
+     * {@code pg_type} lists, or for one in another case the name with one underscore ahead of that of the type.
+     */
+    private static Integer elementOfArrayName(final String name, final boolean quoted, final Context context) {
+      final String element = elementsByArrayName(context).get(name);
+      return element != null ? ownTypeOid(element, true, context) : ownTypeOid(name.substring(1), quoted, context);
+    }
+
+    // built once for a statement (fork issue #993): a cast asks for each row, and to build it reads every type of the schema
+    private static Map<String, String> elementsByArrayName(final Context context) {
+      if (context.elementsByArrayName == null) {
+        final Runnable hook = TEST_ARRAY_NAMES_BUILD;
+        if (hook != null)
+          hook.run();
+        final Set<String> elements = new HashSet<>();
+        for (final DocumentType type : sortedTypes(context))
+          elements.add(type.getName());
+        for (final Views view : relationalViews(context))
+          elements.add(view.name());
+        for (final EnumTypes type : relationalEnums(context))
+          elements.add(type.name());
+        final Map<String, String> byArrayName = new HashMap<>();
+        ArrayTypeNames.of(elements).forEach((element, arrayName) -> byArrayName.put(arrayName, element));
+        context.elementsByArrayName = byArrayName;
+      }
+      return context.elementsByArrayName;
+    }
+
+    /**
+     * Whether PostgreSQL may have a type of this name that this catalog has no row for, which is no error. The relations of its
+     * catalog have row types, and which names of {@code information_schema} are types is not listed here.
+     */
+    private static boolean mayBeTypeOfPostgreSQL(final String schema, final String name) {
+      if ("information_schema".equals(schema))
+        return true;
+      // the name of an array type
+      final String element = name.startsWith("_") ? name.substring(1) : name;
+      // pgvector's, in public: its name without the schema is found above unless the search_path leaves public out
+      if ("vector".equals(element) && !name.equals(element))
+        return schema == null || "public".equals(schema);
+      if (schema != null && !"pg_catalog".equals(schema))
+        return false;
+      final PostgresType type = PostgresType.byName(element);
+      return POSTGRESQL_TYPE_NAMES.contains(element) || element.startsWith("pg_")
+          || type != null && type != PostgresType.VECTOR && type.typeName.equals(element);
     }
 
     /**
@@ -4454,8 +6609,14 @@ public class PostgresCatalog {
 
     /** The name of a relation's row type as {@code format_type} and {@code regtype} print it, or null for an OID that is none. */
     private static String rowTypeName(final int oid, final Context context) {
-      final String relation = context.rowTypeNamed(oid);
-      return relation == null ? null : PostgresCatalogIndexes.quoteIdentifier(relation);
+      String relation = context.rowTypeNamed(oid);
+      final boolean array = relation == null;
+      if (array)
+        relation = context.elementOfArrayTypeNamed(oid);
+      if (relation == null)
+        return null;
+      final String printed = PostgresCatalogIndexes.quoteIdentifier(relation) + (array ? "[]" : "");
+      return context.searchPathSkips() ? context.schema() + "." + printed : printed;
     }
 
     /**

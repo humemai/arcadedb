@@ -1,0 +1,14 @@
+# The statements in this file are from PostgreSQL's regression tests, tag REL_18_7; ATTRIBUTIONS.md has the notice.
+#
+# SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+# SPDX-FileCopyrightText: 1996-2026 PostgreSQL Global Development Group
+# SPDX-FileCopyrightText: 1994 The Regents of the University of California
+# SPDX-License-Identifier: Apache-2.0 AND PostgreSQL
+file	line	statement
+tsrf	153	SELECT DISTINCT ON (g) a, b, generate_series(1,3) g\nFROM (VALUES (3, 2), (3,1), (1,1), (1,4), (5,3), (5,1)) AS t(a, b);
+window	484	select x, y,\n       first_value(y) over w,\n       last_value(y) over w\nfrom\n  (select x, x as y from generate_series(1,5) as x\n   union all select null, 42\n   union all select null, 43) ss\nwindow w as\n  (order by x desc nulls first range between 2 preceding and 2 following);
+window	986	select first_value(salary) over(order by enroll_date groups between 1 preceding and 1 following),\n\tlead(salary) over(order by enroll_date groups between 1 preceding and 1 following),\n\tnth_value(salary, 1) over(order by enroll_date groups between 1 preceding and 1 following),\n\tsalary, enroll_date from empsalary;
+window	991	select last_value(salary) over(order by enroll_date groups between 1 preceding and 1 following),\n\tlag(salary) over(order by enroll_date groups between 1 preceding and 1 following),\n\tsalary, enroll_date from empsalary;
+window	995	select first_value(salary) over(order by enroll_date groups between 1 following and 3 following\n\texclude current row),\n\tlead(salary) over(order by enroll_date groups between 1 following and 3 following exclude ties),\n\tnth_value(salary, 1) over(order by enroll_date groups between 1 following and 3 following\n\texclude ties),\n\tsalary, enroll_date from empsalary;
+window	1002	select last_value(salary) over(order by enroll_date groups between 1 following and 3 following\n\texclude group),\n\tlag(salary) over(order by enroll_date groups between 1 following and 3 following exclude group),\n\tsalary, enroll_date from empsalary;
+window	1415	SELECT * FROM\n  (SELECT *,\n          count(salary) OVER (PARTITION BY depname || '') c1, -- w1\n          row_number() OVER (PARTITION BY depname) rn, -- w2\n          count(*) OVER (PARTITION BY depname) c2, -- w2\n          count(*) OVER (PARTITION BY '' || depname) c3, -- w3\n          ntile(2) OVER (PARTITION BY depname) nt -- w2\n   FROM empsalary\n) e WHERE rn <= 1 AND c1 <= 3 AND nt < 2;

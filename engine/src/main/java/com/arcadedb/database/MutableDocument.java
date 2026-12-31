@@ -80,6 +80,10 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
   private   String              undecodableContent;
   // What the running transaction accounts this record for, see TransactionHeap: it means nothing once that transaction ended
   int                           transactionHeap;
+  // queued for the commit when a savepoint was set: the next access shows it to the journal before the caller can change it
+  private   boolean             watchedBySavepoint;
+  // queued for the commit by a call made outside any statement: the caller has the object, and may have things taken from it
+  private   boolean             heldByCaller;
 
   protected MutableDocument(final Database database, final DocumentType type, final RID rid) {
     super(database, type, rid, null);
@@ -198,6 +202,8 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
   }
 
   public MutableDocument fromMap(final Map<String, Object> map) {
+    if (watchedBySavepoint)
+      showToSavepoint();
     this.map = new LinkedHashMap<>(map.size());
     // AN EXPLICIT OVERWRITE OF THE WHOLE CONTENT: WHAT COULD NOT BE READ IS REPLACED ON PURPOSE
     this.undecodableContent = null;
@@ -761,6 +767,8 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
 
   @Override
   public void reload() {
+    if (watchedBySavepoint)
+      showToSavepoint();
     dirty = false;
     // #11751: the content is replaced by what the page holds, which is not what the last save() brought the indexes to when this record
     // is queued for the commit: the commit compares the two
@@ -838,7 +846,36 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
     }
   }
 
+  void watchForSavepoint() {
+    watchedBySavepoint = true;
+  }
+
+  void markHeldByCaller() {
+    heldByCaller = true;
+  }
+
+  /**
+   * Whether the caller may change the record without touching it again: it has the object, and the content has something that can
+   * be taken out of it and changed in place.
+   */
+  boolean canChangeUnseen() {
+    if (heldByCaller && map != null)
+      for (final Object value : map.values())
+        if (value instanceof Collection<?> || value instanceof Map<?, ?> || value instanceof EmbeddedDocument || (value != null
+            && value.getClass().isArray()))
+          return true;
+    return false;
+  }
+
+  private void showToSavepoint() {
+    final TransactionContext tx = ((DatabaseInternal) database).getTransactionIfExists();
+    if (tx != null)
+      tx.keepForSavepoint(this);
+  }
+
   protected void checkForLazyLoadingProperties() {
+    if (watchedBySavepoint)
+      showToSavepoint();
     if (this.map == null) {
       if (buffer == null) {
         if (this instanceof EmbeddedDocument)
@@ -916,10 +953,14 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
   }
 
   protected Object convertValueToSchemaType(final String name, final Object value, final DocumentType type) {
-    if (value == null || value == JSONObject.NULL)
+    if (value == null)
       return null;
 
     final Property property = type.getPolymorphicPropertyIfExists(name);
+    // the JSON null is a value of a JSON property, and a missing value everywhere else
+    if (value == JSONObject.NULL)
+      return property != null && property.getType() == Type.JSON ? value : null;
+
     if (property != null) {
       // A TIMESERIES column is converted once, by ColumnDefinition.storableValue at the append, the contract every ingestion
       // surface shares: converting it here first would hand that contract a value already coerced to the declared class
@@ -1148,6 +1189,10 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
     final Object explicitType = CollectionUtils.getOrNullIfKeyRefused(map, TYPE_PROPERTY);
 
     final Property property = type != null ? type.getPolymorphicPropertyIfExists(propertyName) : null;
+    // a JSON object with a "@type" key is a JSON value, not an embedded document
+    if (property != null && property.getType() == Type.JSON)
+      return map;
+
     final boolean embeddedProperty = property != null && property.getType() == Type.EMBEDDED;
     final String ofType = embeddedProperty ? property.getOfType() : null;
 

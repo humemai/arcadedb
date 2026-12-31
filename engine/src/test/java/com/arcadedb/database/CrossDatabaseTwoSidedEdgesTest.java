@@ -37,7 +37,9 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.ForeignKey;
 import com.arcadedb.schema.LocalSchema;
+import com.arcadedb.schema.Schema;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.FailPoints;
@@ -418,6 +420,80 @@ class CrossDatabaseTwoSidedEdgesTest {
     assertThat(orders.countType("Contains", true)).isZero();
     orders.transaction(() -> assertThat(order.asVertex().countEdges(Vertex.DIRECTION.OUT)).isZero());
     assertThat(products.countType("Product", true)).isZero();
+  }
+
+  @ParameterizedTest
+  @CsvSource({ "false,false", "true,false", "true,true" })
+  void aListenerCanDeleteAnotherEdgeAlreadyScheduledForDeletion(final boolean interrupt, final boolean differentVertex) {
+    registerPropertyNames();
+    final RID first = connect("quantity", 1);
+    final RID second;
+    final AtomicReference<RID> other = new AtomicReference<>();
+    if (differentVertex) {
+      products.transaction(() -> other.set(products.newVertex("Product").save().getIdentity()));
+      final RID destination = DatabaseLinks.newRID(orders, "products", other.get());
+      final AtomicReference<RID> linked = new AtomicReference<>();
+      orders.transaction(() -> linked.set(order.asVertex().newEdge("Contains", destination, "quantity", 2).getIdentity()));
+      second = linked.get();
+    } else
+      second = connect("quantity", 2);
+    final AtomicInteger calls = new AtomicInteger();
+    final BeforeRecordDeleteListener deleteOther = record -> {
+      if (calls.getAndIncrement() == 0)
+        (first.equals(record.getIdentity()) ? second : first).asEdge(true).delete();
+      return true;
+    };
+    orders.getSchema().getType("Contains").getEvents().registerListener(deleteOther);
+    try {
+      if (interrupt)
+        failAt(FailPoints.COMMIT_BEFORE_WAL, 2);
+      final Database.TransactionScope delete = () -> {
+        bike.asVertex().delete();
+        if (differentVertex)
+          other.get().asVertex().delete();
+      };
+      if (interrupt)
+        assertThatThrownBy(() -> products.transaction(delete, false, 1)).isInstanceOf(LinkedCommitIncompleteException.class);
+      else
+        products.transaction(delete);
+      if (interrupt) {
+        FailPoints.disarmAll();
+        assertThat(pendingNotes(products)).isPositive();
+        assertThat(calls.getAndSet(0)).isEqualTo(2);
+        assertThat(LinkedCommit.settleInterrupted((DatabaseInternal) products, 0)).isTrue();
+        assertThat(pendingNotes(products)).isZero();
+      }
+    } finally {
+      FailPoints.disarmAll();
+      orders.getSchema().getType("Contains").getEvents().unregisterListener(deleteOther);
+    }
+    assertThat(calls.get()).isEqualTo(2);
+    assertThat(orders.countType("Contains", true)).isZero();
+    assertThat(products.countType("Product", true)).isZero();
+  }
+
+  /** Deleting the bike removes its edge in orders, which would cascade to another edge in a third database. */
+  @Test
+  void aCascadeWhileApplyingALinkedDeleteRollsBackBothEdges() {
+    withMakers((makers, maker) -> {
+      final var parent = orders.getSchema().getType("Contains");
+      parent.createProperty("id", Integer.class);
+      parent.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, "id");
+      final var child = orders.getSchema().createEdgeType("DependsOn");
+      child.createProperty("pid", Integer.class);
+      child.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "pid");
+      child.setCustomValue(ForeignKey.CUSTOM_KEY, ForeignKey.toJson(List.of(new ForeignKey("edge_key", List.of("pid"),
+          "Contains", List.of("id"), ForeignKey.Action.CASCADE, ForeignKey.Action.NO_ACTION, ForeignKey.Deferral.NOT_DEFERRABLE))));
+      final RID edge = connect("id", 1);
+      final RID linkedMaker = DatabaseLinks.newRID(orders, "makers", maker);
+      orders.transaction(() -> order.asVertex().newEdge("DependsOn", linkedMaker, "pid", 1));
+
+      assertThatThrownBy(() -> products.transaction(() -> bike.asVertex().delete()))
+          .hasStackTraceContaining("Cannot delete another linked edge");
+      assertConnected(orders, products, edge);
+      orders.transaction(() -> assertThat(order.asVertex().countEdges(Vertex.DIRECTION.OUT, "DependsOn")).isEqualTo(1));
+      makers.transaction(() -> assertThat(maker.asVertex().countEdges(Vertex.DIRECTION.IN, "DependsOn")).isEqualTo(1));
+    });
   }
 
   @Test
@@ -1187,6 +1263,35 @@ class CrossDatabaseTwoSidedEdgesTest {
     if (orders.isTransactionActive())
       orders.rollback();
     assertThat(orders.countType("Contains", true)).isEqualTo(pointers(products).size()).isZero();
+  }
+
+  /** A cascade at commit can owe the other database a deletion of the edge or of its incoming pointer. */
+  @ParameterizedTest
+  @ValueSource(booleans = { true, false })
+  void aCascadeAtCommitCannotAddTheFirstLinkedChange(final boolean source) {
+    final Database db = source ? orders : products;
+    final RID child = source ? order : bike;
+    final var parentType = db.getSchema().createDocumentType("Parent");
+    parentType.createProperty("id", Integer.class);
+    parentType.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, "id");
+    final var childType = db.getSchema().getType(source ? "Order" : "Product");
+    childType.createProperty("pid", Integer.class);
+    childType.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "pid");
+    childType.setCustomValue(ForeignKey.CUSTOM_KEY, ForeignKey.toJson(List.of(new ForeignKey("parent_key", List.of("pid"),
+        "Parent", List.of("id"), ForeignKey.Action.CASCADE, ForeignKey.Action.NO_ACTION, ForeignKey.Deferral.NOT_DEFERRABLE))));
+    db.transaction(() -> {
+      db.newDocument("Parent").set("id", 1).save();
+      child.asVertex().modify().set("pid", 1).save();
+    });
+    final RID edge = connect("quantity", 3);
+
+    db.begin();
+    db.command("sql", "DELETE FROM Parent").close();
+    assertThatThrownBy(db::commit).hasStackTraceContaining("changed edges into a linked database");
+    assertThat(db.isTransactionActive()).isFalse();
+    assertThat(db.countType("Parent", true)).isEqualTo(1);
+    assertThat(db.countType(childType.getName(), true)).isEqualTo(1);
+    assertConnected(orders, products, edge);
   }
 
   /** {@code @in} of an edge of a bidirectional type moves to a linked vertex through its property. */

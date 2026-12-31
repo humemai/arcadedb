@@ -27,6 +27,7 @@ import com.arcadedb.database.UserCodeNesting;
 import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.RunningQuery;
+import com.arcadedb.query.postgresql.SessionState;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.security.SecurityDatabaseUser;
 
@@ -142,6 +143,9 @@ public class DatabaseAsyncCommand extends DatabaseAsyncAbstractTask {
     if (dbContext != null)
       dbContext.setCurrentUser(requestUser);
     final int previousNesting = UserCodeNesting.resume(nesting);
+    // A command begins with no session of the postgresql language, whichever thread runs it. That thread may be the caller's own
+    // (caller-runs), so its session is put aside and given back, not dropped (fork issue #752)
+    final SessionState previousSession = SessionState.suspend();
 
     // The protocol and the trace of the request that submitted the command are bound the same way, and put back afterwards: the
     // worker thread runs the commands of every protocol
@@ -202,16 +206,20 @@ public class DatabaseAsyncCommand extends DatabaseAsyncAbstractTask {
 
       notifyError(e);
     } finally {
-      // The nesting, the principal and the protocol first, and the tracing scope last and on its own: nothing that fails while the
+      // The session, the nesting, the principal and the protocol first, and the tracing scope last and on its own: nothing that fails while the
       // optional tracing context is detached may leave the submitter's principal or protocol on a thread the next task reuses
       // (GHSA-5j4x-3jfw-8xv3)
       try {
-        UserCodeNesting.exit(previousNesting);
-        if (dbContext != null)
-          dbContext.setCurrentUser(previousUser);
-        ProtocolContext.set(previousProtocol);
+        SessionState.resume(previousSession);
       } finally {
-        tracingScope.close();
+        try {
+          UserCodeNesting.exit(previousNesting);
+          if (dbContext != null)
+            dbContext.setCurrentUser(previousUser);
+          ProtocolContext.set(previousProtocol);
+        } finally {
+          tracingScope.close();
+        }
       }
     }
   }

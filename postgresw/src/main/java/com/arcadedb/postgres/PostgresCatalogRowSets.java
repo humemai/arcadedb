@@ -183,6 +183,8 @@ final class PostgresCatalogRowSets {
     if (values.isEmpty())
       return null;
     long integral = 0;
+    // what of the integer sum no longer fits in a long: PostgreSQL's sum of a bigint is numeric and does not overflow
+    BigInteger carried = BigInteger.ZERO;
     double real = 0;
     boolean allIntegral = true;
     for (final Object value : values) {
@@ -190,13 +192,25 @@ final class PostgresCatalogRowSets {
         return PostgresCatalogExpression.UNKNOWN;
       if (number instanceof Double || number instanceof Float || number instanceof BigDecimal)
         allIntegral = false;
-      else
-        integral += number.longValue();
+      else {
+        final long next = number.longValue();
+        final long total = integral + next;
+        if (((integral ^ total) & (next ^ total)) < 0) {
+          carried = carried.add(BigInteger.valueOf(integral));
+          integral = next;
+        } else
+          integral = total;
+      }
       real += number.doubleValue();
     }
     if ("avg".equals(name))
       return real / values.size();
-    return allIntegral ? (Object) integral : (Object) real;
+    if (!allIntegral)
+      return real;
+    if (carried.signum() == 0)
+      return integral;
+    final BigInteger sum = carried.add(BigInteger.valueOf(integral));
+    return sum.bitLength() < 64 ? (Object) sum.longValue() : new BigDecimal(sum);
   }
 
   /**
@@ -251,6 +265,25 @@ final class PostgresCatalogRowSets {
     return d == Math.rint(d) && !Double.isInfinite(d) && Math.abs(d) < 9.0E15 ? (Object) (long) d : (Object) d;
   }
 
+  /**
+   * Integers and decimals compare exactly: a double cannot tell neighbouring bigint values apart, nor the sums of them.
+   */
+  static int compareNumbers(final Number left, final Number right) {
+    if (isIntegral(left) && isIntegral(right))
+      return Long.compare(left.longValue(), right.longValue());
+    if (isExact(left) && isExact(right))
+      return new BigDecimal(left.toString()).compareTo(new BigDecimal(right.toString()));
+    return Double.compare(left.doubleValue(), right.doubleValue());
+  }
+
+  private static boolean isIntegral(final Number number) {
+    return number instanceof Long || number instanceof Integer || number instanceof Short || number instanceof Byte;
+  }
+
+  private static boolean isExact(final Number number) {
+    return isIntegral(number) || number instanceof BigDecimal || number instanceof BigInteger;
+  }
+
   @SuppressWarnings({ "unchecked", "rawtypes" })
   static int compareValues(final Object left, final Object right) {
     if (left == null && right == null)
@@ -261,7 +294,7 @@ final class PostgresCatalogRowSets {
     if (right == null)
       return -1;
     if (left instanceof Number l && right instanceof Number r)
-      return Double.compare(l.doubleValue(), r.doubleValue());
+      return compareNumbers(l, r);
     if (left instanceof Comparable && left.getClass() == right.getClass())
       return ((Comparable) left).compareTo(right);
     return String.valueOf(left).compareTo(String.valueOf(right));

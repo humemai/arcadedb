@@ -2083,7 +2083,7 @@ public class ArcadeDBServer {
   }
 
   /** The instance registered under {@code databaseName}, open or not, or {@code null}: never opens anything. */
-  ServerDatabase getRegisteredDatabase(final String databaseName) {
+  public ServerDatabase getRegisteredDatabase(final String databaseName) {
     return databases.get(databaseName);
   }
 

@@ -36,6 +36,8 @@ public class ValidationException extends ArcadeDBException {
     MANDATORY,
     /** A NOTNULL property set to {@code null}. */
     NOT_NULL,
+    /** A check constraint of the type that the record does not meet, see {@link CheckConstraintException}. */
+    CHECK,
     /** A value under the property's MIN: a number, a date, or the size of a string, a collection or a binary. */
     MIN,
     /** A value over the property's MAX, except the length of a string or a binary, which is {@link #MAX_LENGTH}. */
@@ -49,7 +51,11 @@ public class ValidationException extends ArcadeDBException {
     /** A value of a type the property does not take: another type, a link to another type, an embedded document of another type. */
     TYPE,
     /** A string holding a character the storage charset cannot encode. */
-    ENCODING;
+    ENCODING,
+    /** A foreign key, see {@link ForeignKeyException}. */
+    FOREIGN_KEY,
+    /** A number with more digits than the precision and scale of its property allow, see {@code TypeModifier}. */
+    OUT_OF_RANGE;
 
     /**
      * Whether the refusal is a rule the schema declares on the property, which a protocol with a code for a violated constraint

@@ -765,10 +765,10 @@ class PostgresProtocolIT extends PostgresWireProtocolTestBase {
     }
   }
 
-  // ==================== Savepoint Tests (Ignored) ====================
+  // ==================== Savepoint Tests ====================
 
   @Test
-  void savepointIgnored() throws Exception {
+  void savepointInABlock() throws Exception {
     try (var conn = getConnection()) {
       conn.setAutoCommit(false);
       try (var st = conn.createStatement()) {
@@ -779,7 +779,7 @@ class PostgresProtocolIT extends PostgresWireProtocolTestBase {
         st.execute("COMMIT");
       }
     }
-    // Should complete without error (savepoint is ignored)
+    // Should complete without error
   }
 
   // ==================== Flush Command Tests ====================

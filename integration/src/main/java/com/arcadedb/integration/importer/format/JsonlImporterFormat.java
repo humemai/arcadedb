@@ -31,6 +31,7 @@ import com.arcadedb.database.MutableEmbeddedDocument;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.database.async.AsyncQuiesce;
 import com.arcadedb.database.bucketselectionstrategy.PartitionedBucketSelectionStrategy;
 import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.graph.MutableVertex;
@@ -744,6 +745,19 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
     };
   }
 
+  /**
+   * Links a type to a super type it had when it was exported. A database written before fork issue #642 can hold two type
+   * modifiers for one property in a hierarchy; it opens, so its export has to import.
+   */
+  private void linkExportedSuperType(final DatabaseInternal database, final DocumentType type, final String parent) {
+    if (type instanceof LocalDocumentType local)
+      try (final AsyncQuiesce paused = database.quiesceAsync()) {
+        local.putBack(() -> local.addSuperType(parent));
+      }
+    else
+      type.addSuperType(parent);
+  }
+
   private void loadSchema(DatabaseInternal database,
       ImporterContext context,
       ImporterSettings settings,
@@ -889,8 +903,11 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
               .toList()
               .stream()
               .map(Object::toString)
-              .forEach(docType::addSuperType);
+              .forEach(parent -> linkExportedSuperType(database, docType, parent));
         });
+
+    // fork issue #978: built once the types have their custom values, which say what type a column of a condition is
+    final List<Runnable> partialIndexes = new ArrayList<>();
 
     // Add indexes
     types.keySet()
@@ -931,7 +948,19 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
                   return;
                 }
 
-                var typeIndex = docType.getOrCreateTypeIndex(idxType, idx.getBoolean("unique"), idxFields);
+                // fork issue #978: a partial index is known by its name, and its condition is part of its definition
+                if (idx.has("where")) {
+                  partialIndexes.add(() -> loadPartialIndex(database, databaseSchema, typeName, idxFields, idx));
+                  return;
+                }
+
+                // fork issue #982: the rule of a unique key over NULLs is part of its definition
+                var typeIndex = idx.getBoolean("nullsDistinct", false) ?
+                    databaseSchema.buildTypeIndex(typeName, idxFields)
+                        .withNullsDistinct(database.getWrappedDatabaseInstance().canPublishIndexRules())
+                        .withType(idxType).withUnique(idx.getBoolean("unique"))
+                        .withIgnoreIfExists(true).create() :
+                    docType.getOrCreateTypeIndex(idxType, idx.getBoolean("unique"), idxFields);
                 typeIndex.setNullStrategy(NULL_STRATEGY.valueOf(idx.getString("nullStrategy")));
               });
 
@@ -990,6 +1019,8 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
                 docType.setCustomValue(key, custom.get(key));
           }
         });
+
+    partialIndexes.forEach(Runnable::run);
 
     // The bucket-selection strategy goes LAST, for the reason LocalSchema's own loader puts it last: a
     // PARTITIONED strategy binds to an index, so it can only be restored once the indexes above exist. Losing it
@@ -1443,6 +1474,19 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
     builder.withFreshCorpusCounters();
     builder.withIgnoreIfExists(true);
     builder.create();
+  }
+
+  /** One entry per bucket describes the same partial index: the first makes it, under its own name. */
+  private void loadPartialIndex(final DatabaseInternal database, final Schema databaseSchema, final String typeName, final String[] fields,
+      final JSONObject idx) {
+    final String name = idx.getString("typeIndexName");
+    if (databaseSchema.existsIndex(name))
+      return;
+    database.getWrappedDatabaseInstance().checkPartialIndexCanBePublished();
+    databaseSchema.buildTypeIndex(typeName, fields)
+        .withNullsDistinct(idx.getBoolean("nullsDistinct", false) && database.getWrappedDatabaseInstance().canPublishIndexRules())
+        .withCondition(idx.getString("where")).withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(true).withIndexName(name)
+        .create().setNullStrategy(NULL_STRATEGY.valueOf(idx.getString("nullStrategy")));
   }
 
   /**

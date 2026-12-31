@@ -1,0 +1,11 @@
+                                                 List of databases
+    Name    | Owner | Encoding | Locale Provider |  Collate   |   Ctype    | Locale | ICU Rules | Access privileges 
+------------+-------+----------+-----------------+------------+------------+--------+-----------+-------------------
+ postgres   | root  | UTF8     | libc            | en_US.utf8 | en_US.utf8 |        |           | 
+ postgresdb | root  | UTF8     | libc            | en_US.utf8 | en_US.utf8 |        |           | 
+ template0  | root  | UTF8     | libc            | en_US.utf8 | en_US.utf8 |        |           | =c/root          +
+            |       |          |                 |            |            |        |           | root=CTc/root
+ template1  | root  | UTF8     | libc            | en_US.utf8 | en_US.utf8 |        |           | =c/root          +
+            |       |          |                 |            |            |        |           | root=CTc/root
+(4 rows)
+

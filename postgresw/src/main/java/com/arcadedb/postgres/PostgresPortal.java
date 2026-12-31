@@ -22,6 +22,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.query.RunningQuery;
+import com.arcadedb.query.postgresql.plan.PostgreSQLResultSet;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.SuspendedCursor;
@@ -41,8 +42,41 @@ public class PostgresPortal {
    * SET between the Parse and an Execute does not change what a text already received means.
    */
   boolean                          standardConformingStrings = true;
+  /** Where {@link #query} starts in the text the client sent: what a {@code {language}} marker took off the front (fork issue #12). */
+  public int                       queryOffset          = 0;
+  /**
+   * What the {@code postgresql} language said about the answer of this portal when it ran, which no row carries: the label and the
+   * type of every column, whether the statement answers with a command tag alone, and the number of rows it changed. Null until the
+   * portal has run, and for every other language.
+   */
+  public List<PostgreSQLResultSet.Column> languageColumns;
+  /** Where each of those columns comes from, by its key in {@link #columns}: table OID and column number (fork issue #425). */
+  public Map<String, int[]>        columnOrigins;
+  // the columns of the postgresql language that a Describe planned, null when none did
+  public List<PostgreSQLResultSet.Column> plannedColumns;
+  // of a prepared statement: whether it casts to regclass or regtype, null until asked
+  public Boolean                   castsToObjectType;
+  public boolean                   languageRowless      = false;
+  /** True for the answer of a query, which keeps its rows itself (fork issue #698): see {@link PostgresLanguageAnswer#isQuery()}. */
+  public boolean                   languageQuery        = false;
+  public long                      languageAffected     = 0;
   public Statement                 sqlStatement;
   public List<Long>                parameterTypes;
+  /**
+   * On a prepared-statement template: by their index, the parameters declared as the array of an enum type, whose entry in
+   * {@link #parameterTypes} is 0, {@code null} for none (fork issues #994 and #999).
+   */
+  public Map<Integer, EnumArrayParameter> enumArrayParameters;
+
+  /** The enum type of the elements of a parameter, and the OID of the array type that the client declared. */
+  public record EnumArrayParameter(String type, long oid) {
+  }
+  /**
+   * On a prepared-statement template of the {@code postgresql} language: for each parameter the type OID the language inferred, 0
+   * where it inferred none the wire can announce (fork issue #67). It stands in only for a parameter whose entry in
+   * {@link #parameterTypes} is 0. Null until the statement has been described.
+   */
+  public List<Long>                inferredParameterTypes;
   public List<Integer>             parameterFormats;
   public List<Object>              parameterValues;
   public List<Integer>             resultFormats;
@@ -70,6 +104,11 @@ public class PostgresPortal {
    * one ever happened.
    */
   public boolean                   columnsDescribed     = false;
+  /**
+   * How many schema changes the database had seen when {@link #columns} were named for a statement of the {@code postgresql}
+   * language: with another count the statement may have other columns by now (fork issue #841).
+   */
+  public long                      describedAtSchema    = -1;
   /**
    * True when a {@code Describe('S')} of this statement answered {@code NoData}: a promise that its portals return no
    * result set, which {@code executeCommand()} must keep, because a DataRow is only legal after a RowDescription and
@@ -134,6 +173,12 @@ public class PostgresPortal {
    * applied with it at Execute (issue #8273). Null for a plain BEGIN and for every other statement.
    */
   public Database.TRANSACTION_ISOLATION_LEVEL isolationLevel;
+  /** True for a {@code BEGIN READ ONLY}, recorded next to {@link #transactionControl} and applied with it at Execute. */
+  public boolean                   transactionReadOnly  = false;
+  /** The name a {@code SAVEPOINT}, {@code RELEASE} or {@code ROLLBACK TO} gives, recorded next to {@link #transactionControl}. */
+  public String                    savepointName;
+  /** The number of the Bind that made the portal, among those of its connection. */
+  long                             boundAt;
   /**
    * The parsed {@code SET}/{@code RESET} statement, or null for everything else (issue #8135). Parse only
    * parses and RECORDS it here, exactly as it does {@link #transactionControl}; {@code executeCommand()} applies it
@@ -148,13 +193,15 @@ public class PostgresPortal {
    * Recorded at Parse and applied at Execute, and cleared once applied, exactly like {@link #setting}.
    */
   public PostgresSessionCommand sessionCommand;
+  /** The parsed {@code CREATE DATABASE} or {@code DROP DATABASE} (fork issue #1010), run at Execute like {@link #sessionCommand}. */
+  public PostgresDatabaseStatement databaseStatement;
 
   /**
-   * The three transaction-control statements this server recognizes ahead of the SQL grammar, in any of their
+   * The transaction-control statements this server recognizes ahead of the SQL grammar, in any of their
    * accepted spellings ({@code BEGIN WORK}, {@code COMMIT TRANSACTION}, {@code END}, ...).
    */
   public enum TransactionControl {
-    BEGIN, COMMIT, ROLLBACK
+    BEGIN, COMMIT, ROLLBACK, SAVEPOINT, RELEASE, ROLLBACK_TO
   }
   /**
    * Non-null when the statement is a {@code COPY ... TO STDOUT} (issue #7188): Describe answers {@code NoData},
@@ -176,7 +223,8 @@ public class PostgresPortal {
    * <p>
    * Only for a portal whose rows alone can name its columns - a wildcard, an expression, an undeclared property, a
    * language this server does not parse - since a document can carry a property no earlier row had. A portal whose
-   * columns are fixed before its first row is read is served from {@link #cursor} instead (issue #6659).
+   * columns are fixed before its first row is read is served from {@link #cursor} instead (issue #6659), and so is a query of the
+   * {@code postgresql} language, whose answer keeps its rows itself (fork issue #698).
    */
   public List<Result>              fullResultSet;
   /** True when {@link #fullResultSet} was read by this portal alone, so its rows can be let go one by one. */
@@ -283,17 +331,22 @@ public class PostgresPortal {
   public static PostgresPortal bindFrom(final PostgresPortal template) {
     final PostgresPortal portal = new PostgresPortal(template.query, template.language);
     portal.standardConformingStrings = template.standardConformingStrings;
+    portal.queryOffset = template.queryOffset;
     portal.sqlStatement = template.sqlStatement;
     portal.parameterTypes = template.parameterTypes;
+    portal.enumArrayParameters = template.enumArrayParameters;
     portal.ignoreExecution = template.ignoreExecution;
+    portal.transactionReadOnly = template.transactionReadOnly;
     portal.emptyQuery = template.emptyQuery;
     portal.isExpectingResult = template.isExpectingResult;
     portal.catalogQuery = template.catalogQuery;
     portal.catalogAnsweredAtParse = template.catalogAnsweredAtParse;
     portal.transactionControl = template.transactionControl;
     portal.isolationLevel = template.isolationLevel;
+    portal.savepointName = template.savepointName;
     portal.setting = template.setting;
     portal.sessionCommand = template.sessionCommand;
+    portal.databaseStatement = template.databaseStatement;
     portal.copyStatement = template.copyStatement;
     portal.showName = template.showName;
     portal.executed = template.executed;
@@ -302,7 +355,10 @@ public class PostgresPortal {
     portal.cachedResultSet = readOnly(template.cachedResultSet);
     portal.fullResultSet = readOnly(template.fullResultSet);
     portal.columns = template.columns;
+    portal.columnOrigins = template.columnOrigins;
+    portal.plannedColumns = template.plannedColumns;
     portal.columnsDescribed = template.columnsDescribed;
+    portal.describedAtSchema = template.describedAtSchema;
     portal.statement = template;
     portal.queryTargetType = template.queryTargetType;
     portal.queryTargetTypeResolved = template.queryTargetTypeResolved;

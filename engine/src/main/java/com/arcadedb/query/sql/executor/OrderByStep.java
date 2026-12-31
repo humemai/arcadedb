@@ -353,7 +353,7 @@ public class OrderByStep extends AbstractExecutionStep implements RowCapAwareSte
           if (!partials.contains(partial))
             partials.add(partial);
 
-        workers = Math.max(workers, scan.getWorkerCount());
+        workers = Math.max(workers, scan.getLastRunWorkerCount());
         units += scan.getUnitCount();
         scan = pipeline.source().nextParallelAggregationRound(context);
       }

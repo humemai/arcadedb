@@ -625,7 +625,7 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
         if (pageInSeries >= rootPageCount)
           pageInSeries = rootPageCount - 1;
       } else if (resultInRootPage.found) {
-        if (ascendingOrder && !(unique && convertedFromKeys.length == binaryKeyTypes.length)) {
+        if (ascendingOrder && !(unique && convertedFromKeys.length == binaryKeyTypes.length && !hasNull(convertedFromKeys))) {
           // Start at the first matching leaf plus its possible shared predecessor. Legacy files can contain a key that began
           // on its predecessor and then overflowed; the bounded writer can also place a complete leading RID chunk there
           // before later chunks move to matching leaves. A non-matching predecessor advances to the next page below. A unique
@@ -812,9 +812,11 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
       if (!resultInRootPage.outside) {
         // IT'S IN PAGE RANGE
         int pageInSeries = resultInRootPage.keyIndex;
-        // Unique indexes are exempt: a unique key holds a single value that never overflows a page, so the shared-leaf
-        // layout cannot occur and the extra preceding-leaf read below is pure overhead.
-        final int firstMatchingRootEntry = !unique && resultInRootPage.found && resultInRootPage.valueBeginPositions != null
+        // Unique indexes are exempt for a key without NULL: it holds a single value that never overflows a page, so the
+        // shared-leaf layout cannot occur and the extra preceding-leaf read below is pure overhead. A key with a NULL can hold
+        // many records (fork issue #982).
+        final boolean oneValue = unique && !hasNull(convertedKeys);
+        final int firstMatchingRootEntry = !oneValue && resultInRootPage.found && resultInRootPage.valueBeginPositions != null
             ? resultInRootPage.keyIndex - resultInRootPage.valueBeginPositions.length + 1
             : -1;
 

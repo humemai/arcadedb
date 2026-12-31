@@ -38,8 +38,10 @@ import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.parser.Identifier;
+import com.arcadedb.schema.CheckConstraints;
 import com.arcadedb.schema.ContinuousAggregateRefresher;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.schema.Type;
 import com.arcadedb.security.SecurityDatabaseUser;
@@ -122,8 +124,8 @@ public class SaveElementStep extends AbstractExecutionStep {
       // resolved once per distinct type name seen rather than on every single row of a CONTENT [...] batch.
       private String          cachedTypeName;
       private List<TypeIndex> cachedUniqueIndexes;
-      // for each unique index, the properties of its key that have a default, null when it has none; and, for the record at hand,
-      // whether the index waits for the defaults. Both null when no unique key of the type can come from a default
+      // for each unique index, the properties it reads that the save can give a value, null when it has none; and, for the record at
+      // hand, whether the index waits for them. Both null when no unique index of the type reads such a property
       private String[][]      cachedDefaultedKeys;
       private boolean[]       awaitsDefaults;
 
@@ -168,8 +170,8 @@ public class SaveElementStep extends AbstractExecutionStep {
           if (skipDuplicateKey) {
             if (!docType.getName().equals(cachedTypeName)) {
               cachedTypeName = docType.getName();
-              cachedUniqueIndexes = docType.getAllIndexes(true).stream().filter(TypeIndex::isUniqueIfPresent).toList();
-              cachedDefaultedKeys = defaultedKeysOf(docType, cachedUniqueIndexes);
+              cachedUniqueIndexes = docType.getMaintainedIndexes(true).stream().filter(TypeIndex::isUniqueIfPresent).toList();
+              cachedDefaultedKeys = defaultedKeysOf(context, docType, cachedUniqueIndexes);
               awaitsDefaults = cachedDefaultedKeys == null ? null : new boolean[cachedDefaultedKeys.length];
             }
             // A key the save is going to complete from a default is asked about with the default in it (issue #16061). The indexes
@@ -180,10 +182,7 @@ public class SaveElementStep extends AbstractExecutionStep {
             DuplicateKeyConflict conflict = findDuplicateKeyConflict(modifiableDoc, cachedUniqueIndexes,
                 keyFromDefault ? awaitsDefaults : null, false);
             if (conflict == null && keyFromDefault) {
-              // The grant to create is asked first, as the save asks it before it evaluates anything (issue #9305). The save then
-              // finds the values there and does not evaluate their defaults again, but for a default that evaluated to null
-              SecurityHelper.checkAccessOnType((DatabaseInternal) context.getDatabase(), docType, SecurityDatabaseUser.ACCESS.CREATE_RECORD);
-              docType.applyDefaultValues(modifiableDoc);
+              completeForTheProbe(context, modifiableDoc);
               conflict = findDuplicateKeyConflict(modifiableDoc, cachedUniqueIndexes, awaitsDefaults, true);
             }
             if (conflict != null)
@@ -200,19 +199,24 @@ public class SaveElementStep extends AbstractExecutionStep {
   }
 
   /**
-   * For each unique index, the properties of its key that have a default: the ones the save can complete the key with. Resolved once
-   * per type and statement, with the unique indexes, instead of once per record.
+   * For each unique index, the properties it reads (its key, and the columns of the condition of a partial one) that the save can give a
+   * value: the ones with a default, and the generated columns. Resolved once per type and statement, with the unique indexes, instead of
+   * once per record.
    *
-   * @return {@code null} when no unique key of the type has a property with a default, which is the common case
+   * @return {@code null} when no unique index of the type reads such a property, which is the common case
    */
-  private static String[][] defaultedKeysOf(final DocumentType type, final List<TypeIndex> uniqueIndexes) {
-    final Set<String> withDefault = type.getPolymorphicPropertiesWithDefaultDefined();
+  private static String[][] defaultedKeysOf(final CommandContext context, final DocumentType type,
+      final List<TypeIndex> uniqueIndexes) {
+    final Set<String> withDefault = new HashSet<>(type.getPolymorphicPropertiesWithDefaultDefined());
+    final CheckConstraints checks = ((DatabaseInternal) context.getDatabase()).getSchema().getEmbedded().getCheckConstraints();
+    if (!checks.hasNoGeneratedColumn())
+      withDefault.addAll(checks.generatedColumns(type.getName()));
     if (withDefault.isEmpty())
       return null;
 
     String[][] result = null;
     for (int i = 0; i < uniqueIndexes.size(); i++) {
-      final List<String> keyProperties = uniqueIndexes.get(i).getPropertyNames();
+      final List<String> keyProperties = List.copyOf(LocalDocumentType.namesReadBy(type, uniqueIndexes.get(i)));
       int defaulted = 0;
       for (int k = 0; k < keyProperties.size(); k++)
         if (withDefault.contains(keyProperties.get(k)))
@@ -232,8 +236,8 @@ public class SaveElementStep extends AbstractExecutionStep {
   }
 
   /**
-   * Marks the unique indexes whose key the save is going to complete from a default: a property of the key that has a default and
-   * that the record does not carry. A property set to NULL on purpose is carried, and keeps its NULL (issue #10194).
+   * Marks the unique indexes that read something only the save gives the record: a property they read that has a default, or is
+   * generated, and that the record does not carry. A property set to NULL on purpose is carried, and keeps its NULL (issue #10194).
    *
    * @return whether any index is marked
    */
@@ -253,6 +257,19 @@ public class SaveElementStep extends AbstractExecutionStep {
       any |= missing;
     }
     return any;
+  }
+
+  /**
+   * Gives a new record its defaults and generated values ahead of the save, which then finds them there: no default is evaluated
+   * twice. The grant to create is asked first, as the save asks it before it evaluates anything (issue #9305).
+   */
+  private static void completeForTheProbe(final CommandContext context, final MutableDocument doc) {
+    final DatabaseInternal database = (DatabaseInternal) context.getDatabase();
+    SecurityHelper.checkAccessOnType(database, doc.getType(), SecurityDatabaseUser.ACCESS.CREATE_RECORD);
+    doc.getType().applyDefaultValues(doc);
+    final CheckConstraints checks = database.getSchema().getEmbedded().getCheckConstraints();
+    if (!checks.hasNoGeneratedColumn())
+      checks.generate(doc);
   }
 
   /**
@@ -293,12 +310,18 @@ public class SaveElementStep extends AbstractExecutionStep {
         continue;
 
       try {
+        // a partial index holds no key of a record that its condition is not true for (fork issue #978)
+        final String condition = index.getCondition();
+        if (condition != null && !doc.getDatabase().getSchema().getEmbedded().getCheckConstraints()
+            .indexCondition(doc.getType(), condition).isTrueFor(doc))
+          continue;
+
         final List<String> keyProperties = index.getPropertyNames();
         final Object[] keyValues = new Object[keyProperties.size()];
         for (int k = 0; k < keyProperties.size(); k++)
           keyValues[k] = doc.get(keyProperties.get(k));
 
-        if (LSMTreeIndexAbstract.isKeyNull(keyValues))
+        if (index.isExemptFromUniqueness(keyValues))
           continue;
 
         try (final IndexCursor existing = index.get(keyValues, 1)) {

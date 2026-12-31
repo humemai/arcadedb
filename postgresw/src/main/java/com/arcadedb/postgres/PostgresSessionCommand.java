@@ -66,6 +66,15 @@ record PostgresSessionCommand(Kind kind, String name) {
   }
 
   /**
+   * As {@link #isSessionCommand(String)} for a statement of {@code language}: the {@code postgresql} language has the cursors of
+   * {@code DECLARE}, so {@code CLOSE} is its own statement and not a name of a portal of the protocol (fork issue #392).
+   */
+  static boolean isSessionCommand(final String language, final String upperCaseText) {
+    return isSessionCommand(upperCaseText)
+        && !(PostgresQueryLanguages.POSTGRESQL.equalsIgnoreCase(language) && upperCaseText.startsWith("CLOSE "));
+  }
+
+  /**
    * True when {@code upperCaseText} is one of the command tags, which is what the executor leaves as the text of a
    * portal that carries a session command.
    */
