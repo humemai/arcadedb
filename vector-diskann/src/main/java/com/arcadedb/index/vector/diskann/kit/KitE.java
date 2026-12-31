@@ -569,8 +569,8 @@ public final class KitE {
   private void search() throws Exception {
     opened(0, (db, index, base, queries, live) -> {
       // held out: none of these queries tuned an effort
-      final int held = number("q");
-      final int[][] truth = Arrays.copyOfRange(KitData.readTruth(Path.of(text("truth"))), held, 2 * held);
+      final int scoring = number("q");
+      final int[][] truth = Arrays.copyOfRange(KitData.readTruth(Path.of(text("truth"))), scoring, 2 * scoring);
       memory.reset();
       // the first search reads the graph
       index.findNeighborsFromVector(queries.row(queries.rows - 1), K, 100);
@@ -589,7 +589,7 @@ public final class KitE {
           onThreads(threads, () -> {
             final Latencies mine = new Latencies();
             for (int i = next.getAndIncrement(); i < truth.length || System.nanoTime() < until; i = next.getAndIncrement()) {
-              final float[] query = queries.row(held + i % truth.length);
+              final float[] query = queries.row(scoring + i % truth.length);
               final long from = System.nanoTime();
               index.findNeighborsFromVector(query, K, effort);
               mine.add(System.nanoTime() - from);
@@ -603,7 +603,7 @@ public final class KitE {
               .put("cpu_us_per_search", Math.round(used.cpuNanos() / 100.0 / count) / 10.0)
               .put("searches_per_second", Math.round(10 * count / used.wall()) / 10.0));
         }
-        emit(line("recall").put("point", point).put("effort", effort).put("recall", recall(index, queries, live, held, truth, effort, null)));
+        emit(line("recall").put("point", point).put("effort", effort).put("recall", recall(index, queries, live, scoring, truth, effort, null)));
       }
       final JSONObject held = line("memory");
       memory.peaks(held);
