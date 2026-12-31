@@ -231,3 +231,14 @@ INSERT INTO pending_unique VALUES (8), (8);
 CREATE TEMP TABLE pending_unique (x int);
 SET CONSTRAINTS public.held_unique IMMEDIATE;
 ROLLBACK;
+-- The blocked statement makes the table that it writes.
+CREATE FUNCTION make_pending() RETURNS int LANGUAGE plpgsql AS $$ BEGIN CREATE TABLE made_unique (i int CONSTRAINT held_made UNIQUE DEFERRABLE INITIALLY DEFERRED); INSERT INTO made_unique VALUES (9), (9); RETURN 1; END; $$;
+BEGIN;
+SELECT make_pending();
+SET CONSTRAINTS held_made IMMEDIATE;
+ROLLBACK;
+-- The transaction that AND CHAIN starts holds no blocked write.
+BEGIN;
+INSERT INTO pending_unique VALUES (10), (10);
+ROLLBACK AND CHAIN;
+commit and no chain;

@@ -84,6 +84,13 @@ final class RegressRun {
      * hides it.
      */
     private final Set<RelationName> missingKeys = new HashSet<>();
+
+    /** The transaction block that held blocked writes is over. */
+    private void forgetBlockedWrites() {
+      blockedWrite = false;
+      missingKeys.clear();
+    }
+
     /** The functions, procedures, aggregates, types and domains that a statement the side under test refused would have made (fork issue #260). */
     final Set<String> refusedDefinitions = new HashSet<>();
     /** The settings that change answers, which the server took and the side under test refused (fork issue #261). */
@@ -316,6 +323,7 @@ final class RegressRun {
         public void connect(final String user) {
           database.connect(user);
           subject.connect(user);
+          result.forgetBlockedWrites();
           subject.sync(database, database.changes());
         }
 
@@ -508,18 +516,27 @@ final class RegressRun {
       final Set<String> written = new LinkedHashSet<>(writes);
       written.addAll(changed);
       for (final String key : written) {
-        final RegressDatabase.Table table = before.get(key);
-        if (table != null && subject.blocked(key, true) != null && table.writeLimits().contains("a deferrable key"))
+        // a table that the statement itself made is only in the later state
+        final RegressDatabase.Table table = before.getOrDefault(key, database.tables().get(key));
+        if (table != null && table.writeLimits().contains("a deferrable key"))
           result.missingKeys.add(new RelationName(table.schema(), table.name()));
       }
     }
     subject.sync(database, changed);
-    // the transaction block has ended, or the statement was in none
-    if (database.transactionState() == 'I') {
-      result.blockedWrite = false;
-      result.missingKeys.clear();
-    }
+    // the transaction block has ended, or the statement was in none; AND CHAIN ends it and starts the next one at once
+    if (database.transactionState() == 'I' || !expected.failed() && chains(word, tokens))
+      result.forgetBlockedWrites();
     return executed;
+  }
+
+  /** Whether the statement ends a transaction block and starts another one: {@code COMMIT AND CHAIN}, not {@code AND NO CHAIN}. */
+  private static boolean chains(final String word, final List<RegressSql.Token> tokens) {
+    if (!Set.of("commit", "end", "rollback", "abort").contains(word))
+      return false;
+    for (int i = 1; i < tokens.size(); i++)
+      if (tokens.get(i).is("chain") && tokens.get(i - 1).is("and"))
+        return true;
+    return false;
   }
 
   private static final Pattern DEFINES = Pattern.compile(
