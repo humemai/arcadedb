@@ -24,7 +24,10 @@ import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.ast.SelectItem;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.eval.Parameters;
+import com.arcadedb.query.postgresql.grammar.PostgreSQLLexer;
 import com.arcadedb.query.postgresql.parser.StatementParser;
+import org.antlr.v4.runtime.CharStreams;
+import org.antlr.v4.runtime.Token;
 
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -42,6 +45,9 @@ final class ViewText {
   }
 
   static String withColumnsForStars(final Database database, final RelationalCatalog catalog, final String query) {
+    // most views have no * to plan for
+    if (query.indexOf('*') < 0)
+      return query;
     final SelectPlanner planner = new SelectPlanner(database, catalog, Parameters.NONE);
     final Map<SelectItem.Star, List<Expression.ColumnRef>> stars = planner.recordStars();
     final List<String> columns = columns(planner, query);
@@ -94,30 +100,16 @@ final class ViewText {
     return '"' + name.value().replace("\"", "\"\"") + '"';
   }
 
-  /** Where the {@code *} is that ends {@code *} or {@code relation.*}, which begins at {@code from}; -1 when there is none. */
+  /**
+   * Where the {@code *} is that ends {@code *} or {@code relation.*}, which begins at {@code from}; -1 when there is none. The
+   * lexer of the language reads it, so that a {@code *} in a comment or in a quoted name is not it.
+   */
   private static int starFrom(final String text, final int from) {
-    int comments = 0;
-    boolean quoted = false;
-    for (int i = from; i < text.length(); i++) {
-      final char c = text.charAt(i);
-      if (quoted)
-        quoted = c != '"';
-      else if (text.startsWith("/*", i)) {
-        comments++;
-        i++;
-      } else if (comments > 0) {
-        if (text.startsWith("*/", i)) {
-          comments--;
-          i++;
-        }
-      } else if (text.startsWith("--", i)) {
-        final int end = text.indexOf('\n', i);
-        i = end < 0 ? text.length() : end;
-      } else if (c == '"')
-        quoted = true;
-      else if (c == '*')
-        return i;
-    }
+    final String rest = text.substring(from);
+    final PostgreSQLLexer lexer = new PostgreSQLLexer(CharStreams.fromString(rest));
+    for (Token token = lexer.nextToken(); token.getType() != Token.EOF; token = lexer.nextToken())
+      if ("*".equals(token.getText()))
+        return from + rest.offsetByCodePoints(0, token.getStartIndex());
     return -1;
   }
 }

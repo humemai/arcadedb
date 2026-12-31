@@ -110,6 +110,32 @@ class PostgreSQLViewStarTest extends TestHelper {
   }
 
   @Test
+  void aConditionOnAViewOverAViewWithALongText() {
+    person();
+    run("postgresql", "CREATE TABLE city (name text)");
+    run("postgresql", "CREATE VIEW u AS SELECT /* %s */ * FROM city".formatted("a long comment ".repeat(20)));
+    run("postgresql", "CREATE VIEW v AS SELECT * FROM u WHERE name IS NOT NULL");
+
+    assertThat(rows("SELECT * FROM v")).isEmpty();
+  }
+
+  @Test
+  void aCommentThatACarriageReturnEnds() {
+    assertKeeps("SELECT p -- *\r.* FROM person p", "name=Ada");
+  }
+
+  @Test
+  void aTableThatCreateTableMadeAndSqlAddedTo() {
+    run("postgresql", "CREATE TABLE city (name text)");
+    run("sql", "CREATE PROPERTY city.zone STRING");
+    run("sql", "CREATE VERTEX city SET name = 'Delft', zone = 'west'");
+    run("postgresql", "CREATE VIEW v AS SELECT * FROM city");
+    run("sql", "CREATE PROPERTY city.code STRING");
+
+    assertThat(rows("SELECT * FROM v")).containsExactly("name=Delft zone=west");
+  }
+
+  @Test
   void theDefinitionNamesTheColumns() {
     person();
     run("postgresql", "CREATE VIEW v AS SELECT * FROM person");
