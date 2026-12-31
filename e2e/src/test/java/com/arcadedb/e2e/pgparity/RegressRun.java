@@ -60,6 +60,10 @@ final class RegressRun {
       String entry, boolean onCopy, String statement) {
   }
 
+  /** A relation by its schema and its name. */
+  private record RelationName(String schema, String name) {
+  }
+
   /** What a run of one file gave. */
   static final class FileResult {
     final String     file;
@@ -74,8 +78,12 @@ final class RegressRun {
     String failure;
     /** Whether the open transaction block of the file holds a write that was not judged. */
     private boolean blockedWrite;
-    /** Tables written while the copy lacked a deferrable unique or primary key, before a refresh can lose the copy. */
-    private final Set<String> missingKeys = new HashSet<>();
+    /**
+     * The tables that blocked writes of the open transaction block changed on PostgreSQL only, and that have a deferrable unique or
+     * primary key. By schema and name, as an error of PostgreSQL gives them: the key of a table changes when a temporary table
+     * hides it.
+     */
+    private final Set<RelationName> missingKeys = new HashSet<>();
     /** The functions, procedures, aggregates, types and domains that a statement the side under test refused would have made (fork issue #260). */
     final Set<String> refusedDefinitions = new HashSet<>();
     /** The settings that change answers, which the server took and the side under test refused (fork issue #261). */
@@ -420,14 +428,9 @@ final class RegressRun {
     // A check can run before COMMIT. Use the relation in PostgreSQL's error, not the name of a constraint in the SQL
     // (ALL names none). Keep judging foreign keys and checks of other tables in the same transaction (fork issue #1051).
     if (entry == null && blocked == null && word.equals("set") && tokens.size() > 1 && tokens.get(1).is("constraints")
-        && "23505".equals(expected.sqlState()))
-      for (final String key : result.missingKeys) {
-        final RegressDatabase.Table table = before.get(key);
-        if (table != null && table.schema().equals(executed.errorSchema()) && table.name().equals(executed.errorTable())) {
-          blocked = "checks a deferrable key missing from the copy of " + key;
-          break;
-        }
-      }
+        && "23505".equals(expected.sqlState())
+        && result.missingKeys.contains(new RelationName(executed.errorSchema(), executed.errorTable())))
+      blocked = "checks a deferrable key after a blocked write to " + executed.errorSchema() + "." + executed.errorTable();
 
     final String serverState = expected.failed() ? expected.sqlState() : "00000";
     if (entry != null) {
@@ -500,10 +503,14 @@ final class RegressRun {
     if (result.lines.get(result.lines.size() - 1).verdict() == RegressJudge.Verdict.BLOCKED
         && (!writes.isEmpty() || !changed.isEmpty())) {
       result.blockedWrite = true;
-      for (final String key : writes) {
+      // what changed too: neither the words nor the plan of an EXECUTE name its table, and a write to a partitioned table names the
+      // parent, while the error names the partition
+      final Set<String> written = new LinkedHashSet<>(writes);
+      written.addAll(changed);
+      for (final String key : written) {
         final RegressDatabase.Table table = before.get(key);
-        if (table != null && subject.copied(key) && table.writeLimits().contains("a deferrable key"))
-          result.missingKeys.add(key);
+        if (table != null && subject.blocked(key, true) != null && table.writeLimits().contains("a deferrable key"))
+          result.missingKeys.add(new RelationName(table.schema(), table.name()));
       }
     }
     subject.sync(database, changed);

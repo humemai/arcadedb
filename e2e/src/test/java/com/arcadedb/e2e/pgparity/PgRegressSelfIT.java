@@ -45,7 +45,7 @@ class PgRegressSelfIT {
   private static final String FILE       = "self_test";
   private static final int    STATEMENTS = 27;
   private static final String RULES      = "self_test_rules";
-  private static final int    RULE_STATEMENTS = 197;
+  private static final int    RULE_STATEMENTS = 218;
   private static final String SETUP = "self_test_setup";
 
   private static RegressServer first;
@@ -243,8 +243,15 @@ class PgRegressSelfIT {
     assertBlocked(line(result, "INSERT INTO one_null"), "NULLS NOT DISTINCT");
     assertBlocked(line(result, "INSERT INTO child"), "the table has a foreign key");
     assertBlocked(line(result, "INSERT INTO pending_unique"), "a deferrable key");
-    assertBlocked(line(result, "SET CONSTRAINTS ALL IMMEDIATE"), "missing from the copy of pending_unique");
-    assertBlocked(line(result, "SET CONSTRAINTS held_unique IMMEDIATE"), "missing from the copy of pending_unique");
+    assertBlocked(line(result, "SET CONSTRAINTS ALL IMMEDIATE"), "after a blocked write to public.pending_unique");
+    assertBlocked(line(result, "SET CONSTRAINTS held_unique IMMEDIATE"), "after a blocked write to public.pending_unique");
+    // a table that is not copied at all, a write that only the changed rows show, a partition that the statement does not name, and
+    // a table that a temporary one of the same name hides after the write
+    assertBlocked(line(result, "SET CONSTRAINTS elsewhere.held_out"), "after a blocked write to elsewhere.held_outside");
+    assertBlocked(line(result, "EXECUTE pending_insert"), "a deferrable key");
+    assertBlocked(line(result, "SET CONSTRAINTS \"held_unique\" IMMEDIATE"), "after a blocked write to public.pending_unique");
+    assertBlocked(line(result, "SET CONSTRAINTS held_part"), "after a blocked write to public.parted_unique_1");
+    assertBlocked(line(result, "SET CONSTRAINTS public.held_unique"), "after a blocked write to public.pending_unique");
     assertJudged(line(result, "SET CONSTRAINTS \"child_p_fkey\" IMMEDIATE"));
     assertJudged(line(result, "SET CONSTRAINTS child_p_fkey IMMEDIATE"));
     assertJudged(line(result, "set constraints all immediate"));

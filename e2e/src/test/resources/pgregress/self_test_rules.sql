@@ -206,3 +206,28 @@ BEGIN;
 SET CONSTRAINTS ALL DEFERRED;
 set constraints all immediate;
 ROLLBACK;
+-- A table outside of public is not copied at all.
+CREATE TABLE elsewhere.held_outside (i int CONSTRAINT held_out UNIQUE DEFERRABLE INITIALLY DEFERRED);
+BEGIN;
+INSERT INTO elsewhere.held_outside VALUES (5), (5);
+SET CONSTRAINTS elsewhere.held_out IMMEDIATE;
+ROLLBACK;
+-- Only the changed rows show what an EXECUTE writes.
+PREPARE pending_insert AS INSERT INTO pending_unique VALUES (6), (6);
+BEGIN;
+EXECUTE pending_insert;
+SET CONSTRAINTS "held_unique" IMMEDIATE;
+ROLLBACK;
+-- The error names the partition, the statement names the parent.
+CREATE TABLE parted_unique (i int CONSTRAINT held_part UNIQUE DEFERRABLE INITIALLY DEFERRED) PARTITION BY LIST (i);
+CREATE TABLE parted_unique_1 PARTITION OF parted_unique FOR VALUES IN (7);
+BEGIN;
+INSERT INTO parted_unique VALUES (7), (7);
+SET CONSTRAINTS held_part IMMEDIATE;
+ROLLBACK;
+-- A temporary table of the same name hides the written table before the check.
+BEGIN;
+INSERT INTO pending_unique VALUES (8), (8);
+CREATE TEMP TABLE pending_unique (x int);
+SET CONSTRAINTS public.held_unique IMMEDIATE;
+ROLLBACK;
