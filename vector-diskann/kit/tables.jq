@@ -78,6 +78,8 @@ def gb: . / 1e9;
     | pairs[] as $pair
     | ($g | map(select((.arm as $a | $pair.arms | index($a)) and (.point == null or .point == $pair.point)))) as $mine
     | select(($mine | length) > 0)
+    # an index without codes has nothing to rescore
+    | select($f.group != "rescore" or $pair.arms[0] != "jvector-float")
     | "\n## \($f.group)" + (if $f.batch then ", \($f.batch) rows per commit" else "" end) + ": \($pair.name), target recall \([$targets[] | select(.point == $pair.point) | .recall] | unique | map(sig) | join(" / "))\n",
       (if ($pair.arms | length) == 2 then
           table(["figure", $pair.arms[0] + " median [range]", $pair.arms[1] + " median [range]", $pair.arms[0] + " per run", $pair.arms[1] + " per run",
