@@ -182,6 +182,19 @@ class RegressScriptTest {
     assertThat(outOfScope.match("SELECT pg_catalog.lower('A');", catalog, functions).id()).isEqualTo("catalog-qualified");
     assertThat(outOfScope.match("SELECT ctid FROM t;", catalog, functions).id()).isEqualTo("system-column");
     assertThat(outOfScope.match("SELECT 'ctid pg_class explain';", catalog, functions)).isNull();
+    // the printed size follows from the page size; whether a table takes any space does not
+    assertThat(outOfScope.match("SELECT pg_size_pretty(pg_relation_size('large_tuple_test'::regclass, 'main'));", catalog, functions).id())
+        .isEqualTo("storage-size");
+    assertThat(outOfScope.match("SELECT pg_relation_size('t') AS size_before", catalog, functions).id()).isEqualTo("storage-size");
+    assertThat(outOfScope.match("SELECT pg_relation_size('t') \"Bytes\"", catalog, functions).id()).isEqualTo("storage-size");
+    assertThat(outOfScope.match("SELECT pg_relation_size('t') ISNULL", catalog, functions)).isNull();
+    assertThat(outOfScope.match("SELECT pg_relation_size('t') NOTNULL;", catalog, functions)).isNull();
+    assertThat(outOfScope.match("SELECT pg_relation_size('vac_truncate_test') = 0;", catalog, functions)).isNull();
+    assertThat(outOfScope.match("SELECT pg_size_pretty(pg_table_size('t')) AS size", catalog, functions).id()).isEqualTo("storage-size");
+    for (final String judged : List.of("SELECT pg_size_pretty(1024::bigint);", "SELECT pg_size_pretty(pg_relation_size('t')) = '0 bytes';",
+        "SELECT pg_size_pretty(pg_relation_size(NULL::regclass));", "SELECT pg_size_pretty(pg_relation_size(true));",
+        "SELECT pg_size_pretty(pg_database_size(current_database()));", "SELECT a FROM t WHERE pg_size_pretty(pg_relation_size('t')) = 'x';"))
+      assertThat(outOfScope.match(judged, catalog, functions)).as(judged).isNull();
     assertThat(outOfScope.match("SELECT binary_coercible(1, 2);", catalog, functions).id()).isEqualTo("c-function-call");
     assertThat(outOfScope.match("DROP TABLESPACE x;", catalog, functions).id()).isEqualTo("tablespace");
     final String create = "CREATE FUNCTION f(int) RETURNS int AS 'lib', 'f' LANGUAGE C STRICT;";
