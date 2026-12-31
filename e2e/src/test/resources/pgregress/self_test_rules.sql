@@ -272,6 +272,11 @@ SET search_path = public, late_schema;
 SELECT current_schemas(false) AS before_late;
 CREATE SCHEMA late_schema;
 SELECT current_schemas(false) AS with_late;
+CREATE SCHEMA "late schema";
+SET search_path = public, "late schema";
+SELECT current_schemas(false) AS with_quoted;
+SET search_path = late_schema;
+SELECT satisfies_hash_partition('halves'::regclass, 1, 0, NULL);
 RESET search_path;
 -- A table that is copied again keeps its comments and the order of its rows.
 CREATE TABLE noted (a int CHECK (a > 0), b int);

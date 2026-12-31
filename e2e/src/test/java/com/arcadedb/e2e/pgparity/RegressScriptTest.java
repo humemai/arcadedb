@@ -284,6 +284,41 @@ class RegressScriptTest {
         peeked -> new RegressSubject.Answer(List.of("a", "B"), List.of("int4", "int4"), List.of(), -1, null, null, false));
   }
 
+  /** What a refused statement would have made, and the relations that a statement names as a string (fork issue #1055). */
+  @Test
+  void theNamesThatOnlyPostgresHasAreReadFromTheTokens() {
+    assertThat(RegressSql.createdSchema(RegressSql.tokens("CREATE SCHEMA late;"))).isEqualTo("late");
+    assertThat(RegressSql.createdSchema(RegressSql.tokens("create schema if not exists \"late schema\" create table t (a int)")))
+        .isEqualTo("late schema");
+    assertThat(RegressSql.createdSchema(RegressSql.tokens("CREATE SCHEMA AUTHORIZATION someone"))).isEqualTo("someone");
+    assertThat(RegressSql.createdSchema(RegressSql.tokens("CREATE TABLE schema (a int)"))).isNull();
+
+    assertThat(RegressSql.createdMultirange(RegressSql.tokens("CREATE TYPE number_range AS RANGE (subtype = int4)")))
+        .isEqualTo("number_multirange");
+    assertThat(RegressSql.createdMultirange(RegressSql.tokens("create type s.spans as range (subtype = int4)")))
+        .isEqualTo("spans_multirange");
+    assertThat(RegressSql.createdMultirange(
+        RegressSql.tokens("create type r as range (subtype=text, multirange_type_name=s.\"Many words\", collation=\"C\")")))
+        .isEqualTo("Many words");
+    assertThat(RegressSql.createdMultirange(RegressSql.tokens("create type r as range (subtype=text, multirange_type_name=many)")))
+        .isEqualTo("many");
+    assertThat(RegressSql.createdMultirange(RegressSql.tokens("CREATE TYPE mood AS ENUM ('range')"))).isNull();
+
+    assertThat(RegressSql.regclassLiterals(RegressSql.tokens("SELECT f('t'::regclass, regclass 's.\"T\"', 'x', 'y'::text)")))
+        .containsExactly("'t'", "'s.\"T\"'");
+  }
+
+  /** Rows are kept only when they are the first ones, in their order and without the tolerance of a comparison. */
+  @Test
+  void onlyExactlyEqualRowsAreKeptInFrontOfAddedOnes() {
+    final List<List<Object>> wanted = List.of(List.of(1e-10), List.of(2.0), List.of(3.0));
+    assertThat(RegressJudge.startsWith(wanted, List.of(List.of(1e-10), List.of(2.0)))).isTrue();
+    assertThat(RegressJudge.startsWith(wanted, List.of())).isTrue();
+    assertThat(RegressJudge.startsWith(wanted, List.of(List.of(0.0), List.of(2.0)))).isFalse();
+    assertThat(RegressJudge.startsWith(wanted, List.of(List.of(2.0), List.of(1e-10)))).isFalse();
+    assertThat(RegressJudge.startsWith(wanted.subList(0, 1), wanted)).isFalse();
+  }
+
   /** The query of a statement whose tied rows keep the order of the input (fork issue #635). */
   @Test
   void theTiedRowsOfAWindowAndOfDistinctOnTakeTheOrderOfTheInput() {

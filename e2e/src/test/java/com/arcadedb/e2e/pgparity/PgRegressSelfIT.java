@@ -45,7 +45,7 @@ class PgRegressSelfIT {
   private static final String FILE       = "self_test";
   private static final int    STATEMENTS = 27;
   private static final String RULES      = "self_test_rules";
-  private static final int    RULE_STATEMENTS = 261;
+  private static final int    RULE_STATEMENTS = 266;
   private static final String SETUP = "self_test_setup";
 
   private static RegressServer first;
@@ -266,13 +266,16 @@ class PgRegressSelfIT {
     assertJudged(line(result, "SELECT pg_relation_size('0'"));
     assertJudged(line(result, "SELECT pg_relation_size('stored') = 0"));
     // what a statement needs and the other side was never given (fork issue #1055)
-    assertBlocked(line(result, "'halves'::regclass"), "names halves: ");
+    assertBlocked(line(result, "'halves'::regclass, 0"), "names halves: ");
     assertJudged(line(result, "'no_halves'::regclass"));
     assertBlocked(line(result, "ALTER TYPE many_words"), "uses many_words: ");
     assertBlocked(line(result, "ALTER TYPE number_multirange"), "uses number_multirange: ");
     assertJudged(line(result, "ALTER TYPE never_multirange"));
     assertJudged(line(result, "AS before_late"));
     assertBlocked(line(result, "AS with_late"), "answers with the schema late_schema");
+    assertBlocked(line(result, "AS with_quoted"), "answers with the schema late schema");
+    // the search path does not lead to the table: both sides say that it does not exist
+    assertThat(line(result, "'halves'::regclass, 1").verdict()).isEqualTo(RegressJudge.Verdict.PASSED);
     assertBlocked(line(result, "ALTER TABLE noted"), "a check constraint");
     assertThat(line(result, "AS kept_comment").verdict()).isEqualTo(RegressJudge.Verdict.PASSED);
     assertThat(line(result, "generate_series(4, 6)").verdict()).isEqualTo(RegressJudge.Verdict.REFUSED);
