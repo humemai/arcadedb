@@ -54,6 +54,7 @@ import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.Arrays;
 import java.util.Date;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -201,7 +202,8 @@ public class SaveElementStep extends AbstractExecutionStep {
   /**
    * For each unique index, the properties it reads (its key, and the columns of the condition of a partial one) that the save can give a
    * value: the ones with a default, and the generated columns. Resolved once per type and statement, with the unique indexes, instead of
-   * once per record.
+   * once per record. An index that reads a generated column gets no name: the save replaces whatever value the record carries, so its
+   * key is never known before.
    *
    * @return {@code null} when no unique index of the type reads such a property, which is the common case
    */
@@ -209,8 +211,8 @@ public class SaveElementStep extends AbstractExecutionStep {
       final List<TypeIndex> uniqueIndexes) {
     final Set<String> withDefault = new HashSet<>(type.getPolymorphicPropertiesWithDefaultDefined());
     final CheckConstraints checks = ((DatabaseInternal) context.getDatabase()).getSchema().getEmbedded().getCheckConstraints();
-    if (!checks.hasNoGeneratedColumn())
-      withDefault.addAll(checks.generatedColumns(type.getName()));
+    final List<String> generated = checks.hasNoGeneratedColumn() ? List.of() : checks.generatedColumns(type.getName());
+    withDefault.addAll(generated);
     if (withDefault.isEmpty())
       return null;
 
@@ -224,8 +226,8 @@ public class SaveElementStep extends AbstractExecutionStep {
       if (defaulted == 0)
         continue;
 
-      final String[] names = new String[defaulted];
-      for (int k = 0, n = 0; k < keyProperties.size(); k++)
+      final String[] names = new String[Collections.disjoint(keyProperties, generated) ? defaulted : 0];
+      for (int k = 0, n = 0; n < names.length; k++)
         if (withDefault.contains(keyProperties.get(k)))
           names[n++] = keyProperties.get(k);
       if (result == null)
@@ -237,7 +239,8 @@ public class SaveElementStep extends AbstractExecutionStep {
 
   /**
    * Marks the unique indexes that read something only the save gives the record: a property they read that has a default, or is
-   * generated, and that the record does not carry. A property set to NULL on purpose is carried, and keeps its NULL (issue #10194).
+   * generated. A default counts only when the record does not carry the property: one set to NULL on purpose is carried, and keeps its
+   * NULL (issue #10194). A generated column counts always.
    *
    * @return whether any index is marked
    */
@@ -248,8 +251,9 @@ public class SaveElementStep extends AbstractExecutionStep {
 
     boolean any = false;
     for (int i = 0; i < defaultedKeys.length; i++) {
-      boolean missing = false;
       final String[] names = defaultedKeys[i];
+      // empty for an index that reads a generated column
+      boolean missing = names != null && names.length == 0;
       if (names != null)
         for (int k = 0; k < names.length && !missing; k++)
           missing = !doc.has(names[k]);

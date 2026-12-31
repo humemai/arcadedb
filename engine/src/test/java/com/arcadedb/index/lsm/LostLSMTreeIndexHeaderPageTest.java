@@ -482,6 +482,33 @@ class LostLSMTreeIndexHeaderPageTest extends TestHelper {
     database.transaction(() -> database.newDocument(TYPE).set("code", "c1").set("live", false).save());
   }
 
+  /** The name of a lost partial index is free: an index that takes it on another type does not serve the lost one. */
+  @Test
+  void anIndexOfAnotherTypeDoesNotServeTheLostPartialIndex() throws Exception {
+    database.getSchema().buildDocumentType().withName(TYPE).withTotalBuckets(1).create().createProperty("code", Type.STRING);
+    database.getSchema().getType(TYPE).createProperty("live", Type.BOOLEAN);
+    database.transaction(() -> database.getSchema().buildTypeIndex(TYPE, new String[] { "code" }).withCondition("live")
+        .withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(true).withPageSize(65_536).withIndexName("doc_live").create());
+    database.transaction(() -> database.newDocument(TYPE).set("code", "c1").set("live", true).save());
+    loseAndReopen("doc_live", true);
+
+    database.getSchema().createDocumentType("Other").createProperty("code", Type.STRING);
+    database.getSchema().buildTypeIndex("Other", new String[] { "code" }).withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(true)
+        .withIndexName("doc_live").create();
+
+    assertThat(sql("CHECK DATABASE").<Collection<String>>getProperty("incompleteIndexes")).containsExactly("doc_live");
+    // the name is taken: the lost index is reported as not rebuilt, and nothing of the other one changes
+    assertThat(sql("CHECK DATABASE FIX").<Collection<String>>getProperty("warnings"))
+        .anyMatch(warning -> warning.contains("could not be rebuilt"));
+    assertThat(database.getSchema().getIndexByName("doc_live").getTypeName()).isEqualTo("Other");
+
+    database.command("sql", "DROP INDEX doc_live").close();
+    assertThat(sql("CHECK DATABASE FIX").<Collection<String>>getProperty("rebuiltIndexes")).contains("doc_live");
+    assertThat(database.getSchema().getIndexByName("doc_live").getTypeName()).isEqualTo(TYPE);
+    assertThatThrownBy(() -> database.transaction(() -> database.newDocument(TYPE).set("code", "c1").set("live", true).save()))
+        .isInstanceOf(DuplicatedKeyException.class);
+  }
+
   private File createLeftover() throws IOException {
     final File leftover = new File(getDatabasePath(),
         "Doc_0_999999999.77.262144.v" + LSMTreeIndexMutable.CURRENT_VERSION + "." + LSMTreeIndexMutable.UNIQUE_INDEX_EXT);

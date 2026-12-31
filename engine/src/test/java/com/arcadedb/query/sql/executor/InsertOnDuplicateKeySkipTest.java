@@ -279,6 +279,20 @@ public class InsertOnDuplicateKeySkipTest extends TestHelper {
     assertThat(database.countType("gen", true)).isEqualTo(1);
   }
 
+  /** The save replaces a value given to a generated column, so the key that is asked about is the generated one. */
+  @Test
+  void doesNotSkipARecordWhoseSuppliedGeneratedValueIsNotTheOneSaved() {
+    database.command("postgresql", "CREATE TABLE gen (a integer, g integer GENERATED ALWAYS AS (a * 2) STORED)");
+    database.command("sql", "CREATE INDEX ON gen (g) UNIQUE");
+    database.command("sql", "INSERT INTO gen SET a = 1");
+
+    final Result saved = database.command("sql", "INSERT INTO gen SET a = 2, g = 2 ON DUPLICATE KEY SKIP").next();
+    assertThat(saved.<Integer>getProperty("g")).isEqualTo(4);
+    final Result skipped = database.command("sql", "INSERT INTO gen SET a = 1, g = 100 ON DUPLICATE KEY SKIP").next();
+    assertThat(skipped.<Boolean>getProperty("@skipped")).isTrue();
+    assertThat(database.countType("gen", true)).isEqualTo(2);
+  }
+
   @Test
   void skipsARecordWhoseKeyComesFromADefault() {
     createCouponTypeWithDefaultCode();

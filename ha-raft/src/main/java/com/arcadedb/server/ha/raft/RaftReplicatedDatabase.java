@@ -2294,8 +2294,13 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   private boolean runsInTheClientTransaction(final QueryEngine queryEngine, final QueryEngine.AnalyzedQuery analyzed,
       final String query) {
     final SecurityDatabaseUser user = LocalSourceAccess.currentUser(proxied);
-    if (user != null && user.isNarrowed())
-      return runsHereForANarrowedUser(user, analyzed);
+    if (user != null && user.isNarrowed()) {
+      final boolean here = runsHereForANarrowedUser(user, analyzed);
+      // forwarded, a schema change leaves the block whoever asks for it
+      if (!here && analyzed.isDDL() && isInAClientBlock())
+        queryEngine.checkSchemaChangeOutsideClientTransaction(query);
+      return here;
+    }
     if (!isInAClientBlock())
       return false;
     if (queryEngine.isExecutedByTheLeader() && analyzed.isIdempotent())

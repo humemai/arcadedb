@@ -2258,7 +2258,11 @@ public class LocalSchema implements Schema {
   /** The type index that serves the buckets {@code unavailable} was not lost on, or null when it was lost on all of them. */
   public TypeIndex servedPartOf(final UnavailableIndex unavailable) {
     if (unavailable.isPartial())
-      return lookupIndex(unavailable.name()) instanceof TypeIndex typeIndex ? typeIndex : null;
+      // the name of a lost index is free: what holds it now may be an index of another type or of other properties
+      return lookupIndex(unavailable.name()) instanceof TypeIndex typeIndex && unavailable.isSameIndexAs(typeIndex.getName(),
+          typeIndex.getCondition() != null, typeIndex.getTypeName(), typeIndex.getPropertyNames(), typeIndex.getType()) ?
+          typeIndex :
+          null;
     final LocalDocumentType type = getTypeOrNull(unavailable.typeName());
     return type != null ? type.getIndexByProperties(unavailable.propertyNames(), unavailable.indexType()) : null;
   }

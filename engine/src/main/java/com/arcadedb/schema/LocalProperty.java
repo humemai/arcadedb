@@ -878,7 +878,7 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
             }
           replaceCustomValues(applied);
           return null;
-        }, () -> growthOfCustomValues(custom, accepted));
+        }, () -> growthOfCustomValues(custom, withoutRefusedModifier(accepted)));
       } catch (final RuntimeException e) {
         if (thrownByHandler[0] != null)
           throw thrownByHandler[0];
@@ -887,6 +887,21 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
       }
     }
     forgetUnrestoredCustomValues(applied.keySet());
+  }
+
+  /** {@code values} as they are set: without a type modifier that is refused, which adds nothing to the schema document. */
+  private Map<String, Object> withoutRefusedModifier(final Map<String, Object> values) {
+    final Object modifier = values.get(TypeModifier.CUSTOM_KEY);
+    if (modifier == null || Objects.equals(custom.get(TypeModifier.CUSTOM_KEY), modifier))
+      return values;
+    try {
+      checkModifierFitsTheHierarchy(modifier);
+      return values;
+    } catch (final SchemaException e) {
+      final Map<String, Object> fitting = new LinkedHashMap<>(values);
+      fitting.remove(TypeModifier.CUSTOM_KEY);
+      return fitting;
+    }
   }
 
   /**

@@ -81,6 +81,10 @@ class HaNarrowedUserOnReplicaIT extends BaseRaftHATest {
     run(db, true, true, "sql", "CREATE DOCUMENT TYPE AllowedToo");
     run(db, true, true, "sqlscript", "CREATE DOCUMENT TYPE AllowedInScript; INSERT INTO AllowedInScript SET id = 1;");
 
+    // The postgresql language refuses a schema change inside a block, whoever the principal is (fork issue #316)
+    assertThatThrownBy(() -> run(db, true, true, "postgresql", "CREATE TABLE in_block (id integer)"))
+        .hasStackTraceContaining("inside a transaction block is not supported");
+
     // Each batch of this one is a transaction of its own
     refused(db, false, "opencypher", "UNWIND [1] AS i CALL { WITH i CREATE (:Fresh {id: i}) } IN TRANSACTIONS");
     run(db, false, false, "opencypher", "UNWIND [5] AS i CALL { WITH i CREATE (:Known {id: i}) } IN TRANSACTIONS");
@@ -92,6 +96,7 @@ class HaNarrowedUserOnReplicaIT extends BaseRaftHATest {
       final Schema schema = copy.getSchema();
       assertThat(schema.existsType("Fresh")).as("server %d", i).isFalse();
       assertThat(schema.existsType("Second")).as("server %d", i).isFalse();
+      assertThat(schema.existsType("in_block")).as("server %d", i).isFalse();
       assertThat(schema.existsIndex("Known[id]")).as("server %d", i).isTrue();
       assertThat(schema.existsType("AllowedToo")).as("server %d", i).isTrue();
       assertThat(copy.countType("Known", true)).as("server %d", i).isEqualTo(5L);

@@ -9353,6 +9353,9 @@ public class PostgresNetworkExecutor extends Thread {
         throw e;
       }
       stream.write(batch, false, false);
+      // one whose time ran out during the last write is not answered as a statement that completed either
+      if (guard != null)
+        guard.checkAnswer();
     } catch (final RuntimeException | IOException e) {
       // The portal has nothing more to give
       closePortalCursor(portal);
