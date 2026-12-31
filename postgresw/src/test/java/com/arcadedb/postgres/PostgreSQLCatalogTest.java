@@ -151,7 +151,8 @@ class PostgreSQLCatalogTest extends PostgresWireProtocolTestBase {
           for (int i = 1; i <= metaData.getColumnCount(); i++)
             select.add(metaData.getColumnLabel(i) + "|" + metaData.getColumnTypeName(i));
         }
-        assertThat(catalog).as("columns of " + table).isEqualTo(select);
+        // the catalog lists the record id of a type that sql made, which * leaves out (fork issue #1077)
+        assertThat(catalog.stream().filter(column -> !column.startsWith("rid|")).toList()).as("columns of " + table).isEqualTo(select);
       }
     }
   }
