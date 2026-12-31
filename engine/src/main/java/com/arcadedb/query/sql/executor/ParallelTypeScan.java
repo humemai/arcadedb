@@ -895,6 +895,8 @@ final class ParallelTypeScan {
               workerContext.setVariable("current", row);
               sink.accept(partial, row, unitPosition | ordinal++, workerContext);
             }
+            if (onCaller)
+              ParallelScanProducerPool.getInstance().yieldTurn();
           }
         } finally {
           chargeProfile(unit, step, workerContext);
@@ -1035,8 +1037,11 @@ final class ParallelTypeScan {
     final AtomicInteger nextTask = new AtomicInteger();
     runAssisted(what, bound, Math.min(Math.min(tasks.size(), threads), ParallelScanProducerPool.getInstance().getScanWidth()) - 1, onCaller -> {
       int i;
-      while ((i = nextTask.getAndIncrement()) < tasks.size())
+      while ((i = nextTask.getAndIncrement()) < tasks.size()) {
         tasks.get(i).run();
+        if (onCaller)
+          ParallelScanProducerPool.getInstance().yieldTurn();
+      }
       return null;
     }, () -> {
     });

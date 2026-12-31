@@ -21,6 +21,8 @@ package com.arcadedb.query;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.utility.DedicatedThreadPool;
 
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -75,6 +77,12 @@ import java.util.concurrent.atomic.AtomicInteger;
  * then leave cores idle. A scan that hands out its rows is not counted and keeps the full width: its consumer can leave it open for any
  * time, with its producers parked, which costs no CPU.
  * <p>
+ * <b>Why more callers than cores take turns (fork issue #962).</b> A share is at least the caller itself, so with more callers than
+ * cores the width cannot make the runnable threads fit. So as many callers as there are cores hold a turn, and the others wait for
+ * one. A caller hands its turn over between two batches of rows once it has had it for {@link #TURN_NANOS}, so a short statement
+ * waits for turns, not for a long statement to end. The wait is bounded: a holder can depend on a waiter (a function that runs a
+ * query on another thread and waits for it), so after {@link #MAX_WAIT_NANOS} a caller runs without a turn.
+ * <p>
  * <b>Operator note: concurrency ceiling.</b> Each producer occupies its thread for the whole
  * bucket scan whenever its consumer is slower (the common case), so the number of concurrently
  * PROGRESSING parallel scans is roughly (pool threads / producers of one scan); further queries'
@@ -110,23 +118,41 @@ public final class ParallelScanProducerPool extends DedicatedThreadPool {
 
   /** The threads that are in a {@link Share} now. */
   private final AtomicInteger        sharingCallers = new AtomicInteger();
-  private final ThreadLocal<Boolean> sharing        = new ThreadLocal<>();
+  private final ThreadLocal<Share>   sharing        = new ThreadLocal<>();
+  private final Semaphore            turns          = new Semaphore(Math.max(1, autoSizeThreads(0)), true);
+  private static final long          TURN_NANOS     = TimeUnit.MILLISECONDS.toNanos(20);
+  private static final long          MAX_WAIT_NANOS = TimeUnit.SECONDS.toNanos(1);
 
   /** The part of the width that one caller of blocking parallel work has, from {@link #share()} until it is closed. */
   public final class Share implements AutoCloseable {
     private final int     width;
     private final boolean counted;
+    private boolean       hasTurn;
+    private long          turnStart;
 
     private Share() {
       // A SHARE WITHIN A SHARE OF THE SAME THREAD IS NOT ANOTHER CALLER: THE OUTER ONE WAITS FOR IT
       counted = sharing.get() == null;
       final int callers;
       if (counted) {
-        sharing.set(Boolean.TRUE);
+        sharing.set(this);
         callers = sharingCallers.incrementAndGet();
       } else
         callers = sharingCallers.get();
       width = Math.max(1, getScanWidth() / Math.max(1, callers));
+      // A POOL THREAD DOES THE WORK OF A CALLER THAT HAS ITS TURN ALREADY
+      if (counted && !(Thread.currentThread() instanceof ProducerThread))
+        takeTurn();
+    }
+
+    private void takeTurn() {
+      try {
+        hasTurn = turns.tryAcquire(MAX_WAIT_NANOS, TimeUnit.NANOSECONDS);
+      } catch (final InterruptedException e) {
+        // THE WORK ITSELF LOOKS AT THE FLAG AND ENDS THE STATEMENT
+        Thread.currentThread().interrupt();
+      }
+      turnStart = System.nanoTime();
     }
 
     /** The most threads to use, the caller included. */
@@ -137,6 +163,8 @@ public final class ParallelScanProducerPool extends DedicatedThreadPool {
     @Override
     public void close() {
       if (counted) {
+        if (hasTurn)
+          turns.release();
         sharing.remove();
         sharingCallers.decrementAndGet();
       }
@@ -167,6 +195,21 @@ public final class ParallelScanProducerPool extends DedicatedThreadPool {
   /** Counts the current thread as a caller of blocking parallel work until the result is closed, on the same thread. */
   public Share share() {
     return new Share();
+  }
+
+  /**
+   * Called by a caller of blocking parallel work between two pieces of it: lets a waiting caller have its turn when this one has
+   * had it long enough. Does nothing on a thread that holds no turn.
+   */
+  public void yieldTurn() {
+    if (!turns.hasQueuedThreads())
+      return;
+    final Share share = sharing.get();
+    if (share != null && share.hasTurn && System.nanoTime() - share.turnStart >= TURN_NANOS) {
+      share.hasTurn = false;
+      turns.release();
+      share.takeTurn();
+    }
   }
 
   /** How many threads are in a {@link #share()} now. */
