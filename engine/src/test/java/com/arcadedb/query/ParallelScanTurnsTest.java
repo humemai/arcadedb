@@ -102,10 +102,12 @@ class ParallelScanTurnsTest {
       final long start = System.nanoTime();
       try (final ParallelScanProducerPool.Share share = share()) {
         assertThat(System.nanoTime() - start).isBetween(TimeUnit.MILLISECONDS.toNanos(900), TimeUnit.SECONDS.toNanos(10));
-        assertThat(share.width()).isEqualTo(1);
+        // THE HOLDERS AND THIS CALLER SHARE THE CONFIGURED WIDTH
+        final int width = Math.max(1, pool.getScanWidth() / (cores + 1));
+        assertThat(share.width()).isEqualTo(width);
         // A SHARE WITHIN A SHARE DOES NOT WAIT AGAIN
         try (final ParallelScanProducerPool.Share inner = share()) {
-          assertThat(inner.width()).isEqualTo(1);
+          assertThat(inner.width()).isEqualTo(width);
         }
       }
     } finally {

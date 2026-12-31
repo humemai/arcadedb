@@ -884,16 +884,17 @@ final class ParallelTypeScan {
           long ordinal = 0;
           List<Result> batch;
           while ((batch = fetchBatch(step, workerContext, cursor, maxBatchBytes)) != null) {
+            // BEFORE THE ROWS, NOT AFTER THEM: AFTER THE LAST BATCH THERE IS NO WORK LEFT TO WAIT A TURN FOR. AND BEFORE THE CHECKS
+            // BELOW, WHICH SEE WHAT HAPPENED WHILE IT WAITED
+            if (onCaller)
+              ParallelScanProducerPool.getInstance().yieldTurn();
             if (Thread.currentThread().isInterrupted()) {
               if (onCaller)
                 throw new CommandExecutionException("Parallel aggregation of type '" + typeName + "' interrupted");
               throw new CancellationException();
             }
-            if (onCaller) {
+            if (onCaller)
               onWait.run();
-              // BEFORE THE ROWS, NOT AFTER THEM: AFTER THE LAST BATCH THERE IS NO WORK LEFT TO WAIT A TURN FOR
-              ParallelScanProducerPool.getInstance().yieldTurn();
-            }
             for (final Result row : batch) {
               workerContext.setVariable("current", row);
               sink.accept(partial, row, unitPosition | ordinal++, workerContext);

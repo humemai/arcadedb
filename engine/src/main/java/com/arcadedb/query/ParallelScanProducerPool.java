@@ -206,7 +206,9 @@ public final class ParallelScanProducerPool extends DedicatedThreadPool {
           final long end = System.nanoTime() + MAX_WAIT_NANOS;
           for (long left = MAX_WAIT_NANOS; left > 0 && !turn.isDone() && !guard.isAbortDue(); left = end - System.nanoTime())
             try {
-              turn.get(Math.min(left, LOOK_NANOS), TimeUnit.NANOSECONDS);
+              // NOT PAST THE DEADLINE OF THE STATEMENT
+              turn.get(Math.min(Math.min(left, LOOK_NANOS), TimeUnit.MILLISECONDS.toNanos(Math.max(1L, guard.millisToDeadline()))),
+                  TimeUnit.NANOSECONDS);
             } catch (final TimeoutException e) {
               // LOOK AT THE STATEMENT AGAIN
             }
