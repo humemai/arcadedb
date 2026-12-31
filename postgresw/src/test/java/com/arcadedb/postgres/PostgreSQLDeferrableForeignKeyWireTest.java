@@ -19,6 +19,7 @@
 package com.arcadedb.postgres;
 
 import org.junit.jupiter.api.Test;
+import org.postgresql.util.PSQLException;
 import org.testcontainers.containers.GenericContainer;
 
 import java.sql.Connection;
@@ -30,6 +31,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /** Deferrable foreign keys over the PostgreSQL protocol (fork issue #958). The answers are those of PostgreSQL 18. */
 class PostgreSQLDeferrableForeignKeyWireTest extends PostgreSQLSideBySideTestBase {
@@ -152,6 +154,28 @@ class PostgreSQLDeferrableForeignKeyWireTest extends PostgreSQLSideBySideTestBas
       for (final String table : List.of("p", "c", "r", "s"))
         same(postgres, arcade, "SELECT * FROM " + table + " ORDER BY id");
       assertThat(failures).as(String.join("\n", failures)).isEmpty();
+    }
+  }
+
+  @Test
+  void aKeyValueIsNotAnErrorHint() throws Exception {
+    try (final Connection connection = arcade(""); final Statement statement = connection.createStatement()) {
+      run(connection, "CREATE TABLE p (code text PRIMARY KEY)");
+      run(connection, "CREATE TABLE c (code text REFERENCES p DEFERRABLE)");
+      final String insert = "INSERT INTO c VALUES ('x. Hint: y')";
+      for (final boolean deferred : List.of(false, true)) {
+        run(connection, "BEGIN");
+        if (deferred) {
+          run(connection, "SET CONSTRAINTS ALL DEFERRED");
+          run(connection, insert);
+        }
+        final PSQLException error = assertThrows(PSQLException.class,
+            () -> statement.execute(deferred ? "SET CONSTRAINTS ALL IMMEDIATE" : insert));
+        assertThat(error.getSQLState()).isEqualTo("23503");
+        assertThat(error.getServerErrorMessage().getMessage()).contains("x. Hint: y");
+        assertThat(error.getServerErrorMessage().getHint()).isNull();
+        run(connection, "ROLLBACK");
+      }
     }
   }
 

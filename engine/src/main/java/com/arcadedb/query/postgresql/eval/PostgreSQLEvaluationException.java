@@ -19,6 +19,7 @@
 package com.arcadedb.query.postgresql.eval;
 
 import com.arcadedb.exception.AlreadyExistsException;
+import com.arcadedb.exception.ForeignKeyException;
 import com.arcadedb.exception.StatementErrorException;
 import com.arcadedb.query.postgresql.PostgreSQLError;
 import com.arcadedb.query.postgresql.PostgreSQLHints;
@@ -64,6 +65,12 @@ public class PostgreSQLEvaluationException extends StatementErrorException imple
     super(PostgreSQLError.Text.of(message).message());
     this.sqlState = sqlState;
     this.hint = hintOf(sqlState, message);
+  }
+
+  /** A key value can contain the text {@code . Hint: }. Keep it in the message the engine supplied. */
+  public PostgreSQLEvaluationException(final ForeignKeyException cause) {
+    super(cause.getMessage(), cause);
+    this.sqlState = cause.getSqlState();
   }
 
   /** An error that stands for an exception of the engine, kept as its cause. */
