@@ -144,6 +144,11 @@ class TimeSeriesPushdownTest extends TestHelper {
   }
 
   @Test
+  void aBoundOfBetweenDoesNotHideTheErrorOfTheOtherOne() {
+    assertThatThrownBy(() -> rows("SELECT n FROM m WHERE n BETWEEN (1 / (n - n)) AND -100")).hasMessageContaining("division by zero");
+  }
+
+  @Test
   void theEngineReadsLess() {
     assertThat(samplesRead("SELECT * FROM m")).isEqualTo(ROWS);
     assertThat(samplesRead("SELECT * FROM m WHERE (ts < '1970-01-01 00:00:10') OR false")).isEqualTo(ROWS);

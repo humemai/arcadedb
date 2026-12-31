@@ -60,7 +60,7 @@ import java.util.Set;
  * which is small next to a query. A caller that holds one across several statements has chosen to ignore schema changes in
  * between.
  * <p>
- * Every type of the schema is a table except time series types (a different shape, no relational view yet). The rules, as decided
+ * Every type of the schema is a table. The table of a time series type is read only and has no record id. The rules, as decided
  * for the prototype:
  * <ul>
  * <li><b>The record id is {@code rid}</b> (fork issue #240, which replaces the choice of #38). The record id as text

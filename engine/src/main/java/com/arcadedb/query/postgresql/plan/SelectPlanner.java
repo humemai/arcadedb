@@ -3217,11 +3217,20 @@ public class SelectPlanner {
           continue;
         compare(table, op.left(), op.operator(), op.right(), compiler, comparisons);
         compare(table, op.right(), flipped, op.left(), compiler, comparisons);
-      } else if (term instanceof Expression.Between between && !between.negated()) {
+      } else if (term instanceof Expression.Between between && !between.negated()
+          // one bound alone would drop rows for which the other one, read from the row, fails
+          && isSameForAllRows(between.low(), compiler) && isSameForAllRows(between.high(), compiler)) {
         compare(table, between.operand(), Expression.BinaryOperator.GREATER_OR_EQUAL, between.low(), compiler, comparisons);
         compare(table, between.operand(), Expression.BinaryOperator.LESS_OR_EQUAL, between.high(), compiler, comparisons);
       }
     return comparisons.isEmpty() ? table : table.withSeries(new SeriesScan(List.copyOf(comparisons)));
+  }
+
+  private static boolean isSameForAllRows(final Expression side, final ExpressionCompiler compiler) {
+    if (ReadTwice.hasSubquery(side))
+      return false;
+    final Evaluable value = compiler.compile(side);
+    return value.isConstant() && value.isPure();
   }
 
   /** Keeps {@code column operator value} when the value is a constant that the column compares with as it is. */
