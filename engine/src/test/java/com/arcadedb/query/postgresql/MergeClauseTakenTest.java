@@ -67,6 +67,23 @@ class MergeClauseTakenTest extends TestHelper {
   }
 
   @Test
+  void recursiveWithBeforeMergeFailsBeforeResolvingNamesOrWriting() {
+    final String merge = " MERGE INTO t USING w ON t.id = w.id WHEN MATCHED THEN DELETE";
+    final String cte = "w AS (SELECT 1 AS id)";
+    for (final String sql : List.of("WITH RECURSIVE " + cte + merge,
+        "WITH RECURSIVE w AS (SELECT * FROM missing)" + merge,
+        "EXPLAIN WITH RECURSIVE " + cte + merge,
+        "WITH RECURSIVE " + cte + " MERGE INTO absent USING w ON TRUE WHEN MATCHED THEN DELETE"))
+      assertThatThrownBy(() -> run(sql)).satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).isEqualTo("42601"));
+    assertThat(table()).containsExactly("1|10", "2|20", "9|null");
+
+    run("WITH " + cte + merge);
+    assertThat(table()).containsExactly("2|20", "9|null");
+    run("WITH RECURSIVE " + cte + " INSERT INTO t SELECT id, 100 FROM w");
+    assertThat(table()).containsExactly("1|100", "2|20", "9|null");
+  }
+
+  @Test
   void theValuesOfAnotherClauseAreNotComputed() {
     run(ON + "WHEN MATCHED AND s.z = 0 THEN DELETE WHEN MATCHED THEN UPDATE SET v = 100 / s.z WHEN NOT MATCHED THEN INSERT VALUES (s.id, 7)");
     assertThat(table()).containsExactly("2|20", "3|7", "9|null");

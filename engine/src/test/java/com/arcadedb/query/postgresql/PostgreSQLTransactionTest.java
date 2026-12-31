@@ -110,6 +110,8 @@ class PostgreSQLTransactionTest extends TestHelper {
     command("INSERT INTO person (pid, name) VALUES (95, 'Tx')");
     assertState(() -> command("INSERT INTO person (pid, name) VALUES (1, 'Dup')"), "23505");
     assertState(() -> command("INSERT INTO person (pid, name) VALUES (96, 'Tx')"), "25P02");
+    assertState(() -> command("WITH RECURSIVE w AS (SELECT 1 AS id) MERGE INTO person USING w ON person.pid = w.id WHEN MATCHED THEN DELETE"),
+        "25P02");
     assertState(() -> database.query("postgresql", "SELECT 1"), "25P02");
     assertThatThrownBy(() -> command("SELECT 1")).hasMessageContaining("current transaction is aborted, commands ignored until end of transaction block");
     command("ROLLBACK");
