@@ -707,14 +707,17 @@ final class PostgresCatalogIndexes {
    * {@code ON UPDATE} and {@code ON DELETE} with their actions other than NO ACTION, by {@code DEFERRABLE} and
    * {@code INITIALLY DEFERRED} as declared, and by {@code NOT ENFORCED} for a {@code LINK} property.
    */
-  static String referenceDefinition(final Reference key) {
+  static String referenceDefinition(final Reference key, final String schema) {
     final StringBuilder definition = new StringBuilder("FOREIGN KEY (");
     for (int k = 0; k < key.columns().length; k++) {
       if (k > 0)
         definition.append(", ");
       definition.append(quoteIdentifier(key.columns()[k]));
     }
-    definition.append(") REFERENCES ").append(quoteIdentifier(key.referencedType().getName())).append('(');
+    definition.append(") REFERENCES ");
+    if (schema != null)
+      definition.append(quoteIdentifier(schema)).append('.');
+    definition.append(quoteIdentifier(key.referencedType().getName())).append('(');
     for (int k = 0; k < key.referencedColumns().length; k++) {
       if (k > 0)
         definition.append(", ");

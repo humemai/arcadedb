@@ -81,6 +81,24 @@ abstract class PostgresCatalogExpression {
   static final String KEYS_AS_TEXT = "::keys_text";
 
   /** Whether {@code operand::castType} is the text of the key columns of a constraint, the one cast that changes a value. */
+  private static final Pattern INTEGER_ARRAY = Pattern.compile("\\{(-?\\d{1,18}(,-?\\d{1,18})*)?}");
+
+  /** The elements of an array of integers written as PostgreSQL prints it, {@code {1,2}}, or null for any other value. */
+  private static List<Object> integerArray(final Object value) {
+    if (!(value instanceof String text) || !INTEGER_ARRAY.matcher(text).matches())
+      return null;
+    final List<Object> elements = new ArrayList<>();
+    if (text.length() > 2)
+      for (final String element : text.substring(1, text.length() - 1).split(",")) {
+        final long number = Long.parseLong(element);
+        elements.add(number == (int) number ? (Object) (int) number : number);
+      }
+    return elements;
+  }
+
+  /** The columns of the catalog of the type {@code name}: {@code relname}, {@code typname} and their kind. */
+  private static final Pattern NAME_COLUMN = Pattern.compile("[a-z]{3,}name");
+
   private static boolean isKeyArray(final String castType, final PostgresCatalogExpression operand) {
     return "text".equals(castType) && operand instanceof ColumnReference reference
         && ("conkey".equalsIgnoreCase(reference.name) || "confkey".equalsIgnoreCase(reference.name));
@@ -1730,6 +1748,33 @@ abstract class PostgresCatalogExpression {
     }
   }
 
+  /** {@code x IS [NOT] TRUE | FALSE}, which is never NULL. */
+  private static class IsBoolean extends PostgresCatalogExpression {
+    private final PostgresCatalogExpression operand;
+    private final Boolean                   expected;
+    private final boolean                   negated;
+
+    IsBoolean(final PostgresCatalogExpression operand, final Boolean expected, final boolean negated) {
+      this.operand = operand;
+      this.expected = expected;
+      this.negated = negated;
+      adopt(operand);
+    }
+
+    @Override
+    void collectColumns(final Columns columns) {
+      operand.collectColumns(columns);
+    }
+
+    @Override
+    Object evaluate(final Resolver resolver) {
+      final Object value = operand.evaluate(resolver);
+      if (value != null && !(value instanceof Boolean))
+        return UNKNOWN;
+      return negated != expected.equals(value);
+    }
+  }
+
   private static class Case extends PostgresCatalogExpression {
     private final PostgresCatalogExpression       operand;
     private final List<PostgresCatalogExpression> conditions;
@@ -1815,6 +1860,10 @@ abstract class PostgresCatalogExpression {
         final boolean array = operand.projectsArray(resolver::acceptsColumnArgument);
         return array ? null : UNKNOWN;
       }
+      // a column of the type name, such as typname, subscripts to its characters from 0: pg_dump tells an array type by it
+      if (value instanceof String text && operand instanceof ColumnReference column && NAME_COLUMN.matcher(column.name).matches()
+          && position instanceof Number at)
+        return at.intValue() < 0 || at.intValue() >= text.length() ? null : text.substring(at.intValue(), at.intValue() + 1);
       if (!(value instanceof List<?> list))
         return UNKNOWN;
       if (position == null)
@@ -1970,10 +2019,15 @@ abstract class PostgresCatalogExpression {
         if (token.isKeyword("IS")) {
           ++position;
           final boolean negated = skipKeyword("NOT");
-          if (!skipKeyword("NULL"))
-            // IS TRUE / IS DISTINCT FROM and friends are outside the slice.
+          if (skipKeyword("NULL"))
+            left = new IsNull(left, negated);
+          else if (skipKeyword("TRUE"))
+            left = new IsBoolean(left, Boolean.TRUE, negated);
+          else if (skipKeyword("FALSE"))
+            left = new IsBoolean(left, Boolean.FALSE, negated);
+          else
+            // IS DISTINCT FROM and friends are outside the slice.
             return null;
-          left = new IsNull(left, negated);
         } else {
           final boolean negated = token.isKeyword("NOT") && lookaheadIsKeyword(1, "IN", "LIKE", "ILIKE");
           if (negated)
@@ -2167,6 +2221,8 @@ abstract class PostgresCatalogExpression {
             operand = new FunctionCall(castType, List.of(operand));
           else if (isKeyArray(castType, operand))
             operand = new FunctionCall(KEYS_AS_TEXT, List.of(operand));
+          else if ("[]".equals(castType) && operand instanceof Literal literal && integerElements() && integerArray(literal.value) != null)
+            operand = new Literal(integerArray(literal.value));
           else
             operand.recordCast(castType);
         } else if (token != null && token.isSymbol("[")) {
@@ -2185,6 +2241,13 @@ abstract class PostgresCatalogExpression {
       }
     }
 
+    /** Whether the array type just consumed, {@code name[]}, holds integers. */
+    private boolean integerElements() {
+      final String element = position < 3 ? "" : tokens.get(position - 3).text.toLowerCase(Locale.ENGLISH);
+      return element.equals("oid") || element.equals("int2") || element.equals("int4") || element.equals("int8")
+          || element.equals("integer") || element.equals("smallint") || element.equals("bigint");
+    }
+
     /**
      * Consumes a type name after {@code ::}, including {@code varchar(10)} and {@code text[]}.
      *
@@ -2194,7 +2257,9 @@ abstract class PostgresCatalogExpression {
      */
     private String skipCastType() {
       final PostgresCatalogToken token = peek();
-      if (token == null || token.type != PostgresCatalogToken.Type.IDENTIFIER)
+      // "char", the one-byte type pg_dump casts to, is a quoted name
+      if (token == null || token.type != PostgresCatalogToken.Type.IDENTIFIER
+          && !(token.type == PostgresCatalogToken.Type.QUOTED_IDENTIFIER && "char".equals(token.text)))
         return null;
       ++position;
 

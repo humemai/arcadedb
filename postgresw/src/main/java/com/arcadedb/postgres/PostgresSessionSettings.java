@@ -169,6 +169,12 @@ final class PostgresSessionSettings {
     static final Assignment NO_OP     = new Assignment("", null, false);
   }
 
+  /** The name of the assignment of {@code SET TRANSACTION ... READ ONLY}, which no parameter has. */
+  static final String READ_ONLY_BLOCK = "@read_only_block";
+
+  /** pg_dump sets it to {@code view, foreign-table}: the language then reads no view. There is no foreign table. */
+  private static final String RESTRICT_RELATION_KIND = "restrict_nonsystem_relation_kind";
+
   static final String SQLSTATE_FEATURE_NOT_SUPPORTED = "0A000";
   static final String SQLSTATE_INVALID_VALUE         = "22023";
   static final String SQLSTATE_UNDEFINED_OBJECT      = "42704";
@@ -234,6 +240,8 @@ final class PostgresSessionSettings {
   private       Supplier<Database.TRANSACTION_ISOLATION_LEVEL> currentIsolation = () -> Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED;
   private       Supplier<Database.TRANSACTION_ISOLATION_LEVEL> defaultIsolation = () -> Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED;
   // What SET TRANSACTION ISOLATION LEVEL runs for a level other than the current one, set by the executor (fork issue #873)
+  private       Runnable readOnlyBlock = () -> {
+  };
   private       Consumer<Database.TRANSACTION_ISOLATION_LEVEL> blockIsolation = level -> {
     throw outsideABlock();
   };
@@ -302,6 +310,13 @@ final class PostgresSessionSettings {
   void apply(final Assignment assignment) {
     if (assignment == Assignment.NO_OP)
       return;
+    if (READ_ONLY_BLOCK.equals(assignment.name())) {
+      // the level first, which begins the block again, and then the refusal of its writes
+      if (assignment.value() != null)
+        set("transaction_isolation", assignment.value(), false);
+      readOnlyBlock.run();
+      return;
+    }
     if (assignment.name() == null)
       resetAll();
     else
@@ -623,6 +638,10 @@ final class PostgresSessionSettings {
   }
 
   /** Sets what gives the open block another isolation level, or refuses to with a {@link SettingException}. */
+  void onReadOnlyBlock(final Runnable readOnlyBlock) {
+    this.readOnlyBlock = readOnlyBlock;
+  }
+
   void onBlockIsolation(final Consumer<Database.TRANSACTION_ISOLATION_LEVEL> blockIsolation) {
     this.blockIsolation = blockIsolation;
   }
@@ -749,7 +768,7 @@ final class PostgresSessionSettings {
       names.add(reported.toLowerCase(Locale.ENGLISH));
     names.addAll(List.of("role", "session_authorization", "transaction_isolation", "default_transaction_isolation",
         "transaction_read_only", "default_transaction_read_only", "server_version_num", SEARCH_PATH, STATEMENT_TIMEOUT,
-        LOCK_TIMEOUT));
+        LOCK_TIMEOUT, RESTRICT_RELATION_KIND));
     names.addAll(SERVER_LIMITS.keySet());
     names.addAll(resetValues.keySet());
     names.addAll(sessionValues.keySet());
@@ -863,6 +882,13 @@ final class PostgresSessionSettings {
         // refused before it is kept
         if (value != null)
           parseIsolation(key, value);
+        yield true;
+      }
+      case RESTRICT_RELATION_KIND -> {
+        if (value != null && !value.isBlank())
+          for (final String kind : value.split(",", -1))
+            if (!"view".equalsIgnoreCase(kind.trim()) && !"foreign-table".equalsIgnoreCase(kind.trim()))
+              throw new SettingException("invalid value for parameter \"" + key + "\": \"" + value + "\"", SQLSTATE_INVALID_VALUE);
         yield true;
       }
       case "transaction_read_only", "default_transaction_read_only" -> {

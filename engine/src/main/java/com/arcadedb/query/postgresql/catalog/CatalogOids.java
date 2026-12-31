@@ -166,6 +166,11 @@ public final class CatalogOids {
     return of("pg_type:" + relation);
   }
 
+  /** The default of a column, its {@code pg_attrdef.oid}. */
+  public static int attributeDefault(final String relation, final String column) {
+    return of("pg_attrdef:" + relation + ":" + column);
+  }
+
   public static int rule(final String view) {
     return of("pg_rewrite:" + view);
   }

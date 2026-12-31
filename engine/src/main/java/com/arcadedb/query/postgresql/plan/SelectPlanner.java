@@ -21,6 +21,7 @@ package com.arcadedb.query.postgresql.plan;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.query.postgresql.PostgreSQLAmbiguousIdentifierException;
+import com.arcadedb.query.postgresql.SessionSettings;
 import com.arcadedb.query.postgresql.PostgreSQLCatalogException;
 import com.arcadedb.query.postgresql.PostgreSQLErrors;
 import com.arcadedb.query.postgresql.PostgreSQLError;
@@ -524,6 +525,9 @@ public class SelectPlanner {
    * in PostgreSQL; a column that is gone is an error that says so.
    */
   private RelationSource planView(final TableReference.Table reference, final Views view) {
+    final String restricted = SessionSettings.valueInSession("restrict_nonsystem_relation_kind");
+    if (restricted != null && restricted.toLowerCase(Locale.ENGLISH).contains("view"))
+      throw new PostgreSQLEvaluationException("55000", "access to non-system view \"" + view.name() + "\" is restricted");
     final SelectPlanner inner = new SelectPlanner(database, catalog.asMade(), parameters, joinMemoryCap, Map.of(), null, reads);
     inner.scans = scans;
     final Statement query = StatementParser.parse(view.query());

@@ -147,6 +147,20 @@ public final class Sequences {
     return key == null ? 1 : startOf(counter(database, key));
   }
 
+  /** The sequence that the counter of a column is, as the catalog describes it: {@code property} is of an integer type. */
+  public static Named ofColumn(final Database database, final Property property, final String name) {
+    final String key = keyOf(property.getDefaultValueDefinition());
+    final Document counter = counter(database, key);
+    final String own = counter.getString(SEQTYPE);
+    final String type = own != null ? own : switch (property.getType()) {
+      case SHORT -> "smallint";
+      case INTEGER -> "integer";
+      default -> "bigint";
+    };
+    final long start = startOf(counter);
+    return new Named(key, name, type, start, 1, 1, counter.getLong(MAXIMUM), false, counter.getLong(LAST), true);
+  }
+
   /** The keys of the counters that belong to the columns of the type, which go with it. */
   public static List<String> keysOf(final DocumentType type) {
     final List<String> keys = new ArrayList<>();

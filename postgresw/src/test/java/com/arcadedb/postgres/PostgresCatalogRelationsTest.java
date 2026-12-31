@@ -1530,6 +1530,9 @@ class PostgresCatalogRelationsTest {
      */
     static final Map<String, String> HOLDS_NO_ROWS_IN_STOCK_POSTGRES = Map.ofEntries(//
         Map.entry("pg_policy", "no table of a fresh database has a row-level security policy"),
+        Map.entry("pg_transform", "no transform is created by initdb"),
+        Map.entry("pg_partitioned_table", "no system catalog is partitioned"),
+        Map.entry("pg_seclabels", "no SECURITY LABEL has run"),
         Map.entry("pg_policies", "the view of pg_policy: no policy exists"),
         Map.entry("pg_statistic_ext", "no CREATE STATISTICS has run"),
         Map.entry("pg_publication", "no publication is created by initdb"),

@@ -556,6 +556,10 @@ A view is a plain view: a stored query that reads like a table, and no copy of i
 | A transaction block | `CREATE VIEW` and `DROP VIEW` follow the transaction | the same: a rollback takes back a new view, a replaced one, and a dropped one |
 | `information_schema.views`, `pg_views` | list the view, with the query as it is parsed back | list it, with the text as it was written, followed by `;` |
 | `information_schema.tables`, `.columns` | the view, `table_type` `VIEW` | the same; `character_maximum_length` and the numeric precision of a view column are not filled in |
+| `pg_get_viewdef` under a `search_path` without `public` (as `pg_dump` sets it) | the names in the query are qualified | `0A000`: the query is kept as written, and its names without a schema would read other tables there (fork issue [#991](https://github.com/humemai/arcadedb/issues/991)) |
+| `restrict_nonsystem_relation_kind` with `view` | a query of a view is `55000` | the same; `foreign-table` changes nothing, as there is none |
+| `SET TRANSACTION READ ONLY` in a block | the block refuses writes | the same, as for `BEGIN READ ONLY`; `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY` stays `0A000` |
+| `pg_init_privs` | the initial privileges of system objects | no row: nothing here has an ACL |
 | `pg_class`, `pg_attribute` | a row of kind `v` | no row: `psql` `\dv` and the view listing of an ORM's inspector do not show the view yet |
 | `ALTER TABLE`, `TRUNCATE`, `CREATE INDEX` on a view | `42809` | the same |
 | The other languages | a view is a relation | `sql`, openCypher, and the Java API do not see a view: it is no type, so `SELECT FROM paid_orders` in `sql` is an error, and a record cannot be written to it. They see the hidden type `_postgresql_views` in the schema, with no record |
