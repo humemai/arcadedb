@@ -326,14 +326,12 @@ record PostgresDatabaseStatement(boolean create, String name, boolean ifExists, 
     /** A value that may have its sign apart from its digits, as PostgreSQL reads a number: {@code - 1} is {@code -1}. */
     String signedValue() {
       final boolean negative = takeWord("-");
-      if (!negative)
-        take("+");
+      final boolean positive = !negative && take("+");
       final String value = value();
-      if (!negative)
-        return value;
-      if (value == null)
+      // a sign takes a number: neither "- DEFAULT" nor "+ DEFAULT" is one
+      if ((negative || positive) && value == null)
         throw syntaxError();
-      return "-" + value;
+      return negative ? "-" + value : value;
     }
 
     /** The end of the statement, past its terminators: the extended protocol strips only one that ends the text. */

@@ -5527,7 +5527,9 @@ public class PostgresNetworkExecutor extends Thread {
       // ParameterDescription (asyncpg, pgx, tokio-postgres) is understood, where a text value was refused by the engine as not a number.
       // Collected by the scan that counts the placeholders, so the statement text is still read once per Parse
       final BitSet rowCountPlaceholders = new BitSet();
-      final int highestPlaceholder = scanPlaceholders(engineText, rowCountPlaceholders);
+      // parsed before the placeholders are counted: the $1 of a name such as test$1 is no placeholder
+      final PostgresDatabaseStatement databaseStatement = parseDatabaseStatement(portal.language, portal.query);
+      final int highestPlaceholder = databaseStatement == null ? scanPlaceholders(engineText, rowCountPlaceholders) : 0;
       final long rowCountType = PostgresType.LONG.code;
 
       if (paramCount > 0) {
@@ -5656,7 +5658,6 @@ public class PostgresNetworkExecutor extends Thread {
       final String upperCaseText = portal.query.toUpperCase(Locale.ENGLISH);
       final PostgresSystemQuery systemQuery = PostgresSystemQuery.parse(portal.query);
       final PostgresTransactionStatement savepointStatement = PostgresTransactionStatement.parseSavepoint(portal.query);
-      final PostgresDatabaseStatement databaseStatement = parseDatabaseStatement(portal.language, portal.query);
 
       if (isEmptyStatement(portal.query)) {
         // An empty statement is a statement (issue #11028): PostgreSQL's exec_parse_message registers it and answers
@@ -5693,11 +5694,6 @@ public class PostgresNetworkExecutor extends Thread {
       } else if (databaseStatement != null) {
         // parsed here, run at Execute like a SET
         portal.databaseStatement = databaseStatement;
-        // the $1 of a name such as test$1 is no placeholder: the parameters are those the client declared
-        if (paramCount == 0)
-          portal.parameterTypes = null;
-        else
-          portal.parameterTypes.subList(paramCount, portal.parameterTypes.size()).clear();
         portal.query = databaseStatement.tag();
         portal.ignoreExecution = true;
       } else if (systemQuery != null) {

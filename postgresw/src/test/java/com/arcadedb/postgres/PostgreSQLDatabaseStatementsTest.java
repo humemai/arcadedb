@@ -336,6 +336,8 @@ class PostgreSQLDatabaseStatementsTest extends PostgresWireProtocolTestBase {
       assertThat(getServer(0).isDatabaseOfServer("b")).isTrue();
       assertRefused(connection, "CREATE DATABASE x CONNECTION LIMIT + 1", "0A000", "");
       assertRefused(connection, "CREATE DATABASE x CONNECTION LIMIT - DEFAULT", "42601", "");
+      assertRefused(connection, "CREATE DATABASE x CONNECTION LIMIT + DEFAULT", "42601", "");
+      assertThat(getServer(0).isDatabaseOfServer("x")).isFalse();
     }
   }
 
@@ -347,6 +349,9 @@ class PostgreSQLDatabaseStatementsTest extends PostgresWireProtocolTestBase {
       assertThat(getServer(0).isDatabaseOfServer("test$1")).isTrue();
       execute(connection, "DROP DATABASE test$1");
       assertThat(getServer(0).isDatabaseOfServer("test$1")).isFalse();
+      // a number past the most parameters a Bind carries
+      execute(connection, "CREATE DATABASE test$65536");
+      execute(connection, "DROP DATABASE test$65536");
     }
   }
 
