@@ -22,6 +22,7 @@ import org.junit.jupiter.api.Test;
 import org.testcontainers.containers.GenericContainer;
 
 import java.sql.Connection;
+import java.sql.ResultSet;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -146,6 +147,40 @@ class PostgreSQLPgDumpCatalogTest extends PostgreSQLSideBySideTestBase {
       if (!"0A000".equals(readWrite))
         failures.add("SET TRANSACTION READ WRITE in a read only block\n  expected: 0A000\n  ArcadeDB:   " + readWrite);
       both(postgres, arcade, "ROLLBACK");
+
+      // a level this server does not have is refused also when READ WRITE stands beside it
+      both(postgres, arcade, "BEGIN");
+      final String serializable = state(arcade, "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ WRITE");
+      if (!"0A000".equals(serializable))
+        failures.add("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ WRITE\n  expected: 0A000\n  ArcadeDB:   " + serializable);
+      both(postgres, arcade, "ROLLBACK");
+
+      // a derived column named tableoid keeps its own type
+      final String named = "SELECT d.tableoid FROM (SELECT relname AS tableoid FROM pg_class WHERE relname = 'author') d";
+      sameValues(postgres, arcade, named);
+      try (final ResultSet result = arcade.createStatement().executeQuery(named)) {
+        compare("type of " + named, "varchar", result.getMetaData().getColumnTypeName(1).replace("name", "varchar"));
+      }
+
+      // a bigint sequence that became the default of an integer column is still the sequence it was declared
+      both(postgres, arcade, "CREATE SEQUENCE big_no");
+      both(postgres, arcade, "CREATE TABLE owner_of (a integer)");
+      both(postgres, arcade, "ALTER SEQUENCE big_no OWNED BY owner_of.a");
+      both(postgres, arcade, "ALTER TABLE owner_of ALTER a SET DEFAULT nextval('big_no')");
+      sameValues(postgres, arcade, "SELECT format_type(s.seqtypid, NULL), s.seqmax FROM pg_sequence s "
+          + "JOIN pg_class c ON c.oid = s.seqrelid WHERE c.relname = 'big_no'");
+
+      // the OID of an index prints as its name
+      final String indexes = "SELECT indexrelid::regclass::text AS i FROM pg_index WHERE indrelid = 'author'::regclass";
+      sameValues(postgres, arcade, indexes);
+      both(postgres, arcade, "SELECT set_config('search_path', '', false)");
+      sameValues(postgres, arcade, "SELECT indexrelid::regclass::text AS i FROM pg_index i JOIN pg_class c ON c.oid = i.indrelid "
+          + "WHERE c.relname = 'author'");
+      both(postgres, arcade, "RESET search_path");
+
+      // bigint elements that a double cannot tell apart
+      sameValues(postgres, arcade, "SELECT array_remove('{9007199254740992,9007199254740993}'::bigint[], 9007199254740992) AS a "
+          + "FROM pg_namespace WHERE nspname = 'public'");
 
       // thousands of OIDs, as pg_dump sends them for a large schema
       final StringBuilder oids = new StringBuilder("{11");

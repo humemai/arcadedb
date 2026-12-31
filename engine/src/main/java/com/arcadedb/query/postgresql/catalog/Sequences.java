@@ -152,7 +152,9 @@ public final class Sequences {
     final String key = keyOf(property.getDefaultValueDefinition());
     final Document counter = counter(database, key);
     final String own = counter.getString(SEQTYPE);
-    final long maximum = counter.getLong(MAXIMUM);
+    // a sequence that became the counter keeps its own largest value, whatever the column it fills holds
+    final Long ownMaximum = counter.getLong(OWN_MAXIMUM);
+    final long maximum = ownMaximum != null ? ownMaximum : counter.getLong(MAXIMUM);
     // the range, not the column: a serial column that is widened keeps the type of its sequence, an identity one raises the range
     final String type = own != null ? own : maximum <= Short.MAX_VALUE ? "smallint" : maximum <= Integer.MAX_VALUE ? "integer" : "bigint";
     final long start = startOf(counter);

@@ -5894,7 +5894,11 @@ public class PostgresNetworkExecutor extends Thread {
       if (modes.matches()) {
         final PostgresTransactionStatement begin = PostgresTransactionStatement.parseOfLanguage(
             "BEGIN " + modes.group(1).toUpperCase(Locale.ENGLISH));
-        final boolean readWrite = begin != null && !begin.readOnly && READ_WRITE_MODE.matcher(modes.group(1)).find();
+        final boolean asksReadWrite = READ_WRITE_MODE.matcher(modes.group(1)).find();
+        // a level this server refuses must not be dropped for the READ WRITE beside it
+        if (begin != null && asksReadWrite)
+          begin.checkSupported();
+        final boolean readWrite = begin != null && !begin.readOnly && asksReadWrite;
         if (begin != null && (begin.readOnly || readWrite))
           return new PostgresSessionSettings.Assignment(
               readWrite ? PostgresSessionSettings.READ_WRITE_BLOCK : PostgresSessionSettings.READ_ONLY_BLOCK,

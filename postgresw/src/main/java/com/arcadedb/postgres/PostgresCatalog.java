@@ -5172,12 +5172,22 @@ public class PostgresCatalog {
       final String relation = item.expression instanceof PostgresCatalogExpression.ColumnReference reference ?
           relationOf(reference, from, columnsByRelation) : null;
       columns.put(item.alias, item.expression instanceof PostgresCatalogExpression.ColumnReference column
-          && "tableoid".equalsIgnoreCase(column.name) ? PostgresType.OID : relation != null ?
+          && isSystemTableOid(column, from, columnsByRelation) ? PostgresType.OID : relation != null ?
           declaredType(relation, ((PostgresCatalogExpression.ColumnReference) item.expression).name) :
           item.expression instanceof PostgresCatalogExpression.FunctionCall call && TEXT_FUNCTIONS.contains(call.name.toLowerCase(Locale.ENGLISH)) ?
               PostgresType.TEXT : sampledType(item.alias, rows));
     }
     return columns;
+  }
+
+  /** Whether the reference reads the system column {@code tableoid}, and not a column of its source that has that name. */
+  private static boolean isSystemTableOid(final PostgresCatalogExpression.ColumnReference reference, final List<FromEntry> from,
+      final Map<String, Collection<String>> columnsByRelation) {
+    if (!"tableoid".equalsIgnoreCase(reference.name))
+      return false;
+    final FromEntry owner = sourceOf(reference, from, columnsByRelation);
+    final Collection<String> columns = owner == null ? null : columnsByRelation.get(owner.relation);
+    return columns == null || !columns.contains(reference.name);
   }
 
   /**
@@ -5869,7 +5879,7 @@ public class PostgresCatalog {
             ? PostgresCatalogExpression.UNKNOWN
             : arguments.get(0) == null ? null
             : arguments.get(0) instanceof List<?> list
-                ? list.stream().filter(element -> !sameElement(element, arguments.get(1))).toList()
+                ? arrayRemove(list, arguments.get(1))
                 : PostgresCatalogExpression.UNKNOWN;
         // NULL is what PostgreSQL answers for an object with no comment. Only the language keeps comments (fork issue #852).
         case "shobj_description" -> null;
@@ -6100,9 +6110,25 @@ public class PostgresCatalog {
       return null;
     }
 
+    private List<Object> arrayRemove(final List<?> list, final Object removed) {
+      // the answer keeps a copy for every row, so each element is paid for before any is copied
+      context.charge(list.size());
+      final List<Object> kept = new ArrayList<>(list.size());
+      int read = 0;
+      for (final Object element : list) {
+        checkStopped(read++);
+        if (!sameElement(element, removed))
+          kept.add(element);
+      }
+      return kept;
+    }
+
     private static boolean sameElement(final Object element, final Object removed) {
-      return element instanceof Number left && removed instanceof Number right
-          ? Double.compare(left.doubleValue(), right.doubleValue()) == 0 : Objects.equals(element, removed);
+      if (!(element instanceof Number left && removed instanceof Number right))
+        return Objects.equals(element, removed);
+      // two integers compare exactly: a double cannot tell neighbouring bigint values apart
+      return (left instanceof Integer || left instanceof Long) && (right instanceof Integer || right instanceof Long)
+          ? left.longValue() == right.longValue() : Double.compare(left.doubleValue(), right.doubleValue()) == 0;
     }
 
     /**
@@ -6268,7 +6294,11 @@ public class PostgresCatalog {
       for (final Map.Entry<String, Integer> catalog : SYSTEM_CATALOG_OIDS.entrySet())
         if (catalog.getValue() == oid)
           return catalog.getKey();
-      final String relation = context.relationNamed(oid);
+      String relation = context.relationNamed(oid);
+      if (relation == null) {
+        final PostgresCatalogIndexes.Info index = context.indexWithOid(oid);
+        relation = index == null ? null : index.name();
+      }
       // an OID that names no relation prints as the number, as in PostgreSQL: NULL would read as "no object"
       return relation == null ? Integer.toString(oid)
           : context.searchPathSkips() ? context.schema() + "." + ObjectText.printed(relation) : relation;
