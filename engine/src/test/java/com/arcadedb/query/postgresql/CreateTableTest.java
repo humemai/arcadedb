@@ -224,7 +224,7 @@ class CreateTableTest extends TestHelper {
     }
     run("INSERT INTO tagged SELECT rid, rid FROM tag");
 
-    assertThat(columns("SELECT * FROM tag")).containsExactly("rid", "name");
+    assertThat(columns("SELECT * FROM tag")).containsExactly("name");
     assertThat(lines("SELECT t.name FROM tagged x JOIN tag t ON x.source_id = t.rid")).containsExactly("red");
     assertThat(lines("SELECT column_name FROM information_schema.key_column_usage WHERE constraint_name = 'tag_pkey'"))
         .containsExactly("rid");

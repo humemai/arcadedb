@@ -230,11 +230,11 @@ class WritePlanTest extends TestHelper {
   void insertDefaultValuesAndTheWholeRowWithoutAColumnList() {
     assertThat(command("INSERT INTO company DEFAULT VALUES")).isEqualTo(1);
     assertThat(value("SELECT count(*) FROM company WHERE cid IS NULL")).isEqualTo(1L);
-    // no column list: the first columns in the order of the table, and rid is the first of them: DEFAULT is the only value it takes
-    assertThat(command("INSERT INTO company VALUES (DEFAULT, 60, 'Fir')")).isEqualTo(1);
+    // no column list: the columns that * shows, and the record id is not one of them (fork issue #1077)
+    assertThat(command("INSERT INTO company VALUES (60, 'Fir')")).isEqualTo(1);
     assertThat(value("SELECT name FROM company WHERE cid = 60")).isEqualTo("Fir");
-    assertState(() -> command("INSERT INTO company VALUES ('#9:9', 61, 'Gum')"), "428C9");
-    assertState(() -> command("INSERT INTO company VALUES (DEFAULT, 62, 'Gum', 'extra')"), "42601");
+    assertState(() -> command("INSERT INTO company (rid, cid, name) VALUES ('#9:9', 61, 'Gum')"), "428C9");
+    assertState(() -> command("INSERT INTO company VALUES (62, 'Gum', 'extra')"), "42601");
   }
 
   @Test

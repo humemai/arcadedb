@@ -145,13 +145,12 @@ class SelectPlanTest extends TestHelper {
   @Test
   void aStarExpandsToTheColumnsOfTheTable() {
     try (final PostgreSQLResultSet resultSet = run("SELECT * FROM company ORDER BY cid")) {
-      assertThat(resultSet.columns()).extracting(PostgreSQLResultSet.Column::name).containsExactly("rid", "cid", "name");
-      assertThat(resultSet.columns()).extracting(PostgreSQLResultSet.Column::typeName).containsExactly("text", "int4", "varchar");
+      assertThat(resultSet.columns()).extracting(PostgreSQLResultSet.Column::name).containsExactly("cid", "name");
+      assertThat(resultSet.columns()).extracting(PostgreSQLResultSet.Column::typeName).containsExactly("int4", "varchar");
     }
     final List<List<Object>> companies = rows("SELECT * FROM company ORDER BY cid");
     assertThat(companies).hasSize(3);
-    assertThat(companies.get(0).subList(1, 3)).containsExactly(10, "Acme");
-    assertThat((String) companies.get(0).get(0)).startsWith("#");
+    assertThat(companies.get(0)).containsExactly(10, "Acme");
     assertThat(rows("SELECT c.* FROM company AS c ORDER BY c.cid")).isEqualTo(companies);
     assertThat(rows("SELECT c.name FROM company c ORDER BY c.cid")).containsExactly(row("Acme"), row("Birch"), row("Cedar"));
     assertThat(state("SELECT company.name FROM company c")).as("the alias hides the table name").isEqualTo("42P01");
@@ -162,9 +161,9 @@ class SelectPlanTest extends TestHelper {
   void theColumnsOfTheResultCarryPostgreSQLTypeNames() {
     try (final PostgreSQLResultSet resultSet = run("SELECT * FROM orders ORDER BY oid")) {
       assertThat(resultSet.columns()).extracting(PostgreSQLResultSet.Column::name)
-          .containsExactly("rid", "address", "buyer", "oid", "pid", "placed", "tags", "total");
+          .containsExactly("address", "buyer", "oid", "pid", "placed", "tags", "total");
       assertThat(resultSet.columns()).extracting(PostgreSQLResultSet.Column::typeName)
-          .containsExactly("text", "jsonb", "text", "int4", "int4", "date", "_text", "numeric");
+          .containsExactly("jsonb", "text", "int4", "int4", "date", "_text", "numeric");
       final Result first = resultSet.next();
       assertThat(first.<Object>getProperty("placed")).isEqualTo(LocalDate.of(2026, 1, 5));
       assertThat((BigDecimal) first.<BigDecimal>getProperty("total")).isEqualByComparingTo("25.5");
@@ -269,11 +268,11 @@ class SelectPlanTest extends TestHelper {
     assertThatThrownBy(() -> rows("SELECT nam FROM person")).isInstanceOf(PostgreSQLCatalogException.class)
         .hasMessageContaining("column \"nam\" does not exist")
         .hasMessageContaining("Hint: Perhaps you meant to reference the column \"person.name\"; "
-            + "the columns of person are rid, age, city, name, pid")
+            + "the columns of person are age, city, name, pid")
         .hasMessageNotContaining("CREATE PROPERTY");
     assertThatThrownBy(() -> rows("SELECT p.nam FROM person p")).hasMessageContaining("column \"p.nam\" does not exist")
         .hasMessageContaining("Perhaps you meant to reference the column \"p.name\"; "
-            + "the columns of p are rid, age, city, name, pid");
+            + "the columns of p are age, city, name, pid");
     // id on a table that declares none: the hint names the record id column (fork issue #240)
     for (final String sql : new String[] { "SELECT id FROM person", "SELECT max(id) FROM person", "SELECT p.ID FROM person p",
         "SELECT name FROM person WHERE id = 'abc'", "SELECT name FROM person ORDER BY id DESC",

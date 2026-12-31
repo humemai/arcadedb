@@ -8,12 +8,10 @@
 # collation: C
 # encoding: UTF8
 id	order	tol	status	statement	expected
-idr-star-account	ordered	-	ok	SELECT * FROM account ORDER BY id	{"columns":["rid","id","name"],"types":["text","int8","varchar"],"rows":[["#1:0",11,"Ana"],["#1:1",12,"Bo"],["#1:2",13,"Cy"]]}
 idr-rid-and-id	ordered	-	ok	SELECT rid, id FROM account ORDER BY id	{"columns":["rid","id"],"types":["text","int8"],"rows":[["#1:0",11],["#1:1",12],["#1:2",13]]}
 idr-where-id	multiset	-	ok	SELECT name FROM account WHERE id = 12	{"columns":["name"],"types":["varchar"],"rows":[["Bo"]]}
 idr-where-id-range	multiset	-	ok	SELECT count(*) AS n FROM account WHERE id > 11	{"columns":["n"],"types":["int8"],"rows":[[2]]}
 idr-join-on-rid	multiset	-	ok	SELECT a.name FROM account a JOIN account b ON a.rid = b.rid WHERE b.id = 12	{"columns":["name"],"types":["varchar"],"rows":[["Bo"]]}
-idr-star-topic	ordered	-	ok	SELECT * FROM topic ORDER BY label	{"columns":["rid","label"],"types":["text","varchar"],"rows":[["#5:0","db"],["#5:1","sql"]]}
 idr-rid-without-own-id	ordered	-	ok	SELECT rid, label FROM topic ORDER BY label	{"columns":["rid","label"],"types":["text","varchar"],"rows":[["#5:0","db"],["#5:1","sql"]]}
 err-idr-no-id-without-own-id	multiset	-	ok	SELECT id FROM topic	{"error":"42703"}
 err-idr-max-undeclared-id	multiset	-	ok	SELECT max(id) FROM topic	{"error":"42703"}
@@ -24,7 +22,6 @@ idr-edge-account-account	ordered	-	ok	SELECT a.name, b.name, f.since FROM accoun
 idr-edge-account-topic	ordered	-	ok	SELECT a.name, t.label FROM account a JOIN interested i ON i.source_id = a.rid JOIN topic t ON i.target_id = t.rid ORDER BY a.name, t.label	{"columns":["name","label"],"types":["varchar","varchar"],"rows":[["Ana","db"],["Bo","db"],["Bo","sql"]]}
 err-idr-edge-by-id	multiset	-	ok	SELECT count(*) AS n FROM account a JOIN follows f ON f.source_id = a.id	{"error":"42883"}
 idr-left-join-count	ordered	-	ok	SELECT a.name, count(f.rid) AS follows FROM account a LEFT JOIN follows f ON f.source_id = a.rid GROUP BY a.name ORDER BY a.name	{"columns":["name","follows"],"types":["varchar","int8"],"rows":[["Ana",2],["Bo",1],["Cy",0]]}
-idr-memo-star	ordered	-	ok	SELECT * FROM memo ORDER BY body	{"columns":["rid","body","id"],"types":["text","varchar","varchar"],"rows":[["#4:0","one","a"],["#4:1","two","a"]]}
 idr-memo-ids-repeat	multiset	-	ok	SELECT m1.body, m2.body FROM memo m1 JOIN memo m2 ON m1.id = m2.id AND m1.body < m2.body	{"columns":["body","body"],"types":["varchar","varchar"],"rows":[["one","two"]]}
 idr-badge-star	ordered	-	ok	SELECT * FROM badge ORDER BY rid	{"columns":["color","rid"],"types":["varchar","varchar"],"rows":[["red","r1"],["blue","r2"]]}
 err-idr-badge-no-id	multiset	-	ok	SELECT id FROM badge WHERE rid = 'r1'	{"error":"42703"}

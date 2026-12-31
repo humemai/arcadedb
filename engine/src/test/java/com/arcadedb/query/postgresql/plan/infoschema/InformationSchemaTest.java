@@ -216,6 +216,8 @@ class InformationSchemaTest extends TestHelper {
       for (final List<Object> values : rows(
           "SELECT column_name FROM information_schema.columns WHERE table_name = '" + table + "' ORDER BY ordinal_position"))
         actual.add((String) values.get(0));
+      // the catalog lists the record id of a type that sql made, which * leaves out (fork issue #1077)
+      assertThat(actual.remove("rid")).as(table).isTrue();
       assertThat(actual).as(table).isEqualTo(expected);
     }
   }
