@@ -45,7 +45,8 @@ to_char_format	562	-	-	numeric|int8|float8|text|numerology	^rows differ	to_char	
 jsonpath_text	612	-	-	jsonpath|jsonpath_encoding	-	::jsonpath	A `jsonpath` value reads back as the text that was written, not as PostgreSQL's canonical text
 recursive_shape	613	-	-	with	-	(?i)recursive	A `WITH RECURSIVE` query that PostgreSQL refuses with `42P19` answers `42P01` or succeeds
 set_timezone_refused	614	-	-	timestamptz	-	now\(\)	A refused `SET TimeZone` is not a refused setting for the harness, so later statements count as wrong
-kept_error_code_enum	557	55P04	22P02	enum	-	'new'::bogus	A label that a transaction block added cannot be used in it on PostgreSQL, and a refused `SAVEPOINT` took the label back here (kept as a [listed difference](postgresql-differences.md#kept-differences))
+refused_insert_size	1061	00000	00000	vacuum|reloptions	has \[true\], got \[false\]	pg_relation_size\(.*\) > 0	The size of an empty table after a refused INSERT is 0, where PostgreSQL keeps the pages of the aborted rows (kept as a [listed difference](postgresql-differences.md#kept-differences))
+kept_error_code_enum	557	55P04	00000	enum	-	'new'::bogus	A label that a transaction block added cannot be used in it on PostgreSQL, here the block can use it at once (kept as a [listed difference](postgresql-differences.md#kept-differences))
 kept_error_code_fraction	557	22008	22007	horology	-	'0\.-2147483648'	`to_timestamp` of a negative fraction of a second answers `22007` instead of `22008` (kept as a [listed difference](postgresql-differences.md#kept-differences))
 kept_error_code_alias	557	42P09	42712	join	-	int4_tbl x cross join lateral	A table name used twice in `FROM` is refused before the ambiguous reference to it (kept as a [listed difference](postgresql-differences.md#kept-differences))
 other_error_code	557	-	-	-	^another SQLSTATE	-	Another SQLSTATE than PostgreSQL's where both refuse (one-off differences, to split)

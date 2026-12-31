@@ -11,7 +11,7 @@ create_type	95	24	3	0	46	27
 create_view	310	1	1	0	21	19
 create_cast	24	2	0	0	3	3
 triggers	1073	1	2	0	75	72
-privileges	1402	1	1	62	244	244
+privileges	1402	1	1	64	244	244
 lock	131	1	1	0	6	4
 alter_generic	333	1	2	0	111	108
 alter_operator	70	1	1	0	12	12

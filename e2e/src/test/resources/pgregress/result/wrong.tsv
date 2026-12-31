@@ -5,8 +5,11 @@
 # SPDX-FileCopyrightText: 1994 The Regents of the University of California
 # SPDX-License-Identifier: Apache-2.0 AND PostgreSQL
 file	line	postgresql_sqlstate	tested_sqlstate	cause	statement
-enum	289	55P04	22P02	kept_error_code_enum	SELECT 'new'::bogus;
+enum	289	55P04	00000	kept_error_code_enum	SELECT 'new'::bogus;
 horology	660	22008	22007	kept_error_code_fraction	SELECT to_timestamp('0.-2147483648', 'SS.MS');
+vacuum	196	00000	00000	refused_insert_size	SELECT pg_relation_size('vac_truncate_test') > 0;
+vacuum	204	00000	00000	refused_insert_size	SELECT pg_relation_size('vac_truncate_test') > 0;
+vacuum	207	00000	00000	refused_insert_size	SELECT pg_relation_size('vac_truncate_test') > 0;
 case	72	22012	00000	constant_division	SELECT CASE WHEN i > 100 THEN 1/0 ELSE 0 END FROM case_tbl;
 join	4065	42P09	42712	kept_error_code_alias	select * from\n  int8_tbl x cross join (int4_tbl x cross join lateral (select x.f1) ss);
 transactions	287	22012	34000	cursor_missing	FETCH 10 FROM c;
@@ -77,6 +80,8 @@ privileges	801	42501	00000	privileges	SELECT 1 FROM atest6;
 privileges	804	42501	00000	privileges	DELETE FROM atest5 WHERE one = 1;
 privileges	895	42501	00000	privileges	SELECT col1 FROM atest2 WHERE col2 = true;
 privileges	919	42501	00000	privileges	SELECT '{1}'::int4[]::int8[];
+privileges	930	42501	00000	privileges	SELECT to_json('a'::priv_testenum1);
+privileges	931	42501	00000	privileges	SELECT to_jsonb('a'::priv_testenum1);
 privileges	1109	42501	00000	privileges	TRUNCATE atest3;
 privileges	1583	42501	00000	privileges	DELETE FROM datdba_only;
 privileges	1586	42501	00000	privileges	INSERT INTO datdba_only DEFAULT VALUES;
@@ -88,6 +93,8 @@ merge	158	42501	00000	privileges	MERGE INTO target2\nUSING source\nON target2.ti
 create_role	119	42501	00000	privileges	DROP INDEX tenant_idx;
 create_role	120	42501	00000	privileges	ALTER TABLE tenant_table ADD COLUMN t text;
 create_role	121	42501	00000	privileges	DROP TABLE tenant_table;
+create_role	152	42501	00000	privileges	ALTER TABLE tenant2_table OWNER TO regress_createrole;
+create_role	157	42501	00000	privileges	ALTER TABLE tenant2_table OWNER TO regress_tenant2;
 alter_column_type	92	XX000	00000	internal_error_quirk	alter table attbl alter column a type bigint;
 sequence	304	42501	42P01	privileges	SELECT nextval('seq3');
 sequence	339	42501	42P01	privileges	SELECT currval('seq3');
@@ -102,5 +109,6 @@ rowtypes_alter	96	22P07	34000	cursor_missing	FETCH NEXT FROM rta_cur_const;
 rowtypes_alter	97	22P07	34000	cursor_missing	FETCH NEXT FROM rta_cur_row;
 rowtypes_alter	108	22P07	34000	cursor_missing	FETCH NEXT FROM rta_cur;
 rowtypes_alter	120	22P07	34000	cursor_missing	FETCH NEXT FROM rta_cur;
+reloptions	73	00000	00000	refused_insert_size	SELECT pg_relation_size('reloptions_test') > 0;
 attribute_version	224	22P07	34000	cursor_missing	FETCH FIRST FROM c2_ver0;
 attribute_version	281	22P07	34000	cursor_missing	FETCH FIRST FROM c_ignore;
