@@ -529,6 +529,18 @@ final class RegressDatabase implements AutoCloseable {
     return probe(true, () -> select(sql.toString()));
   }
 
+  /** The comments of a table and of its columns, by the name of the column, and that of the table by the empty name. */
+  Map<String, String> comments(final Table table) {
+    final Map<String, String> comments = new LinkedHashMap<>();
+    for (final String[] row : probe(true, () -> select("SELECT coalesce(a.attname::text, ''), d.description FROM pg_class c "
+        + "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        + "JOIN pg_description d ON d.classoid = 'pg_class'::regclass AND d.objoid = c.oid "
+        + "LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = d.objsubid AND d.objsubid > 0 "
+        + "WHERE n.nspname = '" + table.schema().replace("'", "''") + "' AND c.relname = '" + table.name().replace("'", "''") + "'")))
+      comments.put(row[0], row[1]);
+    return comments;
+  }
+
   /**
    * The sequences that the serial and identity columns of the table own (fork issue #561), as column, {@code start_value} and
    * {@code last_value}; the last is {@code null} while the sequence has given no value.

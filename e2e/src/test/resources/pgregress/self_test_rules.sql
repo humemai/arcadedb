@@ -257,3 +257,28 @@ SELECT pg_relation_size('stored') "Bytes";
 SELECT pg_relation_size('never_stored');
 SELECT pg_relation_size('0'::regclass);
 SELECT pg_relation_size('stored') = 0;
+-- A relation that the other side cannot hold can be named as a string.
+CREATE TABLE halves (a int) PARTITION BY HASH (a);
+SELECT satisfies_hash_partition('halves'::regclass, 0, 0, NULL);
+SELECT satisfies_hash_partition('no_halves'::regclass, 0, 0, NULL);
+-- A range type comes with a multirange type, whose name it gives or not.
+CREATE TYPE word_range AS RANGE (subtype = text, multirange_type_name = many_words);
+ALTER TYPE many_words OWNER TO CURRENT_USER;
+CREATE TYPE number_range AS RANGE (subtype = int4);
+ALTER TYPE number_multirange OWNER TO CURRENT_USER;
+ALTER TYPE never_multirange OWNER TO CURRENT_USER;
+-- The search path leaves out a schema that does not exist.
+SET search_path = public, late_schema;
+SELECT current_schemas(false) AS before_late;
+CREATE SCHEMA late_schema;
+SELECT current_schemas(false) AS with_late;
+RESET search_path;
+-- A table that is copied again keeps its comments and the order of its rows.
+CREATE TABLE noted (a int CHECK (a > 0), b int);
+COMMENT ON COLUMN noted.a IS 'kept';
+ALTER TABLE noted ALTER COLUMN b TYPE text;
+SELECT col_description('noted'::regclass, 1) AS kept_comment;
+CREATE TABLE in_order (a int);
+INSERT INTO in_order VALUES (1), (2), (3);
+INSERT INTO in_order VALUES (generate_series(4, 6));
+SELECT a AS first_rows FROM in_order LIMIT 2;

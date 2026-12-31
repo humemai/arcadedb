@@ -310,6 +310,28 @@ final class RegressSql {
     return names;
   }
 
+  /**
+   * The names of relations that a statement writes as a string of type {@code regclass}: {@code 'name'::regclass} and
+   * {@code regclass 'name'}. PostgreSQL folds a part without quotes to lower case. A name keeps its schema when it is written with
+   * one; a number, which is an object id, is no name.
+   */
+  static Set<String> regclassNames(final List<Token> tokens) {
+    final Set<String> names = new LinkedHashSet<>();
+    for (int i = 0; i < tokens.size(); i++) {
+      final Token token = tokens.get(i);
+      if (token.type() != Type.STRING || !token.text().startsWith("'") || token.text().length() < 3
+          || !(i > 0 && tokens.get(i - 1).is("regclass")
+              || i + 2 < tokens.size() && tokens.get(i + 1).isSymbol("::") && tokens.get(i + 2).is("regclass")))
+        continue;
+      final List<Token> parts = tokens(token.text().substring(1, token.text().length() - 1).replace("''", "'"));
+      if (parts.size() == 1 && parts.get(0).name() != null)
+        names.add(parts.get(0).name());
+      else if (parts.size() == 3 && parts.get(0).name() != null && parts.get(1).isSymbol(".") && parts.get(2).name() != null)
+        names.add(parts.get(0).name() + "." + parts.get(2).name());
+    }
+    return names;
+  }
+
   /** Whether the statement is a {@code CREATE TABLE}, with {@code TEMP}, {@code UNLOGGED} and the like or without. */
   static boolean createsTable(final List<Token> tokens) {
     if (tokens.isEmpty() || !tokens.get(0).is("create"))

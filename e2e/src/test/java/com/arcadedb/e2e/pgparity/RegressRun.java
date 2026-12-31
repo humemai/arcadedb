@@ -93,6 +93,8 @@ final class RegressRun {
 
     /** The functions, procedures, aggregates, types and domains that a statement the side under test refused would have made (fork issue #260). */
     final Set<String> refusedDefinitions = new HashSet<>();
+    /** The schemas that a {@code CREATE SCHEMA} the side under test refused made on PostgreSQL (fork issue #1055). */
+    final Set<String> refusedSchemas = new HashSet<>();
     /** The settings that change answers, which the server took and the side under test refused (fork issue #261). */
     final Set<String> refusedSettings = new LinkedHashSet<>();
     /** The tables that a statement the server ran and the side under test refused with {@code 0A000} names, with that statement (fork issue #572). */
@@ -359,6 +361,8 @@ final class RegressRun {
     // the relations the statement reads and writes: as the plan of PostgreSQL names them, and as its words do
     final Set<String> uses = new LinkedHashSet<>();
     final Set<String> writes = new LinkedHashSet<>();
+    // the relations that the statement names as a string and that the other side cannot hold, with the reason
+    final Map<String, String> quoted = new LinkedHashMap<>();
     if (entry == null) {
       final RegressDatabase.Relations relations = database.relations(sql);
       // a query of the harness between BEGIN and SET TRANSACTION would make the server refuse the latter
@@ -371,6 +375,11 @@ final class RegressRun {
       } else {
         uses.addAll(database.resolve(
             RegressSql.createsTable(tokens) ? RegressSql.sourcesOfCreateTable(tokens) : RegressSql.names(tokens), mayRead));
+      }
+      for (final String key : database.resolve(RegressSql.regclassNames(tokens), mayRead)) {
+        final String why = why(subject, before, others, key, false);
+        if (why != null)
+          quoted.put(key, why);
       }
       // from the words too: a rule can rewrite a write, so that the plan no longer names its target
       writes.addAll(database.resolve(RegressSql.writeTargets(tokens), mayRead));
@@ -486,7 +495,7 @@ final class RegressRun {
         final RegressJudge.Judgement judgement = RegressJudge.judge(expected, actual, difference, keys);
         // a wrong answer that rests on what an earlier statement left differing between the sides is not judged (fork issue #637)
         final String lostReason = judgement.verdict() == RegressJudge.Verdict.WRONG && !actual.crashed()
-            ? dependsOnWhatIsLost(word, tokens, uses, writes, expected, serverState, actual.sqlState(), setupsBefore, database, subject, result)
+            ? dependsOnWhatIsLost(word, tokens, quoted, uses, writes, expected, serverState, actual.sqlState(), setupsBefore, database, subject, result)
             : null;
         final String state = actual.sqlState() != null ? actual.sqlState() : actual.crashed() ? "-" : "00000";
         if (lostReason != null) {
@@ -546,6 +555,11 @@ final class RegressRun {
 
   private static final Pattern DEFINES = Pattern.compile(
       "^create (?:or replace )?(?:function|procedure|aggregate|type|domain) (?:[^ (]+ \\. )?\"?([^ \"(]+)\"?");
+  private static final Pattern MAKES_RANGE = Pattern.compile("^create type (?:[^ (]+ \\. )?\"?([^ \"(]+)\"? as range\\b");
+  private static final Pattern NAMES_MULTIRANGE = Pattern.compile(
+      "\\bmultirange_type_name = (?:[^ (]+ \\. )?\"?([^ \",)]+)\"?");
+  private static final Pattern MAKES_SCHEMA = Pattern.compile(
+      "^create schema (?:if not exists )?(?:authorization )?\"?([^ \"(;]+)\"?");
   private static final Pattern DROPS = Pattern.compile(
       "^drop (?:function|procedure|aggregate|type|domain) (?:if exists )?(?:[^ (]+ \\. )?\"?([^ \",(;]+)\"?");
   private static final Pattern SETS_AN_ANSWER = Pattern.compile(
@@ -573,6 +587,12 @@ final class RegressRun {
     final Matcher defines = DEFINES.matcher(normalized);
     if (defines.find())
       result.refusedDefinitions.add(defines.group(1));
+    final String multirange = multirangeOf(normalized);
+    if (multirange != null)
+      result.refusedDefinitions.add(multirange);
+    final Matcher schema = MAKES_SCHEMA.matcher(normalized);
+    if (schema.find())
+      result.refusedSchemas.add(schema.group(1));
     final Matcher sets = SETS_AN_ANSWER.matcher(normalized);
     if (sets.find())
       result.refusedSettings.add(sets.group(1));
@@ -580,6 +600,23 @@ final class RegressRun {
       result.refusedSettings.add(DEFAULT_READ_ONLY);
     else if (normalized.matches("^(?:begin|start transaction|set transaction)(?: transaction)?(?: .*)? read only\\b.*"))
       result.refusedSettings.add(READ_ONLY_TRANSACTION);
+  }
+
+  /**
+   * The multirange type that a {@code CREATE TYPE ... AS RANGE} makes beside the range type: the one it names, else the name of
+   * the range type with its first {@code range} written as {@code multirange}, or with {@code _multirange} at its end.
+   *
+   * @return {@code null} for another statement
+   */
+  static String multirangeOf(final String normalized) {
+    final Matcher range = MAKES_RANGE.matcher(normalized);
+    if (!range.find())
+      return null;
+    final Matcher named = NAMES_MULTIRANGE.matcher(normalized);
+    if (named.find())
+      return named.group(1);
+    final String name = range.group(1);
+    return name.contains("range") ? name.replaceFirst("range", "multirange") : name + "_multirange";
   }
 
   /**
@@ -799,7 +836,8 @@ final class RegressRun {
    *         DDL statement or a query of {@code information_schema} about a table whose set-up the language refused (fork issue
    *         #637)
    */
-  private static String dependsOnWhatIsLost(final String word, final List<RegressSql.Token> tokens, final Set<String> uses,
+  private static String dependsOnWhatIsLost(final String word, final List<RegressSql.Token> tokens, final Map<String, String> quoted,
+      final Set<String> uses,
       final Set<String> writes, final RegressSubject.Answer expected, final String serverState, final String subjectState,
       final Map<String, String> setupsBefore, final RegressDatabase database, final RegressSubject subject,
       final FileResult result) {
@@ -809,6 +847,16 @@ final class RegressRun {
       final String user = userOfRowType(expected.message());
       if (user != null && result.unmade.containsKey(user))
         return "depends on " + user + ": the language did not carry out the statement that makes it, " + result.unmade.get(user);
+    }
+    // a relation that the other side cannot hold, named as a string: no word and no plan shows it (fork issue #1055)
+    for (final String key : quoted.keySet())
+      return "names " + key + ": " + quoted.get(key);
+    // the answer names a schema that only PostgreSQL has: the search path leaves out one that does not exist
+    if (!serverFailed && !result.refusedSchemas.isEmpty()
+        && tokens.stream().anyMatch(token -> token.is("current_schemas") || token.is("current_schema"))) {
+      final String schema = named(expected.rows(), result.refusedSchemas);
+      if (schema != null)
+        return "answers with the schema " + schema + ": the language refused the statement that makes it";
     }
     final Set<String> words = new LinkedHashSet<>();
     final List<String> strings = new ArrayList<>();
@@ -866,6 +914,17 @@ final class RegressRun {
         return "depends on " + entry.getKey() + ": the language refused the set-up " + result.unmade.get(table.name());
       if (property && !table.writeLimits().isEmpty())
         return "uses " + entry.getKey() + ": the copy does not carry " + String.join(", ", new LinkedHashSet<>(table.writeLimits()));
+    }
+    return null;
+  }
+
+  /** @return one of the names that is a value of the rows, or an element of a list in them, else {@code null} */
+  private static String named(final List<?> values, final Set<String> names) {
+    for (final Object value : values) {
+      final String found = value instanceof List<?> list ? named(list, names)
+          : value instanceof String text && names.contains(text) ? text : null;
+      if (found != null)
+        return found;
     }
     return null;
   }
