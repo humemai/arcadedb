@@ -5,12 +5,11 @@ def sig: if . == null then "-" elif . == 0 then "0" else (. as $v | (($v | fabs 
 def spread: if length == 0 then "-" elif length == 1 then (.[0] | sig) else "\(median | sig) [\(min | sig) to \(max | sig)]" end;
 def row(cells): "| " + (cells | map(tostring) | join(" | ")) + " |";
 def table(head): row(head), row(head | map("---"));
-# the pairs that claims are about, each at its one target
+# the pairs that claims are about, each at its own target
 def pairs: [
-  {name: "float against 8 bit", point: "high", arms: ["jvector-float", "diskann-8"]},
-  {name: "int8 against 8 bit", point: "low", arms: ["jvector-int8", "diskann-8"]},
-  {name: "binary against 1 bit", point: "low", arms: ["jvector-binary", "diskann-1"]},
-  {name: "4 bit alone", point: "high", arms: ["diskann-4"]}];
+  {name: "int8 against 8 bit", point: "int8", arms: ["jvector-int8", "diskann-8"]},
+  {name: "binary against 1 bit", point: "binary", arms: ["jvector-binary", "diskann-1"]},
+  {name: "float against 8 bit", point: "int8", arms: ["jvector-float", "diskann-8"]}];
 def gb: . / 1e9;
 [inputs | . + {file: input_filename}] as $all
 | ($all | group_by(.file) | map({meta: (map(select(.phase == "meta")) | first), verdict: (map(select(.phase == "verdict")) | last), lines: .})
@@ -27,10 +26,15 @@ def gb: . / 1e9;
         r("build: rows no path reaches"; $l.unreachable; false)
     elif $l.phase == "effort" and $m.group == "build" then p("tuning queries: recall@10 at the chosen effort"; $l.recall; false), p("chosen effort"; $l.effort; false)
     elif $l.phase == "search" then
-        "search, \($l.threads) thread(s)" as $s
+        (if $m.group == "rescore" then "rescoring \(if $l.rescore then "on" else "off" end)" else "search" end) as $kind
+        | "\($kind), \($l.threads) thread(s)" as $s
         | p("\($s): p50 us"; $l.search.p50_us; true), p("\($s): p99 us"; $l.search.p99_us; true),
           p("\($s): searches/s"; $l.searches_per_second; true), p("\($s): CPU us/search"; $l.cpu_us_per_search; true)
-    elif $l.phase == "recall" then p("search: test-query recall@10"; $l.recall; false), p("search: effort"; $l.effort; false)
+    elif $l.phase == "recall" then
+        (if $m.group == "rescore" then "rescoring \(if $l.rescore then "on" else "off" end)" else "search" end) as $kind
+        | p("\($kind): test-query recall@10"; $l.recall; false), p("\($kind): effort"; $l.effort; false),
+          p("\($kind): stored vectors read"; $l.stored_vectors_read; false),
+          p("\($kind): candidates scored again"; (if $l.rescore then $l.candidates else null end); false)
     elif $l.phase == "write" then
         r("insert: commit p50 ms"; $l.commit.p50_us / 1000; true), r("insert: commit p99 ms"; $l.commit.p99_us / 1000; true),
         r("insert: wall s of the commits"; $l.insert_seconds; true), r("insert: CPU s of the commits"; $l.insert_cpu_seconds; true),
@@ -52,23 +56,29 @@ def gb: . / 1e9;
           r("\($s): RSS file-backed GB"; $l.rss_file_bytes | gb; false)
     elif $l.phase == "least" then
         r("smallest heap, \($l.task): MB" + (if $l.or_less then " (or less)" else "" end); $l.heap_mb; false),
-        r("smallest heap, \($l.task): outside heap MB"; $l.outside_mb; false)
+        r("smallest heap, \($l.task): outside heap MB"; $l.outside_mb; false),
+        r("smallest total memory, \($l.task): MB (heap + outside + 512)"; $l.total_mb; false)
     else empty end ] as $records
-| ([ $use[] | .lines[] | select(.phase == "target") | {key: .point, value: .recall} ] | from_entries) as $wanted
+| ([ $use[] | .meta.rep as $rep | .lines[] | select(.phase == "target") | . + {rep: $rep} ] | unique_by([.rep, .point])) as $targets
+| ($targets | map({key: "\(.rep)/\(.point)", value: .recall}) | from_entries) as $wanted
 # arms whose tuned effort stays below the target on the tuning queries
-| ([ $records[] | select(.metric == "tuning queries: recall@10 at the chosen effort") | select(.value < $wanted[.point] - 0.002) ]) as $short
+| ([ $records[] | select(.metric == "tuning queries: recall@10 at the chosen effort") | select(.value < $wanted["\(.rep)/\(.point)"] - 0.002) ]) as $short
 | ($files | map(select($mode == "compare" and .verdict.ok != true) | .meta.label)) as $bad
 | (if ($bad | length) > 0 then "Left out, not valid: " + ($bad | join(", ")) + "\n" else empty end),
   ($use | map(select(.verdict.throttled == true) | .meta.label) | if length > 0 then "Times left out (thermal throttling over 5%): " + join(", ") + "\n" else empty end),
-  ($short[] | "**\(.arm) never reaches \($wanted[.point] | sig)** (build r\(.rep): \(.value | sig)). Its pair is not at equal recall.\n"),
-  ([ $records[] | select(.metric == "search: test-query recall@10") | select($wanted[.point] != null) | select((.value - $wanted[.point]) | fabs > 0.005)
-      | "\(.arm) r\(.rep): \(.value | sig), wanted \($wanted[.point] | sig)" ] | if length > 0 then "**Test-query recall more than 0.005 from the target:** " + join("; ") + "\n" else empty end),
-  ( $records | map(select(.group == "build" or .group == "search" or .group == "insert")) | group_by([.group, .batch])[]
+  ($short[] | "**\(.arm) never reaches \($wanted["\(.rep)/\(.point)"] | sig)** (build r\(.rep): \(.value | sig)). Its pair is not at equal recall.\n"),
+  (if ($targets | length) > 0 then
+      "\n## Targets (rescoring off)\n", table(["build", "pair", "ceilings at any effort", "target recall@10"]),
+      ($targets[] | row(["r\(.rep)", .point, (.ceilings | to_entries | map("\(.key) \(.value | sig)") | join(", ")), (.recall | sig)])), ""
+   else empty end),
+  ([ $records[] | select(.metric == "search: test-query recall@10") | $wanted["\(.rep)/\(.point)"] as $w | select($w != null) | select((.value - $w) | fabs > 0.005)
+      | "\(.arm) r\(.rep): \(.value | sig), wanted \($w | sig)" ] | if length > 0 then "**Test-query recall more than 0.005 from the target:** " + join("; ") + "\n" else empty end),
+  ( $records | map(select(.group == "build" or .group == "search" or .group == "rescore" or .group == "insert")) | group_by([.group, .batch])[]
     | . as $g | $g[0] as $f
     | pairs[] as $pair
     | ($g | map(select((.arm as $a | $pair.arms | index($a)) and (.point == null or .point == $pair.point)))) as $mine
     | select(($mine | length) > 0)
-    | "\n## \($f.group)" + (if $f.batch then ", \($f.batch) rows per commit" else "" end) + ": \($pair.name), target recall \($wanted[$pair.point] // (if $pair.point == "high" then 0.975 else 0.951 end) | sig)\n",
+    | "\n## \($f.group)" + (if $f.batch then ", \($f.batch) rows per commit" else "" end) + ": \($pair.name), target recall \([$targets[] | select(.point == $pair.point) | .recall] | unique | map(sig) | join(" / "))\n",
       (if ($pair.arms | length) == 2 then
           table(["figure", $pair.arms[0] + " median [range]", $pair.arms[1] + " median [range]", $pair.arms[0] + " per run", $pair.arms[1] + " per run",
               $pair.arms[1] + " / " + $pair.arms[0] + ", median [range] of the repeats"])

@@ -43,6 +43,7 @@ import io.github.jbellis.jvector.util.Bits;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 
+import java.util.concurrent.atomic.LongAdder;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -61,6 +62,8 @@ import java.util.logging.Level;
  * replace them (issue #4581). Its logs go to the index's logger. Moved unchanged out of {@link LSMVectorIndex} (#15592).
  */
 final class VectorSearch {
+  /** Stored vectors that rescoring has read. */
+  final LongAdder storedReads = new LongAdder();
   private static final VectorTypeSupport vts = VectorApiSupport.jvectorProvider().getVectorTypeSupport();
 
   private final LSMVectorIndex  index;
@@ -314,6 +317,13 @@ final class VectorSearch {
       final int rerankOversample, final Set<RID> allowList, final WorkGuard guard) {
     if (rerankOversample < 0)
       throw new IllegalArgumentException("rerankOversample must be >= 0, got " + rerankOversample);
+    // a diskann graph has codes of its own: the same meaning of the value, without PQ
+    if (index.nativeGraph() != null)
+      return searchNeighbors(queryVector, requestedK, efSearch, rerankOversample, allowList, guard);
+    // BINARY and INT8 walk on codes of their own, not PQ ones: the same meaning of the value. INT8 rescores only when asked to
+    if (index.getMetadata().quantizationType == VectorQuantizationType.BINARY
+        || (rerankOversample > 0 && index.getMetadata().quantizationType == VectorQuantizationType.INT8))
+      return rerankedBinarySearch(queryVector, requestedK, efSearch, rerankOversample, allowList, guard);
     final boolean rerank = rerankOversample > 0;
     // What this search can answer from memory, before it loads anything (issue #13296): the PQ check below materialises the
     // locations, from a retired file too
@@ -604,14 +614,16 @@ final class VectorSearch {
   }
 
   /**
-   * The search of a BINARY index: the graph walk, scored on the one-bit codes (issue #10968), selects the candidates and
-   * their stored vectors put them in order.
+   * The search of a BINARY index (and of an INT8 one that is asked to rescore): the graph walk, scored on the codes
+   * (issue #10968), selects the candidates and their stored vectors put them in order.
    *
-   * @param rerankOversample candidates per requested neighbour to rerank; at least one per neighbour is always reranked,
-   *                         since a BINARY index never answers with the distances of its codes
+   * @param rerankOversample candidates per requested neighbour to rerank; 0 turns rescoring off: the walk answers with the
+   *                         distances of its codes and no stored vector is read
    */
   List<Pair<RID, Float>> rerankedBinarySearch(final float[] queryVector, final int k, final int efSearch,
       final int rerankOversample, final Set<RID> allowedRIDs, final WorkGuard guard) {
+    if (rerankOversample == 0)
+      return searchNeighbors(queryVector, k, efSearch, allowedRIDs, guard);
     // BINARY keeps one bit per dimension, which cannot tell apart two vectors that share their bits (a record queried
     // by its own vector ties with every other record of the same signs). The graph answers with the oversampled
     // candidates and the stored float vectors put them in order, which is the "approximate search with reranking"
@@ -678,6 +690,7 @@ final class VectorSearch {
       for (final Pair<RID, Float> candidate : candidates) {
         // One stored-vector read per candidate, and the candidates are k * oversample of them
         guard.checkPeriodically(++checked);
+        storedReads.increment();
         final float[] stored = index.readRecordVectorArray(reader, candidate.getFirst(), scratch);
         // A BINARY graph keeps one bit per dimension, so the build cannot see a vector whose norm the float cosine cannot hold
         // (issue #11635): it is dropped here, where the stored vector is first scored as it is

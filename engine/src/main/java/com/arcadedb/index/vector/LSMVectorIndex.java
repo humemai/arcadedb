@@ -5505,8 +5505,9 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    * {@link #findNeighborsFromVector(float[], int, int, Set, WorkGuard)}.
    *
    * @param rerankOversample candidates per requested neighbour to re-rank on the stored vectors; {@code 0} for the PQ scores
-   *                         alone (a BINARY index reranks at least one per neighbour); negative for the index's own
-   *                         {@link LSMVectorIndexMetadata#rerankOversample}. Ignored when the index is neither PRODUCT nor BINARY
+   *                         alone (no rescoring); negative for the index's own
+   *                         {@link LSMVectorIndexMetadata#rerankOversample}. An INT8 index rescores only when this is positive (its own
+   *                         setting does not apply); ignored by an unquantized index
    */
   public List<Pair<RID, Float>> findNeighbors(final float[] queryVector, final int k, final int efSearch,
       final int rerankOversample, final Set<RID> allowedRIDs, final WorkGuard guard) {
@@ -5518,6 +5519,10 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     if (nativeGraph != null) {
       checkIsValid();
       return search.searchNeighbors(queryVector, k, efSearch, rerankOversample, allowedRIDs, guard);
+    }
+    if (metadata.quantizationType == VectorQuantizationType.INT8 && rerankOversample > 0 && k > 0 && queryVector != null) {
+      checkIsValid();
+      return search.rerankedBinarySearch(queryVector, k, efSearch, rerankOversample, allowedRIDs, guard);
     }
     if (metadata.quantizationType != VectorQuantizationType.PRODUCT)
       return findNeighborsFromVector(queryVector, k, efSearch, allowedRIDs, guard);
@@ -7625,7 +7630,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       json.put("graphCodeBits", metadata.graphCodeBits);
     if (metadata.declaredQuantization() != metadata.quantizationType)
       json.put("graphQuantization", metadata.declaredQuantization().name());
-    if (metadata.graphRerankFactor != 0)
+    if (metadata.graphRerankFactor >= 0)
       json.put("graphRerankFactor", metadata.graphRerankFactor);
     // Every remaining knob is written too, so the persisted definition is complete: a setting that only lives until
     // the next restart is barely better than one that was dropped at creation (issue #5639). LSMVectorIndexMetadata
@@ -8136,6 +8141,7 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
 
     // NEW: Graph state metrics
     stats.put("graphState", (long) graphState.ordinal()); // LOADING=0, IMMUTABLE=1, MUTABLE=2
+    stats.put("rerankStoredVectorReads", search.storedReads.sum());
     stats.put("graphNodeCount", graphIndex != null ? (long) graphIndex.getIdUpperBound() : 0L);
     stats.put("mutationsSinceRebuild", (long) mutationsSinceSerialize.get());
     rebuildScheduler.populateSchedulerStats(stats);

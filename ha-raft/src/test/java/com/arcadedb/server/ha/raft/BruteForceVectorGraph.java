@@ -118,18 +118,22 @@ public class BruteForceVectorGraph implements NativeVectorGraph.Provider {
     }
 
     @Override
-    public long[] search(final float[] query, final int k, final int effort) {
-      return nearest(query, rows.keySet().stream().mapToLong(Long::longValue).toArray(), k);
+    public long[] search(final float[] query, final int k, final int effort, final float[] distances) {
+      return nearest(query, rows.keySet().stream().mapToLong(Long::longValue).toArray(), k, distances);
     }
 
     @Override
-    public long[] nearestAmong(final float[] query, final long[] among, final int k) {
-      return nearest(query, among, k);
+    public long[] nearestAmong(final float[] query, final long[] among, final int k, final float[] distances) {
+      return nearest(query, among, k, distances);
     }
 
-    private long[] nearest(final float[] query, final long[] among, final int k) {
-      return Arrays.stream(among).filter(rows::containsKey).boxed()
+    private long[] nearest(final float[] query, final long[] among, final int k, final float[] distances) {
+      final long[] found = Arrays.stream(among).filter(rows::containsKey).boxed()
           .sorted(Comparator.comparingDouble(id -> distance(query, rows.get(id)))).limit(k).mapToLong(Long::longValue).toArray();
+      if (distances != null)
+        for (int i = 0; i < found.length; i++)
+          distances[i] = (float) distance(query, rows.get(found[i]));
+      return found;
     }
 
     private double distance(final float[] a, final float[] b) {

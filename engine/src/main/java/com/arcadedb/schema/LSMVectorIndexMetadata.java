@@ -115,7 +115,8 @@ public class LSMVectorIndexMetadata extends IndexMetadata {
    */
   private VectorQuantizationType  graphQuantization;
   /** Candidates per wanted row that a {@code diskann} search scores again on the stored vectors; 0: chosen by {@link #graphCodeBits}. */
-  public int                      graphRerankFactor        = 0;
+  /** {@code -1}: not set, the code width decides; {@code 0}: no rescoring. */
+  public int                      graphRerankFactor        = -1;
   public int                      efSearch                 = 100;  // Search beam width (higher = better recall but slower)
   /**
    * Whether {@link #efSearch} was actually configured, as opposed to sitting at its default. The search path used
@@ -148,7 +149,7 @@ public class LSMVectorIndexMetadata extends IndexMetadata {
   // Whether the graph file stores the PQ codes of the neighbours inline in every node (jvector FusedPQ); PRODUCT only
   public boolean                  fusedPQ                  = false;
   // PRODUCT and BINARY: candidates per requested neighbour that a search walking on the PQ (or one-bit) codes scores again on
-  // the stored vectors (0 = the PQ scores alone, no stored vector read; BINARY reranks at least one per neighbour); the
+  // the stored vectors (0 = no rescoring: the scores of the codes alone, no stored vector read); the
   // default of every search that does not say otherwise (issues #10514, #10968)
   public int                      rerankOversample         = LSMVectorIndex.DEFAULT_APPROXIMATE_RERANK_OVERSAMPLE;
   public int                      pqTrainingLimit          = 128000; // Max vectors the PQ codebook is trained on, a sample (JVector caps it at 128K)
@@ -322,7 +323,7 @@ public class LSMVectorIndexMetadata extends IndexMetadata {
 
   public void setGraphRerankFactor(final int graphRerankFactor) {
     if (graphRerankFactor < 0 || graphRerankFactor > 1000)
-      throw new IndexException("Invalid graphRerankFactor: " + graphRerankFactor + ". Supported values: 0 (by the code width) to 1000");
+      throw new IndexException("Invalid graphRerankFactor: " + graphRerankFactor + ". Supported values: 0 (no rescoring) to 1000");
     this.graphRerankFactor = graphRerankFactor;
   }
 

@@ -358,6 +358,8 @@ pub struct Coder {
     /// for dot products only
     sphere: Option<Sphere>,
     dim: usize,
+    /// what a spherical quantizer multiplies rows of squared L2 by before it codes them, and so its distances by the square of; else 1
+    pre_scale: f32,
 }
 
 fn err<E: std::fmt::Display>(e: E) -> ANNError {
@@ -373,6 +375,7 @@ impl Coder {
     ) -> Result<Self, String> {
         let dim = sample.ncols();
         let sphere = (similarity == Metric::InnerProduct).then(|| Sphere::of(sample));
+        let mut pre_scale = 1.0;
         let (width, inner) = match kind {
             Kind::PerRow8 => (8, Inner::PerRow(PerRow8::of(sample)?)),
             Kind::Spherical(width, layout) => {
@@ -402,6 +405,9 @@ impl Coder {
                     GlobalAllocator,
                 )
                 .map_err(|e| e.to_string())?;
+                if similarity == Metric::L2 {
+                    pre_scale = q.pre_scale().into_inner();
+                }
                 let q = match width {
                     4 => q.as_quantizer::<4>(),
                     2 => q.as_quantizer::<2>(),
@@ -418,6 +424,7 @@ impl Coder {
             similarity,
             sphere,
             dim,
+            pre_scale,
         })
     }
 
@@ -543,6 +550,36 @@ impl Coder {
         }
     }
 
+    /// What [`Coder::distance`] gave, as the distance the database reports: squared L2, `1 - cosine`, or `-(1 + dot) / 2`. It keeps the
+    /// order. `length` is the query's, which a dot product needs.
+    pub fn in_database_scale(&self, length: f64, d: f32) -> f32 {
+        let d = f64::from(d);
+        let scaled = match &self.inner {
+            Inner::PerRow(p) => p.scale * p.scale,
+            Inner::Spherical(..) => f64::from(self.pre_scale).powi(2),
+        };
+        let out = match (self.sphere, self.similarity) {
+            (Some(s), _) => {
+                let dot = match &self.inner {
+                    // d = scaled * (2 longest^2 - 2 longest / length * dot)
+                    Inner::PerRow(_) => {
+                        (2.0 * s.longest * s.longest - d / scaled) * length / (2.0 * s.longest)
+                    }
+                    // d = 1 - dot / (length * longest)
+                    Inner::Spherical(..) => (1.0 - d) * length * s.longest,
+                };
+                -(1.0 + dot) / 2.0
+            }
+            // the squared distance of unit rows is twice 1 - cosine
+            (None, Metric::Cosine) => match &self.inner {
+                Inner::PerRow(_) => d / scaled / 2.0,
+                Inner::Spherical(..) => d,
+            },
+            (None, _) => d / scaled,
+        };
+        out as f32
+    }
+
     /// From a code to a code.
     #[inline]
     pub fn between(&self, x: &[u8], y: &[u8]) -> Option<f32> {
@@ -577,6 +614,9 @@ impl Coder {
                     .for_each(|x| out.extend_from_slice(&x.to_le_bytes()));
             }
             Inner::Spherical(q, _) => {
+                if self.similarity == Metric::L2 {
+                    out.extend_from_slice(&self.pre_scale.to_le_bytes());
+                }
                 out.extend_from_slice(&q.serialize(GlobalAllocator).map_err(|e| e.to_string())?);
             }
         }
@@ -596,6 +636,7 @@ impl Coder {
         } else {
             (None, saved)
         };
+        let mut pre_scale = 1.0;
         let (width, inner) = match kind {
             Kind::PerRow8 => {
                 let Some((scale, center)) = saved.split_first_chunk::<8>() else {
@@ -610,6 +651,16 @@ impl Coder {
                 (8, Inner::PerRow(p))
             }
             Kind::Spherical(width, layout) => {
+                let saved = if similarity == Metric::L2 {
+                    let (scale, rest) = saved.split_first_chunk::<4>().ok_or_else(bad)?;
+                    pre_scale = f32::from_le_bytes(*scale);
+                    if !(pre_scale > 0.0 && pre_scale.is_finite()) {
+                        return Err(bad());
+                    }
+                    rest
+                } else {
+                    saved
+                };
                 let q = iface::try_deserialize::<GlobalAllocator, _>(saved, GlobalAllocator)
                     .map_err(|e| e.to_string())?;
                 let metric = SupportedMetric::try_from(similarity).map_err(|e| e.to_string())?;
@@ -626,6 +677,7 @@ impl Coder {
             similarity,
             sphere,
             dim,
+            pre_scale,
         })
     }
 }

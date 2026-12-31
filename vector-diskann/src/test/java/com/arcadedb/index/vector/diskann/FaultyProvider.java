@@ -115,19 +115,19 @@ public final class FaultyProvider implements NativeVectorGraph.Provider {
       }
 
       @Override
-      public long[] search(final float[] query, final int k, final int effort) {
+      public long[] search(final float[] query, final int k, final int effort, final float[] distances) {
         widest = Math.max(widest, effort);
         if (panicOnce || (panicAbove > 0 && effort > panicAbove)) {
           panicAbove = 0;
           panicOnce = false;
           throw new DiskAnnGraph.DiskAnnException(-6, "a panic, says the test");
         }
-        return graph.search(query, k, effort);
+        return graph.search(query, k, effort, distances);
       }
 
       @Override
-      public long[] nearestAmong(final float[] query, final long[] among, final int k) {
-        return graph.nearestAmong(query, among, k);
+      public long[] nearestAmong(final float[] query, final long[] among, final int k, final float[] distances) {
+        return graph.nearestAmong(query, among, k, distances);
       }
 
       @Override

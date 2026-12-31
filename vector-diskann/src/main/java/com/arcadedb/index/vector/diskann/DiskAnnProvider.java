@@ -124,13 +124,13 @@ public final class DiskAnnProvider implements NativeVectorGraph.Provider {
       }
 
       @Override
-      public long[] search(final float[] query, final int k, final int effort) {
-        return graph.search(query, k, effort);
+      public long[] search(final float[] query, final int k, final int effort, final float[] distances) {
+        return graph.search(query, k, effort, distances);
       }
 
       @Override
-      public long[] nearestAmong(final float[] query, final long[] among, final int k) {
-        return graph.nearestAmong(query, among, k);
+      public long[] nearestAmong(final float[] query, final long[] among, final int k, final float[] distances) {
+        return graph.nearestAmong(query, among, k, distances);
       }
 
       @Override

@@ -4,13 +4,15 @@
 #
 # LABEL is SIZE-GROUP[-WHAT]-rN
 #   SIZE   20k (smoke), 100k, 1m
-#   GROUP  build      CREATE INDEX of the six arms, then the search effort of each arm for its target recall; keeps them in store/SIZE-rN
-#          search     held-out recall and searches of the six arms. Needs build-rN
-#          insert-cB  inserts of the six arms with B (1, 100, 10000) rows per commit, and the work left after them. Needs build-rN
+#   GROUP  build      CREATE INDEX of the five arms, the recall ceiling of each quantized arm, the target of each pair, and the search effort of
+#                     each arm for its target; keeps them in store/SIZE-rN
+#          search     held-out recall and searches of the five arms, rescoring off. Needs build-rN
+#          rescore    r1 only: the four quantized arms at the same efforts, rescoring off and then on. Needs build-r1
+#          insert-cB  inserts of the five arms with B (1, 100, 10000) rows per commit, and the work left after them. Needs build-rN
 #          leastbuild-ARM, leastsearch   the smallest heap (to 10%) at which the work goes at 80% of its speed. Needs build-rN
 #          compare    the comparison table of every label of this size in this kit folder
 #          clean      deletes store/SIZE-rN
-#   ARM    jvfloat, jvint8, jvbinary, disk (the three DiskANN3 arms)
+#   ARM    jvfloat, jvint8, jvbinary, disk (the two DiskANN3 arms)
 # Arms run one after another, each in its own process; r2 runs them in reverse order, so each pair's first arm alternates.
 #
 # Exit 0: the job ran to its end (a process that failed is in the verdict), 2: usage, changed inputs, or a host that cannot run it.
@@ -21,7 +23,7 @@ J="${JAVA:-$HOME/build-scratch/study-106-20261123/jdk25/bin}"
 DATA="${DATA:-$HOME/build-scratch/mmdb-data/vectors}/wiki-cohere-768"
 DEGREE=32; BEAM=100; BUILD_THREADS=4
 usage() { echo "label $OUT: $1. See the head of run_ab.sh" >&2; exit 2; }
-[[ "$OUT" =~ ^(20k|100k|1m)-(build|search|insert|leastbuild|leastsearch|compare|clean)(-[a-z0-9]+)?-r([1-9])$ ]] || usage "not a label"
+[[ "$OUT" =~ ^(20k|100k|1m)-(build|search|rescore|insert|leastbuild|leastsearch|compare|clean)(-[a-z0-9]+)?-r([1-9])$ ]] || usage "not a label"
 SIZE="${BASH_REMATCH[1]}"; GROUP="${BASH_REMATCH[2]}"; WHAT="${BASH_REMATCH[3]#-}"; REP="${BASH_REMATCH[4]}"
 # seconds: warm-up, one search measurement, the longest wait for the index to catch up
 case "$SIZE" in
@@ -30,20 +32,19 @@ case "$SIZE" in
     1m) N=1000000; heap=16g; mem=24G; limit=21600; Q=2000; WARM=30; SECS=30; SETTLE=14400 ;;
 esac
 HEAP="${HEAP:-$heap}"; MEM="${MEM:-$mem}"; LIMIT="${LIMIT:-$limit}"
-ARMS=(jvector-float diskann-8 jvector-int8 jvector-binary diskann-1 diskann-4)
-# one target recall per pair: .975 where both arms reach it (jvector-float and diskann-8; diskann-4 alone), else .951 (the pairs of
-# jvector-int8 and jvector-binary, which stop below .975; diskann-8 is in both kinds)
-HIGH='["jvector-float","diskann-8","diskann-4"]'; HIGH_RECALL=0.975
-LOW='["jvector-int8","jvector-binary","diskann-1","diskann-8"]'; LOW_RECALL=0.951
+ARMS=(jvector-float diskann-8 jvector-int8 jvector-binary diskann-1)
+# the quantized arms: they search with rescoring off, and each pair of them shares a target (.97, or lower when one cannot reach it)
+QUANT=(jvector-int8 diskann-8 jvector-binary diskann-1)
 BATCH=""; LEAST=()
 case "$GROUP" in
+    rescore) [ -z "$WHAT" ] && [ "$REP" = 1 ] || usage "rescore is one run: SIZE-rescore-r1" ;;
     insert) [[ "$WHAT" =~ ^c(1|100|10000)$ ]] || usage "insert needs -c1, -c100, or -c10000"; BATCH="${WHAT#c}" ;;
     leastbuild)
         case "$WHAT" in
             jvfloat) LEAST=(jvector-float) ;;
             jvint8) LEAST=(jvector-int8) ;;
             jvbinary) LEAST=(jvector-binary) ;;
-            disk) LEAST=(diskann-8 diskann-4 diskann-1) ;;
+            disk) LEAST=(diskann-8 diskann-1) ;;
             *) usage "no such arm" ;;
         esac ;;
     leastsearch) [ -z "$WHAT" ] || usage "$GROUP takes nothing after it"; LEAST=("${ARMS[@]}") ;;
@@ -90,7 +91,7 @@ done < "$HERE/inputs.txt"
 systemd-run --user --scope -q true || { echo "no systemd --user scope on this host: the memory limit per process needs one" >&2; exit 2; }
 W="${WORK:-$HERE/work}/$OUT"; [ ! -e "$W" ] || { echo "$W exists" >&2; exit 2; }
 [ "$GROUP" = build ] || [ -s "$STORE/efforts.jsonl" ] || { echo "run $SIZE-build-r$REP first" >&2; exit 2; }
-# a build keeps 6 databases of up to 7 KB a row (768 dimensions); the other groups copy one
+# a build keeps 5 databases of up to 7 KB a row (768 dimensions); the other groups copy one
 need=$(( N / 1000 * 7 * 2 / 1000 + 3 )); [ "$GROUP" != build ] || need=$(( N / 1000 * 7 * 8 / 1000 + 3 ))
 free=$(df -BG --output=avail "$HERE" | tail -1 | tr -dc 0-9)
 [ "$free" -gt "$need" ] || { echo "$need GB of disk needed, $free free" >&2; exit 2; }
@@ -144,14 +145,28 @@ rows_of() {
 }
 db_of() { DB="$STORE/$1/db"; [ -e "$STORE/$1/done" ] || { note "db-$1" "FAILED (run $SIZE-build-r$REP first)"; return 1; }; }
 
+# each pair's target: .97, or, when one side's recall at any effort stays below it, the lower ceiling rounded down to two decimals
+targets() {
+    local lines
+    lines="$(jq -s -c 'def ceiling($a): map(select(.phase == "ceiling" and .arm == $a)) | last.recall // error("no ceiling of \($a)");
+        . as $all
+        | (["int8", "jvector-int8", "diskann-8", ["jvector-float", "jvector-int8", "diskann-8"]],
+           ["binary", "jvector-binary", "diskann-1", ["jvector-binary", "diskann-1"]]) as [$point, $a, $b, $arms]
+        | ($all | ceiling($a)) as $x | ($all | ceiling($b)) as $y | ([$x, $y] | min) as $low
+        | {arm: "all", phase: "target", point: $point, recall: (if $low >= 0.97 then 0.97 else (($low * 100 + 1e-9 | floor) / 100) end),
+           arms: $arms, ceilings: {($a): $x, ($b): $y}}' "$R")" || return 1
+    printf '%s\n' "$lines" >> "$R"
+}
 build_all() {
     local a truth="$ROWS/truth-$Q"
     for a in "${order[@]}"; do
         fresh "$ROWS/db" && kit "build-$a" build arm="$a" db="$W/db" && rm -rf -- "${STORE:?}/${a:?}" && mkdir -p "$STORE/$a" && mv "$W/db" "$STORE/$a/db" && touch "$STORE/$a/done"
     done
     [ -e "$truth.done" ] || { kit truth truth truth="$truth" && touch "$truth.done"; } || return 1
-    printf '{"arm":"all","phase":"target","point":"high","recall":%s,"arms":%s}\n' "$HIGH_RECALL" "$HIGH" >> "$R"
-    printf '{"arm":"all","phase":"target","point":"low","recall":%s,"arms":%s}\n' "$LOW_RECALL" "$LOW" >> "$R"
+    for a in "${order[@]}"; do
+        [ "$a" = jvector-float ] || { db_of "$a" && fresh "$DB" && kit "ceiling-$a" ceiling arm="$a" db="$W/db" rids="$ROWS/rids" truth="$truth"; }
+    done
+    targets || { note targets "FAILED (a ceiling is missing)"; return 1; }
     for a in "${order[@]}"; do db_of "$a" && fresh "$DB" && kit "tune-$a" tune arm="$a" db="$W/db" rids="$ROWS/rids" truth="$truth"; done
     jq -c 'select(.phase == "target" or .phase == "effort")' "$R" > "$STORE/efforts.jsonl"
 }
@@ -163,9 +178,10 @@ speed() {
         search) jq -rs --arg a "$2" 'map(select(.arm == $a and .phase == "search" and .threads == 4)) | max_by(.effort).searches_per_second // empty' "$3" ;;
     esac
 }
-# least TASK ARM: halves the range between a heap that is enough and one that is not, on a scale of ratios, until they are 10% apart
+# least TASK ARM: halves the range between a heap that is enough and one that is not, on a scale of ratios, until they are 10% apart. A try's
+# whole process is limited too: heap + the arm's peak outside the heap with the full heap + 512 MiB, file cache included
 least() {
-    local task=$1 a=$2 high low mid heap_was=$HEAP limit_was=$LIMIT r_was=$R st_was=$ST full code now start took seen="$W/least.jsonl" best truth="$ROWS/truth-$Q" ceiling=false
+    local task=$1 a=$2 high low mid heap_was=$HEAP limit_was=$LIMIT r_was=$R st_was=$ST full code now start took seen="$W/least.jsonl" outside="" mem_was=$MEM truth="$ROWS/truth-$Q" ceiling=false
     case "$HEAP" in *g) high=$(( ${HEAP%g} * 1024 )) ;; *m) high=${HEAP%m} ;; *) note "least-$task-$a" "FAILED (heap $HEAP)"; return 1 ;; esac
     low=64
     [ "$task" = build ] || db_of "$a" || return 1
@@ -173,26 +189,30 @@ least() {
         now=""; code=setup
         jq -c 'select(.phase == "meta" or .phase == "target" or .phase == "effort")' "$r_was" > "$seen" || return 1
         if [ "$task" = build ]; then fresh "$ROWS/db" || return 1; else fresh "$DB" || return 1; fi
+        [ -z "$outside" ] || MEM="$(($1 + outside + 512))M"
         HEAP="${1}m"; R="$seen"; ST="$O/least-tries.tsv"  # a try with too little memory is no failure of the run
         start=$SECONDS
         if [ "$task" = build ]; then kit "least-build-$1-$a" build arm="$a" db="$W/db"
         else kit "least-search-$1-$a" search arm="$a" db="$W/db" rids="$ROWS/rids" truth="$truth"; fi
-        code=$?; now="$(speed "$task" "$a" "$seen")"; HEAP=$heap_was; R=$r_was; ST=$st_was; return $code
+        code=$?; now="$(speed "$task" "$a" "$seen")"; HEAP=$heap_was; MEM=$mem_was; R=$r_was; ST=$st_was; return $code
     }
-    keep() { best="$(jq -r --arg a "$a" --arg p "$([ "$task" = build ] && echo build || echo memory)" 'select(.arm == $a and .phase == $p) | .peak_outside_heap_bytes' "$seen" | tail -1)"; }
     if ! attempt "$high" || [ -z "$now" ]; then note "least-$task-$a" "FAILED (with the full heap)"; return 1; fi
-    took=$((SECONDS - start)); full=$now; keep; local at=$now; LIMIT=$((3 * took + 30)); [ $LIMIT -lt $limit_was ] || LIMIT=$limit_was
+    took=$((SECONDS - start)); full=$now; local at=$now
+    outside="$(jq -rs --arg a "$a" --arg p "$([ "$task" = build ] && echo build || echo memory)" \
+        'map(select(.arm == $a and .phase == $p)) | last.peak_outside_heap_bytes // empty | . / 1048576 | ceil' "$seen")"
+    [ -n "$outside" ] || { note "least-$task-$a" "FAILED (no peak outside the heap)"; return 1; }
+    LIMIT=$((3 * took + 30)); [ $LIMIT -lt $limit_was ] || LIMIT=$limit_was
     while awk -v h=$high -v l=$low 'BEGIN { exit !(h > l * 1.1) }'; do
         mid=$(awk -v h=$high -v l=$low 'BEGIN { printf "%d", sqrt(h * l) }')
         if attempt "$mid" && [ -n "$now" ] && awk -v t="$task" -v f="$full" -v n="$now" 'BEGIN { exit !(t == "build" ? n <= f / 0.8 : n >= f * 0.8) }'; then
-            high=$mid; at=$now; keep
+            high=$mid; at=$now
         elif [ "$code" = setup ]; then LIMIT=$limit_was; note "least-$task-$a" "FAILED (no database for a try)"; return 1
         else low=$mid; fi
     done
     LIMIT=$limit_was
     [ "$low" != 64 ] || ceiling=true  # no try was too small
-    printf '{"arm":"%s","phase":"least","task":"%s","heap_mb":%s,"or_less":%s,"outside_mb":%s,"speed_full":%s,"speed_at":%s}\n' "$a" "$task" "$high" "$ceiling" \
-        "$(( ${best:-0} / 1000000 ))" "$full" "$at" >> "$R"
+    printf '{"arm":"%s","phase":"least","task":"%s","heap_mb":%s,"or_less":%s,"outside_mb":%s,"total_mb":%s,"speed_full":%s,"speed_at":%s}\n' "$a" "$task" "$high" "$ceiling" \
+        "$outside" "$((high + outside + 512))" "$full" "$at" >> "$R"
     note "least-$task-$a" ok
 }
 
@@ -204,6 +224,7 @@ run() {
     case "$GROUP" in
         build) build_all ;;
         search) for a in "${order[@]}"; do db_of "$a" && fresh "$DB" && kit "search-$a" search arm="$a" db="$W/db" rids="$ROWS/rids" truth="$truth"; done ;;
+        rescore) for a in "${QUANT[@]}"; do db_of "$a" && fresh "$DB" && kit "rescore-$a" search arm="$a" db="$W/db" rids="$ROWS/rids" truth="$truth" rescore=true; done ;;
         insert) for a in "${order[@]}"; do db_of "$a" && fresh "$DB" && kit "insert-$a" write arm="$a" db="$W/db" rids="$ROWS/rids" op=insert batch="$BATCH" settle=$SETTLE; done ;;
         leastbuild|leastsearch)
             [ "$SIZE" = 20k ] || { WARM=5; SECS=5; }
@@ -222,10 +243,13 @@ if [ -z "$why" ]; then
     why="$(jq -rs --arg g "$GROUP" --argjson least ${#LEAST[@]} '
         def n(p): map(select(.phase == p)) | length;
         def arms(p): map(select(.phase == p) | .arm) | unique | length;
-        if $g == "build" then (if arms("build") != 6 then "not 6 builds" elif any(.[]; .phase == "build" and (.graph_saved | not)) then "a graph was not saved"
-            elif arms("effort") != 6 then "not every arm was tuned" else "" end)
-        elif $g == "search" then (if arms("recall") != 6 then "not every arm scored searches" else "" end)
-        elif $g == "insert" then (if arms("write") != 6 then "not every arm inserted" elif any(.[]; .phase == "write" and .rows_expected != .rows_counted) then "rows are missing"
+        def read(on): any(.[]; .phase == "recall" and .arm != "jvector-float" and .rescore == on and (.stored_vectors_read > 0) != on);
+        if $g == "build" then (if arms("build") != 5 then "not 5 builds" elif any(.[]; .phase == "build" and (.graph_saved | not)) then "a graph was not saved"
+            elif arms("ceiling") != 4 then "not every ceiling" elif arms("effort") != 5 then "not every arm was tuned" else "" end)
+        elif $g == "search" then (if arms("recall") != 5 then "not every arm scored searches" elif read(false) then "a search with rescoring off read stored vectors" else "" end)
+        elif $g == "rescore" then (if arms("recall") != 4 then "not every arm scored searches" elif read(false) then "a search with rescoring off read stored vectors"
+            elif read(true) then "a search with rescoring on read no stored vector" else "" end)
+        elif $g == "insert" then (if arms("write") != 5 then "not every arm inserted" elif any(.[]; .phase == "write" and .rows_expected != .rows_counted) then "rows are missing"
             elif any(.[]; .phase == "write" and (.settled | not)) then "an index did not catch up" else "" end)
         else (if n("least") != $least then "not every smallest heap" else "" end) end' "$R")" || why="the results cannot be read"
 fi

@@ -147,6 +147,8 @@ final class NativeGraphPath {
   private final    LongAdder                  compared = new LongAdder();
   private final    LongAdder                  walked   = new LongAdder();
   private final    LongAdder                  scored   = new LongAdder();
+  /** Stored vectors that searches have read. */
+  private final    LongAdder                  storedReads = new LongAdder();
   /** Live ids the graph does not hold: unreadable or unscorable. */
   private final    Set<Integer>               absent  = ConcurrentHashMap.newKeySet();
   private volatile boolean stale;// a saved graph that must not be taken: a read-only handle cannot delete it, or it did not fit
@@ -1320,12 +1322,12 @@ final class NativeGraphPath {
   }
 
   /**
-   * How many candidates per wanted row are scored again on the stored vectors: {@code graphRerankFactor} when the index sets one,
+   * How many candidates per wanted row are scored again on the stored vectors: {@code graphRerankFactor} when the index sets one (0: none),
    * else what the width of the codes needs (fewer bits order the candidates worse).
    */
   int overfetch() {
     final var metadata = index.getMetadata();
-    if (metadata.graphRerankFactor > 0)
+    if (metadata.graphRerankFactor >= 0)
       return metadata.graphRerankFactor;
     // at a search beam of 96, 3 reaches recall@10 of .97 on 768d and 1536d text embeddings down to 2 bits, and 1 bit needs 10
     return metadata.graphCodeBits == 1 ? 10 : 3;
@@ -1891,7 +1893,10 @@ final class NativeGraphPath {
 
   // ---------------------------------------------------------------- search
 
-  /** {@code rerank}: the query's own candidates per wanted row, or -1 for the index's. */
+  /**
+   * {@code rerank}: the query's own candidates per wanted row, or -1 for the index's. With 0 nothing is scored again: the rows of the graph
+   * are ranked and returned by the distances of their codes, and only a row without a code (not in the graph yet) has its vector read.
+   */
   List<Pair<RID, Float>> search(final float[] query, final int requestedK, final int efSearch, final int rerank,
       final Set<RID> allowList, final WorkGuard guard) {
     ensureBuilt(guard);
@@ -1902,8 +1907,9 @@ final class NativeGraphPath {
       final VectorLocationIndex locations = index.vectorIndex();
       final int k = Math.min(requestedK, Math.max(locations.size(), 0) + LSMVectorIndex.pendingCount(overlay));
       final VectorFloat<?> vector = vts.createFloatVector(query);
-      final Ranking ranking = new Ranking(vector, locations, allowList, overlay, guard);
-      final int best = (int) Math.min(Integer.MAX_VALUE, (long) k * (rerank < 0 ? overfetch() : Math.max(1, rerank)));
+      final int factor = rerank < 0 ? overfetch() : rerank;
+      final Ranking ranking = new Ranking(vector, locations, allowList, overlay, guard, factor == 0);
+      final int best = (int) Math.min(Integer.MAX_VALUE, (long) k * Math.max(1, factor));
       final int beam = beam(efSearch);
       final boolean byGraph = graph != null && !index.isUnscorable(query);
       // read before the graph is asked: a row leaves the queue only once the graph has it
@@ -1913,7 +1919,7 @@ final class NativeGraphPath {
       boolean byCodes = false;
       if (!ranking.filtered) {
         if (byGraph)
-          gathered = gather((g, wanted, effort) -> g.search(query, wanted, effort), k, best, beam, 1, rows, Integer.MAX_VALUE, ranking);
+          gathered = gather((g, wanted, effort, distances) -> g.search(query, wanted, effort, distances), k, best, beam, 1, rows, Integer.MAX_VALUE, ranking);
       } else {
         listed = listed(allowList, locations, COMPARED, guard);
         if (listed == null && byGraph) {
@@ -1923,14 +1929,14 @@ final class NativeGraphPath {
           final int limit = predicate ? rows / 4 : allowList.size() / WALKED_PER_COMPARED;
           // a list can be compared instead of a walk with less than its beam; a predicate has only the scan of every row left
           if (predicate || beam / share <= limit)
-            gathered = gather((g, wanted, effort) -> g.search(query, wanted, effort), best, best, beam, share, rows, limit, ranking);
+            gathered = gather((g, wanted, effort, distances) -> g.search(query, wanted, effort, distances), best, best, beam, share, rows, limit, ranking);
         }
         if (gathered != Gathered.ENOUGH && listed == null)
           listed = listed(allowList, locations, Integer.MAX_VALUE, guard);
-        if (gathered == Gathered.GIVEN_UP && listed != null && listed.length > best && byGraph) {
+        if (gathered == Gathered.GIVEN_UP && listed != null && listed.length > (factor == 0 ? 0 : best) && byGraph) {
           byCodes = true;
           final long[] among = Arrays.stream(listed).asLongStream().toArray();
-          gathered = gather((g, wanted, effort) -> g.nearestAmong(query, among, wanted), best, best, 0, 1, among.length,
+          gathered = gather((g, wanted, effort, distances) -> g.nearestAmong(query, among, wanted, distances), best, best, 0, 1, among.length,
               Integer.MAX_VALUE, ranking);
         }
       }
@@ -1994,7 +2000,7 @@ final class NativeGraphPath {
   }
 
   private interface Question {
-    long[] ask(NativeVectorGraph graph, int wanted, int effort);
+    long[] ask(NativeVectorGraph graph, int wanted, int effort, float[] distances);
   }
 
   /**
@@ -2016,11 +2022,15 @@ final class NativeGraphPath {
       // one more than asked: the start point takes a place in the beam and is never returned
       final int effort = (int) Math.min(Integer.MAX_VALUE, Math.max(Math.min(limit, Math.ceil(beam / part)), wanted + 1.0));
       ranking.guard.check();
-      final long[] found = ask(question, wanted, effort, ranking);
+      final float[] distances = ranking.byCodes ? new float[wanted] : null;
+      final long[] found = ask(question, wanted, effort, distances, ranking);
       if (found == null)
         return Gathered.FAILED;
-      for (final long id : found)
-        ranking.add((int) id);
+      for (int i = 0; i < found.length; i++)
+        if (distances == null)
+          ranking.add((int) found[i]);
+        else
+          ranking.add((int) found[i], distances[i]);
       final int counted = ranking.results.size();
       if (counted >= enough || found.length < wanted || wanted == rows)
         return Gathered.ENOUGH;
@@ -2029,7 +2039,7 @@ final class NativeGraphPath {
   }
 
   /** Asks the current graph, again when it was replaced meanwhile. Null without one, and when it failed: it is dropped then. */
-  private long[] ask(final Question question, final int wanted, final int effort, final Ranking ranking) {
+  private long[] ask(final Question question, final int wanted, final int effort, final float[] distances, final Ranking ranking) {
     while (true) {
       final NativeVectorGraph current = graph;
       if (current == null)
@@ -2043,7 +2053,7 @@ final class NativeGraphPath {
           continue;
       }
       try {
-        return question.ask(current, wanted, effort);
+        return question.ask(current, wanted, effort, distances);
       } catch (final IllegalStateException e) {
         if (graph == current)
           throw e;
@@ -2057,10 +2067,12 @@ final class NativeGraphPath {
     }
   }
 
-  /** The candidates of one search, each scored once on its stored vector. */
+  /** The candidates of one search, each scored once: on its stored vector, or with no rescoring by the distance of its code. */
   private final class Ranking {
     final  List<Pair<RID, Float>>   results = new ArrayList<>();
     final  boolean                  filtered;
+    /** No rescoring: what the graph answers keeps the distances of its codes. */
+    final  boolean                  byCodes;
     private final IntHashSet               seen    = new IntHashSet();
     private final VectorFloat<?>           query;
     private final VectorLocationIndex      locations;
@@ -2076,7 +2088,8 @@ final class NativeGraphPath {
     private NativeVectorGraph              asked;
 
     Ranking(final VectorFloat<?> query, final VectorLocationIndex locations, final Set<RID> allowList,
-        final TransactionVectorOverlay overlay, final WorkGuard guard) {
+        final TransactionVectorOverlay overlay, final WorkGuard guard, final boolean byCodes) {
+      this.byCodes = byCodes;
       this.query = query;
       this.locations = locations;
       this.allowList = allowList;
@@ -2090,13 +2103,26 @@ final class NativeGraphPath {
         add(id);
     }
 
-    void add(final int id) {
+    /** The row of an id that this search has not met yet and may return, else null. */
+    private RID wanted(final int id) {
       guard.checkPeriodically(++scored);
       if (!seen.add(id))
-        return;
+        return null;
       final RID rid = locations.getRid(id);
-      if (rid == null || (overlay != null && overlay.supersedes(rid)) || (filtered && !allowList.contains(rid)))
+      return rid == null || (overlay != null && overlay.supersedes(rid)) || (filtered && !allowList.contains(rid)) ? null : rid;
+    }
+
+    void add(final int id, final float codeDistance) {
+      final RID rid = wanted(id);
+      if (rid != null)
+        results.add(index.scoredNeighbor(rid, id, locations, codeDistance));
+    }
+
+    void add(final int id) {
+      final RID rid = wanted(id);
+      if (rid == null)
         return;
+      storedReads.increment();
       final float[] stored = index.readPersistedVectorArray(id, reader, scratch);
       if (stored == null)
         return;
@@ -2147,6 +2173,7 @@ final class NativeGraphPath {
     stats.put("nativeGraphFiltersCompared", compared.sum());
     stats.put("nativeGraphFiltersWalked", walked.sum());
     stats.put("nativeGraphFiltersScored", scored.sum());
+    stats.put("nativeGraphStoredVectorReads", storedReads.sum());
     stats.put("nativeGraphRows", onGraph(NativeVectorGraph::size, 0L));
     stats.put("nativeGraphBytes", onGraph(NativeVectorGraph::nativeBytes, 0L));
   }

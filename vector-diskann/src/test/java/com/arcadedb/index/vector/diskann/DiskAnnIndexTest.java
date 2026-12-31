@@ -739,6 +739,72 @@ class DiskAnnIndexTest {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = { "COSINE 8", "COSINE 1", "EUCLIDEAN 8", "EUCLIDEAN 2", "DOT_PRODUCT 8", "DOT_PRODUCT 2" })
+  void withNoRescoringTheCodesRankAndNoStoredVectorIsRead(final String setting) {
+    final String similarity = setting.split(" ")[0];
+    final int bits = Integer.parseInt(setting.split(" ")[1]);
+    final float[][] data = vectors(ROWS, 1);
+    final float[][] queries = vectors(20, 3);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString())) {
+      try (final Database db = create(factory, data, rids, similarity,
+          NATIVE + ", \"graphCodeBits\": " + bits + ", \"graphRerankFactor\": 0")) {
+        assertThat(index(db).getMetadata().graphRerankFactor).isZero();
+      }
+      try (final Database db = factory.open()) {
+        assertThat(index(db).getMetadata().graphRerankFactor).isZero();
+        assertThat(index(db).toJSON().getInt("graphRerankFactor")).isZero();
+        // loads the graph
+        search(db, queries[0]);
+        final long before = stat(db, "nativeGraphStoredVectorReads");
+        // the query's own value, 0, and the index's are the same search
+        final List<Pair<RID, Float>> codes = index(db).findNeighborsFromVector(queries[0], 10, 100);
+        assertThat(index(db).findNeighborsFromVectorApproximate(queries[0], 10, 100, 0)).isEqualTo(codes);
+        assertThat(codes).hasSize(10).isSortedAccordingTo(Comparator.comparing(Pair::getSecond));
+        assertThat(stat(db, "nativeGraphStoredVectorReads")).isEqualTo(before);
+        // the query's own factor turns it on again, and its exact distances are on the same scale as the codes' ones
+        final Map<RID, Float> exact = new HashMap<>();
+        for (final Pair<RID, Float> p : index(db).findNeighborsFromVectorApproximate(queries[0], 100, 200, 2))
+          exact.put(p.getFirst(), p.getSecond());
+        assertThat(stat(db, "nativeGraphStoredVectorReads")).isGreaterThan(before);
+        int compared = 0;
+        for (final Pair<RID, Float> p : codes)
+          if (exact.containsKey(p.getFirst())) {
+            compared++;
+            assertThat(p.getSecond()).isCloseTo(exact.get(p.getFirst()),
+                within((float) ((bits == 8 ? 0.05 : 0.8) * Math.max(0.3, Math.abs(exact.get(p.getFirst()))))));
+          }
+        assertThat(compared).isPositive();
+
+        // a row of the calling transaction is found beside what the codes rank, and once committed it has a code
+        db.begin();
+        final RID pending = db.newDocument("Doc").set("vector", queries[5]).save().getIdentity();
+        if (!similarity.equals("DOT_PRODUCT"))
+          assertThat(search(db, queries[5])).contains(pending);
+        db.commit();
+        final long reads = stat(db, "nativeGraphStoredVectorReads");
+        search(db, queries[5]);
+        // a filter that few rows pass is compared by the codes too
+        assertThat(index(db).findNeighborsFromVector(queries[0], 10, -1, Set.of(rids.get(7), rids.get(8)))).hasSize(2);
+        assertThat(stat(db, "nativeGraphStoredVectorReads")).isEqualTo(reads);
+      }
+    }
+  }
+
+  @Test
+  void rescoringIsOnUnlessItIsTurnedOff() {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
+        final Database db = create(factory, data, rids, NATIVE)) {
+      assertThat(index(db).getMetadata().graphRerankFactor).isEqualTo(-1);
+      assertThat(index(db).toJSON().has("graphRerankFactor")).isFalse();
+      search(db, one(3));
+      assertThat(stat(db, "nativeGraphStoredVectorReads")).isEqualTo(30);
+    }
+  }
+
   /** How many of the true 10 nearest rows of each query {@code vector.neighbors} returns, summed. */
   private static int found(final Database db, final float[][] data, final List<RID> rids, final float[][] queries, final String options) {
     int hits = 0;

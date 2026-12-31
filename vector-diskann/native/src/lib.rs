@@ -31,7 +31,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use store::Store;
 
-pub const DG_ABI_VERSION: u32 = 8;
+pub const DG_ABI_VERSION: u32 = 9;
 pub const DG_OK: c_int = 0;
 pub const DG_E_ARG: c_int = -1;
 pub const DG_E_NOT_FOUND: c_int = -2;
@@ -115,6 +115,10 @@ impl Handle {
     fn prepared<'a>(&self, v: &'a [f32]) -> R<std::borrow::Cow<'a, [f32]>> {
         prepared(self.graph.coder.similarity, v)
     }
+}
+
+fn length_of(v: &[f32]) -> f64 {
+    v.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt()
 }
 
 /// Unit length for cosine; every component finite.
@@ -400,7 +404,8 @@ pub unsafe extern "C" fn dg_delete(h: *const Handle, id: u64) -> c_int {
     }
 }
 
-/// The nearest rows by their codes, nearest first: at most `k`, and `*n` of them.
+/// The nearest rows by their codes, nearest first: at most `k`, and `*n` of them. The distances are the codes' estimates of the database's:
+/// squared L2, `1 - cosine`, or `-(1 + dot) / 2`.
 ///
 /// # Safety
 /// `h` is a live handle; `query` holds the dimension of floats; `ids` and `distances` have room for `k`; `n` is a place for one number.
@@ -421,6 +426,7 @@ pub unsafe extern "C" fn dg_search(
                 return arg("dg_search: k or an output is missing");
             }
             let q = slice(query, h.graph.coder.dim())?;
+            let length = length_of(q);
             let q = h.prepared(q)?;
             // no answer is longer than the graph, so larger numbers only allocate
             let slots = h.graph.store.slots();
@@ -433,6 +439,9 @@ pub unsafe extern "C" fn dg_search(
                 .graph
                 .search(&q, knn, &mut ids[..k_in], &mut distances[..k_in])
                 .map_err(internal)?;
+            for d in &mut distances[..found] {
+                *d = h.graph.coder.in_database_scale(length, *d);
+            }
             n.write(found as u32);
             Ok(())
         })
@@ -461,7 +470,9 @@ pub unsafe extern "C" fn dg_nearest_among(
             if k == 0 || ids.is_null() || distances.is_null() || n.is_null() {
                 return arg("dg_nearest_among: k or an output is missing");
             }
-            let q = h.prepared(slice(query, h.graph.coder.dim())?)?;
+            let q = slice(query, h.graph.coder.dim())?;
+            let length = length_of(q);
+            let q = h.prepared(q)?;
             let among = slice(among, count as usize)?;
             let k = (k as usize).min(among.len());
             let ids = std::slice::from_raw_parts_mut(ids, k);
@@ -470,6 +481,9 @@ pub unsafe extern "C" fn dg_nearest_among(
                 .graph
                 .nearest_among(&q, among, ids, distances)
                 .map_err(internal)?;
+            for d in &mut distances[..found] {
+                *d = h.graph.coder.in_database_scale(length, *d);
+            }
             n.write(found as u32);
             Ok(())
         })

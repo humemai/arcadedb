@@ -70,7 +70,7 @@ public final class DiskAnnGraph implements AutoCloseable {
     }
   }
 
-  private static final int ABI = 8;
+  private static final int ABI = 9;
   /** Codes of native/src/lib.rs. */
   static final int NOT_FOUND = -2;
   static final int EXISTS    = -3;
@@ -193,8 +193,13 @@ public final class DiskAnnGraph implements AutoCloseable {
     run((arena, graph) -> library.check((int) library.delete.invokeExact(graph, id)));
   }
 
-  /** The ids of at most {@code k} rows that are nearest by their codes, nearest first; {@code effort} is the search beam L. */
+  /** The nearest rows by their codes: at most {@code k} ids, nearest first. */
   public long[] search(final float[] query, final int k, final int effort) {
+    return search(query, k, effort, null);
+  }
+
+  /** The ids of at most {@code k} rows that are nearest by their codes, nearest first; {@code effort} is the search beam L. */
+  public long[] search(final float[] query, final int k, final int effort, final float[] distancesOut) {
     final long[][] found = new long[1][];
     run((arena, graph) -> {
       final MemorySegment ids = arena.allocate(JAVA_LONG, k);
@@ -202,12 +207,18 @@ public final class DiskAnnGraph implements AutoCloseable {
       final MemorySegment n = arena.allocate(JAVA_INT);
       library.check((int) library.search.invokeExact(graph, floats(arena, query), k, effort, ids, distances, n));
       found[0] = ids.asSlice(0, (long) n.get(JAVA_INT, 0) * Long.BYTES).toArray(JAVA_LONG);
+      if (distancesOut != null)
+        MemorySegment.copy(distances, JAVA_FLOAT, 0, distancesOut, 0, found[0].length);
     });
     return found[0];
   }
 
-  /** The nearest of the rows {@code among} by their codes, every one compared: at most {@code k} ids, nearest first. */
   public long[] nearestAmong(final float[] query, final long[] among, final int k) {
+    return nearestAmong(query, among, k, null);
+  }
+
+  /** The nearest of the rows {@code among} by their codes, every one compared: at most {@code k} ids, nearest first. */
+  public long[] nearestAmong(final float[] query, final long[] among, final int k, final float[] distancesOut) {
     final long[][] found = new long[1][];
     run((arena, graph) -> {
       final MemorySegment ids = arena.allocate(JAVA_LONG, k);
@@ -216,6 +227,8 @@ public final class DiskAnnGraph implements AutoCloseable {
       library.check((int) library.nearestAmong.invokeExact(graph, floats(arena, query), (long) among.length,
           arena.allocateFrom(JAVA_LONG, among), k, ids, distances, n));
       found[0] = ids.asSlice(0, (long) n.get(JAVA_INT, 0) * Long.BYTES).toArray(JAVA_LONG);
+      if (distancesOut != null)
+        MemorySegment.copy(distances, JAVA_FLOAT, 0, distancesOut, 0, found[0].length);
     });
     return found[0];
   }

@@ -30,6 +30,7 @@ import com.arcadedb.index.vector.diskann.kit.KitData.Vectors;
 import com.arcadedb.index.vector.diskann.kit.KitMeasure.Latencies;
 import com.arcadedb.index.vector.diskann.kit.KitMeasure.Memory;
 import com.arcadedb.index.vector.diskann.kit.KitMeasure.Usage;
+import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.json.JSONObject;
@@ -55,7 +56,6 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.stream.Stream;
@@ -77,6 +77,8 @@ public final class KitE {
   private final Path                out;
   private final String              arm;
   private final Memory              memory = new Memory();
+  /** Candidates of a search that rescores them on the stored vectors; 0 for none, which is what every run but {@code rescore} takes. */
+  private volatile int              candidates;
 
   private KitE(final Map<String, String> args) {
     this.args = args;
@@ -108,6 +110,7 @@ public final class KitE {
       case "build" -> kit.build();
       case "curve" -> kit.curve();
       case "match" -> KitSummary.match(kit.out);
+      case "ceiling" -> kit.ceiling();
       case "tune" -> kit.tune();
       case "search" -> kit.search();
       case "write" -> kit.write();
@@ -149,25 +152,28 @@ public final class KitE {
     System.out.println(line);
   }
 
-  /** The search effort of a point ({@code low}, {@code high}) that this arm was tuned to, or -1. */
-  private int effort(final String point) throws IOException {
-    int effort = -1;
-    for (final JSONObject line : KitSummary.lines(out))
-      if (arm.equals(line.getString("arm")) && "effort".equals(line.getString("phase")) && point.equals(line.getString("point")))
-        effort = line.getInt("effort");
-    return effort;
+  /** The point ({@code int8}, {@code binary}) whose target this arm was tuned to, and its effort, put into {@code line}. */
+  private int workingEffort(final JSONObject line) throws IOException {
+    JSONObject tuned = null;
+    for (final JSONObject one : KitSummary.lines(out))
+      if (arm.equals(one.getString("arm")) && "effort".equals(one.getString("phase")))
+        tuned = one;
+    if (tuned == null)
+      throw new IllegalStateException("no effort for " + arm + ": it was not tuned");
+    line.put("point", tuned.getString("point")).put("effort", tuned.getInt("effort"));
+    return tuned.getInt("effort");
   }
 
-  /** The effort of the phases that use one: the point that most arms reach, else the nearest this arm has. The summary marks the latter. */
-  private int workingEffort(final JSONObject line) throws IOException {
-    for (final String point : new String[] { KitSummary.workingPoint(KitSummary.lines(out)), "high", "low", "own" }) {
-      final int effort = effort(point);
-      if (effort > 0) {
-        line.put("point", point).put("effort", effort);
-        return effort;
-      }
-    }
-    throw new IllegalStateException("no effort for " + arm + ": it was not tuned");
+  /**
+   * How many rows a rescoring search of this arm scores again: {@code max(10 k, effort)} with the larger effort of the two sides of the pair,
+   * so that both sides score the same number.
+   */
+  private int rescoreCandidates(final String point) throws IOException {
+    int most = 10 * K;
+    for (final JSONObject one : KitSummary.lines(out))
+      if ("effort".equals(one.getString("phase")) && point.equals(one.getString("point")) && !"jvector-float".equals(one.getString("arm")))
+        most = Math.max(most, one.getInt("effort"));
+    return most;
   }
 
   // ---------------------------------------------------------------- arms
@@ -430,6 +436,21 @@ public final class KitE {
   }
 
   /**
+   * The search of every phase: with rescoring off on a quantized index ({@code rerank} 0), or on, with {@link #candidates} rows scored on the
+   * stored vectors and the nearest {@code K} of them kept. A float index has no codes and searches the same way both times.
+   */
+  private List<Pair<RID, Float>> find(final LSMVectorIndex index, final float[] query, final int effort, final Set<RID> allowed) {
+    final int rescored = arm.equals("jvector-float") ? 0 : candidates;
+    final List<Pair<RID, Float>> found = index.findNeighbors(query, rescored > 0 ? rescored : K, effort, rescored > 0 ? 1 : 0, allowed,
+        WorkGuard.forCommandDeadline(null));
+    return found.size() > K ? found.subList(0, K) : found;
+  }
+
+  private static long storedReads(final LSMVectorIndex index) {
+    return stat(index, "rerankStoredVectorReads") + stat(index, "nativeGraphStoredVectorReads");
+  }
+
+  /**
    * Searches with the queries that are not measured, until {@code warm} seconds are over and each was used once: fills the caches that
    * searches fill, and lets the JVM compile.
    */
@@ -442,7 +463,7 @@ public final class KitE {
       final long now = System.nanoTime();
       if (now >= until && i >= queries.rows - from || now >= start + (long) (20 * real("warm") * 1e9))
         return;
-      index.findNeighborsFromVector(queries.row(from + i % (queries.rows - from)), K, effort);
+      find(index, queries.row(from + i % (queries.rows - from)), effort, null);
     }
   }
 
@@ -467,7 +488,7 @@ public final class KitE {
     final AtomicLong hits = new AtomicLong();
     onThreads(number("threads"), () -> {
       for (int q = next.getAndIncrement(); q < truth.length; q = next.getAndIncrement())
-        hits.addAndGet(hits(live, index.findNeighborsFromVector(queries.row(from + q), K, effort, allowed), truth[q]));
+        hits.addAndGet(hits(live, find(index, queries.row(from + q), effort, allowed), truth[q]));
     });
     return hits.get() / (double) (K * truth.length);
   }
@@ -527,6 +548,14 @@ public final class KitE {
     });
   }
 
+  /** The highest recall that this arm reaches at any effort, on the tuning queries, without rescoring. */
+  private void ceiling() throws Exception {
+    opened(0, (db, index, base, queries, live) -> {
+      final double recall = recall(index, queries, live, 0, tuningTruth(), MAX_EFFORT, null);
+      emit(line("ceiling").put("effort", MAX_EFFORT).put("recall", recall));
+    });
+  }
+
   /** The effort whose recall is closest to the common one, for every point this arm takes part in. */
   private void tune() throws Exception {
     opened(0, (db, index, base, queries, live) -> {
@@ -537,7 +566,7 @@ public final class KitE {
         final double wanted = target.getDouble("recall");
         final Map<Integer, Double> seen = new HashMap<>();
         int low = K;
-        int high = CURVE[CURVE.length - 1];
+        int high = MAX_EFFORT;
         // the smallest effort that reaches it
         while (low < high) {
           final int middle = (low + high) >>> 1;
@@ -573,12 +602,14 @@ public final class KitE {
       final int[][] truth = Arrays.copyOfRange(KitData.readTruth(Path.of(text("truth"))), scoring, 2 * scoring);
       memory.reset();
       // the first search reads the graph
-      index.findNeighborsFromVector(queries.row(queries.rows - 1), K, 100);
+      find(index, queries.row(queries.rows - 1), 100, null);
       memory.phase("search");
-      for (final String point : new String[] { "low", "high", "own" }) {
-        final int effort = effort(point);
-        if (effort < 0)
-          continue;
+      final JSONObject tuned = new JSONObject();
+      final int effort = workingEffort(tuned);
+      final String point = tuned.getString("point");
+      for (final boolean rescore : "true".equals(args.get("rescore")) ? new boolean[] { false, true } : new boolean[] { false }) {
+        candidates = rescore ? rescoreCandidates(point) : 0;
+        final long readBefore = storedReads(index);
         warmUp(index, queries, effort);
         for (final int threads : new int[] { 1, 2, 4 }) {
           final AtomicInteger next = new AtomicInteger();
@@ -591,7 +622,7 @@ public final class KitE {
             for (int i = next.getAndIncrement(); i < truth.length || System.nanoTime() < until; i = next.getAndIncrement()) {
               final float[] query = queries.row(scoring + i % truth.length);
               final long from = System.nanoTime();
-              index.findNeighborsFromVector(query, K, effort);
+              find(index, query, effort, null);
               mine.add(System.nanoTime() - from);
             }
             all.addAll(mine);
@@ -599,12 +630,15 @@ public final class KitE {
           final Usage used = Usage.now().since(start);
           memory.detail(true);
           final int count = all.size();
-          emit(line("search").put("point", point).put("effort", effort).put("threads", threads).put("search", all.drain())
+          emit(line("search").put("rescore", rescore).put("point", point).put("effort", effort).put("threads", threads).put("search", all.drain())
               .put("cpu_us_per_search", Math.round(used.cpuNanos() / 100.0 / count) / 10.0)
               .put("searches_per_second", Math.round(10 * count / used.wall()) / 10.0));
         }
-        emit(line("recall").put("point", point).put("effort", effort).put("recall", recall(index, queries, live, scoring, truth, effort, null)));
+        final double found = recall(index, queries, live, scoring, truth, effort, null);
+        emit(line("recall").put("rescore", rescore).put("point", point).put("effort", effort).put("candidates", candidates).put("recall", found)
+            .put("stored_vectors_read", storedReads(index) - readBefore));
       }
+      candidates = 0;
       final JSONObject held = line("memory");
       memory.peaks(held);
       Memory.held(held);
@@ -784,7 +818,7 @@ public final class KitE {
       final JSONObject line = line("write").put("op", kind).put("rows_per_commit", batch).put("rows_per_commit_wanted", wanted).put("commits", commits)
           .put("rows", (long) commits * batch);
       final int effort = workingEffort(line);
-      index.findNeighborsFromVector(queries.row(0), K, effort);
+      find(index, queries.row(0), effort, null);
       warmUp(index, queries, effort);
       final Fresh fresh = new Fresh(base, n);
       final Random random = new Random(1);
@@ -828,7 +862,7 @@ public final class KitE {
         writeRows(db, live, fresh, "update", 1, new int[] { i % reserved }, otherWriter, otherRetries);
       for (int i = 0; i < 200; i++) {
         final long start = System.nanoTime();
-        index.findNeighborsFromVector(queries.row(i), K, effort);
+        find(index, queries.row(i), effort, null);
         searches.add(System.nanoTime() - start);
       }
       line.put("other_writer_alone", otherWriter.drain()).put("search_alone", searches.drain());
@@ -838,7 +872,7 @@ public final class KitE {
       memory.detail(false);
       final AtomicBoolean stop = new AtomicBoolean();
       final AtomicReference<Throwable> failure = new AtomicReference<>();
-      final Thread searcher = paced(100, stop, failure, i -> index.findNeighborsFromVector(queries.row(i % number("q")), K, effort), searches);
+      final Thread searcher = paced(100, stop, failure, i -> find(index, queries.row(i % number("q")), effort, null), searches);
       final Thread writer = paced(20, stop, failure, i -> {
         final int row = fresh.take(1);
         final float[] vector = base.row(row);
