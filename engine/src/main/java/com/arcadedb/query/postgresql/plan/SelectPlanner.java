@@ -48,6 +48,7 @@ import com.arcadedb.query.postgresql.ast.WithStatement;
 import com.arcadedb.query.postgresql.ast.WithWriteStatement;
 import com.arcadedb.query.postgresql.ast.WriteStatement;
 import com.arcadedb.query.postgresql.catalog.Column;
+import com.arcadedb.query.postgresql.catalog.ColumnType;
 import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.postgresql.catalog.Identifier;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
@@ -79,6 +80,7 @@ import com.arcadedb.query.postgresql.plan.join.Pushdown;
 import com.arcadedb.query.postgresql.plan.join.RowCounter;
 import com.arcadedb.query.postgresql.plan.join.RowSize;
 import com.arcadedb.query.sql.executor.ParallelRecordScan;
+import com.arcadedb.schema.TimeSeriesType;
 import com.arcadedb.security.SecurityHelper;
 
 import java.util.ArrayDeque;
@@ -3180,6 +3182,9 @@ public class SelectPlanner {
    */
   private TableSource chooseAccessPath(final TableSource table, final List<Expression> terms, final ExpressionCompiler compiler,
       final boolean joined) {
+    // a time series type has no index: its engine reads less by the comparisons themselves (fork issue #36)
+    if (table.table().documentType() instanceof TimeSeriesType)
+      return seriesPath(table, terms, compiler);
     final TableSource chosen = pathOfConstants(table, terms, compiler, joined, true);
     final List<LaterKeys> asked = chosen.access() == TableSource.Access.ID ? List.of() : lookedUpLater(table, terms, compiler);
     if (asked.isEmpty() || !readsMany(chosen))
@@ -3193,6 +3198,69 @@ public class SelectPlanner {
     for (final LaterKeys in : asked)
       subqueries.get(in.query()).what().onReset(later::forget);
     return chosen.withLater(later);
+  }
+
+  /** The scan of a time series type with the comparisons of a column with a constant that its engine can read by. */
+  private static TableSource seriesPath(final TableSource table, final List<Expression> terms, final ExpressionCompiler compiler) {
+    final List<SeriesScan.Comparison> comparisons = new ArrayList<>();
+    for (final Expression term : terms)
+      if (term instanceof Expression.BinaryOp op) {
+        final Expression.BinaryOperator flipped = switch (op.operator()) {
+          case EQUAL -> Expression.BinaryOperator.EQUAL;
+          case LESS -> Expression.BinaryOperator.GREATER;
+          case LESS_OR_EQUAL -> Expression.BinaryOperator.GREATER_OR_EQUAL;
+          case GREATER -> Expression.BinaryOperator.LESS;
+          case GREATER_OR_EQUAL -> Expression.BinaryOperator.LESS_OR_EQUAL;
+          default -> null;
+        };
+        if (flipped == null)
+          continue;
+        compare(table, op.left(), op.operator(), op.right(), compiler, comparisons);
+        compare(table, op.right(), flipped, op.left(), compiler, comparisons);
+      } else if (term instanceof Expression.Between between && !between.negated()
+          // one bound alone would drop rows for which the other one, read from the row, fails
+          && isSameForAllRows(between.low(), compiler) && isSameForAllRows(between.high(), compiler)) {
+        compare(table, between.operand(), Expression.BinaryOperator.GREATER_OR_EQUAL, between.low(), compiler, comparisons);
+        compare(table, between.operand(), Expression.BinaryOperator.LESS_OR_EQUAL, between.high(), compiler, comparisons);
+      }
+    return comparisons.isEmpty() ? table : table.withSeries(new SeriesScan(List.copyOf(comparisons)));
+  }
+
+  private static boolean isSameForAllRows(final Expression side, final ExpressionCompiler compiler) {
+    if (ReadTwice.hasSubquery(side))
+      return false;
+    final Evaluable value = compiler.compile(side);
+    return value.isConstant() && value.isPure();
+  }
+
+  /** Keeps {@code column operator value} when the value is a constant that the column compares with as it is. */
+  private static void compare(final TableSource table, final Expression columnSide, final Expression.BinaryOperator operator,
+      final Expression valueSide, final ExpressionCompiler compiler, final List<SeriesScan.Comparison> comparisons) {
+    if (!(columnSide instanceof Expression.ColumnRef) || ReadTwice.hasSubquery(valueSide) || !(compiler.compile(columnSide) instanceof Evaluable.Slot slot)
+        || slot.index() >= table.table().columns().size())
+      return;
+    final Column column = table.table().columns().get(slot.index());
+    if (column.kind() != Column.Kind.PROPERTY || column.property() == null)
+      return;
+    // the engine compares what it stores, so only a type that is shown as stored: a char(n) is shown without its last spaces,
+    // and a uuid in lower case
+    switch (column.type()) {
+    case TEXT, VARCHAR, TIMESTAMP, FLOAT8, INT8, INT4, INT2 -> {
+    }
+    default -> {
+      return;
+    }
+    }
+    Evaluable value = compiler.compile(valueSide);
+    // a volatile value must not be computed once more
+    if (!value.isConstant() || !value.isPure())
+      return;
+    if (fitsKey(slot.type(), value))
+      value = asKey(slot.type(), value);
+    else
+      value = ExpressionCompiler.untypedAs(value, slot.type());
+    if (value != null)
+      comparisons.add(new SeriesScan.Comparison(column.property(), operator, value));
   }
 
   /**

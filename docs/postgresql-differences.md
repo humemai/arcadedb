@@ -729,7 +729,7 @@ Fork issue [#36](https://github.com/humemai/arcadedb/issues/36), `TimeSeriesTabl
 | | PostgreSQL | here |
 | --- | --- | --- |
 | Timestamp precision | microseconds | microseconds: a type that stores finer digits (nanoseconds) shows them truncated (decided on issue #36) |
-| `SELECT` | any plan | the whole series is read from the engine and the `WHERE` clause filters it. A bound on the timestamp, a tag, or a field is not pushed into the engine yet, and `GROUP BY` does not use its bucket aggregation, so a large series is read in full |
+| `SELECT` | any plan | the engine reads less for the comparisons that the `WHERE` clause joins by `AND` with a value known when the table is read: a time range on the timestamp (`=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, with a `timestamp` or a `date`), an equality of a text tag, and a range of a `DOUBLE`, `LONG`, `INTEGER`, `SHORT`, or `BYTE` field (of a `DOUBLE` only with an upper bound, because NaN is greater than any number) (`TimeSeriesPushdownTest`). Anything else reads the whole series and filters it, among them a bound from `now()` or of type `timestamptz`, `IN`, and `OR`. `GROUP BY` does not use the engine's bucket aggregation |
 | `INSERT`, `UPDATE`, `DELETE` | write | refused (`0A000`) with a hint: write samples with the `sql` language (`INSERT INTO name SET ...`) or the line protocol |
 
 ## Errors
