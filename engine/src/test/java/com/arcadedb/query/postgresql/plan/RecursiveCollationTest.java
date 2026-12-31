@@ -66,6 +66,8 @@ class RecursiveCollationTest extends TestHelper {
     // COLLATE of the first term decides the first operation only: its column yields to the C of the last term
     assertTaken("SELECT 'a' COLLATE \"default\" UNION ALL SELECT 'b'::text UNION ALL SELECT x FROM (VALUES ('c' COLLATE \"C\")) v(x)",
         "(n || 'c') COLLATE \"C\"");
+    assertTaken("VALUES ('a'::text COLLATE \"default\") UNION ALL SELECT x FROM (VALUES ('b'::text COLLATE \"C\")) v(x)",
+        "(n || 'c') COLLATE \"C\"");
     // the name type has the C collation
     assertTaken("SELECT 'a'::name", "(n || 'c')::name COLLATE \"C\"");
     assertThat(rows("SELECT 1", "SELECT n + 1 FROM r WHERE n < 3", "UNION ALL")).isEqualTo(3);

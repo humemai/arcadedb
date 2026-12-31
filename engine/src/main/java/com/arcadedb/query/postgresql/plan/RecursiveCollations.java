@@ -176,6 +176,10 @@ final class RecursiveCollations {
 
   /** The collation of two operands together, as {@code select_common_collation} of PostgreSQL finds it. */
   private static Collation combine(final Collation left, final Collation right) {
+    // a VALUES list of one row is a plain SELECT here, but its COLLATE does not count as one in PostgreSQL: "default" then yields
+    if (left != null && right != null && left.explicit != right.explicit && (left.explicit ? left : right).name.equals(DEFAULT)
+        && !left.name.equals(right.name))
+      return null;
     // COLLATE decides whatever the other side is; two different ones are refused elsewhere or left alone here
     if (left != null && left.explicit)
       return right != null && right.explicit && !right.name.equals(left.name) ? null : left;
