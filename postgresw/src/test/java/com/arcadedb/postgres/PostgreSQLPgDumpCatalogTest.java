@@ -23,6 +23,9 @@ import org.testcontainers.containers.GenericContainer;
 
 import java.sql.Connection;
 import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -332,6 +335,87 @@ class PostgreSQLPgDumpCatalogTest extends PostgreSQLSideBySideTestBase {
       sameValues(postgres, arcade, "SELECT acldefault('n', nspowner) FROM pg_namespace WHERE nspname = 'missing'");
 
       assertThat(failures).isEmpty();
+    }
+  }
+
+  @Test
+  void theAnswersTheSeventhReviewAskedFor() throws Exception {
+    try (final GenericContainer<?> container = startPostgres();
+        final Connection postgres = postgres(container, "");
+        final Connection arcade = arcade("")) {
+      for (final String statement : SCHEMA)
+        both(postgres, arcade, statement);
+      both(postgres, arcade, "CREATE TYPE \"Size\" AS ENUM ('s', 'l')");
+      both(postgres, arcade, "CREATE TABLE \"Shirt\" (\"Id\" serial, size \"Size\" DEFAULT 'l', feeling mood DEFAULT 'sad')");
+      both(postgres, arcade, "ALTER TABLE \"Shirt\" ADD CONSTRAINT shirt_check CHECK (feeling <> 'sad')");
+      both(postgres, arcade, "CREATE INDEX shirt_sad ON \"Shirt\" (size) WHERE feeling = 'sad'");
+
+      // an unqualified tableoid is read once the one relation that has it is joined. PostgreSQL does not see a system column by its
+      // bare name across a JOIN (42703), so the expected rows are those of the qualified name
+      final String series = "SELECT g.i FROM generate_series(1,1) AS g(i) LEFT JOIN pg_namespace n ON n.nspname = 'missing' ";
+      for (final String condition : List.of("WHERE %stableoid IS NULL", "WHERE %stableoid = 2615", "WHERE coalesce(%stableoid, 0) = 0",
+          "LEFT JOIN generate_series(5,5) AS h(j) ON %stableoid IS NULL")) {
+        final String query = series + condition.formatted("");
+        compare(query, answer(postgres, series + condition.formatted("n."), false), answer(arcade, query, false));
+      }
+
+      // bigint values that a double cannot tell apart sort as integers
+      final String array = "unnest('{9007199254740993,9007199254740992,9007199254740994}'::bigint[])";
+      final String one = " FROM pg_namespace WHERE nspname = 'public'";
+      sameValues(postgres, arcade, "SELECT " + array + " AS n" + one + " ORDER BY n");
+      sameValues(postgres, arcade, "SELECT " + array + " AS n" + one + " ORDER BY n DESC LIMIT 1");
+      final String source = " FROM (SELECT " + array + " AS n" + one + ") d";
+      sameValues(postgres, arcade, "SELECT min(n), max(n)" + source);
+      sameValues(postgres, arcade, "SELECT n" + source + " ORDER BY n");
+      sameValues(postgres, arcade, "SELECT n, row_number() OVER (ORDER BY n) AS r" + source + " ORDER BY r");
+      sameValues(postgres, arcade, "SELECT array_to_string(array_agg(n ORDER BY n), ',')" + source);
+
+      // under the empty search_path of pg_dump a default names its sequence and its enum type with the schema, and restores
+      both(postgres, arcade, "SELECT set_config('search_path', '', false)");
+      final String defaults = "SELECT c.relname, a.attname, pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS e "
+          + "FROM pg_catalog.pg_attrdef d JOIN pg_catalog.pg_class c ON c.oid = d.adrelid "
+          + "JOIN pg_catalog.pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum "
+          + "WHERE c.relname IN ('author', 'Shirt') ORDER BY c.relname, a.attname";
+      sameValues(postgres, arcade, defaults);
+      for (final Connection connection : List.of(postgres, arcade)) {
+        final List<String> restore = new ArrayList<>();
+        try (final Statement statement = connection.createStatement(); final ResultSet rows = statement.executeQuery(defaults)) {
+          while (rows.next())
+            restore.add("ALTER TABLE public.\"" + rows.getString(1) + "\" ALTER COLUMN \"" + rows.getString(2) + "\" SET DEFAULT "
+                + rows.getString(3));
+        }
+        assertThat(restore).hasSize(5);
+        for (final String statement : restore) {
+          final String state = state(connection, statement);
+          if (!"00000".equals(state))
+            failures.add(statement + "\n  SQLSTATE " + state);
+        }
+      }
+      sameValues(postgres, arcade, defaults);
+      // the check and the predicate of an index restore under it too
+      for (final Connection connection : List.of(postgres, arcade)) {
+        final String check = value(connection, "SELECT pg_catalog.pg_get_constraintdef(c.oid) FROM pg_catalog.pg_constraint c "
+            + "WHERE c.conname = 'shirt_check'");
+        final String index = value(connection, "SELECT pg_catalog.pg_get_indexdef(i.indexrelid) FROM pg_catalog.pg_index i "
+            + "JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'shirt_sad'");
+        for (final String statement : List.of("ALTER TABLE public.\"Shirt\" DROP CONSTRAINT shirt_check",
+            "ALTER TABLE public.\"Shirt\" ADD CONSTRAINT shirt_check " + check, "DROP INDEX public.shirt_sad", index)) {
+          final String state = state(connection, statement);
+          if (!"00000".equals(state))
+            failures.add(statement + "\n  SQLSTATE " + state);
+        }
+      }
+      both(postgres, arcade, "RESET search_path");
+      sameValues(postgres, arcade, defaults);
+
+      assertThat(failures).isEmpty();
+    }
+  }
+
+  private static String value(final Connection connection, final String query) throws SQLException {
+    try (final Statement statement = connection.createStatement(); final ResultSet rows = statement.executeQuery(query)) {
+      assertThat(rows.next()).as(query).isTrue();
+      return rows.getString(1);
     }
   }
 

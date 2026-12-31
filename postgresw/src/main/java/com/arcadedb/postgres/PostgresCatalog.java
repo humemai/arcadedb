@@ -86,7 +86,6 @@ import java.util.TreeSet;
 import java.util.logging.Level;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import java.util.stream.IntStream;
 
 import static com.arcadedb.postgres.PostgresCatalogRowSets.aggregateOf;
 import static com.arcadedb.postgres.PostgresCatalogRowSets.combine;
@@ -1936,6 +1935,10 @@ public class PostgresCatalog {
     for (int i = 0; i < size; i++)
       for (final String column : entries[i].columns())
         owners.putIfAbsent(column.toLowerCase(Locale.ENGLISH), i);
+    // a system column is in no entry's columns, and is read at the level of its relation as any other
+    final int tableOidSource = soleRelation(from);
+    if (tableOidSource >= 0)
+      owners.putIfAbsent("tableoid", tableOidSource);
 
     final List<PostgresCatalogExpression> where = new ArrayList<>();
     if (!readConjuncts(statement.where, where, tolerant))
@@ -2451,6 +2454,21 @@ public class PostgresCatalog {
       if (!item.isEmpty() && item.get(item.size() - 1).isSymbol("*") && (item.size() == 1 || item.size() == 3))
         return true;
     return false;
+  }
+
+  /**
+   * The one entry of the FROM clause that is a relation, -1 for none or several. A derived table and a table function have no
+   * {@code tableoid}, so an unqualified one is that of this entry.
+   */
+  private static int soleRelation(final List<FromEntry> from) {
+    int sole = -1;
+    for (int i = 0; i < from.size(); i++)
+      if (from.get(i).derived == null && from.get(i).function == null) {
+        if (sole >= 0)
+          return -1;
+        sole = i;
+      }
+    return sole;
   }
 
   /** The index of the last FROM entry a condition reads, which is the level it can be evaluated at; the last entry when unknown. */
@@ -3734,6 +3752,8 @@ public class PostgresCatalog {
         final int inheritedCount = inheritedCount(type, column.name());
         final boolean local = inheritedCount == 0 || type.existsProperty(column.name());
 
+        final Object printedDefault = printedDefault(context, column, attributeDefault);
+
         final Row row = relationRow(context, type)//
             .with("pg_attribute", attributeValues(oidOf(type.getName()), column.name(), ordinal, pgType, notNull,
                 attributeDefault != null, local, inheritedCount, identity, typeModifierOf(column.modifier())));
@@ -3772,8 +3792,8 @@ public class PostgresCatalog {
           // pg_attrdef's adbin is a parsed expression that pg_get_expr() prints; here it holds the text
           // pg_get_expr() is to print, which for a declared default is the one information_schema.columns reports.
           row.with("pg_attrdef", "oid", CatalogOids.attributeDefault(type.getName(), column.name()), "adrelid",
-              oidOf(type.getName()), "adnum", ordinal, "adbin", attributeDefault.toString(),
-              "adsrc", attributeDefault.toString());
+              oidOf(type.getName()), "adnum", ordinal, "adbin", printedDefault,
+              "adsrc", printedDefault);
 
         // The type row a client joins pg_attribute to in order to name the column's type. It describes the
         // column's own type, which is the only reading of that join that makes sense.
@@ -4326,6 +4346,22 @@ public class PostgresCatalog {
           column.defaultText(), Identity.of(column), column.modifier(),
           column.type() == com.arcadedb.query.postgresql.catalog.ColumnType.ENUM ? column.typeName() : null, column.generation()));
     return columns;
+  }
+
+  /**
+   * A default as PostgreSQL prints it: the sequence it reads and the enum type it is cast to are named with their schema when the
+   * {@code search_path} leaves that out, as under {@code pg_dump}, else the restored statement does not find them.
+   */
+  private static String printedDefault(final Context context, final Column column, final Object defaultValue) {
+    if (defaultValue == null)
+      return null;
+    final String text = defaultValue.toString();
+    final String schema = context.searchPathSkips() ? context.schema() + "." : "";
+    final String enumName = column.enumName();
+    if (enumName != null && text.endsWith("::" + enumName))
+      return text.substring(0, text.length() - enumName.length()) + schema + PostgresCatalogIndexes.quoteIdentifier(enumName);
+    final Matcher serial = SERIAL_DEFAULT.matcher(text);
+    return serial.matches() ? "nextval('" + schema + serial.group(1) + "'::regclass)" : text;
   }
 
   /** The columns of a table: its {@link #sortedProperties}, each typed and constrained as it is declared. */
@@ -5725,11 +5761,9 @@ public class PostgresCatalog {
         }
       }
       if (systemColumn) {
-        // a derived table and a table function have no such column, so one relation beside them is its only source
-        final int[] relations = IntStream.range(0, from.size())
-            .filter(i -> from.get(i).derived == null && from.get(i).function == null).toArray();
-        if (relations.length == 1) {
-          final Object oid = tableOid(relations[0]);
+        final int relation = soleRelation(from);
+        if (relation >= 0) {
+          final Object oid = tableOid(relation);
           if (oid != PostgresCatalogExpression.UNKNOWN)
             return oid;
         }

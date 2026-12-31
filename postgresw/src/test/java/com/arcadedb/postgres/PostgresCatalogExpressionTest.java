@@ -25,6 +25,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -43,6 +44,16 @@ import static org.assertj.core.api.Assertions.assertThat;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 class PostgresCatalogExpressionTest {
+
+  // fork issue #991: ORDER BY, min and max tell apart what a double cannot
+  @Test
+  void integersAndDecimalsSortExactly() {
+    assertThat(PostgresCatalogRowSets.compareValues(9007199254740993L, 9007199254740992L)).isPositive();
+    assertThat(PostgresCatalogRowSets.compareValues(new BigDecimal("18014398509481985"), new BigDecimal("18014398509481984")))
+        .isPositive();
+    assertThat(PostgresCatalogRowSets.compareValues(new BigDecimal("9007199254740993"), 9007199254740992L)).isPositive();
+    assertThat(PostgresCatalogRowSets.compareValues(2, 2.5)).isNegative();
+  }
 
   /** A row of made-up catalog columns, plus the session functions the evaluator delegates. */
   private static class TestResolver implements PostgresCatalogExpression.Resolver {

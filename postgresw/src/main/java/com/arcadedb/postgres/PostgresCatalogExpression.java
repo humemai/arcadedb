@@ -136,16 +136,6 @@ abstract class PostgresCatalogExpression {
     return elements;
   }
 
-  /** Two integers compare exactly: a double cannot tell neighbouring bigint values apart. */
-  private static int compareNumbers(final Number left, final Number right) {
-    return isIntegral(left) && isIntegral(right) ? Long.compare(left.longValue(), right.longValue())
-        : Double.compare(left.doubleValue(), right.doubleValue());
-  }
-
-  private static boolean isIntegral(final Number number) {
-    return number instanceof Long || number instanceof Integer || number instanceof Short || number instanceof Byte;
-  }
-
   /** The columns of the catalog of the type {@code name}: {@code relname}, {@code typname} and their kind. */
   private static final Pattern NAME_COLUMN = Pattern.compile("[a-z]{3,}name");
 
@@ -1441,7 +1431,7 @@ abstract class PostgresCatalogExpression {
 
       final int comparison;
       if (l instanceof Number ln && r instanceof Number rn)
-        comparison = compareNumbers(ln, rn);
+        comparison = PostgresCatalogRowSets.compareNumbers(ln, rn);
       else if (l instanceof Boolean || r instanceof Boolean)
         comparison = Boolean.compare(truth(l), truth(r));
       else
