@@ -263,6 +263,28 @@ class PostgresSessionHeapIT extends PostgresWireProtocolTestBase {
     });
   }
 
+  /** What a prepared CREATE DATABASE or DROP DATABASE holds is not the command tag that stands for its text. */
+  @Test
+  void theNamesAPreparedDatabaseStatementHoldsAreCharged() throws Exception {
+    final String name = "x".repeat(200_000);
+    withConnection((out, in) -> {
+      int prepared = 0;
+      List<WireMessage> response;
+      do {
+        sendParse(out, "S" + prepared, "{postgresql}DROP DATABASE IF EXISTS " + name + prepared);
+        response = sync(out, in);
+        ++prepared;
+      } while (!types(response).contains('E') && prepared < 200);
+      assertThat(prepared).isBetween(2, 100);
+      assertRefused(response);
+      assertThat(errorField(response, 'M')).contains(GlobalConfiguration.QUERY_MAX_HEAP_RAM.getKey());
+
+      assertThat(types(simple(out, in, "DEALLOCATE ALL"))).doesNotContain('E');
+      assertReleased();
+      assertStillServing(out, in);
+    });
+  }
+
   @Test
   void theValuesBoundToThePortalsOfABlockAddUp() throws Exception {
     final String value = "x".repeat(500_000);

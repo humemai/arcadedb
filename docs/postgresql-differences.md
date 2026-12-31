@@ -150,9 +150,10 @@ A server has no database named `postgres` of its own. The test runners of Rails 
 | --- | --- | --- |
 | Who may run them | `CREATE DATABASE`: a role with `CREATEDB`; `DROP DATABASE`: the owner or a superuser | `root` only, as for `create database` over HTTP. Every other user gets `42501`, also for a name that does not exist, with `IF EXISTS` too, so the answer does not tell which databases exist |
 | What a new database holds | a copy of `template1` | nothing. `TEMPLATE` takes `template0` or `template1`. Another database as the template is `0A000`, so `manage.py test --parallel` of Django does not work. `rails test` with parallel workers does |
-| Options of `CREATE DATABASE` | all of them | `ENCODING` `UTF8` (another encoding is `22023`), `OWNER` the current user, and `CONNECTION LIMIT -1`. Every other value or option is `0A000` |
+| Options of `CREATE DATABASE` | all of them | `ENCODING` `UTF8` (another encoding is `22023`), `OWNER` the current user, `CONNECTION LIMIT -1`, or `DEFAULT` for any of them. Every other value or option is `0A000` |
 | Names | any name, cut at 63 bytes | the name is a directory of the server: a name with `/`, `\`, `..`, `*`, or `?`, the name `.`, and a reserved name are `42602`. A name is not cut |
 | Other sessions on the database that is dropped | `55006` after five seconds; `WITH (FORCE)` ends them | the same for sessions of the PostgreSQL protocol. Sessions of HTTP, Bolt, gRPC, and the other protocols are not counted, and the database is dropped under them |
+| A connection that arrives while the database is dropped | waits, then `3D000` | `57P03`, `database "d" is being dropped` |
 | A connection to a database that does not exist | `3D000`, `database "d" does not exist` | the same. Rails reads the name in the message to know that it has to create the database |
 | On a replica | `25006` | `25006`: connect to the leader |
 

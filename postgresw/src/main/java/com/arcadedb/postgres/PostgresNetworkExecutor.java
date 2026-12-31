@@ -262,6 +262,13 @@ public class PostgresNetworkExecutor extends Thread {
    * registration replaced the last, and a cancel quoting one connection's key reached whichever registered last (#9689).
    */
   private static final Map<Integer, PostgresNetworkExecutor>         ACTIVE_SESSIONS  = new ConcurrentHashMap<>();
+  // The connections that serve a database, from before it is opened until their cleanup is over, and the databases DROP DATABASE
+  // admits no more connections to (fork issue #1010). Both are read and written under the monitor of SERVING.
+  private static final Set<PostgresNetworkExecutor> SERVING  = new HashSet<>();
+  private static final Set<DroppedDatabase>         DROPPING = new HashSet<>();
+
+  private record DroppedDatabase(ArcadeDBServer server, String name) {
+  }
   private static final AtomicInteger                                  LAST_PROCESS_ID  = new AtomicInteger();
   /** The secret a CancelRequest has to quote: it is the request's only credential, so it must not be guessable. */
   private static final SecureRandom                                   CANCEL_SECRETS   = new SecureRandom();
@@ -407,12 +414,12 @@ public class PostgresNetworkExecutor extends Thread {
   private boolean  reuseLastByte              = false;
   private String   userName                   = null;
   private String   databaseName               = null;
-  // The database this connection was authenticated to, which DROP DATABASE on another connection reads (fork issue #1010)
-  private volatile String servedDatabase;
   private String   userPassword               = null;
   private ServerSecurityUser authenticatedUser;
   /** The advisory locks of the connection, from its authentication on (fork issue #382). */
   private PostgresAdvisoryLocks.Session advisoryLocks;
+  /** The socket under the TLS layer, if any: closing it ends a read or a write of this connection that is blocked. */
+  private final Socket    transport;
   private int      consecutiveErrors          = 0;
   /**
    * BackendKeyData of this connection: its process id and the secret a CancelRequest must quote to reach it. Volatile:
@@ -466,6 +473,11 @@ public class PostgresNetworkExecutor extends Thread {
    */
   private boolean  executedSinceSync          = false;
   /**
+   * True once an Execute of the current extended-protocol run ran a statement that leaves the run's implicit transaction open,
+   * until its Sync: CREATE DATABASE and DROP DATABASE are refused behind one, as PostgreSQL refuses them (fork issue #1010).
+   */
+  private boolean  pipelineRanStatement       = false;
+  /**
    * The type of the frontend message being handled, for the main loop's catch-all: it decides whether an exception
    * escaping a handler raises {@link #skipUntilSync} (extended protocol) or not (simple query protocol).
    */
@@ -484,6 +496,7 @@ public class PostgresNetworkExecutor extends Thread {
     super(null, null, Constants.PRODUCT + "-postgres", STACK_SIZE);
     setName(Constants.PRODUCT + "-postgres/" + socket.getInetAddress());
     this.server = server;
+    this.transport = socket;
     this.channel = new ChannelBinaryServer(socket, server.getConfiguration());
     this.database = database;
     this.preAuthTicket = preAuthTicket;
@@ -796,6 +809,10 @@ public class PostgresNetworkExecutor extends Thread {
       }
 
     } finally {
+      // after the rollback above: DROP DATABASE waits for it
+      synchronized (SERVING) {
+        SERVING.remove(this);
+      }
       ProtocolContext.clear();
       close();
     }
@@ -807,6 +824,7 @@ public class PostgresNetworkExecutor extends Thread {
 
     ++syncs;
     executedSinceSync = false;
+    pipelineRanStatement = false;
     if (skipUntilSync || errorInTransaction) {
       // DISCARDED PREVIOUS MESSAGES TILL THIS POINT. The block the discarded messages belonged to goes with
       // them: PostgreSQL rolls back the WHOLE run of extended-protocol messages this Sync terminates when any
@@ -1534,6 +1552,11 @@ public class PostgresNetworkExecutor extends Thread {
       final boolean ownTransaction = isRetriedOnItsOwn(portal, null);
       final boolean queryOnItsOwn = isQueryOnItsOwn(portal, null);
       executedSinceSync = true;
+      // Read before applyTransactionControl() clears the marker: a COMMIT or ROLLBACK ends the run's transaction, and CREATE
+      // DATABASE and DROP DATABASE commit their own
+      final boolean leavesNothingOpen = portal.databaseStatement != null
+          || portal.transactionControl == PostgresPortal.TransactionControl.COMMIT
+          || portal.transactionControl == PostgresPortal.TransactionControl.ROLLBACK;
       final long started = System.nanoTime();
       // Not "apply, then decide": applyTransactionControl() clears the marker it acted on, so a guard inside
       // beginImplicitTransactionBlock() reading portal.transactionControl afterwards would never see one.
@@ -1551,6 +1574,7 @@ public class PostgresNetworkExecutor extends Thread {
         applyDatabaseStatement(portal.databaseStatement);
         portal.databaseStatement = null;
       }
+      pipelineRanStatement = !leavesNothingOpen;
 
       if (portal.emptyQuery)
         // An empty statement has no command tag: EmptyQueryResponse takes the place of CommandComplete (issue #11028)
@@ -2552,7 +2576,9 @@ public class PostgresNetworkExecutor extends Thread {
     charge(charge, statement, STATEMENT_BYTES + name.length() + textLength
         + (statement.sqlStatement != null ? (long) TOKEN_BYTES * countTokens(statement.query) : 0L)
         + (statement.parameterTypes != null ? (long) PARAMETER_BYTES * statement.parameterTypes.size() : 0L)
-        + rowsBytes(statement.fullResultSet));
+        + rowsBytes(statement.fullResultSet)
+        // its text was replaced by the command tag, and these are what it still holds
+        + (statement.databaseStatement != null ? statement.databaseStatement.retainedChars() : 0L));
     statement.statementCharge = charge;
     final PostgresPortal previous = preparedStatements.put(name, statement);
     if (previous != null)
@@ -2561,7 +2587,7 @@ public class PostgresNetworkExecutor extends Thread {
 
   /** A refusal charges nothing: a batch is only forwarded whole. */
   private static void charge(final PostgresSessionHeap.Charge charge, final PostgresPortal portal, final long bytes) {
-    if (portal.transactionControl != null || portal.sessionCommand != null || portal.databaseStatement != null)
+    if (portal.transactionControl != null || portal.sessionCommand != null)
       charge.addControl(bytes);
     else {
       charge.add(bytes);
@@ -6096,6 +6122,11 @@ public class PostgresNetworkExecutor extends Thread {
     portal.setting = null;
   }
 
+  /** The {@code CREATE DATABASE} or {@code DROP DATABASE} of the {@code postgresql} language, or null for any other statement. */
+  private static PostgresDatabaseStatement parseDatabaseStatement(final String language, final String query) {
+    return PostgresQueryLanguages.POSTGRESQL.equalsIgnoreCase(language) ? PostgresDatabaseStatement.parse(query) : null;
+  }
+
   /**
    * Applies a {@code DISCARD}/{@code DEALLOCATE}/{@code CLOSE} (issue #9328) with PostgreSQL's own refusals. {@code
    * DISCARD ALL} is what a pooler runs between two client sessions: every setting goes back to its reset value and
@@ -6106,17 +6137,12 @@ public class PostgresNetworkExecutor extends Thread {
    * @throws PostgresSessionSettings.SettingException {@code 25001} for {@code DISCARD ALL} inside a transaction block,
    *                                                   {@code 26000}/{@code 34000} for a name that does not exist
    */
-  /** The {@code CREATE DATABASE} or {@code DROP DATABASE} of the {@code postgresql} language, or null for any other statement. */
-  private static PostgresDatabaseStatement parseDatabaseStatement(final String language, final String query) {
-    return PostgresQueryLanguages.POSTGRESQL.equalsIgnoreCase(language) ? PostgresDatabaseStatement.parse(query) : null;
-  }
-
   /**
    * Runs {@code CREATE DATABASE} or {@code DROP DATABASE} (fork issue #1010) for the server administrator, the only user who
    * may create and drop databases over HTTP too. Both go through {@link ServerControlPlane}, which replicates them.
    */
   private void applyDatabaseStatement(final PostgresDatabaseStatement statement) {
-    if (explicitTransactionStarted || multiStatementQuery || database.isTransactionActive())
+    if (explicitTransactionStarted || multiStatementQuery || pipelineRanStatement || database.isTransactionActive())
       throw refusal(statement.tag() + " cannot run inside a transaction block", "25001");
     // Ahead of any look at the name: another user does not learn from the answer which databases exist
     if (!ServerSecurityUser.isServerAdministrator(authenticatedUser.getName()))
@@ -6125,11 +6151,23 @@ public class PostgresNetworkExecutor extends Thread {
     if (ha != null && !ha.isLeader())
       throw refusal("cannot execute " + statement.tag() + " on a replica: connect to the leader", "25006");
 
-    try {
+    // Listed and stopped like any statement, under the statement timeout: a DROP DATABASE waits for other connections
+    publishStatementTimeout();
+    final long timeout = CommandTimeoutOverride.effectiveTimeout((DatabaseInternal) database);
+    final long started = System.nanoTime();
+    try (final RunningStatement ignored = startStatement(PostgresQueryLanguages.POSTGRESQL,
+        statement.tag() + " " + statement.name())) {
+      final RunningQuery running = RunningQuery.current();
+      final Runnable stopCheck = () -> {
+        running.checkNotTerminated(statement.tag());
+        if (timeout > 0 && System.nanoTime() - started >= TimeUnit.MILLISECONDS.toNanos(timeout))
+          throw refusal("canceling statement due to statement timeout", "57014");
+      };
+      stopCheck.run();
       if (statement.create())
         createDatabase(statement);
       else
-        dropDatabase(statement);
+        dropDatabase(statement, stopCheck);
     } catch (final ServerControlPlane.OperationInProgressException e) {
       throw refusal(e.getMessage(), SQLSTATE_OBJECT_IN_USE);
     }
@@ -6142,17 +6180,17 @@ public class PostgresNetworkExecutor extends Thread {
   private void createDatabase(final PostgresDatabaseStatement statement) {
     final String name = statement.name();
     final String encoding = statement.encoding();
-    if (encoding != null && !"default".equalsIgnoreCase(encoding) && !"utf8".equalsIgnoreCase(encoding)
+    if (encoding != null && !"utf8".equalsIgnoreCase(encoding)
         && !"utf-8".equalsIgnoreCase(encoding) && !"unicode".equalsIgnoreCase(encoding))
       throw refusal("encoding \"" + encoding + "\" is not supported: a database is UTF8", "22023");
     final String owner = statement.owner();
-    if (owner != null && !"default".equalsIgnoreCase(owner) && !owner.equals(authenticatedUser.getName()))
+    if (owner != null && !owner.equals(authenticatedUser.getName()))
       throw refusal("a database has no owner: the option OWNER takes the current user only", "0A000");
     final String limit = statement.connectionLimit();
     if (limit != null && !"-1".equals(limit))
       throw refusal("a connection limit of a database is not supported by the postgresql language", "0A000");
     final String template = statement.template();
-    if (template != null && !"default".equals(template) && !"template0".equals(template) && !"template1".equals(template)) {
+    if (template != null && !"template0".equals(template) && !"template1".equals(template)) {
       if (!server.isDatabaseOfServer(template))
         throw refusal("template database \"" + template + "\" does not exist", SQLSTATE_INVALID_CATALOG_NAME);
       throw refusal("copying a database is not supported: TEMPLATE takes template0 or template1", "0A000");
@@ -6178,56 +6216,99 @@ public class PostgresNetworkExecutor extends Thread {
     }
   }
 
-  private void dropDatabase(final PostgresDatabaseStatement statement) {
+  private void dropDatabase(final PostgresDatabaseStatement statement, final Runnable stopCheck) {
     final String name = statement.name();
     // A name that no database can have, a path out of the database directory among them, is a database that does not exist
     if (!ArcadeDBServer.isDatabaseNameWellFormed(name) || !server.isDatabaseOfServer(name)) {
-      if (!statement.ifExists())
-        throw refusal("database \"" + name + "\" does not exist", SQLSTATE_INVALID_CATALOG_NAME);
-      writeNotice("database \"" + name + "\" does not exist, skipping");
+      refuseMissingDatabase(statement);
       return;
     }
     if (name.equals(databaseName))
       throw refusal("cannot drop the currently open database", SQLSTATE_OBJECT_IN_USE);
-    leaveDatabase(name, statement.force());
 
+    final DroppedDatabase dropped = new DroppedDatabase(server, name);
+    emptyDatabase(dropped, statement.force(), stopCheck);
     try {
-      new ServerControlPlane(server).dropDatabase(name);
+      // not stopped half way: a cancel from here on is too late
+      RunningQuery.withoutCurrent(() -> new ServerControlPlane(server).dropDatabase(name));
     } catch (final IllegalArgumentException e) {
       // another session dropped it first
       if (server.isDatabaseOfServer(name))
         throw e;
-      throw refusal("database \"" + name + "\" does not exist", SQLSTATE_INVALID_CATALOG_NAME);
+      refuseMissingDatabase(statement);
+    } finally {
+      synchronized (SERVING) {
+        DROPPING.remove(dropped);
+      }
+    }
+  }
+
+  private void refuseMissingDatabase(final PostgresDatabaseStatement statement) {
+    final String message = "database \"" + statement.name() + "\" does not exist";
+    if (!statement.ifExists())
+      throw refusal(message, SQLSTATE_INVALID_CATALOG_NAME);
+    writeNotice(message + ", skipping");
+  }
+
+  /**
+   * Waits for the other connections of this protocol to leave the database, five seconds at most, as PostgreSQL does: a client
+   * that has just closed one is often still being cleaned up. With {@code force} they are terminated first. On return the
+   * database admits no new connection, and the caller removes it from {@link #DROPPING}. Connections of other protocols are not
+   * counted.
+   */
+  private void emptyDatabase(final DroppedDatabase dropped, final boolean force, final Runnable stopCheck) {
+    final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+    final List<PostgresNetworkExecutor> others = new ArrayList<>();
+    boolean claimed = false;
+    boolean empty = false;
+    try {
+      while (true) {
+        stopCheck.run();
+        others.clear();
+        synchronized (SERVING) {
+          for (final PostgresNetworkExecutor session : SERVING)
+            if (session != this && session.server == server && dropped.name().equals(session.databaseName))
+              others.add(session);
+          // With FORCE no new connection may come in while the old ones leave; without it, only an unused database is claimed
+          if (!claimed && (force || others.isEmpty()))
+            claimed = DROPPING.add(dropped);
+          if (claimed && others.isEmpty()) {
+            empty = true;
+            return;
+          }
+        }
+        if (claimed && force)
+          for (final PostgresNetworkExecutor session : others)
+            session.terminate(authenticatedUser.getName());
+        if (System.nanoTime() - deadline >= 0)
+          break;
+        try {
+          Thread.sleep(50);
+        } catch (final InterruptedException e) {
+          Thread.currentThread().interrupt();
+          break;
+        }
+      }
+      throw refusal("database \"" + dropped.name() + "\" is being accessed by other users", SQLSTATE_OBJECT_IN_USE);
+    } finally {
+      if (claimed && !empty)
+        synchronized (SERVING) {
+          DROPPING.remove(dropped);
+        }
     }
   }
 
   /**
-   * Waits for the other connections of this protocol to leave {@code name}, five seconds at most, as PostgreSQL does: a client
-   * that has just closed one is often still being cleaned up. With {@code force} they are terminated first. Connections of other
-   * protocols are not counted.
+   * Ends another connection without writing to it: {@link #close()} flushes what is buffered first, which blocks for as long as
+   * a client that stopped reading does. Its own thread fails on the closed socket and cleans up.
    */
-  private void leaveDatabase(final String name, final boolean force) {
-    final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-    while (true) {
-      int others = 0;
-      for (final PostgresNetworkExecutor session : ACTIVE_SESSIONS.values())
-        if (session != this && session.server == server && name.equals(session.servedDatabase)) {
-          others++;
-          if (force) {
-            session.cancelRunningStatement(authenticatedUser.getName());
-            session.close();
-          }
-        }
-      if (others == 0)
-        return;
-      if (System.nanoTime() - deadline >= 0)
-        throw refusal("database \"" + name + "\" is being accessed by other users", SQLSTATE_OBJECT_IN_USE);
-      try {
-        Thread.sleep(50);
-      } catch (final InterruptedException e) {
-        Thread.currentThread().interrupt();
-        throw refusal("database \"" + name + "\" is being accessed by other users", SQLSTATE_OBJECT_IN_USE);
-      }
+  private void terminate(final String by) {
+    shutdown = true;
+    cancelRunningStatement(by);
+    try {
+      transport.close();
+    } catch (final IOException e) {
+      LogManager.instance().log(this, Level.FINE, "PSQL: error closing the socket of a terminated connection", e);
     }
   }
 
@@ -6474,6 +6555,15 @@ public class PostgresNetworkExecutor extends Thread {
     }
   }
 
+  private boolean admitToDatabase() {
+    synchronized (SERVING) {
+      if (DROPPING.contains(new DroppedDatabase(server, databaseName)))
+        return false;
+      SERVING.add(this);
+      return true;
+    }
+  }
+
   private boolean openDatabase() {
     if (databaseName == null) {
       writeError(ERROR_SEVERITY.FATAL, "Database not selected", "HV00Q");
@@ -6483,6 +6573,12 @@ public class PostgresNetworkExecutor extends Thread {
     try {
       final ServerSecurityUser dbUser = server.getSecurity().authenticate(userName, userPassword, databaseName);
       authenticatedUser = dbUser;
+
+      // Ahead of the open, so a DROP DATABASE sees this connection or refuses it
+      if (!admitToDatabase()) {
+        writeError(ERROR_SEVERITY.FATAL, "database \"" + databaseName + "\" is being dropped", SQLSTATE_CANNOT_CONNECT_NOW);
+        return false;
+      }
 
       database = server.getDatabaseForClient(databaseName);
 
@@ -6502,7 +6598,6 @@ public class PostgresNetworkExecutor extends Thread {
       sessionSettings.checkStartupRequests();
 
       database.setAutoTransaction(true);
-      servedDatabase = databaseName;
 
     } catch (final ServerSecurityException e) {
       writeError(ERROR_SEVERITY.FATAL, "Credentials not valid", "28P01");

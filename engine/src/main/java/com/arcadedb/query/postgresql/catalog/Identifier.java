@@ -59,6 +59,11 @@ public record Identifier(String text, boolean quoted) {
       + "overlaps placing primary references returning right select session_user similar some symmetric system_user table "
       + "tablesample then to trailing true union unique user using variadic verbose when where window with").split(" "));
 
+  /** Whether the word, in lower case, is one that PostgreSQL reserves: unquoted it names no object. */
+  public static boolean isReserved(final String word) {
+    return RESERVED.contains(word);
+  }
+
   /**
    * A name as a statement writes it, for a statement that a message suggests: as it is when it reads back as the same name without
    * quotes, else in double quotes.

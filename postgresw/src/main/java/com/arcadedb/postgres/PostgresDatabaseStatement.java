@@ -18,6 +18,8 @@
  */
 package com.arcadedb.postgres;
 
+import com.arcadedb.query.postgresql.catalog.Identifier;
+
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -33,7 +35,8 @@ import java.util.Set;
  * </pre>
  * Of the options of {@code CREATE DATABASE}, only those that ask for what every ArcadeDB database already is are accepted:
  * {@code ENCODING} UTF8, {@code TEMPLATE} {@code template0} or {@code template1} (an empty database), {@code OWNER} the user of
- * the connection, and {@code CONNECTION LIMIT -1}.
+ * the connection, and {@code CONNECTION LIMIT -1}. Any of them may be {@code DEFAULT}, which is read as null, as if the option
+ * were not there.
  */
 record PostgresDatabaseStatement(boolean create, String name, boolean ifExists, boolean force, String template, String encoding,
                                  String owner, String connectionLimit) {
@@ -43,6 +46,15 @@ record PostgresDatabaseStatement(boolean create, String name, boolean ifExists, 
 
   String tag() {
     return create ? "CREATE DATABASE" : "DROP DATABASE";
+  }
+
+  /** The characters of the names and values the statement keeps, which the session heap is charged for. */
+  long retainedChars() {
+    return length(name) + length(template) + length(encoding) + length(owner) + length(connectionLimit);
+  }
+
+  private static int length(final String text) {
+    return text != null ? text.length() : 0;
   }
 
   /**
@@ -92,7 +104,7 @@ record PostgresDatabaseStatement(boolean create, String name, boolean ifExists, 
     String encoding = null;
     String owner = null;
     String connectionLimit = null;
-    while (reader.hasNext()) {
+    while (reader.hasNext() && !reader.peekSymbol(";")) {
       String option = reader.word();
       if ("connection".equals(option)) {
         if (!reader.takeWord("limit"))
@@ -118,6 +130,7 @@ record PostgresDatabaseStatement(boolean create, String name, boolean ifExists, 
       }
       }
     }
+    reader.end();
     return new PostgresDatabaseStatement(true, name, false, false, template, encoding, owner, connectionLimit);
   }
 
@@ -183,12 +196,25 @@ record PostgresDatabaseStatement(boolean create, String name, boolean ifExists, 
         int end = offset + 1;
         while (end < length && isWordPart(query.charAt(end)))
           end++;
-        final String word = query.substring(offset, end).toLowerCase(Locale.ENGLISH);
+        final String word = foldToLowerCase(query.substring(offset, end));
         offset = end;
         return new Token(Kind.WORD, word);
       }
       offset++;
       return new Token(Kind.SYMBOL, String.valueOf(c));
+    }
+
+    /**
+     * PostgreSQL folds the ASCII letters of an unquoted identifier to lower case and leaves every other character as it is:
+     * {@code Ädb} and {@code ädb} are two databases.
+     */
+    private static String foldToLowerCase(final String text) {
+      final StringBuilder folded = new StringBuilder(text.length());
+      for (int i = 0; i < text.length(); i++) {
+        final char c = text.charAt(i);
+        folded.append(c >= 'A' && c <= 'Z' ? (char) (c + ('a' - 'A')) : c);
+      }
+      return folded.toString();
     }
 
     /** @return false when the text ends inside a comment */
@@ -251,9 +277,13 @@ record PostgresDatabaseStatement(boolean create, String name, boolean ifExists, 
       return true;
     }
 
-    boolean take(final String symbol) {
+    boolean peekSymbol(final String symbol) {
       final Token token = peek(0);
-      if (token == null || token.kind != Kind.SYMBOL || !token.text.equals(symbol))
+      return token != null && token.kind == Kind.SYMBOL && token.text.equals(symbol);
+    }
+
+    boolean take(final String symbol) {
+      if (!peekSymbol(symbol))
         return false;
       position++;
       return true;
@@ -272,20 +302,32 @@ record PostgresDatabaseStatement(boolean create, String name, boolean ifExists, 
       if (token.kind == Kind.NAME && !token.text.isEmpty())
         return token.text;
       if (token.kind == Kind.WORD && !Character.isDigit(token.text.charAt(0)) && token.text.charAt(0) != '-'
-          && token.text.charAt(0) != '$')
+          && token.text.charAt(0) != '$' && !Identifier.isReserved(token.text))
         return token.text;
       throw syntaxError();
     }
 
-    /** The value of an option: a name, a string, or a number. */
+    /** The value of an option: a name, a string, or a number; null for the keyword {@code DEFAULT}. */
     String value() {
       final Token token = next();
       if (token.kind == Kind.SYMBOL)
         throw syntaxError();
+      if (token.kind == Kind.WORD) {
+        if ("default".equals(token.text))
+          return null;
+        // the reserved words PostgreSQL takes as a value
+        if (Identifier.isReserved(token.text) && !"true".equals(token.text) && !"false".equals(token.text)
+            && !"on".equals(token.text))
+          throw syntaxError();
+      }
       return token.text;
     }
 
+    /** The end of the statement, past its terminators: the extended protocol strips only one that ends the text. */
     void end() {
+      while (take(";")) {
+        // an empty statement
+      }
       if (hasNext())
         throw syntaxError();
     }

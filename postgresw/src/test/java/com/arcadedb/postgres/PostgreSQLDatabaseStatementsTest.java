@@ -19,24 +19,46 @@
 package com.arcadedb.postgres;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.Database;
+import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.server.ServerControlPlane;
 import com.arcadedb.server.security.ServerSecurity;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.postgresql.util.PSQLException;
 
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.File;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.SQLWarning;
 import java.sql.Statement;
+import java.time.Duration;
 import java.util.List;
 import java.util.Properties;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.TimeUnit;
 
+import static com.arcadedb.postgres.PostgresWireMessages.readWireMessage;
+import static com.arcadedb.postgres.PostgresWireMessages.sendBind;
+import static com.arcadedb.postgres.PostgresWireMessages.sendExecute;
+import static com.arcadedb.postgres.PostgresWireMessages.sendParse;
+import static com.arcadedb.postgres.PostgresWireMessages.sendSimpleQuery;
+import static com.arcadedb.postgres.PostgresWireMessages.sendSync;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 /**
  * {@code CREATE DATABASE} and {@code DROP DATABASE} of the {@code postgresql} language (fork issue #1010), which the test runners
@@ -53,7 +75,7 @@ class PostgreSQLDatabaseStatementsTest extends PostgresWireProtocolTestBase {
   @ParameterizedTest
   @ValueSource(strings = { "simple", "extended" })
   void theStatementsOfTheTestRunners(final String mode) throws Exception {
-    getServer(0).createDatabase("postgres", com.arcadedb.engine.ComponentFile.MODE.READ_WRITE);
+    getServer(0).createDatabase("postgres", ComponentFile.MODE.READ_WRITE);
     try (final Connection maintenance = connect("root", DEFAULT_PASSWORD_FOR_TESTS, "postgres", mode)) {
       // Django
       execute(maintenance, "CREATE DATABASE \"test_d\" ");
@@ -178,6 +200,209 @@ class PostgreSQLDatabaseStatementsTest extends PostgresWireProtocolTestBase {
     }
     assertThat(getServer(0).isDatabaseOfServer("x")).isFalse();
     assertThat(getServer(0).isDatabaseOfServer(getDatabaseName())).isTrue();
+  }
+
+  /** Unquoted names and values are read as PostgreSQL reads them: ASCII folding, its reserved words, its DEFAULT. */
+  @ParameterizedTest
+  @ValueSource(strings = { "simple", "extended" })
+  void namesAndValuesAsPostgreSQLReadsThem(final String mode) throws Exception {
+    for (final String name : new String[] { "Ädb", "ädb", "select", "join" })
+      getServer(0).createDatabase(name, ComponentFile.MODE.READ_WRITE);
+    try (final Connection connection = connect("root", DEFAULT_PASSWORD_FOR_TESTS, getDatabaseName(), mode)) {
+      // only the ASCII letters fold
+      execute(connection, "DROP DATABASE ÄDB");
+      assertThat(getServer(0).isDatabaseOfServer("Ädb")).isFalse();
+      assertThat(getServer(0).isDatabaseOfServer("ädb")).isTrue();
+
+      for (final String[] refused : new String[][] {
+          { "DROP DATABASE select", "42601" },
+          { "DROP DATABASE IF EXISTS Join", "42601" },
+          { "CREATE DATABASE user", "42601" },
+          { "CREATE DATABASE x OWNER select", "42601" },
+          { "CREATE DATABASE x TEMPLATE \"default\"", "3D000" },
+          { "CREATE DATABASE x OWNER \"default\"", "0A000" },
+          { "CREATE DATABASE x ENCODING 'default'", "22023" } })
+        assertRefused(connection, refused[0], refused[1], "");
+      assertThat(getServer(0).isDatabaseOfServer("select")).isTrue();
+      assertThat(getServer(0).isDatabaseOfServer("join")).isTrue();
+      assertThat(getServer(0).isDatabaseOfServer("x")).isFalse();
+
+      execute(connection, "DROP DATABASE \"select\"");
+      execute(connection, "CREATE DATABASE x TEMPLATE DEFAULT OWNER DEFAULT ENCODING DEFAULT CONNECTION LIMIT DEFAULT");
+      assertThat(getServer(0).isDatabaseOfServer("select")).isFalse();
+      assertThat(getServer(0).isDatabaseOfServer("x")).isTrue();
+    }
+  }
+
+  @Test
+  void terminatorsAndCommentsInAParseMessage() throws Exception {
+    try (final Socket socket = new Socket()) {
+      final DataOutputStream out = login(socket, getDatabaseName());
+      final DataInputStream in = new DataInputStream(socket.getInputStream());
+      assertThat(parseAndExecute(out, in, "{postgresql}CREATE DATABASE d; -- comment")).isNull();
+      assertThat(getServer(0).isDatabaseOfServer("d")).isTrue();
+      assertThat(parseAndExecute(out, in, "{postgresql}DROP DATABASE d;; /* comment */")).isNull();
+      assertThat(getServer(0).isDatabaseOfServer("d")).isFalse();
+    }
+  }
+
+  /** The statements of a pgjdbc batch are pipelined: one Sync ends them all. */
+  @Test
+  void aPipelineBehindAnotherStatement() throws Exception {
+    try (final Connection connection = connect("root", DEFAULT_PASSWORD_FOR_TESTS, getDatabaseName(), "extended")) {
+      execute(connection, "CREATE DATABASE kept");
+      for (final String first : new String[] { "SET application_name = 'x'", "RESET application_name" })
+        assertThatThrownBy(() -> batch(connection, first, "DROP DATABASE kept")).as(first)
+            .hasMessageContaining("cannot run inside a transaction block");
+      assertThat(getServer(0).isDatabaseOfServer("kept")).isTrue();
+
+      // as PostgreSQL 18: each commits its own, so another one may follow it
+      batch(connection, "CREATE DATABASE a", "CREATE DATABASE b", "DROP DATABASE a");
+      assertThat(getServer(0).isDatabaseOfServer("a")).isFalse();
+      assertThat(getServer(0).isDatabaseOfServer("b")).isTrue();
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = { "simple", "extended" })
+  void aWaitingDropIsStoppedByTheStatementTimeoutAndByACancel(final String mode) throws Exception {
+    getServer(0).createDatabase("busy", ComponentFile.MODE.READ_WRITE);
+    try (final Connection connection = connect("root", DEFAULT_PASSWORD_FOR_TESTS, getDatabaseName(), mode);
+        final Connection other = connect("root", DEFAULT_PASSWORD_FOR_TESTS, "busy", mode)) {
+      execute(connection, "SET statement_timeout = '300ms'");
+      assertRefused(connection, "DROP DATABASE busy", "57014", "statement timeout");
+      execute(connection, "SET statement_timeout = 0");
+
+      try (final Statement statement = connection.createStatement()) {
+        final CompletableFuture<Void> drop = runAsync(statement, "DROP DATABASE busy");
+        awaitListed("DROP DATABASE busy");
+        statement.cancel();
+        assertThatThrownBy(() -> drop.get(20, TimeUnit.SECONDS)).hasRootCauseInstanceOf(PSQLException.class)
+            .rootCause().satisfies(e -> assertThat(((SQLException) e).getSQLState()).isEqualTo("57014"));
+      }
+      assertThat(getServer(0).isDatabaseOfServer("busy")).isTrue();
+      assertThat(query(other, "SELECT 1")).isEqualTo("1");
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = { "simple", "extended" })
+  void ifExistsWhenAnotherDropComesFirst(final String mode) throws Exception {
+    getServer(0).createDatabase("busy", ComponentFile.MODE.READ_WRITE);
+    try (final Connection connection = connect("root", DEFAULT_PASSWORD_FOR_TESTS, getDatabaseName(), mode);
+        final Statement statement = connection.createStatement()) {
+      final CompletableFuture<Void> drop;
+      try (final Connection ignored = connect("root", DEFAULT_PASSWORD_FOR_TESTS, "busy", mode)) {
+        drop = runAsync(statement, "DROP DATABASE IF EXISTS busy");
+        awaitListed("DROP DATABASE busy");
+        new ServerControlPlane(getServer(0)).dropDatabase("busy");
+      }
+      drop.get(20, TimeUnit.SECONDS);
+      assertThat(statement.getWarnings().getMessage()).contains("database \"busy\" does not exist, skipping");
+    }
+  }
+
+  /** A connection that comes while the database is dropped is refused, rather than left on a database that goes. */
+  @Test
+  void aDatabaseBeingDroppedTakesNoConnection() throws Exception {
+    getServer(0).createDatabase("going", ComponentFile.MODE.READ_WRITE);
+    try (final Connection connection = connect("root", DEFAULT_PASSWORD_FOR_TESTS, getDatabaseName(), "simple");
+        final Statement statement = connection.createStatement()) {
+      final CompletableFuture<Void> drop;
+      // the drop stops short of its end while the registry is locked
+      synchronized (getServer(0).getDatabasesLock()) {
+        drop = runAsync(statement, "DROP DATABASE going");
+        await().atMost(20, TimeUnit.SECONDS).untilAsserted(() -> {
+          try (final Socket socket = new Socket()) {
+            socket.setSoTimeout(2000);
+            socket.connect(new InetSocketAddress("localhost", getServerPostgresPort()), 2000);
+            final DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+            final DataInputStream in = new DataInputStream(socket.getInputStream());
+            sendStartupMessage(out, "root", "going");
+            readMessage(in);
+            sendPasswordMessage(out, DEFAULT_PASSWORD_FOR_TESTS);
+            final PostgresWireMessages.WireMessage answer = readWireMessage(in);
+            assertThat(new String(answer.body(), StandardCharsets.UTF_8)).contains("57P03", "is being dropped");
+          }
+        });
+      }
+      drop.get(20, TimeUnit.SECONDS);
+      assertThat(getServer(0).isDatabaseOfServer("going")).isFalse();
+    }
+  }
+
+  /** The terminated connection is writing to a client that reads nothing: FORCE does not wait for it. */
+  @Test
+  void forceDoesNotWaitForAClientThatStoppedReading() throws Exception {
+    final Database busy = getServer(0).createDatabase("busy", ComponentFile.MODE.READ_WRITE);
+    busy.transaction(() -> {
+      busy.getSchema().createDocumentType("Large");
+      for (int i = 0; i < 200; i++)
+        busy.newDocument("Large").set("payload", "x".repeat(100_000)).save();
+    });
+    try (final Socket socket = new Socket(); final Connection connection = connect("root", DEFAULT_PASSWORD_FOR_TESTS,
+        getDatabaseName(), "simple")) {
+      socket.setReceiveBufferSize(4096);
+      final DataOutputStream out = login(socket, "busy");
+      sendSimpleQuery(out, "SELECT payload FROM Large");
+      // the first row is on its way, and the rest does not fit in the buffers of the socket
+      await().atMost(20, TimeUnit.SECONDS).until(() -> socket.getInputStream().available() > 0);
+      Thread.sleep(1000);
+
+      assertTimeoutPreemptively(Duration.ofSeconds(20), () -> execute(connection, "DROP DATABASE busy WITH (FORCE)"));
+      assertThat(getServer(0).isDatabaseOfServer("busy")).isFalse();
+    }
+  }
+
+  private DataOutputStream login(final Socket socket, final String database) throws Exception {
+    socket.connect(new InetSocketAddress("localhost", getServerPostgresPort()), 2000);
+    socket.setSoTimeout(30_000);
+    final DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+    final DataInputStream in = new DataInputStream(socket.getInputStream());
+    sendStartupMessage(out, "root", database);
+    readMessage(in);
+    sendPasswordMessage(out, DEFAULT_PASSWORD_FOR_TESTS);
+    readMessageOfType(in, 'Z');
+    return out;
+  }
+
+  /** @return the body of the ErrorResponse of the run, or null */
+  private static String parseAndExecute(final DataOutputStream out, final DataInputStream in, final String sql) throws Exception {
+    sendParse(out, "", sql);
+    sendBind(out, "", "");
+    sendExecute(out, "", 0);
+    sendSync(out);
+    String error = null;
+    PostgresWireMessages.WireMessage message;
+    do {
+      message = readWireMessage(in);
+      if (message.type() == 'E')
+        error = new String(message.body(), StandardCharsets.UTF_8);
+    } while (message.type() != 'Z');
+    return error;
+  }
+
+  private static void batch(final Connection connection, final String... statements) throws SQLException {
+    try (final Statement statement = connection.createStatement()) {
+      for (final String sql : statements)
+        statement.addBatch(sql);
+      statement.executeBatch();
+    }
+  }
+
+  private static CompletableFuture<Void> runAsync(final Statement statement, final String sql) {
+    return CompletableFuture.runAsync(() -> {
+      try {
+        statement.execute(sql);
+      } catch (final SQLException e) {
+        throw new CompletionException(e);
+      }
+    });
+  }
+
+  private void awaitListed(final String text) {
+    await().atMost(20, TimeUnit.SECONDS)
+        .until(() -> getServer(0).getRunningQueries().getRunning().stream().anyMatch(query -> text.equals(query.getText())));
   }
 
   private File directory(final String name) {
