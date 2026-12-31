@@ -128,6 +128,9 @@ import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.ErrorConcealment;
 import com.arcadedb.server.HAReplicatedDatabase;
+import com.arcadedb.server.HAServerPlugin;
+import com.arcadedb.server.ServerControlPlane;
+import com.arcadedb.server.ServerDatabase;
 import com.arcadedb.server.monitor.QueryProfile;
 import com.arcadedb.server.monitor.ServerQueryProfiler;
 import com.arcadedb.server.network.PreAuthConnectionGate;
@@ -223,6 +226,9 @@ public class PostgresNetworkExecutor extends Thread {
   static final String SQLSTATE_ADMIN_SHUTDOWN       = "57P01";
   /** invalid_catalog_name: what PostgreSQL answers a connection to a database that does not exist (issue #10795). */
   static final String SQLSTATE_INVALID_CATALOG_NAME = "3D000";
+  private static final String SQLSTATE_INVALID_NAME       = "42602";
+  private static final String SQLSTATE_DUPLICATE_DATABASE = "42P04";
+  private static final String SQLSTATE_OBJECT_IN_USE      = "55006";
 
   private static final int                                            BUFFER_LENGTH    = 32 * 1024;
   /**
@@ -401,6 +407,8 @@ public class PostgresNetworkExecutor extends Thread {
   private boolean  reuseLastByte              = false;
   private String   userName                   = null;
   private String   databaseName               = null;
+  // The database this connection was authenticated to, which DROP DATABASE on another connection reads (fork issue #1010)
+  private volatile String servedDatabase;
   private String   userPassword               = null;
   private ServerSecurityUser authenticatedUser;
   /** The advisory locks of the connection, from its authentication on (fork issue #382). */
@@ -1539,6 +1547,10 @@ public class PostgresNetworkExecutor extends Thread {
         applySessionCommand(portal.sessionCommand);
         portal.sessionCommand = null;
       }
+      if (portal.databaseStatement != null) {
+        applyDatabaseStatement(portal.databaseStatement);
+        portal.databaseStatement = null;
+      }
 
       if (portal.emptyQuery)
         // An empty statement has no command tag: EmptyQueryResponse takes the place of CommandComplete (issue #11028)
@@ -2070,6 +2082,7 @@ public class PostgresNetworkExecutor extends Thread {
       String commandTag = query.query;
       final String upperCaseText = query.query.toUpperCase(Locale.ENGLISH);
       final PostgresSystemQuery systemQuery = PostgresSystemQuery.parse(query.query);
+      final PostgresDatabaseStatement databaseStatement = parseDatabaseStatement(query.language, query.query);
       PostgresTransactionStatement transactionStatement;
       if ((transactionStatement = PostgresTransactionStatement.parseSavepoint(query.query)) != null) {
         applySavepoint(transactionStatement.control, transactionStatement.savepoint);
@@ -2089,6 +2102,11 @@ public class PostgresNetworkExecutor extends Thread {
         final PostgresSessionCommand sessionCommand = PostgresSessionCommand.parse(query.query);
         applySessionCommand(sessionCommand);
         commandTag = sessionCommand.tag();
+        answersNoRows = true;
+        resultSet = new IteratorResultSet(Collections.emptyIterator());
+      } else if (databaseStatement != null) {
+        applyDatabaseStatement(databaseStatement);
+        commandTag = databaseStatement.tag();
         answersNoRows = true;
         resultSet = new IteratorResultSet(Collections.emptyIterator());
       } else if (systemQuery != null)
@@ -2543,7 +2561,7 @@ public class PostgresNetworkExecutor extends Thread {
 
   /** A refusal charges nothing: a batch is only forwarded whole. */
   private static void charge(final PostgresSessionHeap.Charge charge, final PostgresPortal portal, final long bytes) {
-    if (portal.transactionControl != null || portal.sessionCommand != null)
+    if (portal.transactionControl != null || portal.sessionCommand != null || portal.databaseStatement != null)
       charge.addControl(bytes);
     else {
       charge.add(bytes);
@@ -5607,6 +5625,7 @@ public class PostgresNetworkExecutor extends Thread {
       final String upperCaseText = portal.query.toUpperCase(Locale.ENGLISH);
       final PostgresSystemQuery systemQuery = PostgresSystemQuery.parse(portal.query);
       final PostgresTransactionStatement savepointStatement = PostgresTransactionStatement.parseSavepoint(portal.query);
+      final PostgresDatabaseStatement databaseStatement = parseDatabaseStatement(portal.language, portal.query);
 
       if (isEmptyStatement(portal.query)) {
         // An empty statement is a statement (issue #11028): PostgreSQL's exec_parse_message registers it and answers
@@ -5639,6 +5658,11 @@ public class PostgresNetworkExecutor extends Thread {
         // PostgresCommandTag reads at Execute, and a statement this server cannot parse is refused here, at Parse
         portal.sessionCommand = PostgresSessionCommand.parse(portal.query);
         portal.query = portal.sessionCommand.tag();
+        portal.ignoreExecution = true;
+      } else if (databaseStatement != null) {
+        // parsed here, run at Execute like a SET
+        portal.databaseStatement = databaseStatement;
+        portal.query = databaseStatement.tag();
         portal.ignoreExecution = true;
       } else if (systemQuery != null) {
         createResultSet(portal, systemQuery.columnName, systemQueryValue(systemQuery.function, portal.language));
@@ -6082,6 +6106,148 @@ public class PostgresNetworkExecutor extends Thread {
    * @throws PostgresSessionSettings.SettingException {@code 25001} for {@code DISCARD ALL} inside a transaction block,
    *                                                   {@code 26000}/{@code 34000} for a name that does not exist
    */
+  /** The {@code CREATE DATABASE} or {@code DROP DATABASE} of the {@code postgresql} language, or null for any other statement. */
+  private static PostgresDatabaseStatement parseDatabaseStatement(final String language, final String query) {
+    return PostgresQueryLanguages.POSTGRESQL.equalsIgnoreCase(language) ? PostgresDatabaseStatement.parse(query) : null;
+  }
+
+  /**
+   * Runs {@code CREATE DATABASE} or {@code DROP DATABASE} (fork issue #1010) for the server administrator, the only user who
+   * may create and drop databases over HTTP too. Both go through {@link ServerControlPlane}, which replicates them.
+   */
+  private void applyDatabaseStatement(final PostgresDatabaseStatement statement) {
+    if (explicitTransactionStarted || multiStatementQuery || database.isTransactionActive())
+      throw refusal(statement.tag() + " cannot run inside a transaction block", "25001");
+    // Ahead of any look at the name: another user does not learn from the answer which databases exist
+    if (!ServerSecurityUser.isServerAdministrator(authenticatedUser.getName()))
+      throw refusal("permission denied to " + (statement.create() ? "create" : "drop") + " database", "42501");
+    final HAServerPlugin ha = server.getHA();
+    if (ha != null && !ha.isLeader())
+      throw refusal("cannot execute " + statement.tag() + " on a replica: connect to the leader", "25006");
+
+    try {
+      if (statement.create())
+        createDatabase(statement);
+      else
+        dropDatabase(statement);
+    } catch (final ServerControlPlane.OperationInProgressException e) {
+      throw refusal(e.getMessage(), SQLSTATE_OBJECT_IN_USE);
+    }
+  }
+
+  private static PostgresSessionSettings.SettingException refusal(final String message, final String sqlState) {
+    return new PostgresSessionSettings.SettingException(message, sqlState);
+  }
+
+  private void createDatabase(final PostgresDatabaseStatement statement) {
+    final String name = statement.name();
+    final String encoding = statement.encoding();
+    if (encoding != null && !"default".equalsIgnoreCase(encoding) && !"utf8".equalsIgnoreCase(encoding)
+        && !"utf-8".equalsIgnoreCase(encoding) && !"unicode".equalsIgnoreCase(encoding))
+      throw refusal("encoding \"" + encoding + "\" is not supported: a database is UTF8", "22023");
+    final String owner = statement.owner();
+    if (owner != null && !"default".equalsIgnoreCase(owner) && !owner.equals(authenticatedUser.getName()))
+      throw refusal("a database has no owner: the option OWNER takes the current user only", "0A000");
+    final String limit = statement.connectionLimit();
+    if (limit != null && !"-1".equals(limit))
+      throw refusal("a connection limit of a database is not supported by the postgresql language", "0A000");
+    final String template = statement.template();
+    if (template != null && !"default".equals(template) && !"template0".equals(template) && !"template1".equals(template)) {
+      if (!server.isDatabaseOfServer(template))
+        throw refusal("template database \"" + template + "\" does not exist", SQLSTATE_INVALID_CATALOG_NAME);
+      throw refusal("copying a database is not supported: TEMPLATE takes template0 or template1", "0A000");
+    }
+
+    try {
+      server.checkNewDatabaseNameIsValid(name);
+    } catch (final IllegalArgumentException e) {
+      throw refusal(e.getMessage(), SQLSTATE_INVALID_NAME);
+    }
+    if (server.isDatabaseOfServer(name))
+      throw refusal("database \"" + name + "\" already exists", SQLSTATE_DUPLICATE_DATABASE);
+
+    try {
+      final ServerDatabase created = new ServerControlPlane(server).createDatabase(name);
+      // This thread serves the database of the connection, not the new one
+      DatabaseContext.INSTANCE.removeContext(created.getDatabasePath());
+    } catch (final IllegalArgumentException e) {
+      // another session created it first, or the file system refused the name
+      if (server.isDatabaseOfServer(name))
+        throw refusal("database \"" + name + "\" already exists", SQLSTATE_DUPLICATE_DATABASE);
+      throw refusal(e.getMessage(), SQLSTATE_INVALID_NAME);
+    }
+  }
+
+  private void dropDatabase(final PostgresDatabaseStatement statement) {
+    final String name = statement.name();
+    // A name that no database can have, a path out of the database directory among them, is a database that does not exist
+    if (!ArcadeDBServer.isDatabaseNameWellFormed(name) || !server.isDatabaseOfServer(name)) {
+      if (!statement.ifExists())
+        throw refusal("database \"" + name + "\" does not exist", SQLSTATE_INVALID_CATALOG_NAME);
+      writeNotice("database \"" + name + "\" does not exist, skipping");
+      return;
+    }
+    if (name.equals(databaseName))
+      throw refusal("cannot drop the currently open database", SQLSTATE_OBJECT_IN_USE);
+    leaveDatabase(name, statement.force());
+
+    try {
+      new ServerControlPlane(server).dropDatabase(name);
+    } catch (final IllegalArgumentException e) {
+      // another session dropped it first
+      if (server.isDatabaseOfServer(name))
+        throw e;
+      throw refusal("database \"" + name + "\" does not exist", SQLSTATE_INVALID_CATALOG_NAME);
+    }
+  }
+
+  /**
+   * Waits for the other connections of this protocol to leave {@code name}, five seconds at most, as PostgreSQL does: a client
+   * that has just closed one is often still being cleaned up. With {@code force} they are terminated first. Connections of other
+   * protocols are not counted.
+   */
+  private void leaveDatabase(final String name, final boolean force) {
+    final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+    while (true) {
+      int others = 0;
+      for (final PostgresNetworkExecutor session : ACTIVE_SESSIONS.values())
+        if (session != this && session.server == server && name.equals(session.servedDatabase)) {
+          others++;
+          if (force) {
+            session.cancelRunningStatement(authenticatedUser.getName());
+            session.close();
+          }
+        }
+      if (others == 0)
+        return;
+      if (System.nanoTime() - deadline >= 0)
+        throw refusal("database \"" + name + "\" is being accessed by other users", SQLSTATE_OBJECT_IN_USE);
+      try {
+        Thread.sleep(50);
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw refusal("database \"" + name + "\" is being accessed by other users", SQLSTATE_OBJECT_IN_USE);
+      }
+    }
+  }
+
+  /** A NoticeResponse of the severity NOTICE. */
+  private void writeNotice(final String notice) {
+    final int length = 4 + 2 * (1 + "NOTICE".length() + 1) + 1 + "00000".length() + 1 + 1
+        + notice.getBytes(StandardCharsets.UTF_8).length + 1 + 1;
+    writeMessage("notice", () -> {
+      channel.writeByte((byte) 'S');
+      writeString("NOTICE");
+      channel.writeByte((byte) 'V');
+      writeString("NOTICE");
+      channel.writeByte((byte) 'C');
+      writeString("00000");
+      channel.writeByte((byte) 'M');
+      writeString(notice);
+      channel.writeByte((byte) 0);
+    }, 'N', length);
+  }
+
   private void applySessionCommand(final PostgresSessionCommand command) {
     switch (command.kind()) {
     case DISCARD_ALL -> {
@@ -6336,6 +6502,7 @@ public class PostgresNetworkExecutor extends Thread {
       sessionSettings.checkStartupRequests();
 
       database.setAutoTransaction(true);
+      servedDatabase = databaseName;
 
     } catch (final ServerSecurityException e) {
       writeError(ERROR_SEVERITY.FATAL, "Credentials not valid", "28P01");
@@ -6365,7 +6532,8 @@ public class PostgresNetworkExecutor extends Thread {
     if (category == ErrorCategory.UNAVAILABLE)
       writeError(ERROR_SEVERITY.FATAL, "Database is not available", SQLSTATE_CANNOT_CONNECT_NOW);
     else if (category == ErrorCategory.DATABASE_NOT_FOUND)
-      writeError(ERROR_SEVERITY.FATAL, "Database does not exist", SQLSTATE_INVALID_CATALOG_NAME);
+      // PostgreSQL's words: Rails tells a database to create from another failure by finding its name in the message
+      writeError(ERROR_SEVERITY.FATAL, "database \"" + databaseName + "\" does not exist", SQLSTATE_INVALID_CATALOG_NAME);
     else
       // Deliberately unchanged: any other failure to open the database (an I/O error, a corrupted directory) keeps the answer it
       // always had. It is neither a held database nor a missing name, and giving it a code of its own is not this branch's call

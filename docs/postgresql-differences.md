@@ -140,6 +140,22 @@ To make two sessions wait for each other where no row stands for what they share
 | A write run again after a write conflict, whose run before released a lock | runs once | the lock stays released, also when the run again does not release it: another session may hold it by then |
 | `pg_locks` | lists the advisory locks | not listed |
 
+## Databases
+
+`CREATE DATABASE` and `DROP DATABASE` run over the PostgreSQL protocol (fork issue [#1010](https://github.com/humemai/arcadedb/issues/1010), `PostgreSQLDatabaseStatementsTest`, compared with PostgreSQL 18). Over HTTP and through the engine API the language refuses them with `0A000`: use the server commands there.
+
+A server has no database named `postgres` of its own. The test runners of Rails and Django connect to it to create and drop their test database, so create it once, as `root`: connect to any database and run `CREATE DATABASE postgres`, or start a new server with `-Darcadedb.server.defaultDatabases=postgres[]`.
+
+| | PostgreSQL 18 | `postgresql` |
+| --- | --- | --- |
+| Who may run them | `CREATE DATABASE`: a role with `CREATEDB`; `DROP DATABASE`: the owner or a superuser | `root` only, as for `create database` over HTTP. Every other user gets `42501`, also for a name that does not exist, with `IF EXISTS` too, so the answer does not tell which databases exist |
+| What a new database holds | a copy of `template1` | nothing. `TEMPLATE` takes `template0` or `template1`. Another database as the template is `0A000`, so `manage.py test --parallel` of Django does not work. `rails test` with parallel workers does |
+| Options of `CREATE DATABASE` | all of them | `ENCODING` `UTF8` (another encoding is `22023`), `OWNER` the current user, and `CONNECTION LIMIT -1`. Every other value or option is `0A000` |
+| Names | any name, cut at 63 bytes | the name is a directory of the server: a name with `/`, `\`, `..`, `*`, or `?`, the name `.`, and a reserved name are `42602`. A name is not cut |
+| Other sessions on the database that is dropped | `55006` after five seconds; `WITH (FORCE)` ends them | the same for sessions of the PostgreSQL protocol. Sessions of HTTP, Bolt, gRPC, and the other protocols are not counted, and the database is dropped under them |
+| A connection to a database that does not exist | `3D000`, `database "d" does not exist` | the same. Rails reads the name in the message to know that it has to create the database |
+| On a replica | `25006` | `25006`: connect to the leader |
+
 ## Timeouts and cancel
 
 `statement_timeout` and a cancel (`Ctrl-C` in `psql`, `Statement.cancel()` in JDBC, `pg_cancel_backend`) stop a statement at the places where PostgreSQL 18 is stopped, with its errors: `57014`, `canceling statement due to statement timeout` or `canceling statement due to user request` (`PostgreSQLStatementTimeoutTest`, `StatementTimeoutTest`, fork issue [#875](https://github.com/humemai/arcadedb/issues/875)). This holds for queries, writes, `CREATE TABLE AS`, `CREATE INDEX`, `ALTER TABLE`, `TRUNCATE`, `DROP TABLE`, and a wait for an advisory lock. What the statement did is taken back, and a transaction block is aborted until its `ROLLBACK`.

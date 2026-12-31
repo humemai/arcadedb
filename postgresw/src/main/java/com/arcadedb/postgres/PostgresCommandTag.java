@@ -135,6 +135,9 @@ final class PostgresCommandTag {
     } else if (upperCaseText.startsWith("SHOW ")) {
       // PostgreSQL tags SHOW ALL the same way (issue #9326)
       return "SHOW";
+    } else if ("CREATE DATABASE".equals(upperCaseText) || "DROP DATABASE".equals(upperCaseText)) {
+      // The canonical tag of PostgresDatabaseStatement (fork issue #1010)
+      return upperCaseText;
     } else if (PostgresSessionCommand.isTag(upperCaseText)) {
       // A DISCARD/DEALLOCATE/CLOSE leaves its canonical tag as the text of the statement (issue #9328)
       return upperCaseText;
