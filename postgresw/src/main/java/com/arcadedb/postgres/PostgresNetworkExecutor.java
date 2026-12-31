@@ -5693,6 +5693,11 @@ public class PostgresNetworkExecutor extends Thread {
       } else if (databaseStatement != null) {
         // parsed here, run at Execute like a SET
         portal.databaseStatement = databaseStatement;
+        // the $1 of a name such as test$1 is no placeholder: the parameters are those the client declared
+        if (paramCount == 0)
+          portal.parameterTypes = null;
+        else
+          portal.parameterTypes.subList(paramCount, portal.parameterTypes.size()).clear();
         portal.query = databaseStatement.tag();
         portal.ignoreExecution = true;
       } else if (systemQuery != null) {

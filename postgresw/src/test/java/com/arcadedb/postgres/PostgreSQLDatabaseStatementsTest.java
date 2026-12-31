@@ -339,6 +339,17 @@ class PostgreSQLDatabaseStatementsTest extends PostgresWireProtocolTestBase {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = { "simple", "extended" })
+  void aDollarAndDigitsInANameAreNoParameter(final String mode) throws Exception {
+    try (final Connection connection = connect("root", DEFAULT_PASSWORD_FOR_TESTS, getDatabaseName(), mode)) {
+      execute(connection, "CREATE DATABASE test$1");
+      assertThat(getServer(0).isDatabaseOfServer("test$1")).isTrue();
+      execute(connection, "DROP DATABASE test$1");
+      assertThat(getServer(0).isDatabaseOfServer("test$1")).isFalse();
+    }
+  }
+
   /** The extended protocol lets a ROLLBACK through behind the failure of its pipeline, and it ends the block there. */
   @Test
   void aRollbackOfAnAbortedBlockEndsThePipeline() throws Exception {
