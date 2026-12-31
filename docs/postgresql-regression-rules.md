@@ -49,7 +49,7 @@ In every run, passed + refused + wrong + tied order + blocked + out of scope equ
 ## Out of scope is a closed list
 
 1. PostgreSQL itself answers differently in two runs on two fresh databases (`now()`, `random()`, object ids), or its answer depends on an order that it does not fix (rows that tie).
-2. The statement shows PostgreSQL internals that the language does not model: `EXPLAIN` plan text, `pg_catalog`, and system columns such as `ctid`.
+2. The statement shows PostgreSQL internals that the language does not model: `EXPLAIN` plan text, `pg_catalog`, system columns such as `ctid`, and the size of a table on disk when the statement returns it (`pg_relation_size(...)`, also in `pg_size_pretty`), which follows from the page size. An error or a `NULL` of such a statement, and a comparison such as `pg_relation_size(...) = 0` are still judged (fork issue #1053).
 3. The statement administers the PostgreSQL server: tablespaces, replication, and server-side C code.
 
 The entries are in [`e2e/src/test/resources/pgregress/out-of-scope.tsv`](../e2e/src/test/resources/pgregress/out-of-scope.tsv), each with its reason, and each has its own count. Everything else that the language cannot do is refused. A function of `pg_catalog` that is called without the schema name is not in the list. The library of the C code of the suite is not built: a statement that defines such a function, and a later call of it, are out of scope.

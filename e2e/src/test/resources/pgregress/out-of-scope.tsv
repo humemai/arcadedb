@@ -3,8 +3,8 @@
 #
 # The reasons are the three of the issue:
 #   1  PostgreSQL itself answers differently in two runs on two fresh databases (now(), random(), object ids)
-#   2  the statement shows PostgreSQL internals that the language does not model: EXPLAIN plan text, pg_catalog, and system
-#      columns such as ctid
+#   2  the statement shows PostgreSQL internals that the language does not model: EXPLAIN plan text, pg_catalog, system
+#      columns such as ctid, and the number of bytes that the files of a table take
 #   3  the statement administers the PostgreSQL server: tablespaces, replication, and server-side C code
 #
 # Columns, tab separated:
@@ -33,6 +33,7 @@ explain	2	^explain\b	EXPLAIN shows the plan of PostgreSQL, which the language do
 catalog-qualified	2	(?<![\w$])pg_catalog \.	names an object of pg_catalog
 catalog-relation	2	@catalog-relation	reads or changes a table or view of pg_catalog
 system-column	2	(?<![\w$"])(ctid|xmin|xmax|cmin|cmax|tableoid)(?![\w$"])	uses a system column
+storage-size	2	^select (pg_size_pretty \( pg_(relation|table|indexes|total_relation)_size \( '\?'( :: regclass)?( , '\?')? \) \)|pg_(relation|table|indexes|total_relation)_size \( '\?'( :: regclass)?( , '\?')? \))( as \w+| (as )?"[^"]+")?( ;)?$	prints how many bytes the storage takes, which follows from the page size of the engine
 tied-order	1	^create temp table \w+ as select row_number \( \) over \( order by p 	numbers rows that tie on a distance, in an order that PostgreSQL does not fix
 tied-rows	1	@tied-rows	numbers rows that tie in the order of the window, which PostgreSQL does not fix
 two-runs	1	@two-runs	PostgreSQL answers it differently in two runs on two fresh databases

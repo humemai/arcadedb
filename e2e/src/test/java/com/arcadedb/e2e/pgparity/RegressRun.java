@@ -351,7 +351,9 @@ final class RegressRun {
     final Map<String, RegressDatabase.Table> before = database.tables();
     final Map<String, RegressDatabase.OtherRelation> others = database.others();
     final Map<String, RegressDatabase.OtherRelation> indexes = database.indexes();
-    RegressOutOfScope.Entry entry = outOfScope.match(sql, catalogRelations, serverFunctions);
+    final RegressOutOfScope.Entry matched = outOfScope.match(sql, catalogRelations, serverFunctions);
+    final boolean asksForSize = matched != null && matched.id().equals(RegressOutOfScope.STORAGE_SIZE);
+    RegressOutOfScope.Entry entry = asksForSize ? null : matched;
     final String word = RegressSql.firstWord(tokens);
 
     // the relations the statement reads and writes: as the plan of PostgreSQL names them, and as its words do
@@ -413,6 +415,8 @@ final class RegressRun {
     final RegressOrder order = expected.columns() == null ? null : RegressOrder.of(sql);
     final List<List<Object>> keys = order == null ? null : order.keys(expected.columns(), expected.rows(), database::peek);
 
+    if (asksForSize && !expected.failed() && expected.rows().stream().allMatch(row -> row.getFirst() != null))
+      entry = matched;
     if (entry == null && differs(recorded.get(send.key()), sql, expected, keys, contents(database, changed)))
       entry = outOfScope.entry(RegressOutOfScope.TWO_RUNS);
     // not after a write: the query would run on other contents the second time

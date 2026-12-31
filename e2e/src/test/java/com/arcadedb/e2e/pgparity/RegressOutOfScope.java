@@ -36,6 +36,8 @@ import java.util.regex.Pattern;
 final class RegressOutOfScope {
   static final String TWO_RUNS  = "two-runs";
   static final String TIED_ROWS = "tied-rows";
+  /** Counts only where PostgreSQL returns a size: an error or a NULL does not depend on the storage (fork issue #1053). */
+  static final String STORAGE_SIZE = "storage-size";
 
   private static final String CATALOG_RELATION = "@catalog-relation";
   private static final String SERVER_FUNCTION  = "@server-function";

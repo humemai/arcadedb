@@ -45,7 +45,7 @@ class PgRegressSelfIT {
   private static final String FILE       = "self_test";
   private static final int    STATEMENTS = 27;
   private static final String RULES      = "self_test_rules";
-  private static final int    RULE_STATEMENTS = 233;
+  private static final int    RULE_STATEMENTS = 240;
   private static final String SETUP = "self_test_setup";
 
   private static RegressServer first;
@@ -258,6 +258,13 @@ class PgRegressSelfIT {
     assertBlocked(line(result, "SELECT add_key"), "add_key");
     assertBlocked(line(result, "SET CONSTRAINTS held_late"), "after a blocked write to public.late_key");
     assertJudged(line(result, "commit and no chain"));
+    // a size on disk follows from the page size; an error, a NULL, and a comparison do not
+    assertThat(line(result, "SELECT pg_relation_size('stored');").entry()).isEqualTo("storage-size");
+    assertThat(line(result, "SELECT pg_size_pretty").entry()).isEqualTo("storage-size");
+    assertThat(line(result, "\"Bytes\"").entry()).isEqualTo("storage-size");
+    assertJudged(line(result, "SELECT pg_relation_size('never_stored')"));
+    assertJudged(line(result, "SELECT pg_relation_size('0'"));
+    assertJudged(line(result, "SELECT pg_relation_size('stored') = 0"));
     assertJudged(line(result, "SET CONSTRAINTS \"child_p_fkey\" IMMEDIATE"));
     assertJudged(line(result, "SET CONSTRAINTS child_p_fkey IMMEDIATE"));
     assertJudged(line(result, "set constraints all immediate"));

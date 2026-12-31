@@ -249,3 +249,11 @@ BEGIN;
 INSERT INTO pending_unique VALUES (10), (10);
 ROLLBACK AND CHAIN;
 commit and no chain;
+-- A size on disk is out of scope where PostgreSQL returns one. An error, a NULL, and a comparison are judged.
+CREATE TABLE stored (a int);
+SELECT pg_relation_size('stored');
+SELECT pg_size_pretty(pg_table_size('stored'::regclass));
+SELECT pg_relation_size('stored') "Bytes";
+SELECT pg_relation_size('never_stored');
+SELECT pg_relation_size('0'::regclass);
+SELECT pg_relation_size('stored') = 0;
