@@ -190,6 +190,8 @@ public class PostgresPortal {
    * Recorded at Parse and applied at Execute, and cleared once applied, exactly like {@link #setting}.
    */
   public PostgresSessionCommand sessionCommand;
+  /** The parsed {@code CREATE DATABASE} or {@code DROP DATABASE} (fork issue #1010), run at Execute like {@link #sessionCommand}. */
+  public PostgresDatabaseStatement databaseStatement;
 
   /**
    * The transaction-control statements this server recognizes ahead of the SQL grammar, in any of their
@@ -309,6 +311,7 @@ public class PostgresPortal {
     portal.savepointName = template.savepointName;
     portal.setting = template.setting;
     portal.sessionCommand = template.sessionCommand;
+    portal.databaseStatement = template.databaseStatement;
     portal.copyStatement = template.copyStatement;
     portal.showName = template.showName;
     portal.executed = template.executed;

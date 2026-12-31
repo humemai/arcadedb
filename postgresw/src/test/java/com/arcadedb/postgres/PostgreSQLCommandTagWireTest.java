@@ -107,7 +107,9 @@ class PostgreSQLCommandTagWireTest extends PostgresWireProtocolTestBase {
       { "DROP SEQUENCE q2", "DROP SEQUENCE" },
       { "DROP TYPE mood", "DROP TYPE" },
       { "DROP TABLE IF EXISTS nope", "DROP TABLE" },
-      { "DROP TABLE t, s, z", "DROP TABLE" } };
+      { "DROP TABLE t, s, z", "DROP TABLE" },
+      { "CREATE DATABASE tagdb", "CREATE DATABASE" },
+      { "DROP DATABASE IF EXISTS tagdb", "DROP DATABASE" } };
 
   @Override
   public void setTestConfiguration() {
