@@ -38,12 +38,14 @@ import io.github.jbellis.jvector.vector.VectorizationProvider;
 
 import java.io.BufferedOutputStream;
 import java.io.DataOutputStream;
+import java.io.File;
 import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -117,6 +119,8 @@ public final class KitE {
       case "summary" -> KitSummary.write(args);
       default -> throw new IllegalArgumentException("Unknown mode " + mode);
     }
+    for (final JSONObject step : kit.memory.steps())
+      kit.emit(step.put("arm", kit.arm));
   }
 
   // ---------------------------------------------------------------- arguments and lines
@@ -302,7 +306,7 @@ public final class KitE {
       for (int i = 0; i < n; i++)
         rowOf[i] = i;
       final long start = System.nanoTime();
-      KitData.writeTruth(Path.of(text("truth")), KitData.truth(cosine(), base, rowOf, n, null, queries, 0, number("q"), number("threads")));
+      KitData.writeTruth(Path.of(text("truth")), KitData.truth(cosine(), base, rowOf, n, null, queries, 0, 2 * number("q"), number("threads")));
       emit(line("truth").put("n", n).put("queries", number("q")).put("seconds", KitMeasure.seconds(System.nanoTime() - start)));
     }
   }
@@ -322,6 +326,8 @@ public final class KitE {
           n++;
         System.gc();
         memory.reset();
+        memory.phase("build");
+        memory.phaseWhen(() -> graphBytes(path) > 65_536, "save");
         final Usage start = Usage.now();
         try {
           db.command("sql", "CREATE INDEX ON Doc (vector) LSM_VECTOR METADATA " + metadata);
@@ -346,6 +352,7 @@ public final class KitE {
         final Usage complete = Usage.now();
         makeDurable(db, path);
         final Usage durable = Usage.now();
+        memory.end();
         final Usage used = complete.since(start);
         final Usage all = durable.since(start);
         line.put("n", n).put("metadata", metadata).put("graph_saved", saved).put("create_index_seconds", created.since(start).wall())
@@ -374,6 +381,22 @@ public final class KitE {
     }
   }
 
+  private int[][] tuningTruth() throws IOException {
+    return Arrays.copyOfRange(KitData.readTruth(Path.of(text("truth"))), 0, number("q"));
+  }
+
+  private static long graphBytes(final Path database) {
+    final File[] files = database.toFile().listFiles();
+    long bytes = 0;
+    if (files != null)
+      for (final File file : files) {
+        final String name = file.getName();
+        if (name.contains(".diskann") || name.contains("vecgraph"))
+          bytes += file.length();
+      }
+    return bytes;
+  }
+
   private static boolean hasFile(final Path database, final String extension) throws IOException {
     try (final Stream<Path> all = Files.list(database)) {
       return all.anyMatch(f -> f.getFileName().toString().endsWith(extension));
@@ -388,9 +411,21 @@ public final class KitE {
 
   private void opened(final int room, final Body body) throws Exception {
     try (final Vectors base = new Vectors(Path.of(text("base"))); final Vectors queries = new Vectors(Path.of(text("queries")));
-        final DatabaseFactory factory = new DatabaseFactory(text("db")); final Database db = factory.open()) {
-      final Live live = new Live(Path.of(text("rids")), room);
-      body.run(db, checkedIndex(db), base, queries, live);
+        final DatabaseFactory factory = new DatabaseFactory(text("db"))) {
+      memory.phase("load");
+      final Database db = factory.open();
+      final Usage start;
+      try {
+        final Live live = new Live(Path.of(text("rids")), room);
+        body.run(db, checkedIndex(db), base, queries, live);
+      } finally {
+        memory.phase("close");
+        start = Usage.now();
+        db.close();
+      }
+      final Usage used = Usage.now().since(start);
+      memory.end();
+      emit(line("close").put("seconds", used.wall()).put("cpu_seconds", used.cpu()));
     }
   }
 
@@ -399,7 +434,8 @@ public final class KitE {
    * searches fill, and lets the JVM compile.
    */
   private void warmUp(final LSMVectorIndex index, final Vectors queries, final int effort) {
-    final int from = number("q");
+    // past the queries that tune (the first q) and those that score (the next q)
+    final int from = 2 * number("q");
     final long start = System.nanoTime();
     final long until = start + (long) (real("warm") * 1e9);
     for (int i = 0; ; i++) {
@@ -473,7 +509,7 @@ public final class KitE {
   /** The full curve: recall and the time of one search at a time, for every effort of {@link #CURVE}. */
   private void curve() throws Exception {
     opened(0, (db, index, base, queries, live) -> {
-      final int[][] truth = KitData.readTruth(Path.of(text("truth")));
+      final int[][] truth = tuningTruth();
       index.findNeighborsFromVector(queries.row(queries.rows - 1), K, 100);
       warmUp(index, queries, 100);
       for (final int effort : CURVE) {
@@ -494,7 +530,7 @@ public final class KitE {
   /** The effort whose recall is closest to the common one, for every point this arm takes part in. */
   private void tune() throws Exception {
     opened(0, (db, index, base, queries, live) -> {
-      final int[][] truth = KitData.readTruth(Path.of(text("truth")));
+      final int[][] truth = tuningTruth();
       for (final JSONObject target : KitSummary.lines(out)) {
         if (!"target".equals(target.getString("phase")) || !target.getJSONArray("arms").toList().contains(arm))
           continue;
@@ -532,8 +568,13 @@ public final class KitE {
 
   private void search() throws Exception {
     opened(0, (db, index, base, queries, live) -> {
-      final int[][] truth = KitData.readTruth(Path.of(text("truth")));
+      // held out: none of these queries tuned an effort
+      final int held = number("q");
+      final int[][] truth = Arrays.copyOfRange(KitData.readTruth(Path.of(text("truth"))), held, 2 * held);
       memory.reset();
+      // the first search reads the graph
+      index.findNeighborsFromVector(queries.row(queries.rows - 1), K, 100);
+      memory.phase("search");
       for (final String point : new String[] { "low", "high", "own" }) {
         final int effort = effort(point);
         if (effort < 0)
@@ -542,12 +583,13 @@ public final class KitE {
         for (final int threads : new int[] { 1, 2, 4 }) {
           final AtomicInteger next = new AtomicInteger();
           final Latencies all = new Latencies();
+          memory.detail(false);
           final Usage start = Usage.now();
           final long until = start.nanos() + (long) (real("seconds") * 1e9);
           onThreads(threads, () -> {
             final Latencies mine = new Latencies();
             for (int i = next.getAndIncrement(); i < truth.length || System.nanoTime() < until; i = next.getAndIncrement()) {
-              final float[] query = queries.row(i % truth.length);
+              final float[] query = queries.row(held + i % truth.length);
               final long from = System.nanoTime();
               index.findNeighborsFromVector(query, K, effort);
               mine.add(System.nanoTime() - from);
@@ -555,12 +597,13 @@ public final class KitE {
             all.addAll(mine);
           });
           final Usage used = Usage.now().since(start);
+          memory.detail(true);
           final int count = all.size();
           emit(line("search").put("point", point).put("effort", effort).put("threads", threads).put("search", all.drain())
               .put("cpu_us_per_search", Math.round(used.cpuNanos() / 100.0 / count) / 10.0)
               .put("searches_per_second", Math.round(10 * count / used.wall()) / 10.0));
         }
-        emit(line("recall").put("point", point).put("effort", effort).put("recall", recall(index, queries, live, 0, truth, effort, null)));
+        emit(line("recall").put("point", point).put("effort", effort).put("recall", recall(index, queries, live, held, truth, effort, null)));
       }
       final JSONObject held = line("memory");
       memory.peaks(held);
@@ -751,11 +794,15 @@ public final class KitE {
       final Latencies latencies = new Latencies();
       try (final RebuildWatch watch = new RebuildWatch(index)) {
         memory.reset();
+        memory.phase("insert");
+        memory.detail(false);
         final Usage start = Usage.now();
         for (int c = 0; c < commits; c++)
           writeRows(db, live, fresh, kind, batch, kind.equals("insert") ? null : pick(live, random, batch, reserved), latencies, retries);
         final Usage used = Usage.now().since(start);
         watch.record(line);
+        memory.phase("catch-up");
+        memory.detail(true);
         final boolean settled = settle(index);
         final Usage all = Usage.now().since(start);
         final JSONObject settling = new JSONObject();
@@ -764,6 +811,8 @@ public final class KitE {
         line.put("commit", latencies.drain()).put("retries", retries.get()).put("rows_per_second", Math.round(10 * rows / used.wall()) / 10.0)
             .put("cpu_us_per_row", Math.round(used.cpuNanos() / 100.0 / rows) / 10.0).put("written_bytes_per_row", Math.round(used.writeCalls() / rows))
             .put("settled", settled).put("settle_seconds", KitMeasure.seconds(all.nanos() - used.nanos()))
+            .put("insert_seconds", used.wall()).put("insert_cpu_seconds", used.cpu())
+            .put("settle_cpu_seconds", KitMeasure.seconds(all.cpuNanos() - used.cpuNanos()))
             .put("cpu_us_per_row_settled", Math.round(all.cpuNanos() / 100.0 / rows) / 10.0)
             .put("written_bytes_per_row_settled", Math.round(all.writeCalls() / rows))
             .put("written_back_bytes_per_row_settled", Math.round(all.writtenBack() / rows))
@@ -785,6 +834,8 @@ public final class KitE {
       line.put("other_writer_alone", otherWriter.drain()).put("search_alone", searches.drain());
 
       // beside a searcher and a second writer
+      memory.phase("insert-beside");
+      memory.detail(false);
       final AtomicBoolean stop = new AtomicBoolean();
       final AtomicReference<Throwable> failure = new AtomicReference<>();
       final Thread searcher = paced(100, stop, failure, i -> index.findNeighborsFromVector(queries.row(i % number("q")), K, effort), searches);
@@ -815,6 +866,7 @@ public final class KitE {
         watch.record(beside);
         line.put("beside", beside);
       }
+      memory.detail(true);
       final long counted = db.countType("Doc", false);
       line.put("rows_expected", live.live).put("rows_counted", counted);
       sizes(line, index);
