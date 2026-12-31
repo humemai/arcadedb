@@ -287,7 +287,7 @@ queries - use the `shaded` classifier.
 
 ### Building and Testing
 
-For the PostgreSQL prototype in this fork, see the [compatibility checks](docs/postgresql-compatibility.md), [read-only transaction rules](docs/postgresql-differences.md#from-the-engine), and [generated column rules](docs/postgresql-differences.md#generated-columns).
+For the PostgreSQL prototype in this fork, see the [compatibility checks](docs/postgresql-compatibility.md), [regression verdicts](docs/postgresql-regression-rules.md), [read-only transaction rules](docs/postgresql-differences.md#from-the-engine), and [generated column rules](docs/postgresql-differences.md#generated-columns).
 
 Build the entire project (skipping tests):
 

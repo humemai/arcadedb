@@ -1,6 +1,6 @@
 --
 -- The script of the self-test of the rules of the regression harness that block a statement or put it out of scope (fork issue
--- #121, class PgRegressSelfIT). It is no file of PostgreSQL. 79 statements reach the server.
+-- #121, class PgRegressSelfIT). This fixture belongs to the harness.
 --
 CREATE TABLE ruled (a int);
 CREATE RULE keep_out AS ON INSERT TO ruled DO INSTEAD NOTHING;
@@ -187,3 +187,22 @@ DROP INDEX indexed_both;
 -- the copy lacks what the language refused in the CREATE TABLE
 CREATE TABLE no_inherit (a int NOT NULL NO INHERIT);
 ALTER TABLE no_inherit ADD PRIMARY KEY (a);
+-- A copy cannot defer a unique check. The foreign key, and a new transaction, still have to be judged.
+CREATE TABLE pending_unique (i int CONSTRAINT held_unique UNIQUE DEFERRABLE INITIALLY DEFERRED);
+BEGIN;
+INSERT INTO pending_unique VALUES (3), (3);
+SET CONSTRAINTS ALL IMMEDIATE;
+ROLLBACK;
+BEGIN;
+INSERT INTO pending_unique VALUES (4), (4);
+SET CONSTRAINTS "child_p_fkey" IMMEDIATE;
+SET CONSTRAINTS held_unique IMMEDIATE;
+ROLLBACK;
+BEGIN;
+INSERT INTO child VALUES (2);
+SET CONSTRAINTS child_p_fkey IMMEDIATE;
+ROLLBACK;
+BEGIN;
+SET CONSTRAINTS ALL DEFERRED;
+set constraints all immediate;
+ROLLBACK;

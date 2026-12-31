@@ -74,6 +74,8 @@ final class RegressRun {
     String failure;
     /** Whether the open transaction block of the file holds a write that was not judged. */
     private boolean blockedWrite;
+    /** Tables written while the copy lacked a deferrable unique or primary key, before a refresh can lose the copy. */
+    private final Set<String> missingKeys = new HashSet<>();
     /** The functions, procedures, aggregates, types and domains that a statement the side under test refused would have made (fork issue #260). */
     final Set<String> refusedDefinitions = new HashSet<>();
     /** The settings that change answers, which the server took and the side under test refused (fork issue #261). */
@@ -415,6 +417,18 @@ final class RegressRun {
         blocked = "a query of information_schema about an object that differs between the sides: " + name;
     }
 
+    // A check can run before COMMIT. Use the relation in PostgreSQL's error, not the name of a constraint in the SQL
+    // (ALL names none). Keep judging foreign keys and checks of other tables in the same transaction (fork issue #1051).
+    if (entry == null && blocked == null && word.equals("set") && tokens.size() > 1 && tokens.get(1).is("constraints")
+        && "23505".equals(expected.sqlState()))
+      for (final String key : result.missingKeys) {
+        final RegressDatabase.Table table = before.get(key);
+        if (table != null && table.schema().equals(executed.errorSchema()) && table.name().equals(executed.errorTable())) {
+          blocked = "checks a deferrable key missing from the copy of " + key;
+          break;
+        }
+      }
+
     final String serverState = expected.failed() ? expected.sqlState() : "00000";
     if (entry != null) {
       subject.setup(send, sameData);
@@ -483,13 +497,21 @@ final class RegressRun {
       result.lost.remove(OPEN_CURSOR);
       result.openCursors = 0;
     }
-    subject.sync(database, changed);
     if (result.lines.get(result.lines.size() - 1).verdict() == RegressJudge.Verdict.BLOCKED
-        && (!writes.isEmpty() || !changed.isEmpty()))
+        && (!writes.isEmpty() || !changed.isEmpty())) {
       result.blockedWrite = true;
+      for (final String key : writes) {
+        final RegressDatabase.Table table = before.get(key);
+        if (table != null && subject.copied(key) && table.writeLimits().contains("a deferrable key"))
+          result.missingKeys.add(key);
+      }
+    }
+    subject.sync(database, changed);
     // the transaction block has ended, or the statement was in none
-    if (database.transactionState() == 'I')
+    if (database.transactionState() == 'I') {
       result.blockedWrite = false;
+      result.missingKeys.clear();
+    }
     return executed;
   }
 

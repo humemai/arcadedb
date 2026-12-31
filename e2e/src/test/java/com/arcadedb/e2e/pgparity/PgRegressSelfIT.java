@@ -45,7 +45,7 @@ class PgRegressSelfIT {
   private static final String FILE       = "self_test";
   private static final int    STATEMENTS = 27;
   private static final String RULES      = "self_test_rules";
-  private static final int    RULE_STATEMENTS = 179;
+  private static final int    RULE_STATEMENTS = 197;
   private static final String SETUP = "self_test_setup";
 
   private static RegressServer first;
@@ -242,6 +242,12 @@ class PgRegressSelfIT {
     assertBlocked(line(result, "INSERT INTO emptied"), "ON COMMIT DELETE ROWS");
     assertBlocked(line(result, "INSERT INTO one_null"), "NULLS NOT DISTINCT");
     assertBlocked(line(result, "INSERT INTO child"), "the table has a foreign key");
+    assertBlocked(line(result, "INSERT INTO pending_unique"), "a deferrable key");
+    assertBlocked(line(result, "SET CONSTRAINTS ALL IMMEDIATE"), "missing from the copy of pending_unique");
+    assertBlocked(line(result, "SET CONSTRAINTS held_unique IMMEDIATE"), "missing from the copy of pending_unique");
+    assertJudged(line(result, "SET CONSTRAINTS \"child_p_fkey\" IMMEDIATE"));
+    assertJudged(line(result, "SET CONSTRAINTS child_p_fkey IMMEDIATE"));
+    assertJudged(line(result, "set constraints all immediate"));
     assertBlocked(startingWith(result, "COMMIT"), "a transaction that holds a blocked write");
     assertJudged(startingWith(result, "END"));
     // a table that the search path puts outside of public, and relations that the other side cannot hold

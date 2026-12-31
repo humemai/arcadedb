@@ -101,7 +101,10 @@ final class RegressDatabase implements AutoCloseable {
   }
 
   /** The answer of a statement of a file, with the text of its rows as the server wrote them. */
-  record Executed(RegressSubject.Answer answer, List<String[]> text) {
+  record Executed(RegressSubject.Answer answer, List<String[]> text, String errorSchema, String errorTable) {
+    Executed(final RegressSubject.Answer answer, final List<String[]> text) {
+      this(answer, text, null, null);
+    }
   }
 
   private static final String NEUTRAL = "SET LOCAL SESSION AUTHORIZATION DEFAULT; SET LOCAL ROLE NONE; "
@@ -251,7 +254,7 @@ final class RegressDatabase implements AutoCloseable {
   Executed execute(final String sql, final List<String> parameters, final Supplier<String> copyData) {
     final RegressWire.Reply reply = parameters == null ? send(sql, copyData) : sendWith(sql, parameters);
     if (reply.failed())
-      return new Executed(RegressSubject.Answer.error(reply.sqlState, reply.message), null);
+      return new Executed(RegressSubject.Answer.error(reply.sqlState, reply.message), null, reply.errorSchema, reply.errorTable);
     final String emptied = RegressSql.emptiedAtCommit(RegressSql.tokens(sql));
     // not for IF NOT EXISTS on a temporary table that is there already: it stays as it was
     if (emptied != null && !(tables.containsKey(emptied) && tables.get(emptied).schema().startsWith("pg_temp")))
