@@ -90,8 +90,9 @@ import java.util.Set;
  * itself: the columns in the declared order, {@code text} where it said so, its defaults, and the declared primary key and unique
  * constraints under their names, with no primary key when it declared none. Its record id {@code rid} comes last and is hidden
  * from {@code *} and from an {@code INSERT} without a column list ({@link Column#isHidden()}). The catalog lists it, as a unique
- * key, only when a foreign key refers to it ({@link Column#isListed()}). A type without a definition has its record id first, in
- * {@code *} and in the catalog.</li>
+ * key, only when a foreign key refers to it ({@link Column#isListed()}). A type without a definition has its record id first in
+ * the catalog. It too is left out of {@code *} and of an {@code INSERT} without a column list, unless the table has no other
+ * column, so that {@code *} is never empty (fork issue #1077).</li>
  * </ul>
  */
 public final class RelationalCatalog {
@@ -799,6 +800,9 @@ public final class RelationalCatalog {
         uniqueKeys.add(new Table.Key(draft.name + "_" + draft.referable + "_key", List.of(draft.referable)));
         uniqueKeys.sort(Comparator.comparing((Table.Key key) -> String.join(",", key.columns())));
       }
+    } else if (draft.definition == null && columns.stream().anyMatch(column -> column.kind() != Column.Kind.IDENTITY)) {
+      // fork issue #1077: left out of * and of an INSERT without a column list; the catalog still lists it
+      columns = columns.stream().map(column -> column.kind() == Column.Kind.IDENTITY ? column.hide(true) : column).toList();
     }
     return new Table(draft.name, draft.kind, draft.type, columns, draft.primaryKey, uniqueKeys, foreignKeys,
         draft.superTables, draft.subTables, draft.storage, sourceTable, targetTable, walkFrom, declaration, referencedByKey);
