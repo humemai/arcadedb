@@ -48,6 +48,7 @@ import com.arcadedb.query.postgresql.ast.WithStatement;
 import com.arcadedb.query.postgresql.ast.WithWriteStatement;
 import com.arcadedb.query.postgresql.ast.WriteStatement;
 import com.arcadedb.query.postgresql.catalog.Column;
+import com.arcadedb.query.postgresql.catalog.ColumnType;
 import com.arcadedb.query.postgresql.catalog.EnumTypes;
 import com.arcadedb.query.postgresql.catalog.Identifier;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
@@ -3230,7 +3231,8 @@ public class SelectPlanner {
         || slot.index() >= table.table().columns().size())
       return;
     final Column column = table.table().columns().get(slot.index());
-    if (column.kind() != Column.Kind.PROPERTY || column.property() == null)
+    // a char(n) shows a text without the spaces at its end, which the engine would compare as it is stored
+    if (column.kind() != Column.Kind.PROPERTY || column.property() == null || column.type() == ColumnType.BPCHAR)
       return;
     Evaluable value = compiler.compile(valueSide);
     // a volatile value must not be computed once more

@@ -36,6 +36,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * The time range, the tag equalities and the field ranges of a {@code WHERE} reach the time series engine (fork issue #36). The
@@ -103,6 +104,31 @@ class TimeSeriesPushdownTest extends TestHelper {
         .containsExactly("1970-01-01T00:00:28|", "1970-01-01T00:00:29|h2", "1970-01-01T00:00:30|h0",
             "1970-01-01T00:00:31|h1");
     assertThat(rows("SELECT n FROM m WHERE host = 'h1' AND n BETWEEN -6 AND 7 ORDER BY ts")).containsExactly("-5", "1", "4", "7");
+  }
+
+  @Test
+  void aBoundThatFailsStillFails() {
+    // the failing term comes first: behind a false one it is never asked, with or without the pushdown
+    for (final String condition : List.of("n BETWEEN (1 / 0) AND 0", "n > (1 / 0) AND n < -100", "n > (1 / 0) AND ts < '1970-01-01'"))
+      assertThatThrownBy(() -> rows("SELECT * FROM m WHERE " + condition)).as(condition).hasMessageContaining("division by zero");
+  }
+
+  @Test
+  void aBoundBeyondTheMillisecondsOfASampleIsLeftToTheFilter() {
+    for (final Object bound : new Object[] { LocalDateTime.MAX, LocalDateTime.MIN })
+      for (final String condition : List.of("ts < $1", "ts > $1"))
+        assertThat(rows("SELECT ts FROM m WHERE " + condition + " ORDER BY ts", bound)).as(condition + " " + bound)
+            .isEqualTo(rows("SELECT ts FROM m WHERE (" + condition + ") OR false ORDER BY ts", bound));
+  }
+
+  @Test
+  void aTagThatIsShownAsCharIsNotPushed() {
+    // written before the property is a char(3), so it keeps its space
+    database.transaction(() -> database.command("sql", "INSERT INTO m SET ts = 100000, host = 'hx ', n = 100").close());
+    database.command("sql", "ALTER PROPERTY m.host CUSTOM arcadedb_typeModifier = 'char(3)'").close();
+    assertThat(rows("SELECT n FROM m WHERE host = 'hx'::text")).containsExactly("100")
+        .isEqualTo(rows("SELECT n FROM m WHERE (host = 'hx'::text) OR false"));
+    assertThat(rows("SELECT n FROM m WHERE host = 'hx'")).containsExactly("100");
   }
 
   @Test

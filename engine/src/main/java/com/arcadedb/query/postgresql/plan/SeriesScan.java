@@ -72,8 +72,9 @@ record SeriesScan(List<Comparison> comparisons) {
       try {
         value = comparison.value().eval(new Object[0]);
       } catch (final RuntimeException e) {
-        // the filter on top raises it when a sample asks for the value
-        continue;
+        // the filter on top raises it when a sample asks for the value. The other bounds could leave no sample to ask, so the
+        // whole series is read
+        return engine.iterateQuery(Long.MIN_VALUE, Long.MAX_VALUE, null, null, null, null);
       }
       if (value == null)
         continue;
@@ -104,7 +105,13 @@ record SeriesScan(List<Comparison> comparisons) {
         if (time == null)
           continue;
         // rounded down, so that a bound finer than a millisecond keeps the sample of its millisecond: the filter decides about it
-        final long millis = time.toInstant(ZoneOffset.UTC).toEpochMilli();
+        final long millis;
+        try {
+          millis = time.toInstant(ZoneOffset.UTC).toEpochMilli();
+        } catch (final ArithmeticException e) {
+          // farther than any sample can be: the filter compares with it
+          continue;
+        }
         if (bindsLow)
           from = Math.max(from, millis);
         if (bindsHigh)
