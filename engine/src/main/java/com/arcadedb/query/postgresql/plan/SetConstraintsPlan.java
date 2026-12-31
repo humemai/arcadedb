@@ -20,6 +20,7 @@ package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.exception.ForeignKeyException;
 import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.ast.SetConstraintsStatement;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
@@ -43,8 +44,14 @@ public final class SetConstraintsPlan {
       for (final List<Name> written : statement.names())
         names.add(deferrable((DatabaseInternal) database, written));
     }
-    if (database.isTransactionActive())
+    if (!database.isTransactionActive())
+      return;
+    try {
       ((DatabaseInternal) database).getTransaction().setConstraintMode(names, statement.deferred());
+    } catch (final ForeignKeyException error) {
+      // IMMEDIATE checks pending writes here. Report the same SQLSTATE as a write checked at once.
+      throw WriteErrors.translate(error, database);
+    }
   }
 
   /** The name, which every constraint that has it has to allow to be deferred, as in PostgreSQL. */

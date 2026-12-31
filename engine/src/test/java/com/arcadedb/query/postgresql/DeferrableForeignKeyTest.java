@@ -33,6 +33,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 
 /** Deferrable foreign keys (fork issue #958). The answers are those of PostgreSQL 18. */
 class DeferrableForeignKeyTest extends TestHelper {
@@ -154,7 +155,9 @@ class DeferrableForeignKeyTest extends TestHelper {
   void setConstraints() {
     schema();
     run("BEGIN", "SET CONSTRAINTS dfk DEFERRED", "INSERT INTO d VALUES (1, 9)");
-    assertThat(refused("SET CONSTRAINTS dfk IMMEDIATE")).startsWith("23503 ").contains("\"dfk\"");
+    final Throwable named = catchThrowable(() -> run("SET CONSTRAINTS dfk IMMEDIATE"));
+    assertThat(named).hasMessageContaining("\"dfk\"");
+    assertThat(PostgreSQLErrors.sqlState(named)).isEqualTo("23503");
     assertThat(refused("SELECT 1")).startsWith("25P02 ");
     run("ROLLBACK", "BEGIN", "SET CONSTRAINTS ALL DEFERRED", "INSERT INTO d VALUES (1, 9)", "INSERT INTO p VALUES (9)",
         "SET CONSTRAINTS public.dfk IMMEDIATE");
@@ -164,7 +167,8 @@ class DeferrableForeignKeyTest extends TestHelper {
     assertThat(refused("INSERT INTO c VALUES (1, 9, NULL)")).startsWith("23503 ");
     // a name after ALL, and ALL after a name
     run("ROLLBACK", "BEGIN", "SET CONSTRAINTS ALL IMMEDIATE", "SET CONSTRAINTS cfk DEFERRED", "INSERT INTO c VALUES (1, 9, NULL)");
-    assertThat(refused("SET CONSTRAINTS ALL IMMEDIATE")).startsWith("23503 ");
+    final Throwable all = catchThrowable(() -> run("SET CONSTRAINTS ALL IMMEDIATE"));
+    assertThat(PostgreSQLErrors.sqlState(all)).isEqualTo("23503");
     // the setting ends with the transaction
     run("ROLLBACK", "BEGIN");
     assertThat(refused("INSERT INTO d VALUES (1, 9)")).startsWith("23503 ");

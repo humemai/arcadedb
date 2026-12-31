@@ -78,7 +78,7 @@ public final class WriteErrors {
       return new PostgreSQLEvaluationException(check.getSqlState(), check.getMessage(), check);
     // fork issue #228: a foreign key says which SQLSTATE PostgreSQL answers with
     if (error instanceof ForeignKeyException foreignKey)
-      return new PostgreSQLEvaluationException(foreignKey.getSqlState(), foreignKey.getMessage(), foreignKey);
+      return new PostgreSQLEvaluationException(foreignKey);
     if (error instanceof ValidationException validation)
       return new PostgreSQLEvaluationException(validationState(validation.getKind()), validation.getMessage(), validation);
     return error;

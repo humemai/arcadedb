@@ -395,7 +395,7 @@ A stored expression cannot read its whole row because that includes the column b
 
 A foreign key between ordinary tables is written and checked as in PostgreSQL: `REFERENCES t [(columns)]` as a column or table constraint, over one or several columns, also to the table itself, with `ON DELETE` and `ON UPDATE` `NO ACTION`, `RESTRICT`, `CASCADE`, or `SET NULL`. The language checks it at the end of each statement. A row with `NULL` in a referring column is not checked.
 
-A key declared `DEFERRABLE` is put off as in PostgreSQL: with `INITIALLY DEFERRED`, or after `SET CONSTRAINTS { ALL | name, ... } DEFERRED`, it is checked at `COMMIT`, and `SET CONSTRAINTS ... IMMEDIATE` checks what waits at once. `ALTER TABLE ... ALTER CONSTRAINT` changes the deferral. `RESTRICT` is never put off, and the referential actions run at the end of each statement. `ALTER TABLE`, `TRUNCATE`, and `DROP TABLE` of a table with a check that waits are `55006`.
+A key declared `DEFERRABLE` is put off as in PostgreSQL: with `INITIALLY DEFERRED`, or after `SET CONSTRAINTS { ALL | name, ... } DEFERRED`, it is checked at `COMMIT`, and `SET CONSTRAINTS ... IMMEDIATE` checks pending writes at once. If a referenced row is missing, `PostgreSQLErrors.sqlState(error)` and the wire protocol both report `23503`. `ALTER TABLE ... ALTER CONSTRAINT` changes the deferral. `RESTRICT` is never put off, and the referential actions run at the end of each statement. `ALTER TABLE`, `TRUNCATE`, and `DROP TABLE` of a table with a check that waits are `55006`.
 
 ```sql
 CREATE TABLE users (id bigint PRIMARY KEY);
