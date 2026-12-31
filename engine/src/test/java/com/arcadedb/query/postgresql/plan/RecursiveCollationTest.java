@@ -22,6 +22,7 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -40,6 +41,8 @@ class RecursiveCollationTest extends TestHelper {
     assertRefused("SELECT 'a'", "(x || 'c') COLLATE pg_catalog.\"C\"", "default", "C");
     assertRefused("SELECT 'a'::text", "x || 'c' COLLATE \"C\"", "default", "C");
     assertRefused("SELECT 'a'::varchar", "((x || 'c') COLLATE \"C\")::varchar", "default", "C");
+    assertRefused("SELECT true::text", "x || 'c' COLLATE \"C\"", "default", "C");
+    assertRefused("SELECT 1.5::text", "x || 'c' COLLATE \"C\"", "default", "C");
     assertRefused("SELECT NULL::text", "x || 'c' COLLATE ucs_basic", "default", "ucs_basic");
   }
 
@@ -60,9 +63,22 @@ class RecursiveCollationTest extends TestHelper {
     assertTaken("SELECT 'a' COLLATE \"C\"", "n || 'c'");
     assertTaken("SELECT v FROM (SELECT 'a' COLLATE \"POSIX\" AS v) s", "(n || 'c') COLLATE \"POSIX\"");
     assertTaken("SELECT s.v FROM (SELECT 'a' COLLATE \"POSIX\" AS v UNION ALL SELECT 'b') s", "n || 'c'");
+    // COLLATE of the first term decides the first operation only: its column yields to the C of the last term
+    assertTaken("SELECT 'a' COLLATE \"default\" UNION ALL SELECT 'b'::text UNION ALL SELECT x FROM (VALUES ('c' COLLATE \"C\")) v(x)",
+        "(n || 'c') COLLATE \"C\"");
     // the name type has the C collation
     assertTaken("SELECT 'a'::name", "(n || 'c')::name COLLATE \"C\"");
     assertThat(rows("SELECT 1", "SELECT n + 1 FROM r WHERE n < 3", "UNION ALL")).isEqualTo(3);
+  }
+
+  /** Each level names the column of the one below twice: a level that is read again for each of them takes for ever. */
+  @Test
+  @Timeout(30)
+  void aColumnThatIsReadTwiceAtEachLevelIsReadOnce() {
+    String nested = "SELECT x FROM (VALUES ('a' COLLATE \"C\")) v(x) WHERE false";
+    for (int i = 0; i < 40; i++)
+      nested = "SELECT x || x AS x FROM (" + nested + ") s";
+    assertMismatch(nested, "SELECT (n || 'c') COLLATE \"POSIX\" FROM r", "UNION ALL", "has collation \"C\" in non-recursive term");
   }
 
   /** PostgreSQL refuses the second, where the column keeps its collation: here it does not, so nothing can be told. */

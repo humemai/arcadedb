@@ -30,7 +30,10 @@ import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 
 import java.util.ArrayDeque;
 import java.util.Deque;
+import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * PostgreSQL refuses a {@code WITH RECURSIVE} query when a column has another collation than in its non-recursive term
@@ -47,16 +50,20 @@ final class RecursiveCollations {
     private static final Collation NONE_WRITTEN = new Collation(DEFAULT, false);
   }
 
+  /** What is known of the columns of each query already, unknown ones too: a query is read once however often it is referred to. */
+  private final Map<Statement, Map<Integer, Collation>> known = new IdentityHashMap<>();
+
   private RecursiveCollations() {
   }
 
   /** Refuses column {@code column}, of a text type, of the recursive query {@code name}. */
   static void check(final String name, final SetOperationStatement set, final int column) {
+    final RecursiveCollations collations = new RecursiveCollations();
     // only COLLATE in the recursive term: the collation that it gets from a column of its FROM is not looked for
-    final Collation recursive = column(set.right(), column);
+    final Collation recursive = collations.column(set.right(), column);
     if (recursive == null || !recursive.explicit)
       return;
-    final Collation anchor = column(set.left(), column);
+    final Collation anchor = collations.column(set.left(), column);
     if (anchor == null || anchor.name.equals(recursive.name))
       return;
     if (anchor.explicit)
@@ -68,32 +75,38 @@ final class RecursiveCollations {
   }
 
   /** The collation of a column of a query, {@code null} when it is not known. */
-  private static Collation column(final Statement query, final int column) {
+  private Collation column(final Statement query, final int column) {
+    final Map<Integer, Collation> columns = known.computeIfAbsent(query, each -> new HashMap<>());
+    if (!columns.containsKey(column))
+      columns.put(column, read(query, column));
+    return columns.get(column);
+  }
+
+  private Collation read(final Statement query, final int column) {
     if (query instanceof SelectStatement select)
       return selected(select, column);
-    if (!(query instanceof SetOperationStatement))
-      return null;
-    // a VALUES list is a chain of UNION ALL, as deep as it has rows: no recursion down the chain
-    final Deque<Statement> terms = new ArrayDeque<>();
-    terms.push(query);
-    Collation found = Collation.NONE_WRITTEN;
-    while (!terms.isEmpty()) {
-      final Statement term = terms.pop();
-      if (term instanceof SetOperationStatement set) {
-        terms.push(set.right());
-        terms.push(set.left());
-      } else {
-        found = term instanceof SelectStatement select ? combine(found, selected(select, column)) : null;
-        if (found == null)
-          return null;
-      }
+    // a VALUES list is a chain of UNION ALL to the left, as deep as it has rows: no recursion down the chain
+    final Deque<Statement> right = new ArrayDeque<>();
+    Statement first = query;
+    while (first instanceof SetOperationStatement set) {
+      right.push(set.right());
+      first = set.left();
     }
-    // the column of a set operation is a column to what reads it
-    return new Collation(found.name, false);
+    if (!(first instanceof SelectStatement select))
+      return null;
+    Collation found = selected(select, column);
+    while (!right.isEmpty()) {
+      found = combine(found, column(right.pop(), column));
+      if (found == null)
+        return null;
+      // the column of a set operation is a column to what reads it, also to the next operation of the chain
+      found = new Collation(found.name, false);
+    }
+    return found;
   }
 
   /** The collation of an item of a select list. */
-  private static Collation selected(final SelectStatement select, final int column) {
+  private Collation selected(final SelectStatement select, final int column) {
     if (column >= select.items().size())
       return null;
     // a star before the item moves it
@@ -103,12 +116,14 @@ final class RecursiveCollations {
     return select.items().get(column) instanceof SelectItem.Projection projection ? of(projection.expression(), select) : null;
   }
 
-  private static Collation of(final Expression expression, final SelectStatement select) {
+  private Collation of(final Expression expression, final SelectStatement select) {
     return switch (expression) {
       case Expression.UnaryOp unary when unary.operator().isCollation() -> new Collation(written(unary.operator()), true);
       case Expression.StringLiteral ignored -> Collation.NONE_WRITTEN;
       case Expression.NullLiteral ignored -> Collation.NONE_WRITTEN;
       case Expression.IntegerLiteral ignored -> Collation.NONE_WRITTEN;
+      case Expression.DecimalLiteral ignored -> Collation.NONE_WRITTEN;
+      case Expression.BooleanLiteral ignored -> Collation.NONE_WRITTEN;
       case Expression.ParameterRef ignored -> Collation.NONE_WRITTEN;
       // only to these types: "name" has the C collation, and a type without collations drops the one of its operand
       case Expression.Cast cast -> {
@@ -132,7 +147,7 @@ final class RecursiveCollations {
   }
 
   /** A column of the only item of {@code FROM}, when that is a subquery. */
-  private static Collation referenced(final Expression.ColumnRef reference, final SelectStatement select) {
+  private Collation referenced(final Expression.ColumnRef reference, final SelectStatement select) {
     if (select.from().size() != 1 || !(select.from().get(0) instanceof TableReference.Subquery subquery))
       return null;
     final List<Name> qualifier = reference.qualifier();
