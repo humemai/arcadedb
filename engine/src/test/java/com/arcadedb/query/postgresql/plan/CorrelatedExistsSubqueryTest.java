@@ -121,6 +121,19 @@ class CorrelatedExistsSubqueryTest extends TestHelper {
         .satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).as(e.getMessage()).isEqualTo("0A000"));
   }
 
+  /** What would make another answer than the rows that the equalities find is refused, with a LIMIT that is left out too. */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "SELECT 1 FROM b WHERE b.g = a.g ORDER BY count(*) LIMIT 1",
+      "SELECT 1 FROM b WHERE b.g = a.g ORDER BY count(*)",
+      "SELECT 1 + generate_series(1, 0) FROM b WHERE b.g = a.g LIMIT 1",
+      "SELECT 1 FROM b WHERE b.g = a.g LIMIT 9223372036854775808" })
+  void aSubqueryThatIsNotItsMatchingRowsIsRefused(final String subquery) {
+    final String statement = "SELECT x FROM a WHERE EXISTS (" + subquery + ") ORDER BY x";
+    assertThatThrownBy(() -> values(statement)).as(statement).satisfies(
+        e -> assertThat(PostgreSQLErrors.sqlState(e)).as(e.getMessage()).isIn("0A000", "22003"));
+  }
+
   private List<String> values(final String statement) {
     final List<String> values = new ArrayList<>();
     try (final ResultSet resultSet = database.query("postgresql", statement)) {

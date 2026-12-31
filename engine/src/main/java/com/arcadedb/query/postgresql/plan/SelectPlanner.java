@@ -67,6 +67,7 @@ import com.arcadedb.query.postgresql.eval.Parameters;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.Subquery;
 import com.arcadedb.query.postgresql.eval.SubqueryPlanner;
+import com.arcadedb.query.postgresql.eval.TableFunction;
 import com.arcadedb.query.postgresql.eval.TemporaryFiles;
 import com.arcadedb.query.postgresql.eval.ValueInput;
 import com.arcadedb.query.postgresql.eval.VectorDistance;
@@ -1820,18 +1821,21 @@ public class SelectPlanner {
 
     // a LIMIT of one or more leaves the answer as it is, since EXISTS asks for a first row only, and Django writes LIMIT 1 in every
     // EXISTS (fork issue #1078)
-    final boolean limited = select.limit() != null
-        && !(select.limit() instanceof Expression.IntegerLiteral literal && literal.value().signum() > 0);
+    // a number that is no bigint is refused by the planning of the LIMIT, so it is not left out unread
+    final boolean limited = select.limit() != null && !(select.limit() instanceof Expression.IntegerLiteral literal
+        && literal.value().signum() > 0 && literal.value().bitLength() < Long.SIZE);
     if (!select.groupBy().isEmpty() || select.having() != null || limited || select.offset() != null)
       throw new PostgreSQLFeatureNotSupportedException("A correlated EXISTS with GROUP BY, HAVING, LIMIT or OFFSET is not supported");
     if (!select.distinctOn().isEmpty())
       throw new PostgreSQLFeatureNotSupportedException("A correlated EXISTS with DISTINCT ON is not supported");
-    for (final SelectItem item : select.items())
-      if (item instanceof SelectItem.Projection projection && ExpressionCompiler.containsAggregate(projection.expression()))
-        throw new PostgreSQLFeatureNotSupportedException("A correlated EXISTS with an aggregate is not supported");
-    // an aggregate in a window that no call uses makes one row of the subquery too
-    if (select.windows().stream().flatMap(window -> keysOf(window).stream()).anyMatch(ExpressionCompiler::containsAggregate))
+    // one anywhere, in ORDER BY or a window that no call uses too, makes one row of the subquery whether or not a row matches
+    if (hasAggregate(select))
       throw new PostgreSQLFeatureNotSupportedException("A correlated EXISTS with an aggregate is not supported");
+    // the items are left out below, and a function that returns no row in them would leave the subquery without a row
+    if (select.items().stream()
+        .anyMatch(item -> item instanceof SelectItem.Projection projection && callsSetReturning(projection.expression())))
+      throw new PostgreSQLFeatureNotSupportedException("A correlated EXISTS with a set-returning function in its select list is not"
+          + " supported", "Write SELECT 1 in the EXISTS, and a function that returns rows in its FROM");
 
     // the residual terms, with each maximal expression of the subquery's side and of the outer side taken out as a column of a
     // combined row: the outer ones first, then the subquery's
@@ -3978,6 +3982,12 @@ public class SelectPlanner {
   }
 
   // ---- grouping ----
+
+  private static boolean callsSetReturning(final Expression expression) {
+    if (expression instanceof Expression.FunctionCall call && TableFunction.isSetReturning(call))
+      return true;
+    return ExpressionCompiler.children(expression).stream().anyMatch(SelectPlanner::callsSetReturning);
+  }
 
   private static boolean hasAggregate(final SelectStatement select) {
     for (final SelectItem item : select.items())
