@@ -19,10 +19,14 @@
 package com.arcadedb.query;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.utility.DedicatedThreadPool;
 
-import java.util.concurrent.Semaphore;
+import java.util.ArrayDeque;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -81,7 +85,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  * cores the width cannot make the runnable threads fit. So as many callers as there are cores hold a turn, and the others wait for
  * one. A caller hands its turn over between two batches of rows once it has had it for {@link #TURN_NANOS}, so a short statement
  * waits for turns, not for a long statement to end. The wait is bounded: a holder can depend on a waiter (a function that runs a
- * query on another thread and waits for it), so after {@link #MAX_WAIT_NANOS} a caller runs without a turn.
+ * query on another thread and waits for it), so after {@link #MAX_WAIT_NANOS} a caller runs without a turn. A statement that is
+ * terminated or past its deadline does not wait either: it runs on to its own check, which ends it.
  * <p>
  * <b>Operator note: concurrency ceiling.</b> Each producer occupies its thread for the whole
  * bucket scan whenever its consumer is slower (the common case), so the number of concurrently
@@ -119,18 +124,65 @@ public final class ParallelScanProducerPool extends DedicatedThreadPool {
   /** The threads that are in a {@link Share} now. */
   private final AtomicInteger        sharingCallers = new AtomicInteger();
   private final ThreadLocal<Share>   sharing        = new ThreadLocal<>();
-  private final Semaphore            turns          = new Semaphore(Math.max(1, autoSizeThreads(0)), true);
+  private final Turns                turns          = new Turns(Runtime.getRuntime().availableProcessors());
   private static final long          TURN_NANOS     = TimeUnit.MILLISECONDS.toNanos(20);
   private static final long          MAX_WAIT_NANOS = TimeUnit.SECONDS.toNanos(1);
+  /** The longest a waiter goes without looking at whether its statement is to end. */
+  private static final long          LOOK_NANOS     = TimeUnit.MILLISECONDS.toNanos(50);
+
+  /** Turns in the order they were asked for. A waiter keeps its place while it looks at its statement. */
+  private static final class Turns {
+    private final ArrayDeque<CompletableFuture<Void>> waiting = new ArrayDeque<>();
+    private       int                                 free;
+
+    private Turns(final int turns) {
+      free = turns;
+    }
+
+    /** {@code null} when the turn is the caller's at once, else what completes when it becomes the caller's. */
+    private synchronized CompletableFuture<Void> request() {
+      // NOBODY WAITS WHILE A TURN IS FREE: release() GIVES IT TO THE FIRST IN LINE
+      if (free > 0) {
+        free--;
+        return null;
+      }
+      final CompletableFuture<Void> turn = new CompletableFuture<>();
+      waiting.add(turn);
+      return turn;
+    }
+
+    /** Leaves the line: {@code false} when the turn has been given already, and is the caller's to release. */
+    private synchronized boolean withdraw(final CompletableFuture<Void> turn) {
+      return waiting.remove(turn);
+    }
+
+    private synchronized void release() {
+      final CompletableFuture<Void> next = waiting.poll();
+      if (next != null)
+        next.complete(null);
+      else
+        free++;
+    }
+
+    private synchronized boolean hasWaiting() {
+      return !waiting.isEmpty();
+    }
+
+    private synchronized int free() {
+      return free;
+    }
+  }
 
   /** The part of the width that one caller of blocking parallel work has, from {@link #share()} until it is closed. */
   public final class Share implements AutoCloseable {
-    private final int     width;
-    private final boolean counted;
-    private boolean       hasTurn;
-    private long          turnStart;
+    private final int       width;
+    private final boolean   counted;
+    private final WorkGuard guard;
+    private boolean         hasTurn;
+    private long            turnStart;
 
-    private Share() {
+    private Share(final WorkGuard guard) {
+      this.guard = guard;
       // A SHARE WITHIN A SHARE OF THE SAME THREAD IS NOT ANOTHER CALLER: THE OUTER ONE WAITS FOR IT
       counted = sharing.get() == null;
       final int callers;
@@ -146,12 +198,26 @@ public final class ParallelScanProducerPool extends DedicatedThreadPool {
     }
 
     private void takeTurn() {
-      try {
-        hasTurn = turns.tryAcquire(MAX_WAIT_NANOS, TimeUnit.NANOSECONDS);
-      } catch (final InterruptedException e) {
-        // THE WORK ITSELF LOOKS AT THE FLAG AND ENDS THE STATEMENT
-        Thread.currentThread().interrupt();
-      }
+      final CompletableFuture<Void> turn = turns.request();
+      if (turn == null)
+        hasTurn = true;
+      else
+        try {
+          final long end = System.nanoTime() + MAX_WAIT_NANOS;
+          for (long left = MAX_WAIT_NANOS; left > 0 && !turn.isDone() && !guard.isAbortDue(); left = end - System.nanoTime())
+            try {
+              turn.get(Math.min(left, LOOK_NANOS), TimeUnit.NANOSECONDS);
+            } catch (final TimeoutException e) {
+              // LOOK AT THE STATEMENT AGAIN
+            }
+        } catch (final InterruptedException e) {
+          // THE WORK ITSELF LOOKS AT THE FLAG AND ENDS THE STATEMENT
+          Thread.currentThread().interrupt();
+        } catch (final ExecutionException e) {
+          throw new IllegalStateException("A turn is never failed", e);
+        } finally {
+          hasTurn = !turns.withdraw(turn);
+        }
       turnStart = System.nanoTime();
     }
 
@@ -192,9 +258,18 @@ public final class ParallelScanProducerPool extends DedicatedThreadPool {
     return configured > 0 ? configured : 2 * autoSizeThreads(0);
   }
 
-  /** Counts the current thread as a caller of blocking parallel work until the result is closed, on the same thread. */
-  public Share share() {
-    return new Share();
+  /**
+   * Counts the current thread as a caller of blocking parallel work until the result is closed, on the same thread.
+   *
+   * @param guard of the statement the work is for: a wait for a turn ends when the statement is to end
+   */
+  public Share share(final WorkGuard guard) {
+    return new Share(guard);
+  }
+
+  /** The turns nobody holds. */
+  int getFreeTurns() {
+    return turns.free();
   }
 
   /**
@@ -202,7 +277,7 @@ public final class ParallelScanProducerPool extends DedicatedThreadPool {
    * had it long enough. Does nothing on a thread that holds no turn.
    */
   public void yieldTurn() {
-    if (!turns.hasQueuedThreads())
+    if (!turns.hasWaiting())
       return;
     final Share share = sharing.get();
     if (share != null && share.hasTurn && System.nanoTime() - share.turnStart >= TURN_NANOS) {

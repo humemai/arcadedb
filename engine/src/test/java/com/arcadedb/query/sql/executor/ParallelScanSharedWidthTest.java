@@ -65,7 +65,7 @@ class ParallelScanSharedWidthTest extends TestHelper {
     final CountDownLatch held = new CountDownLatch(count);
     for (int i = 0; i < count; i++) {
       final Thread other = new Thread(() -> {
-        try (final ParallelScanProducerPool.Share ignored = pool.share()) {
+        try (final ParallelScanProducerPool.Share ignored = pool.share(WorkGuard.forCommandDeadline(null))) {
           held.countDown();
           release.await();
         } catch (final InterruptedException e) {
@@ -79,7 +79,7 @@ class ParallelScanSharedWidthTest extends TestHelper {
   }
 
   private int widthNow() {
-    try (final ParallelScanProducerPool.Share share = pool.share()) {
+    try (final ParallelScanProducerPool.Share share = pool.share(WorkGuard.forCommandDeadline(null))) {
       return share.width();
     }
   }
@@ -127,8 +127,8 @@ class ParallelScanSharedWidthTest extends TestHelper {
 
   @Test
   void workInsideOtherWorkIsNotAnotherCaller() {
-    try (final ParallelScanProducerPool.Share outer = pool.share()) {
-      try (final ParallelScanProducerPool.Share inner = pool.share()) {
+    try (final ParallelScanProducerPool.Share outer = pool.share(WorkGuard.forCommandDeadline(null))) {
+      try (final ParallelScanProducerPool.Share inner = pool.share(WorkGuard.forCommandDeadline(null))) {
         assertThat(inner.width()).isEqualTo(outer.width()).isEqualTo(pool.getScanWidth());
         assertThat(pool.getSharingCallers()).isEqualTo(1);
       }

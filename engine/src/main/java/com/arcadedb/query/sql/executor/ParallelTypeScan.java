@@ -889,21 +889,22 @@ final class ParallelTypeScan {
                 throw new CommandExecutionException("Parallel aggregation of type '" + typeName + "' interrupted");
               throw new CancellationException();
             }
-            if (onCaller)
+            if (onCaller) {
               onWait.run();
+              // BEFORE THE ROWS, NOT AFTER THEM: AFTER THE LAST BATCH THERE IS NO WORK LEFT TO WAIT A TURN FOR
+              ParallelScanProducerPool.getInstance().yieldTurn();
+            }
             for (final Result row : batch) {
               workerContext.setVariable("current", row);
               sink.accept(partial, row, unitPosition | ordinal++, workerContext);
             }
-            if (onCaller)
-              ParallelScanProducerPool.getInstance().yieldTurn();
           }
         } finally {
           chargeProfile(unit, step, workerContext);
           step.close();
         }
       }
-    }, onWait);
+    }, onWait, WorkGuard.forCommandDeadline(context));
   }
 
   /** One run of the work {@link #runAssisted} shares between the caller and the pool. */
@@ -920,15 +921,16 @@ final class ParallelTypeScan {
    * never waited for: there is nothing left for it, and under a pool saturated by the parked producers of result sets
    * left open the wait could last their whole abandonment timeout (#8594). A failed run cancels the others and is
    * rethrown as it was thrown when it is unchecked. Callers that run at the same time share the threads, so there can
-   * be fewer helpers than asked for, or none (fork issue #962, {@link ParallelScanProducerPool#share()}).
+   * be fewer helpers than asked for, or none (fork issue #962, {@link ParallelScanProducerPool#share}).
    *
    * @param what   what runs, the subject of a message
    * @param bound  the scan to whose database and user a helper binds its thread, {@code null} for work that reads nothing of it
    * @param onWait called on the caller's thread about every 50ms while it waits for the helpers
+   * @param guard  of the statement the work is for: a caller beyond the cores waits for a turn only while it is to go on
    */
   private static <T> List<T> runAssisted(final String what, final ParallelTypeScan bound, final int wanted,
-      final AssistedRun<T> body, final Runnable onWait) {
-    try (final ParallelScanProducerPool.Share share = ParallelScanProducerPool.getInstance().share()) {
+      final AssistedRun<T> body, final Runnable onWait, final WorkGuard guard) {
+    try (final ParallelScanProducerPool.Share share = ParallelScanProducerPool.getInstance().share(guard)) {
       final int helpers = Math.min(wanted, share.width() - 1);
       if (bound != null)
         bound.lastRunWorkers = helpers + 1;
@@ -1038,13 +1040,13 @@ final class ParallelTypeScan {
     runAssisted(what, bound, Math.min(Math.min(tasks.size(), threads), ParallelScanProducerPool.getInstance().getScanWidth()) - 1, onCaller -> {
       int i;
       while ((i = nextTask.getAndIncrement()) < tasks.size()) {
-        tasks.get(i).run();
         if (onCaller)
           ParallelScanProducerPool.getInstance().yieldTurn();
+        tasks.get(i).run();
       }
       return null;
     }, () -> {
-    });
+    }, WorkGuard.forCommandDeadline(null));
   }
 
   /** {@link #run(String, List, boolean)} for tasks that read the database: a helper is bound to it as the caller, as the workers of a scan are. */

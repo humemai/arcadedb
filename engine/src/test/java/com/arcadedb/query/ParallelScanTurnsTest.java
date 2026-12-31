@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query;
 
+import com.arcadedb.query.sql.executor.WorkGuard;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -34,6 +35,10 @@ class ParallelScanTurnsTest {
   private final ParallelScanProducerPool pool  = ParallelScanProducerPool.getInstance();
   private final int                      cores = Runtime.getRuntime().availableProcessors();
 
+  private ParallelScanProducerPool.Share share() {
+    return pool.share(WorkGuard.forCommandDeadline(null));
+  }
+
   @Test
   @Timeout(60)
   void aWaitingCallerGetsATurnWhenAHolderYields() throws Exception {
@@ -42,7 +47,7 @@ class ParallelScanTurnsTest {
     final List<Thread> holders = new ArrayList<>();
     for (int i = 0; i < cores; i++) {
       final Thread holder = new Thread(() -> {
-        try (final ParallelScanProducerPool.Share share = pool.share()) {
+        try (final ParallelScanProducerPool.Share share = share()) {
           held.countDown();
           while (!stop.get())
             pool.yieldTurn();
@@ -55,7 +60,7 @@ class ParallelScanTurnsTest {
       assertThat(held.await(30, TimeUnit.SECONDS)).isTrue();
       for (int i = 0; i < 5; i++) {
         final long start = System.nanoTime();
-        try (final ParallelScanProducerPool.Share share = pool.share()) {
+        try (final ParallelScanProducerPool.Share share = share()) {
           // FAR UNDER THE BOUND OF THE WAIT, SO A HOLDER HANDED ITS TURN OVER
           assertThat(System.nanoTime() - start).isLessThan(TimeUnit.MILLISECONDS.toNanos(900));
         }
@@ -75,7 +80,7 @@ class ParallelScanTurnsTest {
     final List<Thread> holders = new ArrayList<>();
     for (int i = 0; i < cores; i++) {
       final Thread holder = new Thread(() -> {
-        try (final ParallelScanProducerPool.Share share = pool.share()) {
+        try (final ParallelScanProducerPool.Share share = share()) {
           held.countDown();
           release.await();
         } catch (final InterruptedException e) {
@@ -87,10 +92,19 @@ class ParallelScanTurnsTest {
     }
     try {
       assertThat(held.await(30, TimeUnit.SECONDS)).isTrue();
-      try (final ParallelScanProducerPool.Share share = pool.share()) {
+      assertThat(pool.getFreeTurns()).isZero();
+      // A STATEMENT PAST ITS DEADLINE DOES NOT WAIT: ITS WORK ENDS IT
+      final long late = System.nanoTime();
+      try (final ParallelScanProducerPool.Share share = pool.share(
+          WorkGuard.forDeadline("the test", System.currentTimeMillis() - 1))) {
+        assertThat(System.nanoTime() - late).isLessThan(TimeUnit.MILLISECONDS.toNanos(900));
+      }
+      final long start = System.nanoTime();
+      try (final ParallelScanProducerPool.Share share = share()) {
+        assertThat(System.nanoTime() - start).isBetween(TimeUnit.MILLISECONDS.toNanos(900), TimeUnit.SECONDS.toNanos(10));
         assertThat(share.width()).isEqualTo(1);
         // A SHARE WITHIN A SHARE DOES NOT WAIT AGAIN
-        try (final ParallelScanProducerPool.Share inner = pool.share()) {
+        try (final ParallelScanProducerPool.Share inner = share()) {
           assertThat(inner.width()).isEqualTo(1);
         }
       }
@@ -100,7 +114,9 @@ class ParallelScanTurnsTest {
         holder.join();
     }
     assertThat(pool.getSharingCallers()).isZero();
-    try (final ParallelScanProducerPool.Share share = pool.share()) {
+    // NEITHER OF THE TWO THAT GAVE UP LEFT A TURN TAKEN OR A PLACE IN THE LINE
+    assertThat(pool.getFreeTurns()).isEqualTo(cores);
+    try (final ParallelScanProducerPool.Share share = share()) {
       assertThat(share.width()).isEqualTo(pool.getScanWidth());
     }
   }
