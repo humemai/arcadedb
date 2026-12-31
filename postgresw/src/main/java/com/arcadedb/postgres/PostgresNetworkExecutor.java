@@ -2793,7 +2793,8 @@ public class PostgresNetworkExecutor extends Thread {
     // name, in an INSERT - goes to the engine like any other (issue #10695)
     // A probe this catalog cannot evaluate is refused like a declined catalog query, not answered with no row: PostgreSQL answers
     // a FROM-less SELECT with exactly one row or an error (issue #10883)
-    final PostgresCatalog.Answer probe = PostgresCatalog.resolveProbe(query, database, userName, sessionSettings, catalogParameters);
+    final PostgresCatalog.Answer probe = PostgresCatalog.resolveProbeForStatement(query, database, userName, sessionSettings,
+        PostgresQueryLanguages.POSTGRESQL.equals(language), catalogParameters);
     if (probe == PostgresCatalog.DECLINED) {
       if (PostgresQueryLanguages.POSTGRESQL.equals(language) && PostgresCatalog.callsSequenceFunction(query))
         return null;
@@ -5875,6 +5876,10 @@ public class PostgresNetworkExecutor extends Thread {
     return new PostgresSessionSettings.Assignment(paramName, value, local);
   }
 
+  private static final Pattern READ_WRITE_MODE = Pattern.compile("\\bREAD\\s+WRITE\\b", Pattern.CASE_INSENSITIVE);
+  private static final Pattern SET_TRANSACTION = Pattern.compile("\\s*SET\\s+TRANSACTION\\s+([A-Za-z,\\s]+?)[\\s;]*",
+      Pattern.CASE_INSENSITIVE);
+
   /**
    * {@link #resolveSetCommand(String)} for a statement of a language. A {@code search_path} of the {@code postgresql} language is
    * kept as it is written, because which of its names are quoted says how PostgreSQL reads them and shows them.
@@ -5884,6 +5889,21 @@ public class PostgresNetworkExecutor extends Thread {
       final SearchPath.Assignment path = SearchPath.parse(query);
       if (path != null)
         return new PostgresSessionSettings.Assignment(PostgresSessionSettings.SEARCH_PATH, path.value(), path.local());
+      // SET TRANSACTION ... READ ONLY keeps the open block from writing, as BEGIN READ ONLY does (fork issue #236)
+      final Matcher modes = SET_TRANSACTION.matcher(query);
+      if (modes.matches()) {
+        final PostgresTransactionStatement begin = PostgresTransactionStatement.parseOfLanguage(
+            "BEGIN " + modes.group(1).toUpperCase(Locale.ENGLISH));
+        final boolean asksReadWrite = READ_WRITE_MODE.matcher(modes.group(1)).find();
+        // a level this server refuses must not be dropped for the READ WRITE beside it
+        if (begin != null && asksReadWrite)
+          begin.checkSupported();
+        final boolean readWrite = begin != null && !begin.readOnly && asksReadWrite;
+        if (begin != null && (begin.readOnly || readWrite))
+          return new PostgresSessionSettings.Assignment(
+              readWrite ? PostgresSessionSettings.READ_WRITE_BLOCK : PostgresSessionSettings.READ_ONLY_BLOCK,
+              begin.isolation == null ? null : begin.isolation.name().replace('_', ' ').toLowerCase(Locale.ENGLISH), false);
+      }
     }
     return resolveSetCommand(query);
   }
@@ -6306,6 +6326,11 @@ public class PostgresNetworkExecutor extends Thread {
       sessionSettings.setCurrentSchema(database.getName());
       sessionSettings.setIsolationLevels(this::currentIsolationLevel, database::getTransactionIsolationLevel);
       sessionSettings.onBlockIsolation(this::setBlockIsolation);
+      sessionSettings.onReadOnlyBlock(() -> {
+        // with no block open PostgreSQL warns and changes nothing
+        if (explicitTransactionStarted && database.isTransactionActive())
+          markReadOnlyBlock();
+      });
       // The user and the database are known now: what the startup packet asked for about them is decided, as PostgreSQL does
       // after the login
       sessionSettings.checkStartupRequests();

@@ -251,6 +251,25 @@ final class PostgresCatalogRowSets {
     return d == Math.rint(d) && !Double.isInfinite(d) && Math.abs(d) < 9.0E15 ? (Object) (long) d : (Object) d;
   }
 
+  /**
+   * Integers and decimals compare exactly: a double cannot tell neighbouring bigint values apart, nor the sums of them.
+   */
+  static int compareNumbers(final Number left, final Number right) {
+    if (isIntegral(left) && isIntegral(right))
+      return Long.compare(left.longValue(), right.longValue());
+    if (isExact(left) && isExact(right))
+      return new BigDecimal(left.toString()).compareTo(new BigDecimal(right.toString()));
+    return Double.compare(left.doubleValue(), right.doubleValue());
+  }
+
+  private static boolean isIntegral(final Number number) {
+    return number instanceof Long || number instanceof Integer || number instanceof Short || number instanceof Byte;
+  }
+
+  private static boolean isExact(final Number number) {
+    return isIntegral(number) || number instanceof BigDecimal || number instanceof BigInteger;
+  }
+
   @SuppressWarnings({ "unchecked", "rawtypes" })
   static int compareValues(final Object left, final Object right) {
     if (left == null && right == null)
@@ -261,7 +280,7 @@ final class PostgresCatalogRowSets {
     if (right == null)
       return -1;
     if (left instanceof Number l && right instanceof Number r)
-      return Double.compare(l.doubleValue(), r.doubleValue());
+      return compareNumbers(l, r);
     if (left instanceof Comparable && left.getClass() == right.getClass())
       return ((Comparable) left).compareTo(right);
     return String.valueOf(left).compareTo(String.valueOf(right));

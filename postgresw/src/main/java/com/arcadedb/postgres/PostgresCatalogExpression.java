@@ -80,6 +80,65 @@ abstract class PostgresCatalogExpression {
   /** The function that {@code conkey::text} and {@code confkey::text} stand for: the array as PostgreSQL prints it, {@code {1,2}}. */
   static final String KEYS_AS_TEXT = "::keys_text";
 
+  private static final Pattern INTEGER = Pattern.compile("-?\\d{1,19}");
+
+  /**
+   * The elements of an array of integers written as PostgreSQL prints it, {@code {1,2}}, or null for any other value, which
+   * includes one with a number outside the range of the element type.
+   */
+  private static List<Object> integerArray(final Object value, final String elementType) {
+    if (!(value instanceof String text) || !text.startsWith("{") || !text.endsWith("}"))
+      return null;
+    final long minimum;
+    final long maximum;
+    switch (elementType) {
+      case "int2", "smallint" -> {
+        minimum = Short.MIN_VALUE;
+        maximum = Short.MAX_VALUE;
+      }
+      case "int", "int4", "integer" -> {
+        minimum = Integer.MIN_VALUE;
+        maximum = Integer.MAX_VALUE;
+      }
+      // unsigned 32-bit
+      case "oid" -> {
+        minimum = 0;
+        maximum = 0xFFFF_FFFFL;
+      }
+      case "int8", "bigint" -> {
+        minimum = Long.MIN_VALUE;
+        maximum = Long.MAX_VALUE;
+      }
+      default -> {
+        return null;
+      }
+    }
+    final List<Object> elements = new ArrayList<>();
+    if (text.length() > 2)
+      // one element at a time: a pattern that repeats a group overflows the stack on thousands of OIDs
+      for (final String element : text.substring(1, text.length() - 1).split(",", -1)) {
+        if ("NULL".equals(element)) {
+          elements.add(null);
+          continue;
+        }
+        if (!INTEGER.matcher(element).matches())
+          return null;
+        final long number;
+        try {
+          number = Long.parseLong(element);
+        } catch (final NumberFormatException e) {
+          return null;
+        }
+        if (number < minimum || number > maximum)
+          return null;
+        elements.add(number == (int) number ? (Object) (int) number : number);
+      }
+    return elements;
+  }
+
+  /** The columns of the catalog of the type {@code name}: {@code relname}, {@code typname} and their kind. */
+  private static final Pattern NAME_COLUMN = Pattern.compile("[a-z]{3,}name");
+
   /** Whether {@code operand::castType} is the text of the key columns of a constraint, the one cast that changes a value. */
   private static boolean isKeyArray(final String castType, final PostgresCatalogExpression operand) {
     return "text".equals(castType) && operand instanceof ColumnReference reference
@@ -363,6 +422,14 @@ abstract class PostgresCatalogExpression {
     }
   }
 
+  /**
+   * This expression where {@code ANY}, {@code ALL} and {@code unnest} read an array: an integer array literal is its elements
+   * there, and stays the text it was written as everywhere else.
+   */
+  final PostgresCatalogExpression asArray() {
+    return this instanceof Literal literal && literal.elements != null && !chainedCast ? new Literal(literal.elements) : this;
+  }
+
   final boolean isUncast() {
     return castType == null;
   }
@@ -507,10 +574,17 @@ abstract class PostgresCatalogExpression {
   // ---------------------------------------------------------------- nodes
 
   private static class Literal extends PostgresCatalogExpression {
-    private final Object value;
+    private final Object       value;
+    /** Those of an integer array written as text, for where an array is read, else null. See {@link #asArray}. */
+    private final List<Object> elements;
 
     Literal(final Object value) {
+      this(value, null);
+    }
+
+    Literal(final Object value, final List<Object> elements) {
       this.value = value;
+      this.elements = elements;
       if (value instanceof String text)
         weigh(text.length() / CHARACTERS_PER_NODE);
     }
@@ -1357,7 +1431,7 @@ abstract class PostgresCatalogExpression {
 
       final int comparison;
       if (l instanceof Number ln && r instanceof Number rn)
-        comparison = Double.compare(ln.doubleValue(), rn.doubleValue());
+        comparison = PostgresCatalogRowSets.compareNumbers(ln, rn);
       else if (l instanceof Boolean || r instanceof Boolean)
         comparison = Boolean.compare(truth(l), truth(r));
       else
@@ -1730,6 +1804,33 @@ abstract class PostgresCatalogExpression {
     }
   }
 
+  /** {@code x IS [NOT] TRUE | FALSE}, which is never NULL. */
+  private static class IsBoolean extends PostgresCatalogExpression {
+    private final PostgresCatalogExpression operand;
+    private final Boolean                   expected;
+    private final boolean                   negated;
+
+    IsBoolean(final PostgresCatalogExpression operand, final Boolean expected, final boolean negated) {
+      this.operand = operand;
+      this.expected = expected;
+      this.negated = negated;
+      adopt(operand);
+    }
+
+    @Override
+    void collectColumns(final Columns columns) {
+      operand.collectColumns(columns);
+    }
+
+    @Override
+    Object evaluate(final Resolver resolver) {
+      final Object value = operand.evaluate(resolver);
+      if (value != null && !(value instanceof Boolean))
+        return UNKNOWN;
+      return negated != expected.equals(value);
+    }
+  }
+
   private static class Case extends PostgresCatalogExpression {
     private final PostgresCatalogExpression       operand;
     private final List<PostgresCatalogExpression> conditions;
@@ -1811,6 +1912,18 @@ abstract class PostgresCatalogExpression {
       // A NULL operand or an empty probe row still requires a valid integer subscript.
       if ((value == null || position == null) && !index.canBind(ArgumentKind.DIMENSION, resolver::acceptsColumnArgument))
         return UNKNOWN;
+      // a column of the type name, such as typname, subscripts to its characters from 0: pg_dump tells an array type by it.
+      // NULL with a NULL name or subscript, as the row that only tells the types of the columns has
+      if ((value == null || value instanceof String) && operand instanceof ColumnReference column
+          && NAME_COLUMN.matcher(column.name).matches()) {
+        if (value == null || position == null)
+          return null;
+        // a subscript is an int4, which a longer number is not cut to
+        if (!(position instanceof Number at) || at.longValue() != at.intValue())
+          return UNKNOWN;
+        final String text = (String) value;
+        return at.intValue() < 0 || at.intValue() >= text.length() ? null : text.substring(at.intValue(), at.intValue() + 1);
+      }
       if (value == null) {
         final boolean array = operand.projectsArray(resolver::acceptsColumnArgument);
         return array ? null : UNKNOWN;
@@ -1970,10 +2083,15 @@ abstract class PostgresCatalogExpression {
         if (token.isKeyword("IS")) {
           ++position;
           final boolean negated = skipKeyword("NOT");
-          if (!skipKeyword("NULL"))
-            // IS TRUE / IS DISTINCT FROM and friends are outside the slice.
+          if (skipKeyword("NULL"))
+            left = new IsNull(left, negated);
+          else if (skipKeyword("TRUE"))
+            left = new IsBoolean(left, Boolean.TRUE, negated);
+          else if (skipKeyword("FALSE"))
+            left = new IsBoolean(left, Boolean.FALSE, negated);
+          else
+            // IS DISTINCT FROM and friends are outside the slice.
             return null;
-          left = new IsNull(left, negated);
         } else {
           final boolean negated = token.isKeyword("NOT") && lookaheadIsKeyword(1, "IN", "LIKE", "ILIKE");
           if (negated)
@@ -2067,7 +2185,7 @@ abstract class PostgresCatalogExpression {
         if (array == null || !skipSymbol(")"))
           return null;
       }
-      return new Quantified(operator.text, all, operand, array);
+      return new Quantified(operator.text, all, operand, array.asArray());
     }
 
     private boolean lookaheadIsKeyword(final int offset, final String... keywords) {
@@ -2167,8 +2285,14 @@ abstract class PostgresCatalogExpression {
             operand = new FunctionCall(castType, List.of(operand));
           else if (isKeyArray(castType, operand))
             operand = new FunctionCall(KEYS_AS_TEXT, List.of(operand));
-          else
+          else {
+            if ("[]".equals(castType) && operand instanceof Literal literal && literal.isUncast()) {
+              final List<Object> integers = integerArray(literal.value, elementType());
+              if (integers != null)
+                operand = new Literal(literal.value, integers);
+            }
             operand.recordCast(castType);
+          }
         } else if (token != null && token.isSymbol("[")) {
           ++position;
           final PostgresCatalogExpression index = parseExpression();
@@ -2185,6 +2309,11 @@ abstract class PostgresCatalogExpression {
       }
     }
 
+    /** The element type of the array type just consumed, {@code name[]}. */
+    private String elementType() {
+      return position < 3 ? "" : tokens.get(position - 3).text.toLowerCase(Locale.ENGLISH);
+    }
+
     /**
      * Consumes a type name after {@code ::}, including {@code varchar(10)} and {@code text[]}.
      *
@@ -2194,7 +2323,9 @@ abstract class PostgresCatalogExpression {
      */
     private String skipCastType() {
       final PostgresCatalogToken token = peek();
-      if (token == null || token.type != PostgresCatalogToken.Type.IDENTIFIER)
+      // "char", the one-byte type pg_dump casts to, is a quoted name
+      if (token == null || token.type != PostgresCatalogToken.Type.IDENTIFIER
+          && !(token.type == PostgresCatalogToken.Type.QUOTED_IDENTIFIER && "char".equals(token.text)))
         return null;
       ++position;
 
@@ -2409,7 +2540,7 @@ abstract class PostgresCatalogExpression {
 
         final SetReturning expansion = switch (functionName) {
           case "_pg_expandarray" -> arguments.size() == 1 ? new ExpandArray(arguments.get(0)) : null;
-          case "unnest" -> arguments.size() == 1 ? new Unnest(arguments.get(0)) : null;
+          case "unnest" -> arguments.size() == 1 ? new Unnest(arguments.get(0).asArray()) : null;
           case "generate_subscripts" -> arguments.size() == 2 ? new GenerateSubscripts(arguments.get(0), arguments.get(1)) : null;
           default -> null;
         };

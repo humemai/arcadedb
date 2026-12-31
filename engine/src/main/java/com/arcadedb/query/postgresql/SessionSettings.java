@@ -188,6 +188,12 @@ public final class SessionSettings {
     return value;
   }
 
+  /** The value of the setting in the session of the statement, {@code null} where there is no session or no such setting. */
+  public static String valueInSession(final String name) {
+    final Function<String, String> settings = SESSION.get();
+    return settings == null ? null : settings.apply(name);
+  }
+
   /**
    * {@code current_setting(name, missing_ok)}: the value of the setting, and for a name that no setting has {@code NULL} when
    * {@code missingOk}, else SQLSTATE {@code 42704} as in PostgreSQL.

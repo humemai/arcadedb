@@ -668,7 +668,7 @@ public class PostgresTypeCatalog {
    * which TOAST may compress and move out of line; {@code m} for numeric, the one variable-width type
    * PostgreSQL keeps in the main table and only compresses.
    */
-  private static String storage(final PostgresType type) {
+  static String storage(final PostgresType type) {
     if (type == PostgresType.NUMERIC)
       return "m";
     if (type == PostgresType.INT2VECTOR)
@@ -683,7 +683,7 @@ public class PostgresTypeCatalog {
    * ({@code Catalog.pm}, {@code GenerateArrayTypes}) - so {@code _int8} and {@code _float8} are {@code d}
    * while every other array is {@code i}.
    */
-  private static String align(final PostgresType type) {
+  static String align(final PostgresType type) {
     if (type.isArrayType()) {
       final PostgresType element = PostgresType.byCode(type.elementCode);
       return element != null && "d".equals(align(element)) ? "d" : "i";

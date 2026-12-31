@@ -25,6 +25,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -43,6 +44,16 @@ import static org.assertj.core.api.Assertions.assertThat;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 class PostgresCatalogExpressionTest {
+
+  // fork issue #991: ORDER BY, min and max tell apart what a double cannot
+  @Test
+  void integersAndDecimalsSortExactly() {
+    assertThat(PostgresCatalogRowSets.compareValues(9007199254740993L, 9007199254740992L)).isPositive();
+    assertThat(PostgresCatalogRowSets.compareValues(new BigDecimal("18014398509481985"), new BigDecimal("18014398509481984")))
+        .isPositive();
+    assertThat(PostgresCatalogRowSets.compareValues(new BigDecimal("9007199254740993"), 9007199254740992L)).isPositive();
+    assertThat(PostgresCatalogRowSets.compareValues(2, 2.5)).isNegative();
+  }
 
   /** A row of made-up catalog columns, plus the session functions the evaluator delegates. */
   private static class TestResolver implements PostgresCatalogExpression.Resolver {
@@ -132,8 +143,8 @@ class PostgresCatalogExpressionTest {
     assertThat(evaluate("description IS NOT NULL")).isEqualTo(Boolean.FALSE);
     assertThat(evaluate("relname IS NOT NULL")).isEqualTo(Boolean.TRUE);
     assertThat(evaluate("nosuchcolumn IS NULL")).isSameAs(PostgresCatalogExpression.UNKNOWN);
-    // IS TRUE and IS DISTINCT FROM are outside the slice, and are declined rather than approximated.
-    assertThat(parses("attnotnull IS TRUE")).isFalse();
+    // IS DISTINCT FROM is outside the slice, and is declined rather than approximated.
+    assertThat(parses("attnum IS DISTINCT FROM 1")).isFalse();
   }
 
   // ---------------------------------------------------------------- three-valued logic
@@ -331,7 +342,8 @@ class PostgresCatalogExpressionTest {
     assertThat(evaluate("relname::text[]")).isEqualTo("Article");
     assertThat(evaluate("(current_schemas(true))[1]")).isEqualTo("mydb");
     assertThat(evaluate("(current_schemas(true))[9]")).isNull();
-    assertThat(evaluate("relname[1]")).isSameAs(PostgresCatalogExpression.UNKNOWN);
+    // a name subscripts to its characters from 0, as in PostgreSQL
+    assertThat(evaluate("relname[1]")).isEqualTo("r");
   }
 
   @Test

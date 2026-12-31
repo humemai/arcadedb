@@ -763,6 +763,15 @@ class PostgresCatalogColumnsTest {
       references("pg_default_acl.defaclrole", "pg_roles", NEVER);
       references("pg_default_acl.defaclnamespace", "pg_namespace", ALWAYS);
       references("pg_foreign_table.ftrelid", "pg_class", NEVER);
+      // relations that never hold a row (fork issue #991)
+      references("pg_init_privs.classoid", "pg_class", NEVER);
+      references("pg_init_privs.objoid", "pg_class", NEVER);
+      references("pg_partitioned_table.partrelid", "pg_class", NEVER);
+      references("pg_partitioned_table.partcollation", "pg_collation", NEVER);
+      references("pg_seclabels.classoid", "pg_class", NEVER);
+      references("pg_seclabels.objoid", "pg_class", NEVER);
+      references("pg_seclabels.objnamespace", "pg_namespace", NEVER);
+      notChecked("pg_transform.trflang", "pg_language is listed to the postgresql language alone, and no transform has a row");
       references("pg_event_trigger.evtowner", "pg_roles", NEVER);
       references("pg_foreign_data_wrapper.fdwowner", "pg_roles", NEVER);
       references("pg_foreign_server.srvowner", "pg_roles", NEVER);
