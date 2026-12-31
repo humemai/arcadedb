@@ -1818,7 +1818,11 @@ public class SelectPlanner {
     if (outerKeys.isEmpty() && residual.isEmpty())
       return null;
 
-    if (!select.groupBy().isEmpty() || select.having() != null || select.limit() != null || select.offset() != null)
+    // a LIMIT of one or more leaves the answer as it is, since EXISTS asks for a first row only, and Django writes LIMIT 1 in every
+    // EXISTS (fork issue #1078)
+    final boolean limited = select.limit() != null
+        && !(select.limit() instanceof Expression.IntegerLiteral literal && literal.value().signum() > 0);
+    if (!select.groupBy().isEmpty() || select.having() != null || limited || select.offset() != null)
       throw new PostgreSQLFeatureNotSupportedException("A correlated EXISTS with GROUP BY, HAVING, LIMIT or OFFSET is not supported");
     if (!select.distinctOn().isEmpty())
       throw new PostgreSQLFeatureNotSupportedException("A correlated EXISTS with DISTINCT ON is not supported");
