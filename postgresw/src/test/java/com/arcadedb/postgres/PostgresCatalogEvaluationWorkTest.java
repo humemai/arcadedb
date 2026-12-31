@@ -91,13 +91,6 @@ class PostgresCatalogEvaluationWorkTest {
     stopwatch.assertGaveUpWithin(30_000, "the work of a wide statement over many rows, charged as it is spent");
   }
 
-  // ---------------------------------------------------------------- arrays built for every row
-
-  @Test
-  void anArrayRemoveIsChargedForEveryArrayItCopies() {
-    assertRefused("select array_remove('{" + list(LONGER_LIST).replace(" ", "") + "}'::int[], 1) from pg_database d, generate_series(1, 100) as g(n)");
-  }
-
   // ---------------------------------------------------------------- conditions of a join
 
   @Test

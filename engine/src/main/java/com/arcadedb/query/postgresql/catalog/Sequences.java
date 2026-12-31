@@ -85,6 +85,8 @@ public final class Sequences {
   private static final int     ATTEMPTS  = 10;
   /** The largest value of the sequence that became the counter of a column ({@link #toCounter}); the counter of a serial has none. */
   private static final String  OWN_MAXIMUM = "own_maximum";
+  /** The largest value that the sequence of a {@code serial} column was made with, kept once the column changes its type. */
+  private static final String  DECLARED_MAXIMUM = "declared_maximum";
 
   /** By database path: held while a counter is read and committed. */
   private static final ConcurrentHashMap<String, ReentrantLock> LOCKS    = new ConcurrentHashMap<>();
@@ -154,7 +156,8 @@ public final class Sequences {
     final String own = counter.getString(SEQTYPE);
     // a sequence that became the counter keeps its own largest value, whatever the column it fills holds
     final Long ownMaximum = counter.getLong(OWN_MAXIMUM);
-    final long maximum = ownMaximum != null ? ownMaximum : counter.getLong(MAXIMUM);
+    final Long declared = counter.getLong(DECLARED_MAXIMUM);
+    final long maximum = ownMaximum != null ? ownMaximum : declared != null ? declared : counter.getLong(MAXIMUM);
     // the range, not the column: a serial column that is widened keeps the type of its sequence, an identity one raises the range
     final String type = own != null ? own : maximum <= Short.MAX_VALUE ? "smallint" : maximum <= Integer.MAX_VALUE ? "integer" : "bigint";
     final long start = startOf(counter);
@@ -233,6 +236,7 @@ public final class Sequences {
       Named.write(counter, new Named(was.key(), was.name(), was.type(), was.start(), was.increment(), was.minimum(), was.maximum(),
           was.cycle(), last == 0 ? was.start() : last, last != 0));
       counter.remove(OWN_MAXIMUM);
+      counter.remove(DECLARED_MAXIMUM);
       counter.remove("table_name");
       counter.remove("column_name");
       counter.save();
@@ -252,6 +256,8 @@ public final class Sequences {
       final MutableDocument counter = counter(database, key).modify();
       previous[0] = counter.getLong(MAXIMUM);
       final Long own = counter.getLong(OWN_MAXIMUM);
+      if (!raise && counter.getLong(DECLARED_MAXIMUM) == null)
+        counter.set(DECLARED_MAXIMUM, previous[0]);
       counter.set(MAXIMUM, raise ? maximum : Math.min(maximum, own == null ? previous[0] : own)).save();
     });
     return previous[0];

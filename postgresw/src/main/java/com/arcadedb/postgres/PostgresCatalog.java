@@ -79,7 +79,6 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
@@ -87,6 +86,7 @@ import java.util.TreeSet;
 import java.util.logging.Level;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.IntStream;
 
 import static com.arcadedb.postgres.PostgresCatalogRowSets.aggregateOf;
 import static com.arcadedb.postgres.PostgresCatalogRowSets.combine;
@@ -2243,6 +2243,8 @@ public class PostgresCatalog {
     final Object[] constants = new Object[arguments.size()];
     final List<Integer> dependent = new ArrayList<>();
     for (int i = 0; i < arguments.size(); i++) {
+      if (unnest)
+        arguments.set(i, arguments.get(i).asArray());
       final PostgresCatalogExpression argument = arguments.get(i);
       final ArgumentKind kind = unnest ? ArgumentKind.ARRAY : !subscripts ? ArgumentKind.INTEGER
           : i == 0 ? ArgumentKind.SUBSCRIPT_ARRAY : ArgumentKind.DIMENSION;
@@ -5720,10 +5722,15 @@ public class PostgresCatalog {
           return nulled != null && nulled[i] ? null : columns.get(name);
         }
       }
-      if (systemColumn && from.size() == 1) {
-        final Object oid = tableOid(0);
-        if (oid != PostgresCatalogExpression.UNKNOWN)
-          return oid;
+      if (systemColumn) {
+        // a derived table and a table function have no such column, so one relation beside them is its only source
+        final int[] relations = IntStream.range(0, from.size())
+            .filter(i -> from.get(i).derived == null && from.get(i).function == null).toArray();
+        if (relations.length == 1) {
+          final Object oid = tableOid(relations[0]);
+          if (oid != PostgresCatalogExpression.UNKNOWN)
+            return oid;
+        }
       }
       return outer != null ? outer.column(null, name) : PostgresCatalogExpression.UNKNOWN;
     }
@@ -5885,13 +5892,9 @@ public class PostgresCatalog {
             PostgresCatalogExpression.UNKNOWN : arguments.get(0) == null ? null :
             PostgresCatalogIndexes.quoteIdentifier(PostgresCatalogExpression.asString(arguments.get(0)));
         case "array_to_string" -> arrayToString(arguments);
-        // array_remove(array, element): NULL for a NULL array, as pg_class.reloptions is
-        case "array_remove" -> arguments.size() != 2 || arguments.contains(PostgresCatalogExpression.UNKNOWN)
-            ? PostgresCatalogExpression.UNKNOWN
-            : arguments.get(0) == null ? null
-            : arguments.get(0) instanceof List<?> list
-                ? arrayRemove(list, arguments.get(1))
-                : PostgresCatalogExpression.UNKNOWN;
+        // array_remove(array, element): NULL for a NULL array, as pg_class.reloptions is here, which is all pg_dump asks for
+        case "array_remove" -> arguments.size() == 2 && arguments.get(0) == null && arguments.get(1) != PostgresCatalogExpression.UNKNOWN ?
+            null : PostgresCatalogExpression.UNKNOWN;
         // NULL is what PostgreSQL answers for an object with no comment. Only the language keeps comments (fork issue #852).
         case "shobj_description" -> null;
         case "obj_description", "col_description" -> context.relational ? context.comment(name, arguments) : null;
@@ -6121,27 +6124,6 @@ public class PostgresCatalog {
       return null;
     }
 
-    private Object arrayRemove(final List<?> list, final Object removed) {
-      // the answer keeps a copy for every row, so each element is paid for before any is copied
-      context.charge(list.size());
-      final List<Object> kept = new ArrayList<>(list.size());
-      int read = 0;
-      for (final Object element : list) {
-        checkStopped(read++);
-        // PostgreSQL reads a text beside an array of integers as an integer, which this does not
-        if (element instanceof Number && removed != null && !(removed instanceof Number))
-          return PostgresCatalogExpression.UNKNOWN;
-        if (!sameElement(element, removed))
-          kept.add(element);
-      }
-      return kept;
-    }
-
-    private static boolean sameElement(final Object element, final Object removed) {
-      return element instanceof Number left && removed instanceof Number right
-          ? PostgresCatalogExpression.compareNumbers(left, right) == 0 : Objects.equals(element, removed);
-    }
-
     /**
      * {@code array_to_string(array, separator)}. An array this catalog cannot compute answers NULL rather than
      * declining the query, which is what it always answered: psql's {@code \d+} builds the reloptions list with
@@ -6310,14 +6292,17 @@ public class PostgresCatalog {
       for (final Map.Entry<String, Integer> catalog : SYSTEM_CATALOG_OIDS.entrySet())
         if (catalog.getValue() == oid)
           return catalog.getKey();
-      String relation = context.relationNamed(oid);
-      if (relation == null) {
-        final PostgresCatalogIndexes.Info index = context.indexWithOid(oid);
-        relation = index == null ? null : index.name();
-      }
-      // an OID that names no relation prints as the number, as in PostgreSQL: NULL would read as "no object"
-      return relation == null ? Integer.toString(oid)
-          : context.searchPathSkips() ? context.schema() + "." + ObjectText.printed(relation) : relation;
+      // the OID 0 stands for no object
+      if (oid == 0)
+        return "-";
+      final String table = context.relationNamed(oid);
+      final PostgresCatalogIndexes.Info index = table == null ? context.indexWithOid(oid) : null;
+      // any other OID that names no relation prints as the number, as in PostgreSQL: NULL would read as "no object"
+      if (table == null && index == null)
+        return Integer.toString(oid);
+      if (context.searchPathSkips())
+        return context.schema() + "." + ObjectText.printed(table != null ? table : index.name());
+      return table != null ? table : PostgresCatalogIndexes.quoteIdentifier(index.name());
     }
 
     /** {@code regnamespace}: the OID of the schema of a name, and the name of an OID, as {@link #regClass} reads either. */

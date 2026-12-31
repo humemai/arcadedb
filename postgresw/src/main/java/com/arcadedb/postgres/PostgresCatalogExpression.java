@@ -137,7 +137,7 @@ abstract class PostgresCatalogExpression {
   }
 
   /** Two integers compare exactly: a double cannot tell neighbouring bigint values apart. */
-  static int compareNumbers(final Number left, final Number right) {
+  private static int compareNumbers(final Number left, final Number right) {
     return isIntegral(left) && isIntegral(right) ? Long.compare(left.longValue(), right.longValue())
         : Double.compare(left.doubleValue(), right.doubleValue());
   }
@@ -432,6 +432,14 @@ abstract class PostgresCatalogExpression {
     }
   }
 
+  /**
+   * This expression where {@code ANY}, {@code ALL} and {@code unnest} read an array: an integer array literal is its elements
+   * there, and stays the text it was written as everywhere else.
+   */
+  final PostgresCatalogExpression asArray() {
+    return this instanceof Literal literal && literal.elements != null && !chainedCast ? new Literal(literal.elements) : this;
+  }
+
   final boolean isUncast() {
     return castType == null;
   }
@@ -576,10 +584,17 @@ abstract class PostgresCatalogExpression {
   // ---------------------------------------------------------------- nodes
 
   private static class Literal extends PostgresCatalogExpression {
-    private final Object value;
+    private final Object       value;
+    /** Those of an integer array written as text, for where an array is read, else null. See {@link #asArray}. */
+    private final List<Object> elements;
 
     Literal(final Object value) {
+      this(value, null);
+    }
+
+    Literal(final Object value, final List<Object> elements) {
       this.value = value;
+      this.elements = elements;
       if (value instanceof String text)
         weigh(text.length() / CHARACTERS_PER_NODE);
     }
@@ -2174,7 +2189,7 @@ abstract class PostgresCatalogExpression {
         if (array == null || !skipSymbol(")"))
           return null;
       }
-      return new Quantified(operator.text, all, operand, array);
+      return new Quantified(operator.text, all, operand, array.asArray());
     }
 
     private boolean lookaheadIsKeyword(final int offset, final String... keywords) {
@@ -2275,12 +2290,12 @@ abstract class PostgresCatalogExpression {
           else if (isKeyArray(castType, operand))
             operand = new FunctionCall(KEYS_AS_TEXT, List.of(operand));
           else {
-            final List<Object> integers = "[]".equals(castType) && operand instanceof Literal literal ?
-                integerArray(literal.value, elementType()) : null;
-            if (integers != null)
-              operand = new Literal(integers);
-            else
-              operand.recordCast(castType);
+            if ("[]".equals(castType) && operand instanceof Literal literal && literal.isUncast()) {
+              final List<Object> integers = integerArray(literal.value, elementType());
+              if (integers != null)
+                operand = new Literal(literal.value, integers);
+            }
+            operand.recordCast(castType);
           }
         } else if (token != null && token.isSymbol("[")) {
           ++position;
@@ -2529,7 +2544,7 @@ abstract class PostgresCatalogExpression {
 
         final SetReturning expansion = switch (functionName) {
           case "_pg_expandarray" -> arguments.size() == 1 ? new ExpandArray(arguments.get(0)) : null;
-          case "unnest" -> arguments.size() == 1 ? new Unnest(arguments.get(0)) : null;
+          case "unnest" -> arguments.size() == 1 ? new Unnest(arguments.get(0).asArray()) : null;
           case "generate_subscripts" -> arguments.size() == 2 ? new GenerateSubscripts(arguments.get(0), arguments.get(1)) : null;
           default -> null;
         };
