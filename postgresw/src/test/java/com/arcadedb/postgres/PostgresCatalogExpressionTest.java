@@ -132,8 +132,8 @@ class PostgresCatalogExpressionTest {
     assertThat(evaluate("description IS NOT NULL")).isEqualTo(Boolean.FALSE);
     assertThat(evaluate("relname IS NOT NULL")).isEqualTo(Boolean.TRUE);
     assertThat(evaluate("nosuchcolumn IS NULL")).isSameAs(PostgresCatalogExpression.UNKNOWN);
-    // IS TRUE and IS DISTINCT FROM are outside the slice, and are declined rather than approximated.
-    assertThat(parses("attnotnull IS TRUE")).isFalse();
+    // IS DISTINCT FROM is outside the slice, and is declined rather than approximated.
+    assertThat(parses("attnum IS DISTINCT FROM 1")).isFalse();
   }
 
   // ---------------------------------------------------------------- three-valued logic
@@ -331,7 +331,8 @@ class PostgresCatalogExpressionTest {
     assertThat(evaluate("relname::text[]")).isEqualTo("Article");
     assertThat(evaluate("(current_schemas(true))[1]")).isEqualTo("mydb");
     assertThat(evaluate("(current_schemas(true))[9]")).isNull();
-    assertThat(evaluate("relname[1]")).isSameAs(PostgresCatalogExpression.UNKNOWN);
+    // a name subscripts to its characters from 0, as in PostgreSQL
+    assertThat(evaluate("relname[1]")).isEqualTo("r");
   }
 
   @Test

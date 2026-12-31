@@ -890,6 +890,7 @@ public class PostgresCatalog {
     columnTypes("pg_type", PostgresType.BOOLEAN, "typbyval", "typispreferred", "typisdefined", "typnotnull");
     columnTypes("pg_attrdef", PostgresType.INTEGER, "oid", "adrelid", "adnum");
     columnTypes("pg_sequence", PostgresType.BOOLEAN, "seqcycle");
+    columnTypes("pg_collation", PostgresType.INTEGER, "collencoding");
     columnTypes("pg_am", PostgresType.INTEGER, "oid");
     // pg_extension and pg_opclass are read by the language only, and are no modelled relations (fork issue #247)
     final Map<String, PostgresType> extensionTypes = COLUMN_TYPES.computeIfAbsent("pg_extension", r -> new HashMap<>());

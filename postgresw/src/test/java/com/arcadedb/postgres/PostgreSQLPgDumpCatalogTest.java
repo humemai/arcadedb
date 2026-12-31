@@ -63,7 +63,7 @@ class PostgreSQLPgDumpCatalogTest extends PostgreSQLSideBySideTestBase {
         sameValues(postgres, arcade, "SELECT a.attname, a.attstorage, a.attalign, a.attcollation = t.typcollation "
             + "FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid WHERE a.attrelid = '" + table
             + "'::regclass AND a.attnum > 0 ORDER BY a.attnum");
-      sameValues(postgres, arcade, "SELECT typname, typname[0] = '_', ' '::\"char\", (typtype = 'e') IS TRUE, "
+      sameValues(postgres, arcade, "SELECT typname, typname[0] = '_', ' '::\"char\" AS blank, (typtype = 'e') IS TRUE, "
           + "(typtype = 'b') IS NOT FALSE FROM pg_type WHERE typname = 'mood'");
       for (final String relation : List.of("pg_transform", "pg_partitioned_table", "pg_seclabels"))
         sameValues(postgres, arcade, "SELECT * FROM " + relation);

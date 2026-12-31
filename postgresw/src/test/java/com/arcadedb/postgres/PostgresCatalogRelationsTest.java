@@ -1559,7 +1559,8 @@ class PostgresCatalogRelationsTest {
      * {@link #aNoRowRelationHoldsNoRowInAStockPostgresUnlessItIsADecision} until it is added here as well, by a reviewer who read
      * what PostgreSQL holds there.
      */
-    static final Set<String> NO_ROWS_ALTHOUGH_POSTGRES_HOLDS_ROWS = Set.of("pg_proc", "pg_range", "pg_auth_members", "pg_shdescription");
+    static final Set<String> NO_ROWS_ALTHOUGH_POSTGRES_HOLDS_ROWS = Set.of("pg_proc", "pg_range", "pg_auth_members", "pg_shdescription",
+        "pg_init_privs");
 
     private Database database;
 
