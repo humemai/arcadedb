@@ -5225,23 +5225,39 @@ public class PostgresCatalog {
       columns.put(item.alias, item.expression instanceof PostgresCatalogExpression.ColumnReference column
           && isSystemTableOid(column, from, columnsByRelation) ? PostgresType.OID : relation != null ?
           declaredType(relation, ((PostgresCatalogExpression.ColumnReference) item.expression).name) :
-          item.expression.unnestedElementType() != null ? integerType(item.expression.unnestedElementType()) :
-          item.expression.oidConstantType() != null ?
-              "oid".equals(item.expression.oidConstantType()) ? PostgresType.OID : PostgresType.TEXT :
-          isSumOfBigint(item.expression, from, columnsByRelation) ? PostgresType.NUMERIC :
+          declaredResultType(item.expression, from, columnsByRelation) != null ?
+              declaredResultType(item.expression, from, columnsByRelation) :
           item.expression instanceof PostgresCatalogExpression.FunctionCall call && TEXT_FUNCTIONS.contains(call.name.toLowerCase(Locale.ENGLISH)) ?
               PostgresType.TEXT : sampledType(item.alias, rows));
     }
     return columns;
   }
 
-  /** The type of an element of an array literal declared with the integer type {@code name[]}. */
-  private static PostgresType integerType(final String name) {
+  /**
+   * The type of an expression whose values do not tell it: {@code unnest} of a typed array literal, {@code sum} of a
+   * {@code bigint}, and a constant cast to {@code oid}. A cast written on it wins. Null for any other expression.
+   */
+  private static PostgresType declaredResultType(final PostgresCatalogExpression expression, final List<FromEntry> from,
+      final Map<String, Collection<String>> columnsByRelation) {
+    final String elementType = expression.unnestedElementType();
+    final boolean sum = isSumOfBigint(expression, from, columnsByRelation);
+    if (elementType == null && !sum && !expression.isOidConstant())
+      return null;
+    if (expression.castType() != null)
+      return typeOfCast(expression.castType());
+    return sum ? PostgresType.NUMERIC : typeOfCast(elementType);
+  }
+
+  /** The type a cast to an integer type, {@code oid}, {@code numeric} or {@code text} announces, else null. */
+  private static PostgresType typeOfCast(final String name) {
     return switch (name) {
       case "int2", "smallint" -> PostgresType.SMALLINT;
+      case "int", "int4", "integer" -> PostgresType.INTEGER;
       case "int8", "bigint" -> PostgresType.LONG;
       case "oid" -> PostgresType.OID;
-      default -> PostgresType.INTEGER;
+      case "numeric", "decimal" -> PostgresType.NUMERIC;
+      case "text" -> PostgresType.TEXT;
+      default -> null;
     };
   }
 

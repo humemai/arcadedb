@@ -31,6 +31,7 @@ import java.util.List;
 import java.util.Properties;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * The types and values that catalog queries of a {@code postgresql} connection answer for {@code unnest}, {@code sum} and OIDs,
@@ -90,13 +91,42 @@ class PostgreSQLCatalogValueTypesTest extends PostgresWireProtocolTestBase {
         statement.execute("CREATE TABLE b (id bigserial PRIMARY KEY)");
       }
       assertThat(typeAndValues(connection, "SELECT sum(seqmax) FROM pg_sequence")).containsExactly("numeric", "18446744073709551614");
-      // a group that fits comes before the one that does not, in an expression whose type is read from the values
-      assertThat(typeAndValues(connection, "SELECT sum(coalesce(seqmax, 0)) AS s FROM pg_sequence GROUP BY seqrelid = 0 ORDER BY 1"))
-          .containsExactly("numeric", "18446744073709551614");
+      // two groups, the one that fits in a long first, in an expression whose type is read from the values
+      try (final Statement statement = connection.createStatement()) {
+        statement.execute("CREATE SEQUENCE s AS bigint START 5");
+      }
+      assertThat(typeAndValues(connection, "SELECT sum(coalesce(seqmax, 0)) AS s FROM pg_sequence GROUP BY seqstart ORDER BY 1"))
+          .containsExactly("numeric", "9223372036854775807", "18446744073709551614");
       // no row: the type of the column is the same
       assertThat(typeAndValues(connection, "SELECT sum(seqmax) FROM pg_sequence WHERE seqrelid = 0")).containsExactly("numeric",
           null);
-      assertThat(typeAndValues(connection, "SELECT sum(seqtypid) FROM pg_sequence")).containsExactly("int8", "40");
+      assertThat(typeAndValues(connection, "SELECT sum(seqtypid) FROM pg_sequence")).containsExactly("int8", "60");
+    }
+  }
+
+  @Test
+  void anExplicitCastWinsOverTheInferredType() throws Exception {
+    try (final Connection connection = connect()) {
+      try (final Statement statement = connection.createStatement()) {
+        statement.execute("CREATE TABLE a (id serial PRIMARY KEY)");
+      }
+      assertThat(typeAndValues(connection, "SELECT unnest('{1,2}'::bigint[])::integer AS n" + FROM))
+          .containsExactly("int4", "1", "2");
+      assertThat(typeAndValues(connection, "SELECT CAST(unnest('{1,2}'::int[]) AS bigint) AS n" + FROM))
+          .containsExactly("int8", "1", "2");
+      assertThat(typeAndValues(connection, "SELECT unnest('{1,2}'::bigint[])::text AS n" + FROM))
+          .containsExactly("text", "1", "2");
+      assertThat(typeAndValues(connection, "SELECT sum(seqmax)::bigint FROM pg_sequence")).containsExactly("int8", "2147483647");
+      assertThat(typeAndValues(connection, "SELECT sum(seqmax)::integer FROM pg_sequence")).containsExactly("int4", "2147483647");
+      try (final Statement statement = connection.createStatement()) {
+        statement.execute("CREATE TABLE b (id bigserial PRIMARY KEY)");
+        statement.execute("CREATE TABLE c (id bigserial PRIMARY KEY)");
+      }
+      // a value the type cannot hold is refused, not cut
+      for (final String sql : new String[] { "SELECT sum(seqmax)::bigint FROM pg_sequence",
+          "SELECT sum(seqmax)::integer FROM pg_sequence", "SELECT unnest('{3000000000}'::bigint[])::integer" + FROM })
+        assertThatThrownBy(() -> typeAndValues(connection, sql)).as(sql).isInstanceOf(SQLException.class)
+            .extracting(e -> ((SQLException) e).getSQLState()).isEqualTo("22003");
     }
   }
 
@@ -116,6 +146,10 @@ class PostgreSQLCatalogValueTypesTest extends PostgresWireProtocolTestBase {
         assertThat(typeAndValues(connection, "SELECT " + check[0] + " AS v" + FROM).get(1)).as(check[0]).isEqualTo(check[1]);
       assertThat(typeAndValues(connection, "SELECT (-1)::oid::text AS v" + FROM)).containsExactly("text", "4294967295");
       assertThat(typeAndValues(connection, "SELECT (-1)::oid AS v" + FROM)).containsExactly("oid", "4294967295");
+      assertThat(typeAndValues(connection, "SELECT (-1)::oid::int4 AS v" + FROM)).containsExactly("int4", "-1");
+      assertThat(typeAndValues(connection, "SELECT (-1)::oid::int4::text AS v" + FROM)).containsExactly("text", "-1");
+      assertThat(typeAndValues(connection, "SELECT CAST(CAST(-1 AS oid) AS int4)::text AS v" + FROM)).containsExactly("text", "-1");
+      assertThat(typeAndValues(connection, "SELECT (-1)::oid::int8::text AS v" + FROM)).containsExactly("text", "4294967295");
     }
   }
 }
