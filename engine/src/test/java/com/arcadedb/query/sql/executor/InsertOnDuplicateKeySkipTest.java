@@ -307,6 +307,21 @@ public class InsertOnDuplicateKeySkipTest extends TestHelper {
     assertThat(database.countType("priced", true)).isEqualTo(1);
   }
 
+  /** A partial index reads the rounded value too: a record its condition is not true for is no duplicate. */
+  @Test
+  void keepsARecordThatLeavesAPartialIndexOnceItsValuesAreRounded() {
+    database.command("postgresql",
+        "CREATE TABLE ranged (code text, price numeric(4,1), a integer, g integer GENERATED ALWAYS AS (a * 2) STORED)");
+    database.command("postgresql", "CREATE UNIQUE INDEX ranged_code ON ranged (code) WHERE price > 1.2");
+    database.command("sql", "CREATE INDEX ON ranged (g) UNIQUE");
+    database.command("sql", "INSERT INTO ranged SET code = 'x', price = 1.3, a = 1");
+
+    final Result inserted = database.command("sql", "INSERT INTO ranged SET code = 'x', price = 1.24, a = 2 ON DUPLICATE KEY SKIP")
+        .next();
+    assertThat(inserted.<Boolean>getProperty("@skipped")).isNull();
+    assertThat(database.countType("ranged", true)).isEqualTo(2);
+  }
+
   @Test
   void skipsARecordWhoseKeyComesFromADefault() {
     createCouponTypeWithDefaultCode();

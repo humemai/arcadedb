@@ -128,6 +128,7 @@ public class SaveElementStep extends AbstractExecutionStep {
       // for each unique index, the properties it reads that the save can give a value, null when it has none; and, for the record at
       // hand, whether the index waits for them. Both null when no unique index of the type reads such a property
       private String[][]      cachedDefaultedKeys;
+      private boolean         cachedGenerates;
       private boolean[]       awaitsDefaults;
 
       /**
@@ -172,19 +173,23 @@ public class SaveElementStep extends AbstractExecutionStep {
             if (!docType.getName().equals(cachedTypeName)) {
               cachedTypeName = docType.getName();
               cachedUniqueIndexes = docType.getMaintainedIndexes(true).stream().filter(TypeIndex::isUniqueIfPresent).toList();
-              cachedDefaultedKeys = defaultedKeysOf(context, docType, cachedUniqueIndexes);
+              cachedDefaultedKeys = defaultedKeysOf(docType, cachedUniqueIndexes);
+              cachedGenerates = generates(context, docType);
               awaitsDefaults = cachedDefaultedKeys == null ? null : new boolean[cachedDefaultedKeys.length];
             }
             // A key the save is going to complete from a default is asked about with the default in it (issue #16061). The indexes
             // whose key the record holds already are asked first: a record that is a duplicate on one of them is skipped with no
-            // default evaluated, so a default with a side effect (a sequence) is not spent on a record that is not saved
-            final boolean keyFromDefault = modifiableDoc.getIdentity() == null && markIndexesAwaitingDefaults(modifiableDoc,
+            // default evaluated, so a default with a side effect (a sequence) is not spent on a record that is not saved.
+            // A generated column replaces what the statement gave and rounds the other columns to their modifiers, so a new record of
+            // a type with one is completed before any index is asked
+            final boolean newRecord = modifiableDoc.getIdentity() == null;
+            final boolean completeFirst = newRecord && cachedGenerates;
+            final boolean keyFromDefault = newRecord && !cachedGenerates && markIndexesAwaitingDefaults(modifiableDoc,
                 cachedDefaultedKeys, awaitsDefaults);
-            DuplicateKeyConflict conflict = findDuplicateKeyConflict(modifiableDoc, cachedUniqueIndexes,
-                keyFromDefault ? awaitsDefaults : null);
-            if (conflict == null && keyFromDefault) {
+            DuplicateKeyConflict conflict = completeFirst ? null :
+                findDuplicateKeyConflict(modifiableDoc, cachedUniqueIndexes, keyFromDefault ? awaitsDefaults : null);
+            if (completeFirst || conflict == null && keyFromDefault) {
               completeForTheProbe(context, modifiableDoc);
-              // every index again: generating a column rounds the other columns to their modifiers first
               conflict = findDuplicateKeyConflict(modifiableDoc, cachedUniqueIndexes, null);
             }
             if (conflict != null)
@@ -200,20 +205,19 @@ public class SaveElementStep extends AbstractExecutionStep {
     };
   }
 
+  private static boolean generates(final CommandContext context, final DocumentType type) {
+    final CheckConstraints checks = ((DatabaseInternal) context.getDatabase()).getSchema().getEmbedded().getCheckConstraints();
+    return !checks.hasNoGeneratedColumn() && !checks.generatedColumns(type.getName()).isEmpty();
+  }
+
   /**
-   * For each unique index, the properties it reads (its key, and the columns of the condition of a partial one) that the save can give a
-   * value: the ones with a default, and the generated columns. Resolved once per type and statement, with the unique indexes, instead of
-   * once per record. An index that reads a generated column gets no name: the save replaces whatever value the record carries, so its
-   * key is never known before.
+   * For each unique index, the properties it reads (its key, and the columns of the condition of a partial one) that have a default.
+   * Resolved once per type and statement, with the unique indexes, instead of once per record.
    *
    * @return {@code null} when no unique index of the type reads such a property, which is the common case
    */
-  private static String[][] defaultedKeysOf(final CommandContext context, final DocumentType type,
-      final List<TypeIndex> uniqueIndexes) {
-    final Set<String> withDefault = new HashSet<>(type.getPolymorphicPropertiesWithDefaultDefined());
-    final CheckConstraints checks = ((DatabaseInternal) context.getDatabase()).getSchema().getEmbedded().getCheckConstraints();
-    final List<String> generated = checks.hasNoGeneratedColumn() ? List.of() : checks.generatedColumns(type.getName());
-    withDefault.addAll(generated);
+  private static String[][] defaultedKeysOf(final DocumentType type, final List<TypeIndex> uniqueIndexes) {
+    final Set<String> withDefault = type.getPolymorphicPropertiesWithDefaultDefined();
     if (withDefault.isEmpty())
       return null;
 
@@ -227,8 +231,8 @@ public class SaveElementStep extends AbstractExecutionStep {
       if (defaulted == 0)
         continue;
 
-      final String[] names = new String[Collections.disjoint(keyProperties, generated) ? defaulted : 0];
-      for (int k = 0, n = 0; n < names.length; k++)
+      final String[] names = new String[defaulted];
+      for (int k = 0, n = 0; k < keyProperties.size(); k++)
         if (withDefault.contains(keyProperties.get(k)))
           names[n++] = keyProperties.get(k);
       if (result == null)
@@ -239,9 +243,8 @@ public class SaveElementStep extends AbstractExecutionStep {
   }
 
   /**
-   * Marks the unique indexes that read something only the save gives the record: a property they read that has a default, or is
-   * generated. A default counts only when the record does not carry the property: one set to NULL on purpose is carried, and keeps its
-   * NULL (issue #10194). A generated column counts always.
+   * Marks the unique indexes that read a default the record does not carry: one set to NULL on purpose is carried, and keeps its
+   * NULL (issue #10194).
    *
    * @return whether any index is marked
    */
@@ -252,9 +255,8 @@ public class SaveElementStep extends AbstractExecutionStep {
 
     boolean any = false;
     for (int i = 0; i < defaultedKeys.length; i++) {
+      boolean missing = false;
       final String[] names = defaultedKeys[i];
-      // empty for an index that reads a generated column
-      boolean missing = names != null && names.length == 0;
       if (names != null)
         for (int k = 0; k < names.length && !missing; k++)
           missing = !doc.has(names[k]);
