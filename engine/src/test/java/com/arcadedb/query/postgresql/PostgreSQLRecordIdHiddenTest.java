@@ -53,6 +53,28 @@ class PostgreSQLRecordIdHiddenTest extends TestHelper {
   }
 
   @Test
+  void anEdgeTypeWithALightweightSubtypeHidesItToo() {
+    for (final String statement : List.of("CREATE VERTEX TYPE v", "CREATE EDGE TYPE base", "CREATE EDGE TYPE light EXTENDS base LIGHTWEIGHT",
+        "CREATE VERTEX v", "CREATE EDGE base FROM (SELECT FROM v) TO (SELECT FROM v)"))
+      database.transaction(() -> database.command("sql", statement).close());
+
+    assertThat(columns("SELECT * FROM base")).containsExactly("source_id", "target_id");
+  }
+
+  @Test
+  void aMergeSourceStillGivesItsRecordIdByABareName() {
+    database.command("sql", "CREATE VERTEX TYPE person").close();
+    database.command("sql", "CREATE PROPERTY person.name STRING").close();
+    database.transaction(() -> database.command("sql", "CREATE VERTEX person SET name = 'Ada'").close());
+    database.command("postgresql", "CREATE TABLE seen (ref text, name text)").close();
+
+    database.transaction(() -> database.command("postgresql",
+        "MERGE INTO seen s USING person p ON s.ref = p.rid WHEN NOT MATCHED THEN INSERT (ref, name) VALUES (rid, p.name)").close());
+
+    assertThat(columns("SELECT ref, name FROM seen WHERE ref IN (SELECT rid FROM person)")).containsExactly("ref", "name");
+  }
+
+  @Test
   void aTableWithNoOtherColumnStillShowsTheRecordId() {
     database.command("sql", "CREATE VERTEX TYPE thing").close();
     database.transaction(() -> database.command("sql", "CREATE VERTEX thing").close());
