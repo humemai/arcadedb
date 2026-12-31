@@ -417,6 +417,21 @@ class PostgreSQLDatabaseStatementsTest extends PostgresWireProtocolTestBase {
     }
   }
 
+  /** As PostgreSQL, whose identifiers take every character outside ASCII as a letter (fork issue #1066). */
+  @ParameterizedTest
+  @ValueSource(strings = { "simple", "extended" })
+  void anUnquotedNameMayStartWithANonAsciiDigit(final String mode) throws Exception {
+    try (final Connection connection = connect("root", DEFAULT_PASSWORD_FOR_TESTS, getDatabaseName(), mode)) {
+      for (final String name : new String[] { "\u0661db", "\uFF11db" }) {
+        execute(connection, "CREATE DATABASE " + name);
+        assertThat(getServer(0).isDatabaseOfServer(name)).isTrue();
+        execute(connection, "DROP DATABASE IF EXISTS " + name);
+        assertThat(getServer(0).isDatabaseOfServer(name)).isFalse();
+      }
+      assertRefused(connection, "CREATE DATABASE 1db", "42601", "");
+    }
+  }
+
   @Test
   void anEmptyExecuteOpensNoPipeline() throws Exception {
     try (final Socket socket = new Socket()) {
