@@ -199,6 +199,20 @@ class CreateTableTest extends TestHelper {
   }
 
   @Test
+  void anEndThatRefersToADocumentTypeOrALinkTableSaysSo() {
+    database.command("sql", "CREATE DOCUMENT TYPE note");
+    database.command("sql", "CREATE PROPERTY note.id INTEGER");
+    database.command("sql", "CREATE INDEX ON note (id) UNIQUE");
+    run("CREATE TABLE city (id int PRIMARY KEY)");
+    run("CREATE TABLE road (id int PRIMARY KEY, source_id int NOT NULL REFERENCES city, target_id int NOT NULL REFERENCES city)");
+
+    assertThatThrownBy(() -> run("CREATE TABLE cites (source_id int NOT NULL REFERENCES note (id),"
+        + " target_id int NOT NULL REFERENCES city (id))")).hasMessageContaining("refers to the document type note");
+    assertThatThrownBy(() -> run("CREATE TABLE closes (source_id int NOT NULL REFERENCES city (id),"
+        + " target_id int NOT NULL REFERENCES road (id))")).hasMessageContaining("refers to the link table road");
+  }
+
+  @Test
   void aTypeThatSqlMadeWithoutAPropertyIdHasTheRecordIdAsRid() {
     database.command("sql", "CREATE VERTEX TYPE tag");
     database.command("sql", "CREATE PROPERTY tag.name STRING");

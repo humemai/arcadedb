@@ -857,8 +857,12 @@ public final class CreateTablePlan {
     indexes.reference(referenced.name(), referenced.documentType());
     PostgreSQLQueryEngine.requireSettledIndexes(database, referenced.documentType());
     final Column column = referencedColumn(referenced, reference);
+    // an edge ends at a vertex, so a document type and a link table are no ends (fork issue #1071)
     if (referenced.kind() != Table.Kind.VERTEX)
-      throw refusedReference(reference.position());
+      throw new PostgreSQLFeatureNotSupportedException("A link table with an end that refers to the "
+          + (referenced.kind() == Table.Kind.EDGE ? "link table " : "document type ") + referenced.name()
+          + " is not supported by the postgresql language (" + reference.position() + ")",
+          "An edge ends at a vertex: refer to a table of vertices, such as one that CREATE TABLE made");
     if (column.kind() == Column.Kind.IDENTITY) {
       if (spec.mapped.type() != ColumnType.TEXT || !spec.notNull || spec.literal != null || spec.counted != null
           || reference.onDelete() != CreateTableStatement.Action.CASCADE
