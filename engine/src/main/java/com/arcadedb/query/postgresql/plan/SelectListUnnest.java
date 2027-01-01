@@ -59,6 +59,9 @@ final class SelectListUnnest {
 
   private static final String WAY_OUT = ": write unnest in FROM, as in SELECT t.id, tag FROM t, unnest(t.tags) AS tag";
 
+  /** The start of the alias of a column that {@code DISTINCT ON} hands up before its name is known. */
+  static final String PLANNED_NAME = "distinct on (select list) column ";
+
   private SelectListUnnest() {
   }
 
@@ -148,9 +151,11 @@ final class SelectListUnnest {
         final String name = projection.alias() != null ? projection.alias().value() : SelectPlanner.outputName(projection.expression());
         if (name == null || !names.add(name) || containsCall(projection.expression()))
           return null;
-        items.add(item);
-        outer.add(new SelectItem.Projection(projection.position(),
-            new Expression.ColumnRef(position, List.of(source), new Name(position, name, true)), new Name(position, name, true)));
+        // the name of a column of a * is not known yet: the planner puts it on the column after it has planned the subquery
+        final boolean planned = projection.alias() == null && SelectPlanner.isNamedByItsPlan(projection.expression());
+        final Name column = new Name(position, planned ? PLANNED_NAME + (i + 1) : name, true);
+        items.add(planned ? new SelectItem.Projection(projection.position(), projection.expression(), column) : item);
+        outer.add(new SelectItem.Projection(projection.position(), new Expression.ColumnRef(position, List.of(source), column), column));
         continue;
       }
       final Expression.FunctionCall call = (Expression.FunctionCall) projection.expression();
