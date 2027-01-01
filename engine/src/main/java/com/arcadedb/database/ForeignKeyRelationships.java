@@ -142,7 +142,7 @@ public final class ForeignKeyRelationships {
       syncAll(database, typeName, changed);
       for (final String column : changed)
         if (!now.contains(column))
-          dropUnused(schema, column, null);
+          dropUnused(database, column, null);
     });
   }
 
@@ -161,7 +161,7 @@ public final class ForeignKeyRelationships {
                   edge.delete();
       }, true);
       for (final String column : columns)
-        dropUnused(database.getSchema(), column, type.getName());
+        dropUnused(database, column, type.getName());
     });
   }
 
@@ -172,7 +172,19 @@ public final class ForeignKeyRelationships {
     }, true);
   }
 
-  private static void dropUnused(final Schema schema, final String column, final String dropping) {
+  /**
+   * Drops the edge type of a column that no key uses. Within a transaction, only once it has committed: a rollback, or a rollback to a
+   * savepoint, brings the constraint back, and a dropped file cannot be taken back.
+   */
+  private static void dropUnused(final DatabaseInternal database, final String column, final String dropping) {
+    final TransactionContext tx = database.getTransactionIfExists();
+    if (tx != null && tx.isActive())
+      tx.addAfterCommitCallback(() -> maintain(database, () -> drop(database.getSchema(), column, null)));
+    else
+      drop(database.getSchema(), column, dropping);
+  }
+
+  private static void drop(final Schema schema, final String column, final String dropping) {
     if (schema.existsType(column) && isManaged(schema.getType(column)) && !isUsed(schema, column, dropping))
       schema.dropType(column);
   }
