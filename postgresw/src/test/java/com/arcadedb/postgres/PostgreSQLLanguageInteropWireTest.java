@@ -59,6 +59,8 @@ class PostgreSQLLanguageInteropWireTest extends PostgresWireProtocolTestBase {
       }
       run(connection, "{sql} UPDATE member SET name = 'table row' WHERE id = 1");
       run(connection, "{opencypher} MATCH (p:member {id: 3}) SET p.name = 'cypher row'");
+      assertThat(rows(connection, "SELECT id, name FROM member ORDER BY id")).containsExactly("1|table row", "2|sql row",
+          "3|cypher row");
       try (final PreparedStatement select = connection.prepareStatement("SELECT name FROM member WHERE id = ?")) {
         select.setInt(1, 3);
         try (final ResultSet resultSet = select.executeQuery()) {
@@ -107,7 +109,8 @@ class PostgreSQLLanguageInteropWireTest extends PostgresWireProtocolTestBase {
       run(connection, "CREATE TABLE item (id integer PRIMARY KEY, name text NOT NULL)");
       connection.setAutoCommit(false);
       run(connection, "INSERT INTO item VALUES (1, 'a')");
-      assertThatThrownBy(() -> run(connection, "{sql} INSERT INTO item SET id = 2")).isInstanceOf(SQLException.class);
+      assertThatThrownBy(() -> run(connection, "{sql} INSERT INTO item SET id = 2"))
+          .isInstanceOfSatisfying(SQLException.class, e -> assertThat(e.getSQLState()).isEqualTo("23502"));
 
       assertThatThrownBy(() -> rows(connection, "SELECT id FROM item"))
           .isInstanceOfSatisfying(SQLException.class, e -> assertThat(e.getSQLState()).isEqualTo("25P02"));

@@ -19,6 +19,8 @@
 package com.arcadedb.query.postgresql;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.query.opencypher.temporal.CypherDate;
+import com.arcadedb.query.opencypher.temporal.CypherLocalDateTime;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Disabled;
@@ -29,6 +31,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.lang.reflect.Array;
 import java.math.BigDecimal;
+import java.time.temporal.Temporal;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -60,13 +63,13 @@ class PostgreSQLLanguageInteropTest extends TestHelper {
     write(SQL, "CREATE PROPERTY doc.name STRING");
 
     write(inserter, "INSERT INTO doc (id, name) VALUES (1, 'a'), (2, 'b')");
-    assertDocuments("1|a", "2|b");
+    assertDocuments("1|'a'", "2|'b'");
 
     write(changer, "UPDATE doc SET name = 'c' WHERE id = 1");
-    assertDocuments("1|c", "2|b");
+    assertDocuments("1|'c'", "2|'b'");
 
     write(changer, "DELETE FROM doc WHERE id = 2");
-    assertDocuments("1|c");
+    assertDocuments("1|'c'");
   }
 
   private void assertDocuments(final String... expected) {
@@ -93,13 +96,13 @@ class PostgreSQLLanguageInteropTest extends TestHelper {
 
     insertPerson(inserter, 1, "a");
     insertPerson(inserter, 2, "b");
-    assertPeople("1|a", "2|b");
+    assertPeople("1|'a'", "2|'b'");
 
     write(changer, CYPHER.equals(changer) ? "MATCH (p:person {id: 1}) SET p.name = 'c'" : "UPDATE person SET name = 'c' WHERE id = 1");
-    assertPeople("1|c", "2|b");
+    assertPeople("1|'c'", "2|'b'");
 
     write(changer, CYPHER.equals(changer) ? "MATCH (p:person {id: 2}) DELETE p" : "DELETE FROM person WHERE id = 2");
-    assertPeople("1|c");
+    assertPeople("1|'c'");
   }
 
   private void insertPerson(final String language, final int id, final String name) {
@@ -235,8 +238,8 @@ class PostgreSQLLanguageInteropTest extends TestHelper {
     if (cypher)
       assertRefused(() -> write(CYPHER, "MATCH (i:item {id: 2}) REMOVE i.name"), "mandatory");
 
-    assertThat(lines(POSTGRESQL, "SELECT id, code, name FROM item ORDER BY id", "id", "code", "name")).containsExactly("1|x|a",
-        "2|y|b");
+    assertThat(lines(POSTGRESQL, "SELECT id, code, name FROM item ORDER BY id", "id", "code", "name")).containsExactly("1|'x'|'a'",
+        "2|'y'|'b'");
   }
 
   @ParameterizedTest
@@ -283,7 +286,7 @@ class PostgreSQLLanguageInteropTest extends TestHelper {
     assertRefused(() -> write(CYPHER, "CREATE (:person:admin {id: 1, name: 'c', age: 1})"), "Duplicated key");
     assertRefused(() -> write(CYPHER, "CREATE (:person:admin {id: 3, name: 'c', age: -1})"), "violates check constraint");
     assertRefused(() -> write(CYPHER, "CREATE (:person:admin {id: 3, age: 1})"), "mandatory");
-    assertThat(lines(POSTGRESQL, "SELECT id, name FROM person ORDER BY id", "id", "name")).containsExactly("1|a", "2|b");
+    assertThat(lines(POSTGRESQL, "SELECT id, name FROM person ORDER BY id", "id", "name")).containsExactly("1|'a'", "2|'b'");
 
     write(POSTGRESQL, "UPDATE person SET age = 9 WHERE id = 2");
     assertThat(lines(CYPHER, "MATCH (p:admin) RETURN p.age AS age", "age")).containsExactly("9");
@@ -306,7 +309,7 @@ class PostgreSQLLanguageInteropTest extends TestHelper {
           + "'2026-03-04 05:06:07.123456', '[1, \"x\", true]', ARRAY['a', 'b'], ARRAY[1, 2])";
     });
 
-    assertValues("1|-5|9223372036854775807|1.01|héllo 'q'|false|2026-03-04|2026-03-04T05:06:07.123456|[1, x, true]|[a, b]|[1, 2]");
+    assertValues("1|-5|9223372036854775807|1.01|'héllo ''q'''|false|2026-03-04|2026-03-04T05:06:07.123456|[1, 'x', true]|['a', 'b']|[1, 2]");
 
     write(writer, CYPHER.equals(writer) ? "MATCH (v:vals {id: 1}) SET v.i = null, v.big = null, v.n = null, v.t = null, "
         + "v.b = null, v.d = null, v.ts = null, v.j = null, v.tags = null, v.nums = null"
@@ -336,18 +339,25 @@ class PostgreSQLLanguageInteropTest extends TestHelper {
 
     assertThat(lines(SQL, "SELECT j.a.b AS b FROM vals", "b")).containsExactly("2");
     assertThat(lines(CYPHER, "MATCH (v:vals) RETURN v.j.a.b AS b", "b")).containsExactly("2");
-    assertThat(lines(POSTGRESQL, "SELECT j->'a'->>'b' AS b FROM vals", "b")).containsExactly("2");
+    // ->> answers text
+    assertThat(lines(POSTGRESQL, "SELECT j->'a'->>'b' AS b FROM vals", "b")).containsExactly("'2'");
   }
 
   @ParameterizedTest
   @ValueSource(strings = { SQL, CYPHER })
   void aValueThatDoesNotFitItsColumnIsRefused(final String writer) {
     write(POSTGRESQL, "CREATE TABLE vals (id integer PRIMARY KEY, i integer, sm smallint, b boolean, t varchar(3), d date)");
-    for (final String assignment : List.of("i:3000000000", "sm:40000", "b:'abc'", "t:'abcd'", "d:'2026-02-30'")) {
-      final String column = assignment.substring(0, assignment.indexOf(':'));
-      final String value = assignment.substring(assignment.indexOf(':') + 1);
-      assertThatThrownBy(() -> write(writer, CYPHER.equals(writer) ? "CREATE (:vals {id: 1, " + column + ": " + value + "})"
-          : "INSERT INTO vals SET id = 1, " + column + " = " + value)).as(assignment).isInstanceOf(RuntimeException.class);
+    // the column, the value, and the reason of the refusal
+    for (final String[] refused : new String[][] { //
+        { "i", "3000000000", "is out of range for type INTEGER" }, //
+        { "sm", "40000", "is out of range for type SHORT" }, //
+        { "b", "'abc'", "Value is not boolean" }, //
+        { "t", "'abcd'", "value too long for type character varying(3)" }, //
+        { "d", "'2026-02-30'", "Text '2026-02-30' could not be parsed" } }) {
+      final String column = refused[0];
+      final String value = refused[1];
+      assertRefused(() -> write(writer, CYPHER.equals(writer) ? "CREATE (:vals {id: 1, " + column + ": " + value + "})"
+          : "INSERT INTO vals SET id = 1, " + column + " = " + value), refused[2]);
     }
     assertThat(lines(POSTGRESQL, "SELECT id FROM vals", "id")).isEmpty();
   }
@@ -399,8 +409,8 @@ class PostgreSQLLanguageInteropTest extends TestHelper {
 
   @Test
   void aKeyTakenTwiceByTwoLanguagesIsNeverCommittedTwice() {
-    write(POSTGRESQL, "CREATE TABLE item (id integer PRIMARY KEY)");
-    write(POSTGRESQL, "INSERT INTO item VALUES (1)");
+    write(POSTGRESQL, "CREATE TABLE item (id integer PRIMARY KEY, name text)");
+    write(POSTGRESQL, "INSERT INTO item VALUES (1, 'old')");
 
     assertRefused(() -> database.transaction(() -> {
       write(CYPHER, "CREATE (:item {id: 2})");
@@ -411,9 +421,12 @@ class PostgreSQLLanguageInteropTest extends TestHelper {
     // a key that one language frees is free for the next statement of another
     database.transaction(() -> {
       write(SQL, "DELETE FROM item WHERE id = 1");
-      write(CYPHER, "CREATE (:item {id: 1})");
+      write(CYPHER, "CREATE (:item {id: 1, name: 'new'})");
     });
     assertItems("1");
+    for (final String language : LANGUAGES)
+      assertThat(lines(language, CYPHER.equals(language) ? "MATCH (i:item) RETURN i.name AS name" : "SELECT name FROM item",
+          "name")).as(language).containsExactly("'new'");
   }
 
   private void assertItems(final String... expected) {
@@ -425,7 +438,7 @@ class PostgreSQLLanguageInteropTest extends TestHelper {
   // KNOWN WRONG ANSWERS
 
   @Test
-  @Disabled("a postgresql statement reports the foreign key that an earlier sql statement of the transaction broke")
+  @Disabled("humemai/arcadedb#1105: a postgresql statement reports the foreign key that an earlier sql statement broke")
   void aStatementDoesNotReportTheViolationOfAnEarlierStatementOfAnotherLanguage() {
     write(POSTGRESQL, "CREATE TABLE parent (id integer PRIMARY KEY)");
     write(POSTGRESQL, "CREATE TABLE child (id integer PRIMARY KEY, pid integer REFERENCES parent (id))");
@@ -434,28 +447,39 @@ class PostgreSQLLanguageInteropTest extends TestHelper {
     database.begin();
     write(SQL, "INSERT INTO child SET id = 1, pid = 7");
     write(POSTGRESQL, "INSERT INTO other VALUES (1)");
-    database.rollback();
+    // the violation is still pending: the commit is what reports it
+    assertRefused(database::commit, "violates foreign key constraint");
+
+    assertThat(lines(POSTGRESQL, "SELECT id FROM child", "id")).isEmpty();
+    assertThat(lines(POSTGRESQL, "SELECT id FROM other", "id")).isEmpty();
   }
 
   @Test
-  @Disabled("sql and openCypher cut 1.7 to 1 in an integer column and take 5 for a boolean; PostgreSQL gives 2 and refuses")
+  @Disabled("humemai/arcadedb#1106: sql and openCypher cut 1.7 to 1 and take 5 for a boolean; PostgreSQL gives 2 and refuses")
   void sqlAndOpenCypherConvertNumbersAsPostgreSqlDoes() {
     write(POSTGRESQL, "CREATE TABLE vals (id integer PRIMARY KEY, i integer, b boolean)");
     write(SQL, "INSERT INTO vals SET id = 1, i = 1.7");
     write(CYPHER, "CREATE (:vals {id: 2, i: 1.7})");
 
     assertThat(lines(POSTGRESQL, "SELECT i FROM vals ORDER BY id", "i")).containsExactly("2", "2");
-    assertThatThrownBy(() -> write(SQL, "INSERT INTO vals SET id = 3, b = 5")).isInstanceOf(RuntimeException.class);
+    assertRefused(() -> write(SQL, "INSERT INTO vals SET id = 3, b = 5"), "boolean", "Boolean", "BOOLEAN");
+    assertRefused(() -> write(CYPHER, "CREATE (:vals {id: 4, b: 5})"), "boolean", "Boolean", "BOOLEAN");
   }
 
   @Test
-  @Disabled("a DATETIME property of sql is listed with precision 6 and stores milliseconds: .123956 is cut to .123")
+  @Disabled("humemai/arcadedb#1107: a DATETIME property of sql is listed with precision 6 and keeps milliseconds")
   void aDatetimeOfSqlKeepsThePrecisionThatTheCatalogReports() {
     write(SQL, "CREATE VERTEX TYPE event");
     write(SQL, "CREATE PROPERTY event.at DATETIME");
     write(POSTGRESQL, "INSERT INTO event (at) VALUES ('2026-03-04 05:06:07.123956')");
 
-    assertThat(lines(POSTGRESQL, "SELECT at FROM event", "at")).containsExactly("2026-03-04T05:06:07.123956");
+    final List<String> precision = lines(POSTGRESQL,
+        "SELECT datetime_precision FROM information_schema.columns WHERE table_name = 'event' AND column_name = 'at'",
+        "datetime_precision");
+    assertThat(precision).hasSize(1).first().isIn("3", "6");
+    // listed with milliseconds the value is rounded to them, listed with microseconds it is kept
+    assertThat(lines(POSTGRESQL, "SELECT at FROM event", "at")).containsExactly(
+        precision.contains("3") ? "2026-03-04T05:06:07.124" : "2026-03-04T05:06:07.123956");
   }
 
   // HELPERS
@@ -489,12 +513,24 @@ class PostgreSQLLanguageInteropTest extends TestHelper {
     return lines;
   }
 
-  /** One spelling for a value, whatever class a language answers it in. */
+  /**
+   * One spelling for a value and its type: the numeric classes are alike, so are arrays and lists, and so are the classes of one
+   * date or time, but a string is quoted, so that it never passes for a boolean, a number, a null, a date, or a list.
+   */
   private static String text(final Object value) {
     if (value == null)
       return "null";
+    if (value instanceof String || value instanceof Character)
+      return "'" + value.toString().replace("'", "''") + "'";
     if (value instanceof Number number)
       return new BigDecimal(number.toString()).stripTrailingZeros().toPlainString();
+    // openCypher answers dates and times in classes of its own
+    if (value instanceof CypherDate date)
+      return date.getValue().toString();
+    if (value instanceof CypherLocalDateTime dateTime)
+      return dateTime.getValue().toString();
+    if (value instanceof Boolean || value instanceof Temporal)
+      return value.toString();
     if (value instanceof Collection<?> collection)
       return collection.stream().map(PostgreSQLLanguageInteropTest::text).toList().toString();
     if (value.getClass().isArray()) {
@@ -505,10 +541,10 @@ class PostgreSQLLanguageInteropTest extends TestHelper {
     }
     if (value instanceof Map<?, ?> map) {
       final Map<String, String> sorted = new TreeMap<>();
-      map.forEach((key, item) -> sorted.put(String.valueOf(key), text(item)));
+      map.forEach((key, item) -> sorted.put(text(key), text(item)));
       return sorted.toString();
     }
-    return value.toString();
+    return value.getClass().getName() + ":" + value;
   }
 
   private static void assertRefused(final Runnable write, final String... fragments) {
