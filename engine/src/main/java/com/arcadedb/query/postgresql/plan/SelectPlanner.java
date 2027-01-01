@@ -5079,7 +5079,8 @@ public class SelectPlanner {
 
   /** {@link #outputName} of an expression that was compiled, so that the subqueries in it have been planned. */
   private String columnName(final Expression expression) {
-    return outputName(expression, query -> reads.starred.getOrDefault(query.items().get(0), "?column?"));
+    return outputName(expression,
+        query -> query.items().isEmpty() ? "?column?" : reads.starred.getOrDefault(query.items().get(0), "?column?"));
   }
 
   /** The name PostgreSQL gives an output column that has no alias ({@code FigureColname} of {@code parse_target.c}). */
