@@ -19,6 +19,7 @@
 package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.exception.ValidationException;
+import com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException;
 import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.ColumnType;
 import com.arcadedb.query.postgresql.eval.Casts;
@@ -28,11 +29,15 @@ import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
 import com.arcadedb.query.postgresql.eval.Json;
 import com.arcadedb.query.postgresql.eval.JsonbText;
 import com.arcadedb.query.postgresql.eval.PaddedText;
+import com.arcadedb.query.postgresql.eval.PgInfinity;
 import com.arcadedb.query.postgresql.eval.PgInterval;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.eval.ValueInput;
 
+import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 
 /**
@@ -141,7 +146,7 @@ final class Assignments {
    * most that many characters, spaces over the limit cut off ({@code 22001} otherwise).
    */
   static Object convert(final Object value, final PgType from, final Column column) {
-    final Object converted = converted(value, from, column);
+    final Object converted = cut(converted(value, from, column), column.fractionDigits());
     if (converted == null || column.modifier() == null)
       return converted;
     try {
@@ -149,6 +154,23 @@ final class Assignments {
     } catch (final ValidationException e) {
       throw new PostgreSQLEvaluationException(WriteErrors.validationState(e.getKind()), e.getMessage(), e);
     }
+  }
+
+  /**
+   * A value of a datetime type cut to {@code digits} digits of a second, as the engine and the {@code sql} language cut it (fork
+   * issue #1107), so that a lookup asks for what a record holds. {@code infinity} is refused below microseconds: the microseconds
+   * that make the value infinity would be cut, which would leave a date.
+   */
+  static Object cut(final Object value, final int digits) {
+    if (digits == Column.MICROSECONDS || value == null)
+      return value;
+    if (PgInfinity.isInfinite(value))
+      throw new PostgreSQLFeatureNotSupportedException("infinity in a column of type timestamp(" + digits + ") is not supported by"
+          + " the postgresql language", "Declare the column timestamp, which keeps infinity, or write NULL");
+    final ChronoUnit unit = digits == 0 ? ChronoUnit.SECONDS : ChronoUnit.MILLIS;
+    if (value instanceof LocalDateTime time)
+      return time.truncatedTo(unit);
+    return value instanceof OffsetDateTime instant ? instant.truncatedTo(unit) : value;
   }
 
   private static Object converted(final Object value, final PgType from, final Column column) {

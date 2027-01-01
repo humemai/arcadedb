@@ -112,6 +112,31 @@ class PostgresCatalogColumnsTest {
       assertThat(columns.get("tags")).containsEntry("data_type", "ARRAY").containsEntry("udt_name", "_text");
     }
 
+    /** Fork issue #1107: the precision is that of the property, the same on every surface that says it. */
+    @Test
+    void aDatetimeColumnSaysThePrecisionThatItsPropertyKeeps() {
+      database.transaction(() -> {
+        final DocumentType type = database.getSchema().createDocumentType("Moments");
+        type.createProperty("seconds", Type.DATETIME_SECOND);
+        type.createProperty("millis", Type.DATETIME);
+        type.createProperty("micros", Type.DATETIME_MICROS);
+      });
+
+      final Map<String, Map<String, Object>> information = byColumn(resolve(
+          "select column_name, datetime_precision from information_schema.columns where table_name = 'Moments'"));
+      final Map<String, Map<String, Object>> attributes = byColumn(resolve(
+          "select a.attname as column_name, a.atttypmod as typmod, pg_catalog.format_type(a.atttypid, a.atttypmod) as ft "
+              + "from pg_catalog.pg_attribute a, pg_catalog.pg_class c where a.attrelid = c.oid and c.relname = 'Moments'"));
+
+      assertThat(information.get("seconds")).containsEntry("datetime_precision", 0);
+      assertThat(information.get("millis")).containsEntry("datetime_precision", 3);
+      assertThat(information.get("micros")).containsEntry("datetime_precision", 6);
+      assertThat(attributes.get("seconds")).containsEntry("typmod", 0).containsEntry("ft", "timestamp(0) without time zone");
+      assertThat(attributes.get("millis")).containsEntry("typmod", 3).containsEntry("ft", "timestamp(3) without time zone");
+      // a column of the default precision has none of its own, as a column declared timestamp in PostgreSQL
+      assertThat(attributes.get("micros")).containsEntry("typmod", -1).containsEntry("ft", "timestamp without time zone");
+    }
+
     // Regression: #10370
     /**
      * The guarantee that stops the family coming back: for a column of EVERY ArcadeDB type, {@code format_type()} and
@@ -141,7 +166,8 @@ class PostgresCatalogColumnsTest {
 
       assertThat(information.keySet()).containsExactlyInAnyOrderElementsOf(formatted.keySet());
       for (final String column : information.keySet()) {
-        final String formatType = (String) formatted.get(column).get("ft");
+        // format_type writes the precision of a column after "timestamp"; regtype and data_type name the type without it
+        final String formatType = ((String) formatted.get(column).get("ft")).replaceFirst("\\([0-6]\\)", "");
         final String dataType = (String) information.get(column).get("data_type");
         final String udtName = (String) information.get(column).get("udt_name");
 
@@ -203,7 +229,8 @@ class PostgresCatalogColumnsTest {
       assertNumbers(columns.get("d"), null, null, 53, 2, null, null);
       // NUMERIC with no declared precision has none to report, and is the one type counted in base 10
       assertNumbers(columns.get("n"), null, null, null, 10, null, null);
-      assertNumbers(columns.get("t"), null, null, null, null, null, 6);
+      // a DATETIME keeps milliseconds (fork issue #1107)
+      assertNumbers(columns.get("t"), null, null, null, null, null, 3);
       assertNumbers(columns.get("dt"), null, null, null, null, null, 0);
       // a varchar with no declared length has no maximum, and PostgreSQL's octet length for it is 2^30
       assertNumbers(columns.get("v"), null, 1_073_741_824, null, null, null, null);
@@ -1121,7 +1148,7 @@ class PostgresCatalogColumnsTest {
     void theBucketOfAContinuousAggregateIsATimestamp() {
       final PostgresCatalog.Answer answer = attributes("Hourly");
       assertThat(column(answer, "attname")).containsExactly("h", "peak");
-      assertThat(column(answer, "type")).containsExactly("timestamp without time zone", "double precision");
+      assertThat(column(answer, "type")).containsExactly("timestamp(3) without time zone", "double precision");
     }
 
     // Regression: #10799

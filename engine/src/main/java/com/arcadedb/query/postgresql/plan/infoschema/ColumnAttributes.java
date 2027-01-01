@@ -26,7 +26,7 @@ import com.arcadedb.schema.TypeModifier;
  * What {@code information_schema.columns} says about the type of a column, by the rules of the views of PostgreSQL 18
  * ({@code information_schema.sql} of the server). A {@code varchar(n)} and a {@code numeric(p,s)} have their length or their
  * precision and scale (fork issue #226); any other column has none of its own: {@code varchar} and {@code text} are unbounded,
- * {@code numeric} has no precision, and the datetime types have the default precision.
+ * {@code numeric} has no precision, and the datetime types have the default precision unless the property keeps less.
  *
  * @param dataType                 {@code data_type}: the SQL name of the type, {@code ARRAY} for an array
  * @param udtName                  {@code udt_name}: {@code pg_type.typname}, with an underscore in front of the element name for an array
@@ -47,6 +47,8 @@ record ColumnAttributes(String dataType, String udtName, Integer characterOctetL
     // the type is a user-defined one that pg_type lists under the name that CREATE TYPE gave (fork issue #492)
     final ColumnAttributes bare = column.type() == ColumnType.ENUM
         ? new ColumnAttributes("USER-DEFINED", column.typeName(), null, null, null, null, null) : of(column.type());
+    if (column.fractionDigits() != Column.MICROSECONDS)
+      return new ColumnAttributes(bare.dataType, bare.udtName, null, null, null, null, column.fractionDigits());
     final TypeModifier modifier = column.modifier();
     if (modifier == null)
       return bare;

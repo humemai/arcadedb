@@ -98,6 +98,8 @@ import static com.arcadedb.postgres.PostgresCatalogSyntax.plainSpellings;
 import static com.arcadedb.postgres.PostgresCatalogSyntax.splitConjuncts;
 import static com.arcadedb.postgres.PostgresCatalogSyntax.splitTopLevel;
 import static com.arcadedb.postgres.PostgresCatalogSyntax.unwrapParentheses;
+import static com.arcadedb.query.postgresql.catalog.Column.MICROSECONDS;
+import static com.arcadedb.query.postgresql.catalog.Column.fractionDigits;
 
 /**
  * Answers the {@code pg_catalog} and {@code information_schema} queries a PostgreSQL client sends to find out
@@ -199,14 +201,10 @@ public class PostgresCatalog {
    * declared property of a table, or what the query of a materialized view projects (issue #10799).
    */
   private record Column(String name, PostgresType type, boolean notNull, Object defaultValue, Identity identity,
-      TypeModifier modifier, String enumName, String generation) {
+      TypeModifier modifier, String enumName, String generation, int fractionDigits) {
     Column(final String name, final PostgresType type, final boolean notNull, final Object defaultValue) {
-      this(name, type, notNull, defaultValue, Identity.NONE, null, null, null);
-    }
-
-    Column(final String name, final PostgresType type, final boolean notNull, final Object defaultValue, final Identity identity,
-        final TypeModifier modifier) {
-      this(name, type, notNull, defaultValue, identity, modifier, null, null);
+      this(name, type, notNull, defaultValue, Identity.NONE, null, null, null,
+          MICROSECONDS);
     }
   }
 
@@ -214,7 +212,11 @@ public class PostgresCatalog {
   private static final int TYPMOD_HEADER = 4;
 
   /** {@code pg_attribute.atttypmod}: -1 for none, else as PostgreSQL encodes a length or a precision and a scale (fork #226). */
-  private static int typeModifierOf(final TypeModifier modifier) {
+  private static int typeModifierOf(final TypeModifier modifier, final PostgresType pgType, final int fractionDigits) {
+    // the type modifier of a timestamp is its precision, with nothing added to it
+    if ((pgType == PostgresType.TIMESTAMP || pgType == PostgresType.TIMESTAMPTZ)
+        && fractionDigits != MICROSECONDS)
+      return fractionDigits;
     if (modifier == null)
       return -1;
     return TYPMOD_HEADER + (modifier.isNumeric() ? modifier.size() << 16 | modifier.scale() & 0x7ff : modifier.size());
@@ -3756,7 +3758,7 @@ public class PostgresCatalog {
 
         final Row row = relationRow(context, type)//
             .with("pg_attribute", attributeValues(oidOf(type.getName()), column.name(), ordinal, pgType, notNull,
-                attributeDefault != null, local, inheritedCount, identity, typeModifierOf(column.modifier())));
+                attributeDefault != null, local, inheritedCount, identity, typeModifierOf(column.modifier(), pgType, column.fractionDigits())));
         if (column.generation() != null)
           row.with("pg_attribute", "attgenerated", "s");
         if (column.enumName() != null)
@@ -3786,7 +3788,7 @@ public class PostgresCatalog {
                 "numeric_precision_radix", numericPrecisionRadix(pgType), "numeric_scale",
                 column.modifier() != null && column.modifier().isNumeric()
                     ? Integer.valueOf(column.modifier().scale() & 0x7ff) : numericScale(pgType),
-                "datetime_precision", datetimePrecision(pgType));
+                "datetime_precision", datetimePrecision(pgType, column.fractionDigits()));
 
         if (attributeDefault != null)
           // pg_attrdef's adbin is a parsed expression that pg_get_expr() prints; here it holds the text
@@ -4294,11 +4296,11 @@ public class PostgresCatalog {
     };
   }
 
-  /** information_schema.columns.datetime_precision: a DATE has no fraction, a TIMESTAMP declared bare keeps microseconds. */
-  private static Integer datetimePrecision(final PostgresType pgType) {
+  /** information_schema.columns.datetime_precision: a DATE has no fraction, a TIMESTAMP the digits its property keeps. */
+  private static Integer datetimePrecision(final PostgresType pgType, final int fractionDigits) {
     return switch (pgType) {
       case DATE -> 0;
-      case TIMESTAMP, TIMESTAMPTZ -> 6;
+      case TIMESTAMP, TIMESTAMPTZ -> fractionDigits;
       default -> null;
     };
   }
@@ -4344,7 +4346,8 @@ public class PostgresCatalog {
       // #221 and #378): a client that reads none concludes that the column has none
       columns.add(new Column(column.name(), PostgresLanguageAnswer.wireType(column.type().typeName()), !column.nullable(),
           column.defaultText(), Identity.of(column), column.modifier(),
-          column.type() == com.arcadedb.query.postgresql.catalog.ColumnType.ENUM ? column.typeName() : null, column.generation()));
+          column.type() == com.arcadedb.query.postgresql.catalog.ColumnType.ENUM ? column.typeName() : null, column.generation(),
+          column.fractionDigits()));
     return columns;
   }
 
@@ -4372,7 +4375,8 @@ public class PostgresCatalog {
       final TypeModifier modifier = TypeModifier.of(property);
       columns.add(new Column(property.getName(), modifier != null && modifier.blank() ? PostgresType.BPCHAR
           : PostgresType.getTypeFromArcade(property.getType(), property.getOfType()),
-          property.isNotNull() || property.isMandatory(), property.getDefaultValueDefinition(), Identity.NONE, modifier));
+          property.isNotNull() || property.isMandatory(), property.getDefaultValueDefinition(), Identity.NONE, modifier, null, null,
+          fractionDigits(property.getType())));
     }
     return columns;
   }
@@ -6267,6 +6271,10 @@ public class PostgresCatalog {
         return type.typeName;
       // the length of a varchar(n) or a char(n), and the precision and scale of a numeric(p,s), are in the type modifier (fork issues
       // #226 and #872)
+      if ((type == PostgresType.TIMESTAMP || type == PostgresType.TIMESTAMPTZ) && arguments.size() > 1
+          && arguments.get(1) instanceof Number precision && precision.intValue() >= 0
+          && precision.intValue() <= MICROSECONDS)
+        return type.sqlName().replace("timestamp", "timestamp(" + precision.intValue() + ")");
       if (arguments.size() > 1 && arguments.get(1) instanceof Number modifier && modifier.intValue() >= TYPMOD_HEADER) {
         final int value = modifier.intValue() - TYPMOD_HEADER;
         if (type == PostgresType.VARCHAR || type == PostgresType.BPCHAR)

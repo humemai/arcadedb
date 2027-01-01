@@ -24,6 +24,7 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.query.postgresql.eval.PaddedText;
+import com.arcadedb.schema.Type;
 import com.arcadedb.schema.TypeModifier;
 
 import java.util.Objects;
@@ -90,6 +91,11 @@ public final class Column {
   private final EnumTypes   enumType;
   /** the expression of a stored generated column (fork issue #972), {@code null} for every other column */
   private final String      generation;
+  /** how many digits of a second a datetime column keeps, {@link #MICROSECONDS} unless its property keeps fewer */
+  private final int         fractionDigits;
+
+  /** The digits of a second of a {@code timestamp} of PostgreSQL that is declared without a precision. */
+  public static final int MICROSECONDS = 6;
 
   /** The generation of an identity column that takes no value of a statement. */
   public static final String ALWAYS     = "ALWAYS";
@@ -98,12 +104,14 @@ public final class Column {
 
   Column(final String name, final ColumnType type, final boolean nullable, final Kind kind, final String property,
       final boolean link) {
-    this(name, type, nullable, kind, property, link, false, true, null, null, null, null, null, null);
+    this(name, type, nullable, kind, property, link, false, true, null, null, null, null, null, null, MICROSECONDS);
   }
 
   private Column(final String name, final ColumnType type, final boolean nullable, final Kind kind, final String property,
       final boolean link, final boolean hidden, final boolean listed, final String defaultText, final String identity,
-      final EndKey endKey, final TypeModifier modifier, final EnumTypes enumType, final String generation) {
+      final EndKey endKey, final TypeModifier modifier, final EnumTypes enumType,
+          final String generation, final int fractionDigits) {
+    this.fractionDigits = fractionDigits;
     this.generation = generation;
     this.enumType = enumType;
     this.endKey = endKey;
@@ -130,27 +138,32 @@ public final class Column {
 
   /** The same column, not nullable: a property that is the primary key of its table. */
   Column notNull() {
-    return new Column(name, type, false, kind, property, link, hidden, listed, defaultText, identity, endKey, modifier, enumType, generation);
+    return new Column(name, type, false, kind, property, link, hidden, listed, defaultText, identity, endKey,
+        modifier, enumType, generation, fractionDigits);
   }
 
   /** The same column, hidden: see {@link #isHidden()} and, for {@code listInCatalog}, {@link #isListed()}. */
   Column hide(final boolean listInCatalog) {
-    return new Column(name, type, nullable, kind, property, link, true, listInCatalog, defaultText, identity, endKey, modifier, enumType, generation);
+    return new Column(name, type, nullable, kind, property, link, true, listInCatalog, defaultText, identity, endKey,
+        modifier, enumType, generation, fractionDigits);
   }
 
   /** The same column with the text that {@code column_default} shows for it. */
   Column withDefaultText(final String text) {
-    return new Column(name, type, nullable, kind, property, link, hidden, listed, text, identity, endKey, modifier, enumType, generation);
+    return new Column(name, type, nullable, kind, property, link, hidden, listed, text, identity, endKey,
+        modifier, enumType, generation, fractionDigits);
   }
 
   /** The same column as an identity column, {@value #ALWAYS} or {@value #BY_DEFAULT} (fork issue #221). */
   Column withIdentity(final String generation) {
-    return new Column(name, type, nullable, kind, property, link, hidden, listed, defaultText, generation, endKey, modifier, enumType, this.generation);
+    return new Column(name, type, nullable, kind, property, link, hidden, listed, defaultText, generation, endKey,
+        modifier, enumType, this.generation, fractionDigits);
   }
 
   /** The same column with a length, or a precision and a scale (fork issue #226). */
   public Column withModifier(final TypeModifier declared) {
-    return new Column(name, type, nullable, kind, property, link, hidden, listed, defaultText, identity, endKey, declared, enumType, generation);
+    return new Column(name, type, nullable, kind, property, link, hidden, listed, defaultText, identity, endKey,
+        declared, enumType, generation, fractionDigits);
   }
 
   /**
@@ -159,14 +172,16 @@ public final class Column {
    */
   /** The same column, of an enum type (fork issue #492). */
   public Column withEnum(final EnumTypes declared) {
-    return new Column(name, ColumnType.ENUM, nullable, kind, property, link, hidden, listed, defaultText, identity, endKey, modifier,
-        declared, generation);
+    return new Column(name, ColumnType.ENUM, nullable, kind, property, link, hidden, listed, defaultText, identity, endKey,
+        modifier,
+        declared, generation, fractionDigits);
   }
 
   /** The same column, computed by the engine from {@code expression} (fork issue #972). */
   Column withGeneration(final String expression) {
-    return new Column(name, type, nullable, kind, property, link, hidden, listed, defaultText, identity, endKey, modifier, enumType,
-        expression);
+    return new Column(name, type, nullable, kind, property, link, hidden, listed, defaultText, identity, endKey,
+        modifier, enumType,
+        expression, fractionDigits);
   }
 
   /** The expression of a generated column, {@code null} for every other column. */
@@ -193,6 +208,26 @@ public final class Column {
     return modifier;
   }
 
+  /** The same column, whose property is of the type {@code stored}: a datetime type may keep fewer digits of a second. */
+  public Column storedAs(final Type stored) {
+    final int digits = fractionDigits(stored);
+    return digits == fractionDigits ? this
+        : new Column(name, type, nullable, kind, property, link, hidden, listed, defaultText, identity, endKey, modifier, enumType,
+            generation, digits);
+  }
+
+  /**
+   * The digits of a second that a property of the type keeps (fork issue #1107): {@code sql} declares {@code DATETIME}, which keeps
+   * milliseconds, and {@code DATETIME_SECOND}. PostgreSQL has no more than microseconds, so any other type answers those.
+   */
+  public static int fractionDigits(final Type stored) {
+    return stored == Type.DATETIME ? 3 : stored == Type.DATETIME_SECOND ? 0 : MICROSECONDS;
+  }
+
+  public int fractionDigits() {
+    return fractionDigits;
+  }
+
   /**
    * {@code information_schema.columns.identity_generation}: {@value #ALWAYS} for the record id, what {@code CREATE TABLE}
    * declared for an identity column, {@code null} for any other column.
@@ -207,8 +242,9 @@ public final class Column {
   }
 
   /** The same end of a link table, which refers to a key and has its type. */
-  Column referringTo(final EndKey key, final ColumnType keyType) {
-    return new Column(name, keyType, nullable, kind, property, link, hidden, listed, defaultText, identity, key, modifier, enumType, generation);
+  Column referringTo(final EndKey key, final ColumnType keyType, final int keyDigits) {
+    return new Column(name, keyType, nullable, kind, property, link, hidden, listed, defaultText, identity, key,
+        modifier, enumType, generation, keyDigits);
   }
 
   /**

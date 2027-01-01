@@ -537,7 +537,8 @@ public final class CheckExpression {
       // an enum column compares and orders by its labels' places, not as the text that holds it
       final Object enumName = property.getType() == Type.STRING ? property.getCustomValue(Column.ENUM_KEY) : null;
       final EnumTypes enumType = enumName == null ? null : EnumTypes.find(type.getSchema(), enumName.toString());
-      final Column column = Column.declaration(name, columnType);
+      // the digits of a second that the property keeps, which a computed value is cut to (fork issue #1107)
+      final Column column = Column.declaration(name, columnType).storedAs(property.getType());
       return enumType == null ? column : column.withEnum(enumType);
     };
   }

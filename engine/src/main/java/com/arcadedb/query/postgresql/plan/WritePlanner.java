@@ -2144,7 +2144,8 @@ public final class WritePlanner {
       return null;
     final ClockDefault clock = ClockDefault.of(column.defaultText());
     if (clock != null && ClockDefault.SCHEMA_DEFAULT.equals(property.getDefaultValueDefinition()))
-      return TransactionClock.defaultValue(parameters.time(), clock, column.type());
+      // cut here too, so that ON CONFLICT looks for what the record will hold (fork issue #1107)
+      return Assignments.cut(TransactionClock.defaultValue(parameters.time(), clock, column.type()), column.fractionDigits());
     final Object value = property.getDefaultValue();
     // the default of a DATE property is a java.util.Date at the start of its day in UTC (fork issue #412)
     if (column.type() == com.arcadedb.query.postgresql.catalog.ColumnType.DATE && value instanceof java.util.Date date)

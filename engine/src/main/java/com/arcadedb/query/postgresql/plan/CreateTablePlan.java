@@ -64,6 +64,7 @@ import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
@@ -205,6 +206,8 @@ public final class CreateTablePlan {
     String                 counter;
     /** the expression of a generated column as written (fork issue #972), {@code null} for any other column */
     CreateTableStatement.Constraint generated;
+    /** the type was written with a modifier, which an end of a link table then has to share with its key */
+    boolean                modified;
 
     Spec(final String name, final SourcePosition position, final Mapped mapped) {
       this.name = name;
@@ -410,6 +413,7 @@ public final class CreateTablePlan {
     String target = tableName(reference.table(), reference.position());
     final List<String> properties = new ArrayList<>();
     final List<ColumnType> types = new ArrayList<>();
+    final List<Integer> digits = new ArrayList<>();
     // a table that refers to itself is read from the statement while it is not there yet, and as any other afterwards
     if (target.equals(table) && !database.getSchema().existsType(table)) {
       final List<String> written = new ArrayList<>(reference.columns().stream().map(Name::value).toList());
@@ -420,6 +424,7 @@ public final class CreateTablePlan {
           throw new PostgreSQLUndefinedColumnException(column, table, List.copyOf(columns.keySet()), false);
         properties.add(column);
         types.add(columns.get(column).mapped.type());
+        digits.add(Column.fractionDigits(columns.get(column).mapped.engine()));
       }
       if (unique.stream().noneMatch(each -> sameColumns(each.columns(), written)))
         throw noUniqueKey(table);
@@ -443,6 +448,7 @@ public final class CreateTablePlan {
           throw refusedReference(reference.position());
         properties.add(column.property());
         types.add(column.type());
+        digits.add(column.fractionDigits());
       }
       keyOrder(referenced.documentType(), properties);
     }
@@ -454,6 +460,12 @@ public final class CreateTablePlan {
       // a unique key over an enum column is allowed, a foreign key over one is not (fork issue #492)
       if (!KEY_TYPES.contains(referring) || referring == ColumnType.ENUM)
         throw unsupported("A key over a column of type " + referring, reference.position());
+      // the cascade would cut the new key, and the row could then refer to another one (fork issue #1107)
+      if (onUpdate == com.arcadedb.schema.ForeignKey.Action.CASCADE && TIMES.contains(referring)
+          && Column.fractionDigits(columns.get(key.columns().get(i)).mapped.engine()) < digits.get(i))
+        throw new PostgreSQLFeatureNotSupportedException("ON UPDATE CASCADE into a column that keeps fewer digits of a second than"
+            + " its key is not supported by the postgresql language (" + reference.position() + ")",
+            "Give the column " + key.columns().get(i) + " the precision of its key, or leave ON UPDATE CASCADE out");
     }
     return new com.arcadedb.schema.ForeignKey(name, key.columns(), target, properties, onDelete, onUpdate, reference.deferral());
   }
@@ -598,7 +610,8 @@ public final class CreateTablePlan {
   }
 
   static Column declared(final String name, final Spec spec) {
-    final Column column = Column.declaration(name, spec.mapped.type()).withModifier(spec.mapped.modifier());
+    final Column column = Column.declaration(name, spec.mapped.type()).withModifier(spec.mapped.modifier())
+        .storedAs(spec.mapped.engine());
     return spec.mapped.enumType() == null ? column : column.withEnum(spec.mapped.enumType());
   }
 
@@ -725,6 +738,7 @@ public final class CreateTablePlan {
     final Spec spec = new Spec(name, column.position(), serial != null ? serial : type(database, column.type()));
     if (columns.put(name, spec) != null)
       throw new PostgreSQLEvaluationException("42701", "column \"" + name + "\" specified more than once");
+    spec.modified = !column.type().modifiers().isEmpty();
     if (serial != null) {
       spec.counted = Counted.SERIAL;
       spec.notNull = true;
@@ -900,7 +914,9 @@ public final class CreateTablePlan {
       throw unsupportedEnd("An end of another type than its key", spec, referenced, column, reference);
     }
     // an end has the type of its key, its length or precision too: a text end takes any of them
-    if (own != ColumnType.TEXT && !Objects.equals(spec.mapped.modifier(), column.modifier()))
+    // a bare timestamp takes the precision of its key, a written one has to be that precision (fork issue #1107)
+    if (own != ColumnType.TEXT && !Objects.equals(spec.mapped.modifier(), column.modifier())
+        || spec.modified && TIMES.contains(own) && Column.fractionDigits(spec.mapped.engine()) != column.fractionDigits())
       throw unsupportedEnd("An end of another length or precision than its key", spec, referenced, column, reference);
     if (!spec.notNull)
       throw unsupportedEnd("A nullable end of a link table", spec, referenced, column, reference);
@@ -992,7 +1008,9 @@ public final class CreateTablePlan {
   private static PostgreSQLFeatureNotSupportedException unsupportedEnd(final String what, final Spec spec, final Table referenced,
       final Column column, final CreateTableStatement.Reference reference) {
     final StringBuilder definition = new StringBuilder(Identifier.written(spec.name)).append(' ').append(typeName(column.type()))
-        .append(column.modifier() == null ? "" : "(" + column.modifier().declaration() + ")").append(" NOT NULL REFERENCES ").append(Identifier.written(referenced.name())).append(" (")
+        .append(column.modifier() == null ? "" : "(" + column.modifier().declaration() + ")")
+        .append(column.fractionDigits() == Column.MICROSECONDS ? "" : "(" + column.fractionDigits() + ")")
+        .append(" NOT NULL REFERENCES ").append(Identifier.written(referenced.name())).append(" (")
         .append(Identifier.written(column.name())).append(')');
     if (reference.onDelete() == CreateTableStatement.Action.CASCADE)
       definition.append(" ON DELETE CASCADE");
@@ -1017,8 +1035,22 @@ public final class CreateTablePlan {
    */
   private static boolean isMicrosecondPrecision(final String name, final TypeName type) {
     return ("timestamp".equals(name) || "timestamptz".equals(name)) && type.modifiers().size() == 1
-        && type.modifiers().get(0) instanceof Expression.IntegerLiteral precision && precision.value().signum() > 0
-        && precision.value().intValue() >= 6;
+        && type.modifiers().get(0) instanceof Expression.IntegerLiteral precision
+        && precision.value().compareTo(BigInteger.valueOf(6)) >= 0 && precision.value().bitLength() < Integer.SIZE;
+  }
+
+  /**
+   * The property type of a {@code timestamp(3)} or {@code timestamp(0)}, with or without a time zone, {@code null} for any other
+   * type. The engine has no property type for the other precisions under 6.
+   */
+  private static Type coarserDatetime(final String name, final TypeName type) {
+    if (!("timestamp".equals(name) || "timestamptz".equals(name)) || type.modifiers().size() != 1
+        || !(type.modifiers().get(0) instanceof Expression.IntegerLiteral precision))
+      return null;
+    // compared whole: narrowed to an int, 4294967299 would read as 3
+    if (precision.value().equals(BigInteger.valueOf(3)))
+      return Type.DATETIME;
+    return precision.value().signum() == 0 ? Type.DATETIME_SECOND : null;
   }
 
   private static PostgreSQLFeatureNotSupportedException refusedReference(final SourcePosition position) {
@@ -1082,6 +1114,10 @@ public final class CreateTablePlan {
     if (array && "timestamptz".equals(name))
       throw new PostgreSQLFeatureNotSupportedException("A column of type timestamptz[] is not supported by the postgresql"
           + " language: write timestamp[] and keep its times in UTC (" + type.position() + ")");
+    // fork issue #1107: milliseconds and seconds, which a property of their own keeps, so the catalog's type text is taken back
+    final Type precise = array ? null : coarserDatetime(name, type);
+    if (precise != null)
+      return new Mapped(scalarType(name).type(), precise, null, 0);
     if (!type.modifiers().isEmpty() && !isMicrosecondPrecision(name, type)) {
       // fork issue #226: the length of a varchar and the precision and scale of a numeric, which every write keeps
       if (!array && ("varchar".equals(name) || "numeric".equals(name))) {
@@ -1286,6 +1322,9 @@ public final class CreateTablePlan {
    * default that does not fit and refuses each row that takes it, which the language says at {@code CREATE TABLE} instead.
    */
   private static Object fitted(final Spec spec, final Object value, final SourcePosition position) {
+    // a datetime of a lower precision is cut as a write of it is (fork issue #1107)
+    if (value instanceof LocalDateTime)
+      return Assignments.cut(value, Column.fractionDigits(spec.mapped.engine()));
     final TypeModifier modifier = spec.mapped.modifier();
     if (modifier == null || value == null)
       return value;
@@ -1641,6 +1680,10 @@ public final class CreateTablePlan {
       // an expression of the sql language (fork issue #412): the first millisecond of the day in UTC, which a DATE property
       // reads as that day whatever the time zone of the database
       property.setDefaultValue(Long.toString(date.toEpochDay() * MS_IN_A_DAY));
+    else if (spec.hasDefault && spec.defaultValue instanceof LocalDateTime time
+        && (mapped.engine() == Type.DATETIME || mapped.engine() == Type.DATETIME_SECOND))
+      // such a property reads a text in the time zone of the database, and a number as the milliseconds of the UTC wall clock
+      property.setDefaultValue(Long.toString(time.toInstant(ZoneOffset.UTC).toEpochMilli()));
     else if (spec.hasDefault && spec.defaultValue instanceof LocalDateTime time)
       // an expression of the sql language: the wall clock as a literal, which a DATETIME_MICROS property reads as written
       property.setDefaultValue(ContainerDefaults.sqlLiteral(time.format(DateTimeFormatter.ISO_LOCAL_DATE_TIME)));

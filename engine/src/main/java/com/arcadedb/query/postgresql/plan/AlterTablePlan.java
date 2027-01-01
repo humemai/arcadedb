@@ -721,14 +721,16 @@ public final class AlterTablePlan {
         throw refused("ALTER COLUMN TYPE to or from an enum type,", statement.position(),
             "Add a column of the new type, copy the values with UPDATE (SET new_column = old_column::text::" + (spec.mapped.enumType() != null ? spec.mapped.enumType().name() : "the_type")
                 + "), and drop the old column");
-      final Column target = Column.declaration(property, spec.mapped.type()).withModifier(spec.mapped.modifier());
+      final Column target = Column.declaration(property, spec.mapped.type()).withModifier(spec.mapped.modifier())
+          .storedAs(spec.mapped.engine());
       // the expression has to hold for the new type, which no row may be there to tell
       for (final GeneratedColumn each : ownGenerated(type))
         if (each.property().equals(property))
           CheckExpression.ofColumn(type, type, each, CreateTablePlan.declared(property, spec));
       final PropertySnapshot before = PropertySnapshot.of(type.getPropertyIfExists(property));
       if (change.using() == null && spec.mapped.type() == column.type()
-          && Objects.equals(spec.mapped.modifier(), column.modifier()))
+          && Objects.equals(spec.mapped.modifier(), column.modifier())
+          && Column.fractionDigits(spec.mapped.engine()) == column.fractionDigits())
         continue;
       final boolean integer = spec.mapped.type() == ColumnType.INT2 || spec.mapped.type() == ColumnType.INT4
           || spec.mapped.type() == ColumnType.INT8;
@@ -2804,7 +2806,8 @@ public final class AlterTablePlan {
   /** One value of a default or of a column that gets another type, as a record holds it. */
   private Object stored(final Table table, final CreateTablePlan.Spec spec, final Object value, final PgType from) {
     final ColumnType type = spec.mapped.type();
-    final Column column = Column.declaration(spec.name, type).withModifier(spec.mapped.modifier());
+    final Column column = Column.declaration(spec.name, type).withModifier(spec.mapped.modifier())
+        .storedAs(spec.mapped.engine());
     final Column typed = spec.mapped.enumType() == null ? column : column.withEnum(spec.mapped.enumType());
     final Object converted = Assignments.convert(value, from, typed);
     if (converted instanceof OffsetDateTime instant)
