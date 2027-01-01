@@ -154,7 +154,8 @@ record SeriesScan(List<Comparison> comparisons) {
 
     FieldFilter fields = null;
     for (final Range range : ranges) {
-      // NaN is greater than any number in PostgreSQL, and passes no range of the engine: only an upper bound agrees about it
+      // a lower bound alone is not passed on. NaN, the only value for which the engine and the filter on top could differ there,
+      // marks no value and reads as NULL, so it could be
       if (range.column.getDataType() == Type.DOUBLE && range.high.isEmpty())
         continue;
       // a strict comparison is passed on as an inclusive one: the filter on top drops the bound itself

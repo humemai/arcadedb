@@ -21,6 +21,7 @@ package com.arcadedb.query.postgresql;
 import com.arcadedb.TestHelper;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.LocalTimeSeriesType;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -62,6 +63,31 @@ class TimeSeriesTableTest extends TestHelper {
         "b|1|21.5");
     assertThat(rows("SELECT temp FROM sensor WHERE ts >= '1970-01-01 01:00:00' ORDER BY ts")).containsExactly("21.5", "22.5");
     assertThat(rows("SELECT date_trunc('hour', ts), count(*) FROM sensor GROUP BY 1 ORDER BY 1")).hasSize(3);
+  }
+
+  /** Fork issue #1070: a sample written without a value reads as {@code NULL}, before and after compaction. */
+  @Test
+  void aSampleWithoutAValueIsNull() throws Exception {
+    database.command("sql",
+        "CREATE TIMESERIES TYPE m TIMESTAMP ts TAGS (host STRING) FIELDS (temp DOUBLE, f FLOAT, n LONG, ok BOOLEAN, note STRING)")
+        .close();
+    database.transaction(() -> {
+      database.command("sql", "INSERT INTO m SET ts = 1000, host = 'h1', temp = 7.0, f = 1.5, n = 1, ok = true, note = 'x'").close();
+      database.command("sql", "INSERT INTO m SET ts = 2000, n = 2").close();
+    });
+
+    assertNoValueIsNull();
+    ((LocalTimeSeriesType) database.getSchema().getType("m")).getEngine().compactAll();
+    assertNoValueIsNull();
+  }
+
+  private void assertNoValueIsNull() {
+    assertThat(rows("SELECT host, temp, f, n, ok, note FROM m ORDER BY ts")).containsExactly("h1|7.0|1.5|1|true|x",
+        "null|null|null|2|null|null");
+    assertThat(rows("SELECT n FROM m WHERE temp > 5")).containsExactly("1");
+    for (final String column : List.of("host", "temp", "f", "ok", "note"))
+      assertThat(rows("SELECT n FROM m WHERE " + column + " IS NULL")).as(column).containsExactly("2");
+    assertThat(rows("SELECT count(host), count(temp), max(temp) FROM m")).containsExactly("1|1|7.0");
   }
 
   @Test
