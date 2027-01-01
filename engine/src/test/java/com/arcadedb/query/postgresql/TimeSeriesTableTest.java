@@ -90,6 +90,19 @@ class TimeSeriesTableTest extends TestHelper {
     assertThat(rows("SELECT count(host), count(temp), max(temp) FROM m")).containsExactly("1|1|7.0");
   }
 
+  /** Fork issue #1070: a NOTNULL text column takes the empty text, which reads as {@code NULL}, so the catalog calls it nullable. */
+  @Test
+  void aTextColumnIsNullableInTheCatalog() {
+    database.command("sql", "CREATE TIMESERIES TYPE k TIMESTAMP ts TAGS (host STRING) FIELDS (note STRING, temp DOUBLE)").close();
+    for (final String column : List.of("host", "note", "temp"))
+      database.command("sql", "ALTER PROPERTY k." + column + " NOTNULL true").close();
+    database.transaction(() -> database.command("sql", "INSERT INTO k SET ts = 1000, host = '', note = '', temp = 1.0").close());
+
+    assertThat(rows("SELECT host, note, temp FROM k")).containsExactly("null|null|1.0");
+    assertThat(rows("SELECT column_name, is_nullable FROM information_schema.columns WHERE table_name = 'k' ORDER BY column_name"))
+        .containsExactly("host|YES", "note|YES", "temp|NO", "ts|YES");
+  }
+
   @Test
   void aWriteIsRefusedWithAWayOut() {
     for (final String statement : List.of("INSERT INTO sensor (ts, host, temp) VALUES (now(), 'c', 1.0)",
