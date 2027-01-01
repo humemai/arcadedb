@@ -5700,6 +5700,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
             throw e;
           }
           schema.openDeferredTimeSeriesEngines();
+          schema.checkSavedVectorGraphs();
         }
 
         // AFTER THE WHOLE RECOVERY BLOCK, NOT INSIDE IT: A CLEAN OPEN APPLIES TOO, AND A CRASHED ONE ONLY ONCE THE WAL REPLAY MARKED

@@ -1225,6 +1225,13 @@ public class LocalSchema implements Schema {
     return names;
   }
 
+  /** After the WAL replay of an open: what the schema load left out of the check of the saved vector graphs. */
+  public void checkSavedVectorGraphs() {
+    for (final IndexInternal index : indexMap.values())
+      if (index instanceof LSMVectorIndex vector)
+        vector.checkSavedNativeGraph();
+  }
+
   /** Loads the saved native vector graphs in the background: at an open, when the database asks for it. */
   public void loadSavedVectorGraphs() {
     final Set<String> names = new HashSet<>();
@@ -2023,6 +2030,11 @@ public class LocalSchema implements Schema {
   Map<String, JSONObject> getUnavailableIndexDefinitions(final String typeName) {
     final Map<String, JSONObject> definitions = unavailableIndexDefinitions.get(typeName);
     return definitions != null ? definitions : Map.of();
+  }
+
+  /** Between {@link #beginWalReplay()} and {@link #endWalReplay(boolean)}. */
+  public boolean isWalReplayPending() {
+    return walReplayPending;
   }
 
   /**

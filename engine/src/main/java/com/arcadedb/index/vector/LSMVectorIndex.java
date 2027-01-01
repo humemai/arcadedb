@@ -1478,6 +1478,13 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
     return nativeGraph;
   }
 
+  /** Removes a saved native graph that is ahead of the pages. Before the first write of an open. */
+  public void checkSavedNativeGraph() {
+    final NativeGraphPath graph = nativeGraph;
+    if (graph != null)
+      graph.opened();
+  }
+
   /** Whether there is a saved native graph for the first search, or an open, to load. */
   public boolean hasSavedNativeGraph() {
     final NativeGraphPath graph = nativeGraph;
@@ -1592,8 +1599,9 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    */
   public void loadVectorsAfterSchemaLoad() {
     selectGraphImplementation();
-    if (nativeGraph != null)
-      nativeGraph.opened();
+    // ahead of a WAL replay the pages are behind what was committed: the open asks again after it
+    if (!getDatabase().getSchema().getEmbedded().isWalReplayPending())
+      checkSavedNativeGraph();
     LogManager.instance()
         .log(this, Level.FINE, "loadVectorsAfterSchemaLoad called for index %s: dimensions=%d, mutablePages=%d, hasGraphFile=%s",
             null, indexName, metadata.dimensions, mutable.getTotalPages(), graphFile != null);

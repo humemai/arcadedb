@@ -21,6 +21,7 @@ import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
+import com.arcadedb.engine.PageManager;
 import com.arcadedb.event.BeforeRecordReadListener;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.TimeoutException;
@@ -2607,6 +2608,33 @@ class DiskAnnIndexTest {
       index(db).buildVectorGraphNow();
       assertThat(stat(db, "nativeGraphBuilds")).isEqualTo(2);
       assertThat(search(db, data[7])).contains(rids.get(7));
+    }
+  }
+
+  @Test
+  void aGraphThatIsAheadOfThePagesOnlyUntilTheWalIsReplayedIsKept() throws Exception {
+    final float[][] data = vectors(ROWS, 1);
+    final float[][] more = vectors(40, 30_000);
+    final List<RID> rids = new ArrayList<>();
+    final List<RID> added = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString())) {
+      create(factory, data, rids, NATIVE).close();
+      final Database first = factory.open();
+      search(first, data[0]);
+      // the commits reach the WAL and not the data files, and the graph is saved over them
+      PageManager.INSTANCE.suspendFlushAndExecute(first, () -> {
+        for (final float[] v : more)
+          added.add(add(first, v));
+        index(first).flush();
+        ((DatabaseInternal) first).kill();
+      });
+      first.close();
+      try (final Database db = factory.open()) {
+        for (int i = 0; i < more.length; i++)
+          assertThat(search(db, more[i])).as("row %d", i).contains(added.get(i));
+        assertThat(stat(db, "nativeGraphLoads")).isEqualTo(1);
+        assertThat(stat(db, "nativeGraphBuilds")).isZero();
+      }
     }
   }
 
