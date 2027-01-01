@@ -18,6 +18,7 @@
  */
 package com.arcadedb.integration.exporter.format;
 
+import com.arcadedb.database.ForeignKeyRelationships;
 import com.arcadedb.Constants;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
@@ -201,8 +202,12 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
         exportDocuments(documentTypes, graphSerializer);
         exportEdges(edgeTypes, graphSerializer);
         // NO EDGE TYPE SELECTED, NO EDGE TO FIND: THE WALK READS EVERY VERTEX, SO IT IS SKIPPED RATHER THAN RUN TO FILTER OUT ALL
-        if (!edgeTypes.isEmpty())
-          exportLightweightEdges(allVertexTypes, new HashSet<>(edgeTypes), graphSerializer);
+        if (!edgeTypes.isEmpty()) {
+          final Set<String> selected = new HashSet<>(edgeTypes);
+          // fork issue #1137: the relationships of a foreign key are its column, which the import writes, and no one creates them directly
+          selected.removeIf(name -> ForeignKeyRelationships.isManaged(database.getSchema().getType(name)));
+          exportLightweightEdges(allVertexTypes, selected, graphSerializer);
+        }
         exportTimeSeries(timeSeriesTypes);
       }
       // AN INCOMPLETE TEMP MUST NOT REPLACE THE PREVIOUS GOOD EXPORT: Exporter reports the skipped records
