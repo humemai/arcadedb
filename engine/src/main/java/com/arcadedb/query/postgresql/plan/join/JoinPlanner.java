@@ -1047,7 +1047,7 @@ public final class JoinPlanner {
 
       private boolean tiesKey(final Node node, final Set<String> others) {
         return node instanceof Leaf leaf && leaf.table != null
-            && coversKey(leaf.table.table(), keyColumns(top, scope, leaf, others, terms));
+            && leaf.table.table().isUniqueOver(keyColumns(top, scope, leaf, others, terms));
       }
     });
   }
@@ -1132,7 +1132,10 @@ public final class JoinPlanner {
       columns.add(located.column().name());
   }
 
-  /** Whether the columns hold all the columns of the primary key, of a unique key, or the record id. */
+  /**
+   * Whether the columns hold all the columns of the primary key, of a unique key, or the record id. This is for what has to hold for
+   * certain, such as testing an {@code EXISTS} after a join: an estimate asks {@link Table#isUniqueOver}, which also counts an index.
+   */
   private static boolean coversKey(final Table table, final Set<String> columns) {
     if (table.primaryKey() != null && columns.containsAll(table.primaryKey().columns()))
       return true;
@@ -1680,7 +1683,7 @@ public final class JoinPlanner {
       }
     long rows = 0;
     for (final Map.Entry<TableSource, Set<String>> table : columns.entrySet())
-      if (coversKey(table.getKey().table(), table.getValue()))
+      if (table.getKey().table().isUniqueOver(table.getValue()))
         rows = Math.max(rows, Math.max(1L, tableRows(table.getKey())));
     return rows;
   }

@@ -21,13 +21,16 @@ package com.arcadedb.query.postgresql.catalog;
 import com.arcadedb.query.postgresql.PostgreSQLAmbiguousIdentifierException;
 import com.arcadedb.query.postgresql.PostgreSQLCatalogException;
 import com.arcadedb.query.postgresql.PostgreSQLUndefinedColumnException;
+import com.arcadedb.index.TypeIndex;
 import com.arcadedb.schema.DocumentType;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * A type of the schema as a table of the relational view. A {@code Table} is an immutable snapshot, built by
@@ -192,6 +195,7 @@ public final class Table {
   private final Map<String, Column> columnsByName;
   private final Key                 primaryKey;
   private final List<Key>           uniqueKeys;
+  private final List<Set<String>>   uniqueIndexes;
   private final List<ForeignKey>    foreignKeys;
   private final List<String>        superTables;
   private final List<String>        subTables;
@@ -217,6 +221,7 @@ public final class Table {
     this.columnsByName = Map.copyOf(byName);
     this.primaryKey = primaryKey;
     this.uniqueKeys = List.copyOf(uniqueKeys);
+    this.uniqueIndexes = uniqueIndexes(documentType, columns);
     this.foreignKeys = List.copyOf(foreignKeys);
     this.superTables = List.copyOf(superTables);
     this.subTables = List.copyOf(subTables);
@@ -229,6 +234,44 @@ public final class Table {
       if (identity == null && column.kind() == Column.Kind.IDENTITY)
         identity = column;
     this.identityColumn = identity;
+  }
+
+  /** The columns of each unique index over the whole table, whether or not it is a constraint. */
+  private static List<Set<String>> uniqueIndexes(final DocumentType type, final List<Column> columns) {
+    final Set<String> properties = new HashSet<>();
+    for (final Column column : columns)
+      if (column.kind() == Column.Kind.PROPERTY)
+        properties.add(column.name());
+    final List<Set<String>> indexes = new ArrayList<>();
+    for (final TypeIndex index : type.getAllIndexes(true))
+      try {
+        // a partial index is unique only among the rows of its condition
+        if (index.isUniqueIfPresent() && index.getCondition() == null && properties.containsAll(index.getPropertyNames()))
+          indexes.add(Set.copyOf(index.getPropertyNames()));
+      } catch (final RuntimeException e) {
+        // an index that a concurrent DDL is creating or dropping says nothing about this snapshot
+      }
+    return List.copyOf(indexes);
+  }
+
+  /**
+   * Whether at most one row has any one value of these columns: they hold all the columns of the primary key, of a unique key, or of
+   * a unique index. A unique index that {@code CREATE UNIQUE INDEX} made is no constraint and no {@link #uniqueKeys() key} of the
+   * catalog, but it bounds the rows of a join as much as one.
+   */
+  public boolean isUniqueOver(final Set<String> names) {
+    if (primaryKey != null && names.containsAll(primaryKey.columns()))
+      return true;
+    for (final Key key : uniqueKeys)
+      if (names.containsAll(key.columns()))
+        return true;
+    for (final Set<String> index : uniqueIndexes)
+      if (names.containsAll(index))
+        return true;
+    for (final String name : names)
+      if (keyOn(List.of(name)) != null)
+        return true;
+    return false;
   }
 
   /** This table with only these of its foreign keys. */
