@@ -93,13 +93,20 @@ class JoinEstimatesTest extends TestHelper {
   /** Beside the scan of a large table, a sample of a small one costs little. Without it, a condition that keeps one row of 25 is taken for 6. */
   @Test
   void aSampleOfASmallTableThatIsJoinedWithALargeOne() {
-    database.command("postgresql", "CREATE TABLE d (id integer PRIMARY KEY, name text)").close();
-    database.transaction(() -> database.command("postgresql", "INSERT INTO d SELECT g, 'd' || g FROM generate_series(0, 24) g").close());
+    database.command("postgresql", "CREATE TABLE d (id integer PRIMARY KEY, name text, code char(8))").close();
+    database.transaction(() -> database.command("postgresql", "INSERT INTO d SELECT g, 'd' || g, 'c' || g FROM generate_series(0, 24) g").close());
     final String select = "SELECT count(*), min(o.id), max(d.name) FROM d, o, f WHERE d.id = o.n AND o.id = f.o AND ";
     final JoinSource large = join(select + "d.name = 'd3'");
     assertThat(large.describe()).contains("(build d, o)");
     assertThat(((FilteredSource) ((JoinSource) large.left()).left()).estimatedRows()).isEqualTo(1);
     assertThat(rows(select + "d.name = 'd3'")).containsExactly("[6000, 3, d3]");
+    // a char column is sampled too
+    final JoinSource padded = join(select + "d.code = 'c3'");
+    assertThat(((FilteredSource) ((JoinSource) padded.left()).left()).estimatedRows()).isEqualTo(1);
+    assertThat(rows(select + "d.code = 'c3'")).containsExactly("[6000, 3, d3]");
+    // and padded to its declared width, as when it is read
+    final JoinSource width = join(select + "octet_length(d.code) = 8");
+    assertThat(((FilteredSource) ((JoinSource) width.left()).left()).estimatedRows()).isGreaterThan(20);
     // no large table, or one that is read by a lookup: a guess
     final JoinSource small = join("SELECT 1 FROM d, o WHERE d.id = o.n AND d.name = 'd3'");
     assertThat(((FilteredSource) small.left()).estimatedRows()).isEqualTo(6);

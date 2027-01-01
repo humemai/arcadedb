@@ -182,6 +182,11 @@ public final class JoinPlanner {
       return new HashMap<>();
     }
 
+    /** The rows per key that samples gave, by table and key columns, kept for all queries of the statement. */
+    default Map<List<Object>, Double> rowsPerKey() {
+      return new HashMap<>();
+    }
+
     /** Whether the query may stop before it has read all rows, because of a {@code LIMIT}. */
     default boolean stopsEarly() {
       return false;
@@ -277,6 +282,21 @@ public final class JoinPlanner {
 
   /** The rows from which on a table is worth a sample, which reads about 2,000 of them. */
   static final long SAMPLED_FROM = 50_000;
+
+  /**
+   * The rows that a lookup may return before a join reads too many records, from which on no sample is taken: with so few left rows
+   * the lookups are cheaper than the sample and the plan it could change (fork issue #1095).
+   */
+  static final long UNSAMPLED_ROWS_PER_KEY = 1024;
+
+  /**
+   * A key with more rows than this is looked up too: a hash join keeps all rows of one key in memory at once, which can be more than
+   * it may hold, and a lookup keeps none.
+   */
+  static final long MOST_BUILT_ROWS_PER_KEY = 100_000;
+
+  /** A key with no more rows than this is looked up as a unique one is: its few rows are often beside each other. */
+  static final long FEW_ROWS_PER_KEY = 8;
 
   /** The share of the rows that a condition is taken to keep when nothing tells. */
   private static final double GUESSED_SHARE = 0.25;
@@ -1084,7 +1104,7 @@ public final class JoinPlanner {
           // without the query around it, whose row is not there yet: a condition that reads it does not compile
           final RelationScope asked = new RelationScope(leaf.fields(), catalog, tables.subqueries(), leaf.outputs(), null);
           final Evaluable condition = new ExpressionCompiler(asked, parameters).compileFilter(term, "WHERE");
-          if (condition.isPure() && leaf.table.arePlain(asked.usedColumns())) {
+          if (condition.isPure() && leaf.table.canSample(asked.usedColumns())) {
             plain.add(condition);
             columns.or(asked.usedColumns());
           }
@@ -1446,7 +1466,7 @@ public final class JoinPlanner {
       }
     }
     if (strategy == JoinSource.Strategy.HASH) {
-      probe = probesRight ? indexProbe(join, left, right, candidates, leftRows, start != null) : null;
+      probe = probesRight ? indexProbe(join, left, right, candidates, leftRows, start != null, !keyMayChange) : null;
       if (probe != null)
         strategy = JoinSource.Strategy.INDEX_NESTED_LOOP;
       else
@@ -1699,7 +1719,8 @@ public final class JoinPlanner {
    * a unique index on the join keys alone is read in the place of that lookup (fork issue #997): it finds one row for a left row.
    */
   private JoinSource.IndexProbe indexProbe(final JoinNode join, final RelationSource left, final RelationSource right,
-      final List<Candidate> candidates, final long leftRows, final boolean startBound) {
+      final List<Candidate> candidates, final long leftRows, final boolean startBound,
+      final boolean hashSpills) {
     RelationSource base = right;
     Evaluable filter = null;
     if (right instanceof FilteredSource filteredRight) {
@@ -1761,11 +1782,35 @@ public final class JoinPlanner {
         columnOf.put(column.property(), column);
       }
     }
-    if (!looksUp)
-      return of(widest(table, filter, keyOf, columnOf, leftRows <= tableRows / 8), derived);
+    if (!looksUp) {
+      final JoinSource.IndexProbe probe = widest(table, filter, keyOf, columnOf, leftRows <= tableRows / 8);
+      return probe == null || hashSpills && readsTooMany(probe, leftRows, scansFast ? tableRows / 8 : tableRows) ? null : of(probe, derived);
+    }
     final JoinSource.IndexProbe narrower = fixed == null ? null
         : withLookedUp(table, filter, new HashMap<>(keyOf), columnOf, leftRows <= rightRows / 8, fixed);
     return of(narrower != null ? narrower : widest(table, filter, keyOf, columnOf, false, true, null, List.of()), derived);
+  }
+
+  /**
+   * Whether the lookups of all left rows return more than {@code most} records, because one key of the index has many rows (fork issue
+   * #1095). A key that is unique has one. The others are counted in a sample; where there is none to take, the lookup stays. Under a
+   * {@code LIMIT} it stays too, as only some of the left rows are looked up.
+   */
+  private boolean readsTooMany(final JoinSource.IndexProbe probe, final long leftRows, final long most) {
+    final TableSource table = probe.table();
+    final long each = most / Math.max(1L, leftRows);
+    // without temporary files a hash join can fail where the lookups, which keep one key at a time, do not
+    if (each >= UNSAMPLED_ROWS_PER_KEY || tables.stopsEarly() || parameters.isDescribing() || !table.canWriteTemporaryFiles())
+      return false;
+    final List<Column> columns = probe.columns() == null ? List.of(probe.column()) : probe.columns();
+    final Set<String> names = new HashSet<>();
+    for (final Column column : columns)
+      names.add(column.name());
+    if (table.table().isUniqueOver(names))
+      return false;
+    final double rows = tables.rowsPerKey()
+        .computeIfAbsent(List.of(table.table().name(), table.only(), names), key -> table.sampledRowsPerKey(columns));
+    return rows > Math.max(each, FEW_ROWS_PER_KEY) && rows <= MOST_BUILT_ROWS_PER_KEY;
   }
 
   /** {@link #widest} for a key of the join after the columns that the table is looked up by already. */

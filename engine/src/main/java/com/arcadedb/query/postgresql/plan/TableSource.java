@@ -45,6 +45,7 @@ import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.postgresql.StatementGuard;
+import com.arcadedb.query.postgresql.eval.TemporaryFiles;
 import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.ColumnType;
 import com.arcadedb.query.postgresql.catalog.EndKey;
@@ -93,6 +94,7 @@ import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
@@ -1572,9 +1574,19 @@ public final class TableSource implements RelationSource {
     return workers() > 1;
   }
 
-  /** Whether a condition on these columns can be tested by the workers of a scan, and on a sample. */
-  public boolean arePlain(final BitSet columns) {
-    return columns.stream().allMatch(this::isPlainValue);
+  /** Whether a condition on these columns can be tested on a sample. */
+  public boolean canSample(final BitSet columns) {
+    return columns.stream().allMatch(this::isSampledValue);
+  }
+
+  /**
+   * Whether a sample can read the column: the columns that the workers of a scan can, and {@code char}, as the sample is read on the
+   * thread of the statement (fork issue #1095).
+   */
+  private boolean isSampledValue(final int i) {
+    final Column column = catalogColumns.get(i);
+    return isPlainValue(i) || types[i] == PgType.BPCHAR && column.kind() == Column.Kind.PROPERTY && column.endKey() == null
+        && !column.isLink();
   }
 
   /** Whether a scan of the table has more than one thread. */
@@ -1595,7 +1607,8 @@ public final class TableSource implements RelationSource {
    */
   public double sampledShare() {
     final TransactionContext transaction = ((DatabaseInternal) database).getTransactionIfExists();
-    if (!filtersOnWorkers() || table.documentType() instanceof TimeSeriesType || transaction != null && transaction.isRepeatableRead())
+    final boolean testable = scanFilter != null && scanFilter.isPure() && IntStream.of(filterColumns).allMatch(this::isSampledValue);
+    if (!testable || table.documentType() instanceof TimeSeriesType || transaction != null && transaction.isRepeatableRead())
       return -1;
     // the edges without a record are in no bucket
     if (table.kind() == Table.Kind.EDGE && table.edgeScan() == Table.EdgeScan.VERTEX_WALK)
@@ -1639,6 +1652,91 @@ public final class TableSource implements RelationSource {
     }
     // no row in the sample is not no row in the table
     return read == 0 ? -1 : (kept + 0.5) / (read + 1);
+  }
+
+  /** Whether the statement may write temporary files for this database. */
+  public boolean canWriteTemporaryFiles() {
+    return new TemporaryFiles(database).enabled();
+  }
+
+  /** The keys of the sample of {@link #sampledRowsPerKey}. */
+  static final int SAMPLED_KEYS = 32;
+
+  /**
+   * How many rows of the table have one value of these columns, the first ones of an index: the keys of the first records of some
+   * pages spread over the table, each counted in the index without reading the records that have it (fork issue #1095). A record is
+   * more likely to have a key that many rows have, so the harmonic mean is taken, which gives the rows of the table over its
+   * different keys. Below 0 when that cannot be told here, as for {@link #sampledShare}.
+   */
+  public double sampledRowsPerKey(final List<Column> columns) {
+    final TransactionContext transaction = ((DatabaseInternal) database).getTransactionIfExists();
+    if (table.documentType() instanceof TimeSeriesType || transaction != null && transaction.isRepeatableRead())
+      return -1;
+    final List<LocalBucket> buckets = new ArrayList<>();
+    long pages = 0;
+    for (final Bucket bucket : table.documentType().getBuckets(!only)) {
+      if (!(bucket instanceof LocalBucket stored) || hasReadListeners(bucket) || hasWrittenTo(bucket.getFileId()))
+        return -1;
+      buckets.add(stored);
+      pages += stored.getTotalPages();
+    }
+    final int wanted = (int) Math.min(SAMPLED_KEYS, pages);
+    // a table of few pages gives several keys for each of them
+    final int inPage = wanted == 0 ? 0 : (SAMPLED_KEYS + wanted - 1) / wanted;
+    double inverses = 0;
+    int keys = 0;
+    final StatementGuard guard = StatementGuard.current();
+    final Map<List<Object>, Long> counted = new HashMap<>();
+    try {
+      // in the try: an index that another transaction drops meanwhile fails here, also one that is not asked for
+      TypeIndex index = null;
+      for (final TypeIndex candidate : table.documentType().getAllIndexes(false)) {
+        final List<String> names = candidate.getPropertyNames();
+        boolean starts = candidate.getType() == Schema.INDEX_TYPE.LSM_TREE && names.size() >= columns.size();
+        for (int i = 0; starts && i < columns.size(); i++)
+          starts = names.get(i).equals(columns.get(i).property());
+        if (starts && (index == null || names.size() < index.getPropertyNames().size()))
+          index = candidate;
+      }
+      if (index == null)
+        return -1;
+      long before = 0;
+      int bucket = 0;
+      for (int i = 0; i < wanted; i++) {
+        final long page = (2L * i + 1) * pages / (2L * wanted);
+        while (page - before >= buckets.get(bucket).getTotalPages())
+          before += buckets.get(bucket++).getTotalPages();
+        // by position: an iterator over a page reads a batch of all its records at once
+        final long first = (page - before) * buckets.get(bucket).getMaxRecordsInPage();
+        final long[] positions = new long[inPage];
+        for (int n = 0; n < inPage; n++)
+          positions[n] = first + n;
+        final Iterator<Record> records = buckets.get(bucket).iterator(positions, 0, inPage);
+        while (records.hasNext()) {
+          final Document record = (Document) records.next();
+          final Object[] key = new Object[columns.size()];
+          boolean complete = true;
+          for (int k = 0; complete && k < key.length; k++)
+            complete = (key[k] = record.get(columns.get(k).property())) != null;
+          if (!complete)
+            continue;
+          guard.check();
+          final TypeIndex counting = index;
+          final long rows = counted.computeIfAbsent(Arrays.asList(key), same -> counting.estimateRange(key, true, key, true));
+          if (rows < 0)
+            return -1;
+          if (rows > 0) {
+            inverses += 1.0 / rows;
+            ++keys;
+          }
+        }
+      }
+    } catch (final RuntimeException e) {
+      // a canceled statement stops here, any other failure the statement meets itself: this is an estimate
+      guard.check();
+      return -1;
+    }
+    return keys == 0 ? -1 : keys / inverses;
   }
 
   /** How many workers a parallel scan of the table would have, 1 for none. */
@@ -1896,7 +1994,8 @@ public final class TableSource implements RelationSource {
         // a text in a date or a timestamp may be a word like 'today', which the clock of the statement gives
         if (stored[i] instanceof String && (types[i] == PgType.DATE || types[i] == PgType.TIMESTAMP))
           return false;
-        into[i] = Casts.fromColumn(stored[i], catalogColumns.get(i).type(), types[i]);
+        // pads a char; the record is only needed for jsonb, which is not tested here
+        into[i] = Casts.fromColumn(catalogColumns.get(i).fromStored(null, stored[i]), catalogColumns.get(i).type(), types[i]);
       }
       return true;
     } catch (final RuntimeException e) {
