@@ -250,7 +250,7 @@ public final class CatalogOids {
 
     final List<TypeIndex> indexes = new ArrayList<>(type.getAllIndexes(false));
     // a DROP INDEX of a transaction block is yet to drop these
-    indexes.removeIf(index -> DroppedIndexes.hides(type, index));
+    indexes.removeIf(DroppedIndexes::hides);
     indexes.sort(Comparator.comparing(TypeIndex::getName));
 
     final List<Table.Key> keys = new ArrayList<>();

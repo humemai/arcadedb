@@ -83,6 +83,7 @@ import com.arcadedb.query.postgresql.ast.SetOperationStatement;
 import com.arcadedb.query.postgresql.ast.WithStatement;
 import com.arcadedb.query.postgresql.ast.WithWriteStatement;
 import com.arcadedb.query.postgresql.ast.WriteStatement;
+import com.arcadedb.query.postgresql.catalog.DroppedIndexes;
 import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.CommitWitnesses;
 import com.arcadedb.query.postgresql.catalog.Identifier;
@@ -793,6 +794,9 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       for (final Change change : changes)
         if (change.back() instanceof Release release)
           release.run();
+        // nothing was written for these, so they are taken back here
+        else if (change.back() instanceof DroppedIndexes.Mark mark)
+          mark.run();
     }
 
     private void add(final Change change) {

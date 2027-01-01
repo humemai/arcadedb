@@ -18,103 +18,138 @@
  */
 package com.arcadedb.query.postgresql.catalog;
 
+import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
-import com.arcadedb.serializer.json.JSONArray;
-import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.schema.TypeHierarchy;
 
-import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Predicate;
 
 /**
- * The indexes of the engine that a {@code DROP INDEX} of a transaction block is yet to drop (fork issue #1056). Until the block
- * commits they are kept up to date, and a unique one keeps its keys unique, while no catalog lists them. Kept on the type, which
- * follows a rename of the table. What a server that stopped inside a block wrote is ignored: the index is listed again.
+ * What a {@code DROP INDEX} of a transaction block is yet to drop (fork issue #1056): names that {@code CREATE INDEX} gave, and
+ * indexes of the engine. Until the block commits an index is kept up to date, and a unique one keeps its keys unique, while no
+ * catalog lists it. All of it is held in memory: nothing has to be written to take a drop back, so a rollback, an abandoned
+ * transaction, and a restart of the server leave the names and the indexes as they were.
  */
 public final class DroppedIndexes {
-  private static final String CUSTOM_KEY = "postgresql_dropped_indexes";
-  private static final String RUN        = UUID.randomUUID().toString();
+  /** The tokens of the drops that are not concluded, see {@link DeclaredIndexes#hide}. */
+  private static final Set<String>          NAMES   = ConcurrentHashMap.newKeySet();
+  /** By instance: an index that is made again under the same name and columns is another one. */
+  private static final Map<TypeIndex, Mark> INDEXES = Collections.synchronizedMap(new IdentityHashMap<>());
 
-  /** What tells an index apart from the others of its type: its name changes with that of the table. */
-  public record Pending(List<String> properties, String condition, Schema.INDEX_TYPE kind) {
-    public static Pending of(final TypeIndex index) {
-      return new Pending(List.copyOf(index.getPropertyNames()), index.getCondition(), index.getType());
+  /** One name or one index that waits for its block to end. Running it ends the wait, whichever way the block ended. */
+  public static final class Mark implements Runnable {
+    private final    Database          database;
+    private final    String            token;
+    private final    List<String>      properties;
+    private final    String            condition;
+    private final    Schema.INDEX_TYPE kind;
+    private volatile TypeIndex         index;
+
+    private Mark(final Database database, final TypeIndex index) {
+      this.database = database;
+      this.token = index == null ? UUID.randomUUID().toString() : null;
+      this.properties = index == null ? null : List.copyOf(index.getPropertyNames());
+      this.condition = index == null ? null : index.getCondition();
+      this.kind = index == null ? null : index.getType();
+      this.index = index;
     }
 
-    public boolean matches(final TypeIndex index) {
-      return kind == index.getType() && properties.equals(index.getPropertyNames())
-          && Objects.equals(condition, index.getCondition());
+    public String token() {
+      return token;
+    }
+
+    /** The index that is to be dropped, {@code null} for a name, or when a later statement of the block took the index. */
+    public TypeIndex index() {
+      final TypeIndex marked = index;
+      return marked != null && INDEXES.get(marked) == this ? marked : null;
+    }
+
+    /**
+     * Takes back {@link DroppedIndexes#takeOver}: marks the index that stands on the type for the one that was taken, which is
+     * another instance when a take-back built it again.
+     */
+    public void putBack(final DocumentType type) {
+      for (final TypeIndex made : type.getMaintainedIndexes(false))
+        if (kind == made.getType() && properties.equals(made.getPropertyNames()) && Objects.equals(condition, made.getCondition())) {
+          index = made;
+          INDEXES.put(made, this);
+          invalidate(database);
+          return;
+        }
+    }
+
+    @Override
+    public void run() {
+      if (token != null)
+        NAMES.remove(token);
+      final TypeIndex marked = index;
+      if (marked != null)
+        INDEXES.remove(marked, this);
+      invalidate(database);
     }
   }
 
   private DroppedIndexes() {
   }
 
-  public static List<Pending> of(final DocumentType type) {
-    final List<Pending> pending = new ArrayList<>();
-    final Object value = type.getCustomValue(CUSTOM_KEY);
-    if (value == null)
-      return pending;
-    final JSONObject json = new JSONObject(value.toString());
-    if (!RUN.equals(json.getString("run")))
-      return pending;
-    final JSONArray indexes = json.getJSONArray("indexes");
-    for (int i = 0; i < indexes.length(); i++) {
-      final JSONObject entry = indexes.getJSONObject(i);
-      final JSONArray array = entry.getJSONArray("properties");
-      final List<String> properties = new ArrayList<>(array.length());
-      for (int j = 0; j < array.length(); j++)
-        properties.add(array.getString(j));
-      pending.add(new Pending(properties, entry.has("condition") ? entry.getString("condition") : null,
-          Schema.INDEX_TYPE.valueOf(entry.getString("kind"))));
-    }
-    return pending;
+  /** A drop of a name: see {@link DeclaredIndexes#hide}. */
+  public static Mark name(final Database database) {
+    final Mark mark = new Mark(database, null);
+    NAMES.add(mark.token);
+    return mark;
   }
 
-  public static boolean hides(final DocumentType type, final TypeIndex index) {
-    return of(type).stream().anyMatch(pending -> pending.matches(index));
+  /** A drop of an index of the engine. */
+  public static Mark index(final Database database, final TypeIndex index) {
+    final Mark mark = new Mark(database, index);
+    INDEXES.put(index, mark);
+    invalidate(database);
+    return mark;
+  }
+
+  /**
+   * For a statement of the same block that drops the index, or keeps it for a constraint: the commit no longer drops it.
+   *
+   * @return the mark to {@link Mark#putBack} when that statement is taken back, {@code null} when the index was not marked
+   */
+  public static Mark takeOver(final Database database, final TypeIndex index) {
+    final Mark mark = INDEXES.remove(index);
+    if (mark != null)
+      invalidate(database);
+    return mark;
+  }
+
+  static boolean isPendingName(final String token) {
+    return NAMES.contains(token);
+  }
+
+  public static boolean hides(final TypeIndex index) {
+    return !INDEXES.isEmpty() && INDEXES.containsKey(index);
   }
 
   /** Whether an index of the type or of a supertype that waits for its block to commit passes the test. */
-  public static boolean isPending(final DocumentType type, final Predicate<Pending> test) {
-    return of(type).stream().anyMatch(test) || type.getSuperTypes().stream().anyMatch(parent -> isPending(parent, test));
+  public static boolean isPending(final DocumentType type, final Predicate<TypeIndex> test) {
+    if (INDEXES.isEmpty())
+      return false;
+    final Predicate<DocumentType> own = each -> each.getMaintainedIndexes(false).stream()
+        .anyMatch(index -> INDEXES.containsKey(index) && test.test(index));
+    // visits each supertype once
+    return own.test(type) || TypeHierarchy.anySuperType(type, own);
   }
 
-  public static void add(final DocumentType type, final Pending added) {
-    final List<Pending> pending = of(type);
-    pending.add(added);
-    write(type, pending);
-  }
-
-  public static void remove(final DocumentType type, final Pending removed) {
-    final List<Pending> pending = of(type);
-    if (pending.remove(removed))
-      write(type, pending);
-  }
-
-  private static void write(final DocumentType type, final List<Pending> pending) {
-    if (pending.isEmpty()) {
-      type.setCustomValue(CUSTOM_KEY, null);
-      return;
-    }
-    final JSONArray indexes = new JSONArray();
-    for (final Pending each : pending) {
-      final JSONArray properties = new JSONArray();
-      each.properties().forEach(properties::put);
-      final JSONObject entry = new JSONObject();
-      entry.put("properties", properties);
-      if (each.condition() != null)
-        entry.put("condition", each.condition());
-      entry.put("kind", each.kind().name());
-      indexes.put(entry);
-    }
-    final JSONObject json = new JSONObject();
-    json.put("run", RUN);
-    json.put("indexes", indexes);
-    type.setCustomValue(CUSTOM_KEY, json.toString());
+  /** The catalogs that were built read the marks. */
+  private static void invalidate(final Database database) {
+    ((DatabaseInternal) database).getExecutionPlanCache().invalidate();
   }
 }

@@ -33,6 +33,7 @@ import com.arcadedb.query.postgresql.ast.Expression;
 import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.ast.SourcePosition;
 import com.arcadedb.query.postgresql.ast.TypeName;
+import com.arcadedb.query.postgresql.catalog.DroppedIndexes;
 import com.arcadedb.query.postgresql.catalog.ClockDefault;
 import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.ColumnType;
@@ -487,7 +488,7 @@ public final class CreateTablePlan {
   private List<String> keyOrder(final DocumentType target, final List<String> properties) {
     boolean pending = false;
     for (final var index : target.getAllIndexes(false)) {
-      if (!index.isUnique() || !sameColumns(index.getPropertyNames(), properties))
+      if (!index.isUnique() || DroppedIndexes.hides(index) || !sameColumns(index.getPropertyNames(), properties))
         continue;
       if (!PostgreSQLQueryEngine.pendingKeyOwners(database, target, index.getPropertyNames()).contains(target))
         return index.getPropertyNames();
@@ -896,7 +897,7 @@ public final class CreateTablePlan {
         throw refusedReference(reference.position());
       return new End(referenced.name(), null, Table.Action.CASCADE, Table.Action.NO_ACTION);
     }
-    if (column.kind() != Column.Kind.PROPERTY || !RelationalCatalog.hasUniqueKey(referenced.documentType(), column.property()))
+    if (column.kind() != Column.Kind.PROPERTY || !RelationalCatalog.hasUniqueKey(referenced.documentType(), column.property(), Set.of()))
       throw noUniqueKey(referenced.name());
     final Set<DocumentType> pending = PostgreSQLQueryEngine.pendingKeyOwners(database, referenced.documentType(),
         List.of(column.property()));

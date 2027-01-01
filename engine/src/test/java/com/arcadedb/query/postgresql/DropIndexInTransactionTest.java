@@ -21,10 +21,13 @@ package com.arcadedb.query.postgresql;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.query.postgresql.catalog.CatalogOids;
+import com.arcadedb.query.postgresql.catalog.DeclaredIndexes;
+import com.arcadedb.query.postgresql.catalog.DroppedIndexes;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Table;
 import com.arcadedb.schema.DocumentType;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
@@ -211,8 +214,193 @@ class DropIndexInTransactionTest extends TestHelper {
     assertThat(indexNames()).containsExactly("t_a", "t_b", "t_pkey");
     assertThat(indexedColumns()).containsExactly("[a]", "[b]", "[id]");
     assertState("INSERT INTO t VALUES (9, 9, 1)", "23505");
+  }
+
+  @Test
+  void aLinkTableIsNotMadeOnADroppedUniqueIndex() {
+    run("BEGIN");
+    run("DROP INDEX t_b");
+    assertState("CREATE TABLE l (source_id int NOT NULL REFERENCES t (b) ON DELETE CASCADE,"
+        + " target_id int NOT NULL REFERENCES t (b) ON DELETE CASCADE)", "42830");
+    run("ROLLBACK");
+    run("BEGIN");
+    run("DROP INDEX t_b");
+    assertState("CREATE TABLE child (id int PRIMARY KEY, b int REFERENCES t (b))", "42830");
+    run("ROLLBACK");
+    assertWhole();
+  }
+
+  @Test
+  void anIndexThatAnotherCallerMadeInItsPlaceStays() {
+    run("BEGIN");
+    run("DROP INDEX t_a");
+    inAnotherSession(() -> {
+      database.command("sql", "DROP INDEX `" + indexOn("a") + "`").close();
+      database.command("sql", "CREATE INDEX ON t (a) NOTUNIQUE").close();
+    });
+    run("COMMIT");
+    assertThat(indexedColumns()).containsExactly("[a]", "[b]", "[id]");
+  }
+
+  @Test
+  void theLastIndexThatAForeignKeyNeedsIsNotDroppedInABlock() {
+    run("CREATE TABLE p (x int, y int)");
+    run("CREATE UNIQUE INDEX p_xy ON p (x, y)");
+    run("CREATE UNIQUE INDEX p_yx ON p (y, x)");
+    run("CREATE TABLE c (x int, y int, FOREIGN KEY (x, y) REFERENCES p (x, y))");
+    run("BEGIN");
+    run("DROP INDEX p_xy");
+    assertState("DROP INDEX p_yx", "2BP01");
+    run("ROLLBACK");
+    run("BEGIN");
+    assertState("DROP INDEX p_xy, p_yx", "2BP01");
+    run("ROLLBACK");
+  }
+
+  @Test
+  void theDeclarationStaysUntilTheCommit() {
+    run("CREATE UNIQUE INDEX part_i ON t (a) WHERE b > 0");
+    run("BEGIN");
+    run("DROP INDEX part_i");
     final DocumentType type = database.getSchema().getType("t");
-    assertThat(type.getCustomValue("postgresql_dropped_indexes")).isNull();
+    final String written = type.getCustomValue("postgresql_indexes").toString();
+    assertThat(written).contains("part_i");
+    // as a server that starts again reads it: the drop that hid the name is gone with the process
+    type.setCustomValue("postgresql_indexes", written.replaceAll("\"dropped\":\"[^\"]*\"", "\"dropped\":\"of another run\""));
+    assertThat(DeclaredIndexes.of(type)).containsKey("part_i");
+    type.setCustomValue("postgresql_indexes", written);
+    run("COMMIT");
+    assertThat(type.getCustomValue("postgresql_indexes").toString()).doesNotContain("part_i").doesNotContain("dropped");
+  }
+
+  @Test
+  void aDroppedIndexIsNoArbiterOfAnUpsert() {
+    run("BEGIN");
+    run("DROP INDEX t_b");
+    assertState("INSERT INTO t VALUES (2, 2, 1) ON CONFLICT (b) DO UPDATE SET a = 7", "42P10");
+    run("ROLLBACK");
+    run("INSERT INTO t VALUES (2, 2, 1) ON CONFLICT (b) DO UPDATE SET a = 7");
+  }
+
+  @Test
+  void aRollbackKeepsTheNameThatASharedIndexIsListedBy() {
+    run("CREATE INDEX z_second ON t (a)");
+    final List<String> listed = indexNames();
+    assertThat(listed).contains("t_a").doesNotContain("z_second");
+    run("BEGIN");
+    run("DROP INDEX t_a");
+    assertThat(indexNames()).contains("z_second").doesNotContain("t_a");
+    run("ROLLBACK");
+    assertThat(indexNames()).isEqualTo(listed);
+    // and a statement that writes the names again keeps their order
+    run("CREATE INDEX later ON t (a, b)");
+    assertThat(indexNames()).contains("t_a").doesNotContain("z_second");
+  }
+
+  @Test
+  void theNameOfADroppedIndexCanBeUsedAgain() {
+    for (final String end : List.of("ROLLBACK", "COMMIT")) {
+      run("BEGIN");
+      run("DROP INDEX t_a");
+      run("CREATE INDEX t_a ON t (a, b)");
+      run("DROP INDEX t_a");
+      run("CREATE INDEX t_a ON t (b, a)");
+      run(end);
+      if (end.equals("ROLLBACK"))
+        assertWhole();
+    }
+    final DocumentType type = database.getSchema().getType("t");
+    assertThat(DeclaredIndexes.of(type).get("t_a").columns()).containsExactly("b", "a");
+    assertThat(indexedColumns()).containsExactly("[b, a]", "[b]", "[id]");
+  }
+
+  @Test
+  void aFullIndexStaysListedWhenAPartialOneOverItsColumnIsDropped() {
+    database.command("sql", "CREATE INDEX ON t (a, b) UNIQUE").close();
+    run("CREATE UNIQUE INDEX part_i ON t (a, b) WHERE b > 5");
+    final List<String> listed = indexNames();
+    run("BEGIN");
+    run("DROP INDEX part_i");
+    assertThat(indexNames()).containsExactlyElementsOf(listed.stream().filter(name -> !name.equals("part_i")).toList());
+    run("ROLLBACK");
+  }
+
+  @Test
+  void aColumnDroppedAfterASavepointLeavesTheIndexToBeDropped() {
+    run("BEGIN");
+    run("DROP INDEX t_b");
+    run("SAVEPOINT s");
+    run("ALTER TABLE t DROP COLUMN b");
+    run("ROLLBACK TO SAVEPOINT s");
+    assertThat(indexNames()).containsExactly("t_a", "t_pkey");
+    run("COMMIT");
+    assertThat(indexedColumns()).containsExactly("[a]", "[id]");
+  }
+
+  @Test
+  void aUniqueConstraintCanTakeThePlaceOfADroppedIndex() {
+    for (final String index : List.of("t_a", "t_b")) {
+      final String column = index.substring(2);
+      final List<String> listed = indexNames();
+      for (final String end : List.of("ROLLBACK", "COMMIT")) {
+        run("BEGIN");
+        run("DROP INDEX " + index);
+        run("SAVEPOINT s");
+        run("ALTER TABLE t ADD CONSTRAINT uq_" + column + " UNIQUE (" + column + ")");
+        assertThat(indexNames()).contains("uq_" + column);
+        run("ROLLBACK TO SAVEPOINT s");
+        assertThat(indexNames()).doesNotContain("uq_" + column, index);
+        run("ALTER TABLE t ADD CONSTRAINT uq_" + column + " UNIQUE (" + column + ")");
+        run(end);
+        if (end.equals("ROLLBACK")) {
+          assertThat(indexNames()).isEqualTo(listed);
+          assertState("INSERT INTO t VALUES (9, 9, 1)", "23505");
+        }
+      }
+      assertThat(indexNames()).contains("uq_" + column).doesNotContain(index);
+      assertState("INSERT INTO t VALUES (9, " + (column.equals("a") ? "1, 9" : "9, 1") + ")", "23505");
+    }
+  }
+
+  @Test
+  void theTypeOfAColumnWaitsForTheCommit() {
+    run("BEGIN");
+    run("DROP INDEX t_a");
+    assertState("ALTER TABLE t ALTER COLUMN a TYPE bigint", "0A000");
+    run("ROLLBACK");
+    assertWhole();
+  }
+
+  @Test
+  @Timeout(60)
+  void aHierarchyOfManyPathsIsWalkedOnce() {
+    run("BEGIN");
+    run("DROP INDEX t_a");
+    database.command("sql", "CREATE DOCUMENT TYPE a0").close();
+    database.command("sql", "CREATE DOCUMENT TYPE b0").close();
+    for (int i = 1; i <= 32; i++)
+      for (final String side : List.of("a", "b"))
+        database.command("sql", "CREATE DOCUMENT TYPE " + side + i + " EXTENDS a" + (i - 1) + ", b" + (i - 1)).close();
+    final DocumentType bottom = database.getSchema().getType("a32");
+    assertThat(DroppedIndexes.isPending(bottom, index -> true)).isFalse();
+    run("ROLLBACK");
+  }
+
+  @Test
+  void aLinkTableThatIsThereWorksUntilTheCommit() {
+    run("CREATE TABLE l (source_id int NOT NULL REFERENCES t (b) ON DELETE CASCADE,"
+        + " target_id int NOT NULL REFERENCES t (b) ON DELETE CASCADE)");
+    run("BEGIN");
+    run("DROP INDEX t_b");
+    inAnotherSession(() -> run("INSERT INTO l VALUES (1, 1)"));
+    run("INSERT INTO l VALUES (1, 1)");
+    run("ROLLBACK");
+    run("INSERT INTO l VALUES (1, 1)");
+  }
+
+  private String indexOn(final String column) {
+    return database.getSchema().getType("t").getAllIndexes(false).stream()
+        .filter(index -> index.getPropertyNames().equals(List.of(column))).findFirst().orElseThrow().getName();
   }
 
   /** The names that {@code pg_indexes} lists for the table. */

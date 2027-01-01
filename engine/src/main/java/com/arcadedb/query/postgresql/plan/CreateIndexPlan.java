@@ -323,7 +323,7 @@ public final class CreateIndexPlan {
     scope.accept(type);
     // it would take up the index that the commit of this block is to drop
     final List<String> indexed = gin ? List.of() : columns.stream().map(Column::property).toList();
-    if (DroppedIndexes.isPending(type, pending -> pending.properties().equals(indexed)))
+    if (DroppedIndexes.isPending(type, index -> index.getPropertyNames().equals(indexed)))
       throw new PostgreSQLFeatureNotSupportedException("CREATE INDEX over the columns of an index that this transaction block dropped"
           + " is not supported by the postgresql language (" + statement.position() + ")", "COMMIT the DROP INDEX first");
     final boolean engine = vector ? vectorIndex(table, columns.get(0), permitted)

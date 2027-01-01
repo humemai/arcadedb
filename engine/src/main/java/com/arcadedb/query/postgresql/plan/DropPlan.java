@@ -543,7 +543,7 @@ public final class DropPlan {
         continue;
       }
       if (index.isUnique() && !partial)
-        for (final Dependency dependency : referring(database, type, properties)) {
+        for (final Dependency dependency : referring(database, type, index, engine)) {
           if (!statement.cascade())
             throw new PostgreSQLEvaluationException("2BP01", "cannot drop index " + each.name()
                 + " because other objects depend on it: constraint " + dependency.key().name() + " on table "
@@ -597,6 +597,7 @@ public final class DropPlan {
 
     boolean done = false;
     try {
+      final Database committed = database;
       for (final Map.Entry<DocumentType, Set<String>> each : names.entrySet()) {
         final DocumentType type = each.getKey();
         final Map<String, DeclaredIndexes.Index> declared = DeclaredIndexes.of(type);
@@ -604,27 +605,18 @@ public final class DropPlan {
           // others find the name free, and may not take it before this block has ended
           PostgreSQLQueryEngine.holdName(database, name);
           PostgreSQLQueryEngine.holdPendingIndex(database, type, name);
-          final DeclaredIndexes.Index index = declared.get(name);
-          if (index == null)
+          if (!declared.containsKey(name))
             continue;
-          DeclaredIndexes.remove(type, List.of(name));
-          takeBack.add(() -> {
-            if (type.getSchema().existsType(type.getName()))
-              DeclaredIndexes.add(type, name, index);
-          });
+          final DroppedIndexes.Mark mark = DroppedIndexes.name(database);
+          takeBack.add(mark);
+          DeclaredIndexes.hide(type, name, mark.token());
+          finish.add(() -> dropName(committed, type, mark));
         }
       }
       for (final String name : engine) {
-        final TypeIndex index = (TypeIndex) database.getSchema().getIndexByName(name);
-        final DocumentType type = database.getSchema().getType(index.getTypeName());
-        final DroppedIndexes.Pending pending = DroppedIndexes.Pending.of(index);
-        DroppedIndexes.add(type, pending);
-        takeBack.add(() -> {
-          if (type.getSchema().existsType(type.getName()))
-            DroppedIndexes.remove(type, pending);
-        });
-        final Database committed = database;
-        finish.add(() -> dropPending(committed, type, pending));
+        final DroppedIndexes.Mark mark = DroppedIndexes.index(database, (TypeIndex) database.getSchema().getIndexByName(name));
+        takeBack.add(mark);
+        finish.add(() -> dropPending(committed, mark));
       }
       if (names.size() == 1)
         indexedTable = names.keySet().iterator().next();
@@ -636,18 +628,28 @@ public final class DropPlan {
     return answer("DROP INDEX " + String.join(", ", found.stream().map(Found::name).toList()));
   }
 
-  /** After the commit: drops the index, unless something that was made since stands for it. */
-  private static void dropPending(final Database database, final DocumentType type, final DroppedIndexes.Pending pending) {
+  /** After the commit: takes the name off its type, unless the type has gone. */
+  private static void dropName(final Database database, final DocumentType type, final DroppedIndexes.Mark mark) {
     ((DatabaseInternal) database).executeInWriteLock(() -> {
-      // the table may have gone, with its indexes
-      if (!database.getSchema().existsType(type.getName()) || database.getSchema().getType(type.getName()) != type)
-        return null;
-      for (final TypeIndex index : type.getMaintainedIndexes(false))
-        if (index.getTypeName().equals(type.getName()) && pending.matches(index) && !isNeeded(database, type, index)) {
+      if (database.getSchema().existsType(type.getName()) && database.getSchema().getType(type.getName()) == type)
+        DeclaredIndexes.purge(type, mark.token());
+      mark.run();
+      return null;
+    });
+  }
+
+  /** After the commit: drops the very index that was marked, if it is still there and nothing that was made since needs it. */
+  private static void dropPending(final Database database, final DroppedIndexes.Mark mark) {
+    ((DatabaseInternal) database).executeInWriteLock(() -> {
+      final TypeIndex index = mark.index();
+      if (index != null) {
+        final DocumentType type = index.getDocumentType();
+        // the table may have gone, with its indexes, and another caller may have dropped the index and made one like it
+        if (database.getSchema().existsType(type.getName()) && database.getSchema().getType(type.getName()) == type
+            && type.getMaintainedIndexes(false).stream().anyMatch(each -> each == index) && !isNeeded(database, type, index))
           database.getSchema().dropIndex(index.getName());
-          break;
-        }
-      DroppedIndexes.remove(type, pending);
+      }
+      mark.run();
       return null;
     });
   }
@@ -664,7 +666,7 @@ public final class DropPlan {
     return definition != null && (definition.primaryKey() != null && definition.primaryKey().columns().equals(properties)
         || definition.uniqueKeys().stream().anyMatch(key -> key.columns().equals(properties)))
         || declaredKeys(type).stream().anyMatch(key -> Set.copyOf(key.columns()).equals(Set.copyOf(properties)))
-        || index.isUnique() && !referring(database, type, properties).isEmpty();
+        || index.isUnique() && !referring(database, type, index, List.of()).isEmpty();
   }
 
   private static TypeIndex backingIndex(final DocumentType type, final DeclaredIndexes.Index declared) {
@@ -685,7 +687,7 @@ public final class DropPlan {
     }
     for (final Table table : catalog.tables())
       for (final TypeIndex index : table.documentType().getAllIndexes(false))
-        if (index.getName().equals(name) && !DroppedIndexes.hides(table.documentType(), index))
+        if (index.getName().equals(name) && !DroppedIndexes.hides(index))
           return new Found(table.documentType(), name, null);
     return null;
   }
@@ -707,11 +709,16 @@ public final class DropPlan {
     return null;
   }
 
-  /** The foreign keys that need a unique index of the type over {@code properties}, when no other index serves them. */
-  private static List<Dependency> referring(final Database database, final DocumentType type, final List<String> properties) {
-    final Set<String> columns = Set.copyOf(properties);
-    if (type.getAllIndexes(false).stream().filter(
-        index -> index.isUnique() && Set.copyOf(index.getPropertyNames()).equals(columns)).count() > 1)
+  /**
+   * The foreign keys that need the unique index, when no other index serves them. One that is dropped too, by this statement
+   * ({@code leaving}) or an earlier one of the block, serves none.
+   */
+  private static List<Dependency> referring(final Database database, final DocumentType type, final TypeIndex dropped,
+      final Collection<String> leaving) {
+    final Set<String> columns = Set.copyOf(dropped.getPropertyNames());
+    if (type.getAllIndexes(false).stream().anyMatch(
+        index -> index != dropped && index.isUnique() && Set.copyOf(index.getPropertyNames()).equals(columns)
+            && !DroppedIndexes.hides(index) && !leaving.contains(index.getName())))
       return List.of();
     final List<Dependency> found = new ArrayList<>();
     for (final DocumentType each : database.getSchema().getTypes())
