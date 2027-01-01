@@ -322,6 +322,18 @@ public class InsertOnDuplicateKeySkipTest extends TestHelper {
     assertThat(database.countType("ranged", true)).isEqualTo(2);
   }
 
+  /** A generated column that no unique index reads is not evaluated for a record that is skipped. */
+  @Test
+  void skipsADuplicateWithoutEvaluatingAGeneratedColumnThatNoIndexReads() {
+    database.command("postgresql", "CREATE TABLE ratio (id integer, a integer, g integer GENERATED ALWAYS AS (10 / a) STORED)");
+    database.command("sql", "CREATE INDEX ON ratio (id) UNIQUE");
+    database.command("sql", "INSERT INTO ratio SET id = 1, a = 2");
+
+    final Result skipped = database.command("sql", "INSERT INTO ratio SET id = 1, a = 0 ON DUPLICATE KEY SKIP").next();
+    assertThat(skipped.<Boolean>getProperty("@skipped")).isTrue();
+    assertThat(database.countType("ratio", true)).isEqualTo(1);
+  }
+
   @Test
   void skipsARecordWhoseKeyComesFromADefault() {
     createCouponTypeWithDefaultCode();

@@ -174,14 +174,15 @@ public class SaveElementStep extends AbstractExecutionStep {
               cachedTypeName = docType.getName();
               cachedUniqueIndexes = docType.getMaintainedIndexes(true).stream().filter(TypeIndex::isUniqueIfPresent).toList();
               cachedDefaultedKeys = defaultedKeysOf(docType, cachedUniqueIndexes);
-              cachedGenerates = generates(context, docType);
+              cachedGenerates = readsGeneratedColumn(context, docType, cachedUniqueIndexes);
               awaitsDefaults = cachedDefaultedKeys == null ? null : new boolean[cachedDefaultedKeys.length];
             }
             // A key the save is going to complete from a default is asked about with the default in it (issue #16061). The indexes
             // whose key the record holds already are asked first: a record that is a duplicate on one of them is skipped with no
             // default evaluated, so a default with a side effect (a sequence) is not spent on a record that is not saved.
-            // A generated column replaces what the statement gave and rounds the other columns to their modifiers, so a new record of
-            // a type with one is completed before any index is asked
+            // A generated column replaces what the statement gave and rounds the other columns to their modifiers, so where a unique
+            // index reads one, a new record is completed before any index is asked. Elsewhere a duplicate is skipped with no
+            // generation expression evaluated, which could fail the statement for a record that is not saved
             final boolean newRecord = modifiableDoc.getIdentity() == null;
             final boolean completeFirst = newRecord && cachedGenerates;
             final boolean keyFromDefault = newRecord && !cachedGenerates && markIndexesAwaitingDefaults(modifiableDoc,
@@ -205,9 +206,17 @@ public class SaveElementStep extends AbstractExecutionStep {
     };
   }
 
-  private static boolean generates(final CommandContext context, final DocumentType type) {
+  private static boolean readsGeneratedColumn(final CommandContext context, final DocumentType type,
+      final List<TypeIndex> uniqueIndexes) {
     final CheckConstraints checks = ((DatabaseInternal) context.getDatabase()).getSchema().getEmbedded().getCheckConstraints();
-    return !checks.hasNoGeneratedColumn() && !checks.generatedColumns(type.getName()).isEmpty();
+    if (checks.hasNoGeneratedColumn())
+      return false;
+
+    final List<String> generated = checks.generatedColumns(type.getName());
+    for (final TypeIndex index : uniqueIndexes)
+      if (!Collections.disjoint(LocalDocumentType.namesReadBy(type, index), generated))
+        return true;
+    return false;
   }
 
   /**
