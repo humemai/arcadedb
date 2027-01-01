@@ -481,6 +481,23 @@ class PostgreSQLLanguageInteropTest extends TestHelper {
     assertThat(lines(POSTGRESQL, "SELECT id, pid FROM child ORDER BY id", "id", "pid")).containsExactly("1|2", "2|1");
   }
 
+  @Test
+  void aDeferredCheckOfAnotherLanguageStillRefusesASchemaChange() {
+    write(POSTGRESQL, "CREATE TABLE parent (id integer PRIMARY KEY)");
+    write(POSTGRESQL,
+        "CREATE TABLE child (id integer PRIMARY KEY, pid integer REFERENCES parent (id) DEFERRABLE INITIALLY DEFERRED)");
+    write(POSTGRESQL, "CREATE TABLE other (id integer PRIMARY KEY)");
+
+    database.begin();
+    try {
+      write(SQL, "INSERT INTO child SET id = 1, pid = 7");
+      write(POSTGRESQL, "INSERT INTO other VALUES (1)");
+      assertRefused(() -> write(POSTGRESQL, "TRUNCATE child"), "pending trigger events");
+    } finally {
+      database.rollback();
+    }
+  }
+
   // KNOWN WRONG ANSWERS
 
   @Test

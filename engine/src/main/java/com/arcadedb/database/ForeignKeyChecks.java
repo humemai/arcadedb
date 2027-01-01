@@ -250,8 +250,6 @@ final class ForeignKeyChecks {
     postponed = waiting;
     // in the order in which it was written, which says whose violation is told
     final boolean putOff = !due.isEmpty();
-    due.putAll(held);
-    held = new LinkedHashMap<>();
     due.putAll(pending);
     pending = due;
     try {
@@ -268,12 +266,22 @@ final class ForeignKeyChecks {
    * commit, so that the statement does not report what another language broke (fork issue #1105). What has a referential action
    * is not left: it is acted on at the end of this statement, before a later one can write rows that the action would find.
    */
-  void holdEarlierChecks() {
+  void holdEarlierChecks(final Predicate<ForeignKey> later) {
     if (pending.values().stream().noneMatch(ForeignKeyChecks::onlyReads))
       return;
     final Map<Id, Note> acting = new LinkedHashMap<>();
-    pending.forEach((id, note) -> (onlyReads(note) ? held : acting).put(id, note));
+    pending.forEach((id, note) -> (!onlyReads(note) ? acting : later.test(note.key().key()) ? postponed : held).put(id, note));
     pending = acting;
+  }
+
+  /** For the commit, which checks what every statement left to it. */
+  void releaseHeldChecks() {
+    if (held.isEmpty())
+      return;
+    final Map<Id, Note> due = new LinkedHashMap<>(held);
+    due.putAll(pending);
+    pending = due;
+    held = new LinkedHashMap<>();
   }
 
   private static boolean onlyReads(final Note note) {
