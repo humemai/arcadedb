@@ -4898,14 +4898,16 @@ public class LocalDocumentType implements DocumentType {
 
   /**
    * Brings the relationships of the foreign keys in step with a declaration that has changed from {@code declared} (fork issue
-   * #1137). A failure puts the declaration back, which takes back the edge types it made.
+   * #1137). A failure puts the declaration back and makes the opposite change, once, which takes back what the change made.
    */
   private void followDeclarations(final Object declared) {
+    final Object changed = custom.get(ForeignKey.CUSTOM_KEY);
     try {
-      ForeignKeyRelationships.declarationsChanged((DatabaseInternal) schema.getDatabase(), name, declared, custom.get(ForeignKey.CUSTOM_KEY));
+      ForeignKeyRelationships.declarationsChanged((DatabaseInternal) schema.getDatabase(), name, declared, changed);
     } catch (final RuntimeException | Error e) {
       try {
-        restoreCustomValues(Collections.singletonMap(ForeignKey.CUSTOM_KEY, declared));
+        putCustomValues(Collections.singletonMap(ForeignKey.CUSTOM_KEY, declared), false, false);
+        ForeignKeyRelationships.declarationsChanged((DatabaseInternal) schema.getDatabase(), name, changed, declared);
       } catch (final RuntimeException failed) {
         e.addSuppressed(failed);
       }
@@ -4955,7 +4957,7 @@ public class LocalDocumentType implements DocumentType {
         throw SchemaValueNesting.refusal("the custom value '" + entry.getKey() + "' of type '" + name + "'");
     for (final Map.Entry<String, Object> entry : values.entrySet())
       requireCustomValueSize(entry.getKey(), entry.getValue());
-    putCustomValues(values, true);
+    putCustomValues(values, true, true);
   }
 
   /**
@@ -4964,10 +4966,10 @@ public class LocalDocumentType implements DocumentType {
    */
   public void restoreCustomValues(final Map<String, Object> values) {
     checkForSchemaMutation();
-    putCustomValues(values, false);
+    putCustomValues(values, false, true);
   }
 
-  private void putCustomValues(final Map<String, Object> values, final boolean checkSize) {
+  private void putCustomValues(final Map<String, Object> values, final boolean checkSize, final boolean follow) {
     if (values.isEmpty())
       return;
     final Supplier<Object> change = () -> {
@@ -4981,7 +4983,7 @@ public class LocalDocumentType implements DocumentType {
     final Object declared = custom.get(ForeignKey.CUSTOM_KEY);
     recordFileChanges(() -> values.containsKey(ForeignKey.CUSTOM_KEY) ? schema.changingForeignKeys(change) : change.get(),
         () -> growthOfCustomValues(values));
-    if (values.containsKey(ForeignKey.CUSTOM_KEY))
+    if (follow && values.containsKey(ForeignKey.CUSTOM_KEY))
       followDeclarations(declared);
   }
 

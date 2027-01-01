@@ -21,6 +21,7 @@ package com.arcadedb.query.postgresql;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.event.BeforeRecordCreateListener;
+import com.arcadedb.event.BeforeRecordDeleteListener;
 import com.arcadedb.graph.Edge;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -100,6 +101,21 @@ class ForeignKeyRelationshipBackfillTest extends TestHelper {
     database.command("postgresql", "ROLLBACK").close();
     assertThat(database.getSchema().existsType("person_id")).isFalse();
     assertThat(database.countType("orders", false)).isEqualTo(ROWS);
+  }
+
+  /** The change that takes a failure back can fail too: it is tried once. */
+  @Test
+  void aFailureThatCannotBeTakenBackEnds() {
+    final AtomicInteger made = new AtomicInteger();
+    final BeforeRecordCreateListener noCreate = record -> !(record instanceof Edge) || made.incrementAndGet() < ROWS / 2;
+    final BeforeRecordDeleteListener noDelete = record -> !(record instanceof Edge);
+    database.getEvents().registerListener(noCreate);
+    database.getEvents().registerListener(noDelete);
+    assertThatThrownBy(() -> pg("ALTER TABLE orders ADD CONSTRAINT fk FOREIGN KEY (person_id) REFERENCES person"))
+        .hasStackTraceContaining("veto");
+    database.getEvents().unregisterListener(noCreate);
+    database.getEvents().unregisterListener(noDelete);
+    assertThat(database.getSchema().getType("orders").getCustomValue("arcadedb_foreignKeys")).isNull();
   }
 
   /**
