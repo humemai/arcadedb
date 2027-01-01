@@ -145,17 +145,24 @@ class DatetimePrecisionTest extends TestHelper {
     try {
       run("CREATE TABLE made (id int)");
       run("INSERT INTO made VALUES (1)");
-      run("ALTER TABLE made ADD COLUMN a timestamp DEFAULT CURRENT_TIMESTAMP");
-      run("ALTER TABLE made ADD COLUMN b timestamp(0) DEFAULT now()");
-      run("ALTER TABLE made ADD COLUMN c timestamptz DEFAULT transaction_timestamp()");
-      run("ALTER TABLE made ADD COLUMN d date DEFAULT CURRENT_DATE");
-      run("ALTER TABLE made ADD COLUMN e timestamp DEFAULT LOCALTIMESTAMP");
-      run("INSERT INTO made (id) VALUES (2)");
+      // one transaction has one clock: the rows that exist and the new one take the very same values
+      database.transaction(() -> {
+        run("ALTER TABLE made ADD COLUMN a timestamp DEFAULT CURRENT_TIMESTAMP");
+        run("ALTER TABLE made ADD COLUMN b timestamp(0) DEFAULT now()");
+        run("ALTER TABLE made ADD COLUMN c timestamptz DEFAULT transaction_timestamp()");
+        run("ALTER TABLE made ADD COLUMN d date DEFAULT CURRENT_DATE");
+        run("ALTER TABLE made ADD COLUMN e timestamp DEFAULT LOCALTIMESTAMP");
+        run("ALTER TABLE made ADD COLUMN f timestamptz DEFAULT LOCALTIMESTAMP");
+        run("ALTER TABLE made ADD COLUMN g timestamptz DEFAULT CURRENT_DATE");
+        run("INSERT INTO made (id) VALUES (2)");
 
-      for (final String column : List.of("a", "b", "c", "d", "e"))
-        assertThat(Answers.rows(database, "SELECT (new_." + column + "::timestamp - old_." + column + "::timestamp < interval '1 hour'"
-            + " AND old_." + column + "::timestamp <= new_." + column + "::timestamp)::text AS v FROM made old_, made new_"
-            + " WHERE old_.id = 1 AND new_.id = 2")).as(column).isEqualTo(List.of("true"));
+        for (final String column : List.of("a", "b", "c", "d", "e", "f", "g"))
+          assertThat(Answers.rows(database, "SELECT (old_." + column + " = new_." + column
+              + ")::text AS v FROM made old_, made new_ WHERE old_.id = 1 AND new_.id = 2")).as(column).isEqualTo(List.of("true"));
+        // and a default of type timestamptz holds what the cast of the expression gives (fork issue #270)
+        assertThat(Answers.rows(database, "SELECT (f = LOCALTIMESTAMP::timestamptz AND g = CURRENT_DATE::timestamptz)::text AS v"
+            + " FROM made WHERE id = 1")).isEqualTo(List.of("true"));
+      });
     } finally {
       TimeZone.setDefault(before);
     }
