@@ -33,8 +33,9 @@ import static org.assertj.core.api.Assertions.assertThat;
  * A schema change of the {@code postgresql} language that further statements of its run follow (fork issue #335), against
  * PostgreSQL 18. PostgreSQL runs the messages before one {@code Sync} as one transaction (a JDBC statement string with several
  * statements, a JDBC batch, a psycopg pipeline), so the failure of a later statement takes a {@code DROP} back. The language
- * sets a dropped table aside until the run ends, so the failure brings it back (fork issue #339), and drops an index only when
- * the run ends (fork issue #1056). What {@code ALTER TABLE} changes is taken back.
+ * sets a dropped table aside until the run ends, so the failure brings it back (fork issue #339), and drops an index that is not
+ * unique only when the run ends (fork issue #1056); it refuses such a {@code DROP INDEX} of a unique one before it drops anything.
+ * What {@code ALTER TABLE} changes is taken back.
  */
 class PostgreSQLDropInRunTest extends PostgreSQLSideBySideTestBase {
 
@@ -79,7 +80,12 @@ class PostgreSQLDropInRunTest extends PostgreSQLSideBySideTestBase {
                       run(drop, "SELECT nope FROM other_piped")
                       print(drop, "ran")
                   except psycopg.Error as e:
-                      assert e.sqlstate == "42703", (e.sqlstate, str(e))
+                      # PostgreSQL fails the later statement; the language refuses the DROP and says what to do
+                      if e.sqlstate == "0A000":
+                          told = f"{e} {e.diag.message_hint}"
+                          assert "on its own" in told, told
+                      else:
+                          assert e.sqlstate == "42703", (e.sqlstate, str(e))
                       print(drop, "failed")
                   # the rows are there, and the unique index holds
                   print(rows(), state("INSERT INTO piped VALUES (3, 'a')"))
@@ -110,7 +116,10 @@ class PostgreSQLDropInRunTest extends PostgreSQLSideBySideTestBase {
           table(postgres, arcade, table);
           final String run = runs[i][0].formatted(table);
           assertThat(state(postgres, run)).as(run).isEqualTo(runs[i][1]);
-          sameError(postgres, arcade, run, runs[i][1]);
+          if (run.startsWith("DROP INDEX"))
+            refused(arcade, run, "followed by other statements");
+          else
+            sameError(postgres, arcade, run, runs[i][1]);
           unchanged(postgres, arcade, table);
         }
 
@@ -118,7 +127,8 @@ class PostgreSQLDropInRunTest extends PostgreSQLSideBySideTestBase {
         table(postgres, arcade, "batched");
         for (final Connection connection : new Connection[] { postgres, arcade }) {
           for (final String drop : List.of("DROP TABLE batched", "DROP INDEX batched_v"))
-            assertThat(batch(connection, drop, "INSERT INTO nowhere VALUES (1)")).as(drop).isEqualTo("42P01");
+            assertThat(batch(connection, drop, "INSERT INTO nowhere VALUES (1)")).as(drop)
+                .isEqualTo(connection == postgres || drop.startsWith("DROP TABLE") ? "42P01" : "0A000");
         }
         unchanged(postgres, arcade, "batched");
 
@@ -126,8 +136,12 @@ class PostgreSQLDropInRunTest extends PostgreSQLSideBySideTestBase {
         try (final Connection simple = arcade("?preferQueryMode=simple")) {
           table(postgres, arcade, "whole");
           assertThat(state(simple, "DROP TABLE whole; " + FAILS)).isEqualTo("42703");
-          assertThat(state(simple, "DROP INDEX whole_v; " + FAILS)).isEqualTo("42703");
+          refused(simple, "DROP INDEX whole_v; " + FAILS, "DROP INDEX");
           unchanged(postgres, arcade, "whole");
+          // an index that is not unique waits for the end of the message, whose failure keeps it (fork issue #1056)
+          both(postgres, arcade, "CREATE INDEX whole_id_v ON whole (id, v)");
+          assertThat(state(simple, "DROP INDEX whole_id_v; " + FAILS)).isEqualTo("42703");
+          both(postgres, arcade, "DROP INDEX whole_id_v");
           both(postgres, simple, "DROP TABLE whole");
         }
 

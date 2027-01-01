@@ -55,7 +55,6 @@ import com.arcadedb.query.postgresql.ast.UpdateStatement;
 import com.arcadedb.query.postgresql.ast.WithWriteStatement;
 import com.arcadedb.query.postgresql.ast.WriteStatement;
 import com.arcadedb.query.postgresql.ast.WriteValue;
-import com.arcadedb.query.postgresql.catalog.DroppedIndexes;
 import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.Identifier;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
@@ -700,8 +699,7 @@ public final class WritePlanner {
             : column.kind() == Column.Kind.SOURCE ? Property.OUT_PROPERTY
             : column.kind() == Column.Kind.TARGET ? Property.IN_PROPERTY : "#" + column.name());
       for (final TypeIndex index : database.getSchema().getType(table.name()).getMaintainedIndexes(true))
-        // an index that the block dropped is no arbiter, though it still holds its keys (fork issue #1056)
-        if (index.isUnique() && !DroppedIndexes.hides(index) && (target.isEmpty() || new HashSet<>(index.getPropertyNames()).equals(wanted)
+        if (index.isUnique() && (target.isEmpty() || new HashSet<>(index.getPropertyNames()).equals(wanted)
             && implied(index.getCondition())))
           found.add(index);
       return found;

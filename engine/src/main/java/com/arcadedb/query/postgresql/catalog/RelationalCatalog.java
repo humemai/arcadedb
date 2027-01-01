@@ -201,23 +201,14 @@ public final class RelationalCatalog {
    * over exactly this property. Only such a column can be what an end of a link table refers to (fork issue #213).
    */
   public static boolean hasUniqueKey(final DocumentType type, final String property) {
-    return hasUniqueKey(type, property, Set.of(), true);
+    return hasUniqueKey(type, property, Set.of());
   }
 
-  /**
-   * For a new link table, which can use any qualifying key that survives rollback and commit, including one inherited from
-   * another parent: not one that a {@code DROP INDEX} of a transaction block is yet to drop (fork issue #1056).
-   */
+  /** A link can use any qualifying key that survives rollback, including one inherited from another parent. */
   public static boolean hasUniqueKey(final DocumentType type, final String property, final Set<DocumentType> pendingOwners) {
-    return hasUniqueKey(type, property, pendingOwners, false);
-  }
-
-  /** @param dropped whether a key that is yet to be dropped counts, as it does for the link tables that are there */
-  private static boolean hasUniqueKey(final DocumentType type, final String property, final Set<DocumentType> pendingOwners,
-      final boolean dropped) {
     for (final TypeIndex index : type.getAllIndexes(true)) {
       try {
-        if (pendingOwners.contains(index.getDocumentType()) || !dropped && DroppedIndexes.hides(index))
+        if (pendingOwners.contains(index.getDocumentType()))
           continue;
         final Schema.INDEX_TYPE indexType = index.getType();
         if ((indexType == Schema.INDEX_TYPE.LSM_TREE || indexType == Schema.INDEX_TYPE.HASH) && index.isUniqueIfPresent()
@@ -945,9 +936,6 @@ public final class RelationalCatalog {
       final boolean uniqueEndpoints) {
     final Set<List<String>> keys = new LinkedHashSet<>();
     for (final TypeIndex index : type.getAllIndexes(true)) {
-      // nor is one a key that a DROP INDEX of a transaction block is yet to drop
-      if (DroppedIndexes.hides(index))
-        continue;
       try {
         final Schema.INDEX_TYPE indexType = index.getType();
         if ((indexType != Schema.INDEX_TYPE.LSM_TREE && indexType != Schema.INDEX_TYPE.HASH) || !index.isUniqueIfPresent())

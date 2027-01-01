@@ -906,6 +906,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
               restoring = Collections.newSetFromMap(new IdentityHashMap<>());
             restoring.add(change.table());
           }
+      // a deferred DROP INDEX runs after the undo of a failed ALTER TABLE, which may build its index again
+      final Deque<Step> drops = new ArrayDeque<>();
       Deque<Step> afterRestore = null;
       for (final Change change : changes) {
         final Runnable work = committed ? change.finish() : change.back() instanceof ToSavepoint ? null : change.back();
@@ -920,7 +922,9 @@ public class PostgreSQLQueryEngine implements QueryEngine {
             release.run();
           continue;
         }
-        if (work != null)
+        if (work instanceof DropPlan.Finish)
+          drops.addLast(new Step(change.table(), work));
+        else if (work != null)
           if (committed)
             left.addLast(new Step(change.table(), work));
           else
@@ -929,6 +933,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
             left.addFirst(new Step(work instanceof Release release && release.name() instanceof PendingIndex pending
                 ? pending.table() : change.table(), work));
       }
+      left.addAll(drops);
       if (afterRestore != null)
         left.addAll(afterRestore);
       if (witness != null) {
@@ -1375,7 +1380,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         // gives it back with its rows, as in PostgreSQL (fork issue: DROP TABLE in a block). An index of one is dropped at the
         // commit (fork issue #1056)
         final boolean block = active && (state.open || !transaction.isImplicit());
-        final boolean aside = active && (drop.kind() == DropStatement.Kind.TABLE || drop.kind() == DropStatement.Kind.INDEX) && (block
+        final boolean aside = active && (block
             || (transaction.isImplicit() || message) && (message || followed || transaction.hasChanges()));
         final DropPlan plan = new DropPlan(database, catalog(), drop, followed, aside);
         final PostgreSQLResultSet dropped;

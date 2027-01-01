@@ -29,7 +29,6 @@ import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -37,8 +36,7 @@ import java.util.function.Predicate;
 
 /**
  * What a {@code DROP INDEX} of a transaction block is yet to drop (fork issue #1056): names that {@code CREATE INDEX} gave, and
- * indexes of the engine. Until the block commits an index is kept up to date, and a unique one keeps its keys unique, while no
- * catalog lists it. All of it is held in memory: nothing has to be written to take a drop back, so a rollback, an abandoned
+ * indexes of the engine, none of them unique. Until the block commits an index is kept up to date, while no catalog lists it. All of it is held in memory: nothing has to be written to take a drop back, so a rollback, an abandoned
  * transaction, and a restart of the server leave the names and the indexes as they were.
  */
 public final class DroppedIndexes {
@@ -52,7 +50,6 @@ public final class DroppedIndexes {
     private final    Database          database;
     private final    String            token;
     private final    List<String>      properties;
-    private final    String            condition;
     private final    Schema.INDEX_TYPE kind;
     private volatile TypeIndex         index;
 
@@ -60,7 +57,6 @@ public final class DroppedIndexes {
       this.database = database;
       this.token = index == null ? UUID.randomUUID().toString() : null;
       this.properties = index == null ? null : List.copyOf(index.getPropertyNames());
-      this.condition = index == null ? null : index.getCondition();
       this.kind = index == null ? null : index.getType();
       this.index = index;
     }
@@ -81,7 +77,7 @@ public final class DroppedIndexes {
      */
     public void putBack(final DocumentType type) {
       for (final TypeIndex made : type.getMaintainedIndexes(false))
-        if (kind == made.getType() && properties.equals(made.getPropertyNames()) && Objects.equals(condition, made.getCondition())) {
+        if (kind == made.getType() && properties.equals(made.getPropertyNames())) {
           index = made;
           INDEXES.put(made, this);
           invalidate(database);
@@ -119,7 +115,7 @@ public final class DroppedIndexes {
   }
 
   /**
-   * For a statement of the same block that drops the index, or keeps it for a constraint: the commit no longer drops it.
+   * For a statement of the same block that drops the index: the commit no longer drops it.
    *
    * @return the mark to {@link Mark#putBack} when that statement is taken back, {@code null} when the index was not marked
    */

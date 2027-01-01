@@ -1631,8 +1631,7 @@ public final class AlterTablePlan {
             "Remove the property first, in the sql language: {sql}UPDATE `" + typeName + "` REMOVE `" + to + "`");
 
     // the index would be made again, and the commit of the block drops the one that was there
-    if (DroppedIndexes.isPending(type, index -> index.getPropertyNames().contains(from)
-        || index.getCondition() != null && CheckExpression.reads(index.getCondition(), from)))
+    if (DroppedIndexes.isPending(type, index -> index.getPropertyNames().contains(from)))
       throw refused("RENAME COLUMN of a column of an index that this transaction block dropped", statement.position(),
           "COMMIT the DROP INDEX first");
 
@@ -1856,7 +1855,7 @@ public final class AlterTablePlan {
   }
 
   /**
-   * For an index that a {@code DROP INDEX} of the block is yet to drop, ahead of dropping or keeping it: the commit leaves it to
+   * For an index that a {@code DROP INDEX} of the block is yet to drop, ahead of dropping it: the commit leaves it to
    * this statement. Noted before the other take-backs of it, so that it marks the index again after they have built it.
    */
   private void takeOverDropped(final String typeName, final TypeIndex index) {
@@ -2432,13 +2431,9 @@ public final class AlterTablePlan {
     final String[] columns = properties.toArray(new String[0]);
     final TypeIndex existing = CreateIndexPlan.treeIndexOf(type, columns);
     if (existing != null) {
-      // a key that takes the place of an index that the block dropped keeps it, or makes its own
+      // a key that takes the place of an index that the block dropped makes its own
       if (existing.getTypeName().equals(typeName))
         takeOverDropped(typeName, existing);
-      // the commit of the block drops it, and does not look for the keys of the tables below
-      else if (DroppedIndexes.hides(existing))
-        throw refused("A key over columns whose index the type " + existing.getTypeName()
-            + " passes down, and this transaction block dropped,", statement.position(), "COMMIT the DROP INDEX first");
       if (existing.isUnique())
         return;
       if (!existing.getTypeName().equals(typeName))

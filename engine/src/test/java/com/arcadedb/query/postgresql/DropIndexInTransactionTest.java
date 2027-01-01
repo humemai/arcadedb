@@ -39,34 +39,36 @@ import java.util.concurrent.CompletableFuture;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 
 /**
  * {@code DROP INDEX} in a transaction block (fork issue #1056): the name goes at once, the index of the engine at the commit, so a
- * rollback has nothing to build and a unique index holds until the drop is committed.
+ * rollback has nothing to build. A unique index is not dropped in a block.
  */
 class DropIndexInTransactionTest extends TestHelper {
   @Override
   protected void beginTest() {
-    run("CREATE TABLE t (id int PRIMARY KEY, a int, b int)");
+    run("CREATE TABLE t (id int PRIMARY KEY, a int, b int, u int)");
     run("CREATE INDEX t_a ON t (a)");
-    run("CREATE UNIQUE INDEX t_b ON t (b)");
-    run("INSERT INTO t VALUES (1, 1, 1)");
+    run("CREATE INDEX t_b ON t (b)");
+    run("CREATE UNIQUE INDEX t_u ON t (u)");
+    run("INSERT INTO t VALUES (1, 1, 1, 1)");
   }
 
   @Test
   void aCommitDropsTheIndex() {
     run("BEGIN");
     run("DROP INDEX t_a, t_b");
-    assertThat(indexNames()).containsExactly("t_pkey");
+    assertThat(indexNames()).containsExactly("t_pkey", "t_u");
     assertState("DROP INDEX t_a", "42704");
     run("ROLLBACK");
     run("BEGIN");
     run("DROP INDEX t_a, t_b");
-    run("INSERT INTO t VALUES (2, 2, 2)");
+    run("INSERT INTO t VALUES (2, 2, 2, 2)");
     run("COMMIT");
-    assertThat(indexNames()).containsExactly("t_pkey");
-    assertThat(indexedColumns()).containsExactly("[id]");
-    run("INSERT INTO t VALUES (3, 1, 1)");
+    assertThat(indexNames()).containsExactly("t_pkey", "t_u");
+    assertThat(indexedColumns()).containsExactly("[id]", "[u]");
+    run("INSERT INTO t VALUES (3, 1, 1, 3)");
   }
 
   @Test
@@ -74,7 +76,7 @@ class DropIndexInTransactionTest extends TestHelper {
     run("BEGIN");
     run("DROP INDEX t_a");
     run("DROP INDEX t_b");
-    run("INSERT INTO t VALUES (2, 2, 2)");
+    run("INSERT INTO t VALUES (2, 2, 2, 2)");
     run("ROLLBACK");
     assertWhole();
   }
@@ -82,11 +84,11 @@ class DropIndexInTransactionTest extends TestHelper {
   @Test
   void aRollbackToASavepointBringsTheIndexBack() {
     run("BEGIN");
-    run("INSERT INTO t VALUES (2, 2, 2)");
+    run("INSERT INTO t VALUES (2, 2, 2, 2)");
     run("SAVEPOINT s");
     run("DROP INDEX t_b");
     run("ROLLBACK TO SAVEPOINT s");
-    assertThat(indexNames()).containsExactly("t_a", "t_b", "t_pkey");
+    assertThat(indexNames()).containsExactly("t_a", "t_b", "t_pkey", "t_u");
     run("COMMIT");
     assertWhole();
   }
@@ -101,20 +103,54 @@ class DropIndexInTransactionTest extends TestHelper {
   }
 
   @Test
-  void aDroppedUniqueIndexHoldsUntilTheCommit() {
+  void otherSessionsFindTheNameFreeButNotTheTable() {
     run("BEGIN");
     run("DROP INDEX t_b");
     // another session, while the drop is not committed
     inAnotherSession(() -> {
-      assertState("INSERT INTO t VALUES (5, 5, 1)", "23505");
-      assertThat(indexNames()).containsExactly("t_a", "t_pkey");
+      assertThat(indexNames()).containsExactly("t_a", "t_pkey", "t_u");
       assertState("CREATE INDEX other ON t (a)", "55P03");
       run("CREATE TABLE u (a int)");
       assertState("CREATE INDEX t_b ON u (a)", "42P07");
     });
-    assertState("INSERT INTO t VALUES (2, 2, 1)", "23505");
     run("ROLLBACK");
     assertWhole();
+  }
+
+  @Test
+  void aUniqueIndexIsNotDroppedInABlock() {
+    run("CREATE UNIQUE INDEX part_i ON t (a) WHERE b > 0");
+    run("CREATE INDEX on_key ON t (id)");
+    run("CREATE TABLE child (id int PRIMARY KEY, u int REFERENCES t (u))");
+    run("CREATE TABLE l (source_id int NOT NULL REFERENCES t (id) ON DELETE CASCADE,"
+        + " target_id int NOT NULL REFERENCES t (id) ON DELETE CASCADE, UNIQUE (source_id, target_id))");
+    run("CREATE INDEX l_ends ON l (source_id, target_id)");
+    final List<String> listed = indexNames();
+    for (final String drop : List.of("t_u", "t_pkey", "part_i", "on_key", "t_a, t_u", "t_u CASCADE", "\"l[@out,@in]\"")) {
+      run("BEGIN");
+      final Throwable refusal = catchThrowable(() -> run("DROP INDEX " + drop));
+      assertThat(refusal).as(drop).isNotNull();
+      assertThat(PostgreSQLErrors.sqlState(refusal)).as(drop).isEqualTo("0A000");
+      assertThat(PostgreSQLErrors.hint(refusal)).as(drop).contains("autocommit");
+      run("ROLLBACK");
+      assertThat(indexNames()).isEqualTo(listed);
+    }
+    // a name over the ends of a link table has no index of the engine of its own: it goes, and the unique index stays
+    run("BEGIN");
+    run("DROP INDEX l_ends");
+    run("COMMIT");
+    assertThat(database.getSchema().existsIndex("l[@out,@in]")).isTrue();
+    assertThat(DeclaredIndexes.of(database.getSchema().getType("l"))).isEmpty();
+  }
+
+  @Test
+  void aFailedAlterTableOfACallerKeepsNoDroppedIndex() {
+    database.begin();
+    run("DROP INDEX t_a");
+    assertState("ALTER TABLE t DROP COLUMN a, ADD CONSTRAINT high CHECK (b > 100)", "23514");
+    database.commit();
+    assertThat(indexNames()).containsExactly("t_b", "t_pkey", "t_u");
+    assertThat(indexedColumns()).containsExactly("[b]", "[id]", "[u]");
   }
 
   @Test
@@ -141,7 +177,7 @@ class DropIndexInTransactionTest extends TestHelper {
       if (end.equals("ROLLBACK"))
         assertWhole();
     }
-    assertThat(indexedColumns()).containsExactly("[a]", "[id]");
+    assertThat(indexedColumns()).containsExactly("[a]", "[id]", "[u]");
   }
 
   @Test
@@ -155,7 +191,7 @@ class DropIndexInTransactionTest extends TestHelper {
     }
     run("CREATE INDEX t_a ON t (a, b)");
     run("COMMIT");
-    assertThat(indexedColumns()).containsExactly("[a, b]", "[b]", "[id]");
+    assertThat(indexedColumns()).containsExactly("[a, b]", "[b]", "[id]", "[u]");
     run("CREATE INDEX again ON t (a)");
   }
 
@@ -166,34 +202,9 @@ class DropIndexInTransactionTest extends TestHelper {
       run("CREATE INDEX made ON t (a, b)");
       run("DROP INDEX made");
       run(end);
-      assertThat(indexNames()).containsExactly("t_a", "t_b", "t_pkey");
-      assertThat(indexedColumns()).containsExactly("[a]", "[b]", "[id]");
+      assertThat(indexNames()).containsExactly("t_a", "t_b", "t_pkey", "t_u");
+      assertThat(indexedColumns()).containsExactly("[a]", "[b]", "[id]", "[u]");
     }
-  }
-
-  @Test
-  void aPartialIndexGoesTheSameWay() {
-    run("CREATE UNIQUE INDEX part_i ON t (a) WHERE b > 0");
-    for (final String end : List.of("ROLLBACK", "COMMIT")) {
-      run("BEGIN");
-      run("DROP INDEX part_i");
-      assertThat(indexNames()).containsExactly("t_a", "t_b", "t_pkey");
-      run(end);
-      if (end.equals("ROLLBACK")) {
-        assertThat(indexNames()).containsExactly("part_i", "t_a", "t_b", "t_pkey");
-        assertState("INSERT INTO t VALUES (2, 1, 2)", "23505");
-      }
-    }
-    run("INSERT INTO t VALUES (2, 1, 2)");
-  }
-
-  @Test
-  void aForeignKeyIsNotDroppedWithItsIndexInABlock() {
-    run("CREATE TABLE child (id int PRIMARY KEY, b int REFERENCES t (b))");
-    run("BEGIN");
-    assertState("DROP INDEX t_b CASCADE", "0A000");
-    run("ROLLBACK");
-    assertState("INSERT INTO child VALUES (1, 9)", "23503");
   }
 
   @Test
@@ -212,23 +223,8 @@ class DropIndexInTransactionTest extends TestHelper {
   }
 
   private void assertWhole() {
-    assertThat(indexNames()).containsExactly("t_a", "t_b", "t_pkey");
-    assertThat(indexedColumns()).containsExactly("[a]", "[b]", "[id]");
-    assertState("INSERT INTO t VALUES (9, 9, 1)", "23505");
-  }
-
-  @Test
-  void aLinkTableIsNotMadeOnADroppedUniqueIndex() {
-    run("BEGIN");
-    run("DROP INDEX t_b");
-    assertState("CREATE TABLE l (source_id int NOT NULL REFERENCES t (b) ON DELETE CASCADE,"
-        + " target_id int NOT NULL REFERENCES t (b) ON DELETE CASCADE)", "42830");
-    run("ROLLBACK");
-    run("BEGIN");
-    run("DROP INDEX t_b");
-    assertState("CREATE TABLE child (id int PRIMARY KEY, b int REFERENCES t (b))", "42830");
-    run("ROLLBACK");
-    assertWhole();
+    assertThat(indexNames()).containsExactly("t_a", "t_b", "t_pkey", "t_u");
+    assertThat(indexedColumns()).containsExactly("[a]", "[b]", "[id]", "[u]");
   }
 
   @Test
@@ -240,47 +236,22 @@ class DropIndexInTransactionTest extends TestHelper {
       database.command("sql", "CREATE INDEX ON t (a) NOTUNIQUE").close();
     });
     run("COMMIT");
-    assertThat(indexedColumns()).containsExactly("[a]", "[b]", "[id]");
-  }
-
-  @Test
-  void theLastIndexThatAForeignKeyNeedsIsNotDroppedInABlock() {
-    run("CREATE TABLE p (x int, y int)");
-    run("CREATE UNIQUE INDEX p_xy ON p (x, y)");
-    run("CREATE UNIQUE INDEX p_yx ON p (y, x)");
-    run("CREATE TABLE c (x int, y int, FOREIGN KEY (x, y) REFERENCES p (x, y))");
-    run("BEGIN");
-    run("DROP INDEX p_xy");
-    assertState("DROP INDEX p_yx", "2BP01");
-    run("ROLLBACK");
-    run("BEGIN");
-    assertState("DROP INDEX p_xy, p_yx", "2BP01");
-    run("ROLLBACK");
+    assertThat(indexedColumns()).containsExactly("[a]", "[b]", "[id]", "[u]");
   }
 
   @Test
   void theDeclarationStaysUntilTheCommit() {
-    run("CREATE UNIQUE INDEX part_i ON t (a) WHERE b > 0");
     run("BEGIN");
-    run("DROP INDEX part_i");
+    run("DROP INDEX t_a");
     final DocumentType type = database.getSchema().getType("t");
     final String written = type.getCustomValue("postgresql_indexes").toString();
-    assertThat(written).contains("part_i");
+    assertThat(written).contains("t_a");
     // as a server that starts again reads it: the drop that hid the name is gone with the process
     type.setCustomValue("postgresql_indexes", written.replaceAll("\"dropped\":\"[^\"]*\"", "\"dropped\":\"of another run\""));
-    assertThat(DeclaredIndexes.of(type)).containsKey("part_i");
+    assertThat(DeclaredIndexes.of(type)).containsKey("t_a");
     type.setCustomValue("postgresql_indexes", written);
     run("COMMIT");
-    assertThat(type.getCustomValue("postgresql_indexes").toString()).doesNotContain("part_i").doesNotContain("dropped");
-  }
-
-  @Test
-  void aDroppedIndexIsNoArbiterOfAnUpsert() {
-    run("BEGIN");
-    run("DROP INDEX t_b");
-    assertState("INSERT INTO t VALUES (2, 2, 1) ON CONFLICT (b) DO UPDATE SET a = 7", "42P10");
-    run("ROLLBACK");
-    run("INSERT INTO t VALUES (2, 2, 1) ON CONFLICT (b) DO UPDATE SET a = 7");
+    assertThat(type.getCustomValue("postgresql_indexes").toString()).doesNotContain("t_a").doesNotContain("dropped");
   }
 
   @Test
@@ -312,18 +283,7 @@ class DropIndexInTransactionTest extends TestHelper {
     }
     final DocumentType type = database.getSchema().getType("t");
     assertThat(DeclaredIndexes.of(type).get("t_a").columns()).containsExactly("b", "a");
-    assertThat(indexedColumns()).containsExactly("[b, a]", "[b]", "[id]");
-  }
-
-  @Test
-  void aFullIndexStaysListedWhenAPartialOneOverItsColumnIsDropped() {
-    database.command("sql", "CREATE INDEX ON t (a, b) UNIQUE").close();
-    run("CREATE UNIQUE INDEX part_i ON t (a, b) WHERE b > 5");
-    final List<String> listed = indexNames();
-    run("BEGIN");
-    run("DROP INDEX part_i");
-    assertThat(indexNames()).containsExactlyElementsOf(listed.stream().filter(name -> !name.equals("part_i")).toList());
-    run("ROLLBACK");
+    assertThat(indexedColumns()).containsExactly("[b, a]", "[b]", "[id]", "[u]");
   }
 
   @Test
@@ -333,9 +293,9 @@ class DropIndexInTransactionTest extends TestHelper {
     run("SAVEPOINT s");
     run("ALTER TABLE t DROP COLUMN b");
     run("ROLLBACK TO SAVEPOINT s");
-    assertThat(indexNames()).containsExactly("t_a", "t_pkey");
+    assertThat(indexNames()).containsExactly("t_a", "t_pkey", "t_u");
     run("COMMIT");
-    assertThat(indexedColumns()).containsExactly("[a]", "[id]");
+    assertThat(indexedColumns()).containsExactly("[a]", "[id]", "[u]");
   }
 
   @Test
@@ -355,11 +315,10 @@ class DropIndexInTransactionTest extends TestHelper {
         run(end);
         if (end.equals("ROLLBACK")) {
           assertThat(indexNames()).isEqualTo(listed);
-          assertState("INSERT INTO t VALUES (9, 9, 1)", "23505");
         }
       }
       assertThat(indexNames()).contains("uq_" + column).doesNotContain(index);
-      assertState("INSERT INTO t VALUES (9, " + (column.equals("a") ? "1, 9" : "9, 1") + ")", "23505");
+      assertState("INSERT INTO t VALUES (9, " + (column.equals("a") ? "1, 9" : "9, 1") + ", 9)", "23505");
     }
   }
 
@@ -388,45 +347,6 @@ class DropIndexInTransactionTest extends TestHelper {
   }
 
   @Test
-  void aLinkTableThatIsThereWorksUntilTheCommit() {
-    run("CREATE TABLE l (source_id int NOT NULL REFERENCES t (b) ON DELETE CASCADE,"
-        + " target_id int NOT NULL REFERENCES t (b) ON DELETE CASCADE)");
-    run("BEGIN");
-    run("DROP INDEX t_b");
-    inAnotherSession(() -> run("INSERT INTO l VALUES (1, 1)"));
-    run("INSERT INTO l VALUES (1, 1)");
-    run("ROLLBACK");
-    run("INSERT INTO l VALUES (1, 1)");
-  }
-
-  @Test
-  void aConstraintIsNotBackedByADroppedIndexOfASupertype() {
-    run("CREATE TABLE child (x int)");
-    database.command("sql", "ALTER TYPE child SUPERTYPE +t").close();
-    run("BEGIN");
-    run("DROP INDEX t_b");
-    assertState("ALTER TABLE child ADD CONSTRAINT child_b UNIQUE (b)", "0A000");
-    run("ROLLBACK");
-  }
-
-  @Test
-  void theIndexOfAUniqueLinkTableIsRefusedAtTheDrop() {
-    run("CREATE TABLE l (source_id int NOT NULL REFERENCES t (b) ON DELETE CASCADE,"
-        + " target_id int NOT NULL REFERENCES t (b) ON DELETE CASCADE, UNIQUE (source_id, target_id))");
-    run("BEGIN");
-    assertState("DROP INDEX \"l[@out,@in]\"", "2BP01");
-    run("ROLLBACK");
-    // a name that CREATE INDEX gave to it goes, and the index stays
-    run("CREATE INDEX l_ends ON l (source_id, target_id)");
-    run("BEGIN");
-    run("DROP INDEX l_ends");
-    run("COMMIT");
-    assertThat(database.getSchema().existsIndex("l[@out,@in]")).isTrue();
-    assertThat(DeclaredIndexes.of(database.getSchema().getType("l"))).isEmpty();
-    assertState("DROP INDEX \"l[@out,@in]\"", "2BP01");
-  }
-
-  @Test
   void theTableIsHeldUntilTheIndexIsDropped() {
     run("BEGIN");
     run("DROP INDEX t_a");
@@ -443,7 +363,7 @@ class DropIndexInTransactionTest extends TestHelper {
       database.rollback();
     }
     run("ALTER TABLE t ADD CONSTRAINT uq_a UNIQUE (a)");
-    assertThat(indexNames()).containsExactly("t_b", "t_pkey", "uq_a");
+    assertThat(indexNames()).containsExactly("t_b", "t_pkey", "t_u", "uq_a");
   }
 
   private String indexOn(final String column) {

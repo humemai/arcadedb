@@ -44,7 +44,6 @@ import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.ForeignKey;
-import com.arcadedb.schema.LocalEdgeType;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.TypeNameDependant;
 import com.arcadedb.security.SecurityDatabaseUser;
@@ -77,7 +76,7 @@ import java.util.Set;
  * The schema of the engine is not transactional and a rollback could not bring rows back, so in a transaction block, a message of
  * several statements, or the messages before one {@code Sync}, nothing is dropped at once (fork issues #339 and #1056). A table is
  * renamed to a hidden name, and an index loses its name and stays as it is; the caller drops them when the transaction commits, or
- * gives the names back when it does not.
+ * gives the names back when it does not. A unique index is not dropped there, as it would have to enforce its keys until then.
  */
 public final class DropPlan {
   /** One foreign key between columns that stands in the way of a drop: the type that declares it, and the key. */
@@ -478,6 +477,8 @@ public final class DropPlan {
       final Found index = findIndex(name);
       final Table keyed = index == null || index.declared() == null ? tableWithKey(name) : null;
       if (keyed != null) {
+        if (aside)
+          refuseUnique();
         if (dependedOn == null)
           dependedOn = keyIndex(name, keyed.name(), keyed.documentType());
         continue;
@@ -514,7 +515,7 @@ public final class DropPlan {
     final Map<DocumentType, Set<String>> names = new LinkedHashMap<>();
     for (final Found each : found)
       names.computeIfAbsent(each.type(), type -> new LinkedHashSet<>()).add(each.name());
-    final List<String> engine = new ArrayList<>();
+    final Map<String, TypeIndex> engine = new LinkedHashMap<>();
     final List<Dependency> keys = new ArrayList<>();
     for (final Found each : found) {
       final DocumentType type = each.type();
@@ -523,8 +524,10 @@ public final class DropPlan {
         index = type.getAllIndexes(false).stream().filter(one -> one.getName().equals(each.name())).findFirst().orElse(null);
       else
         index = backingIndex(type, each.declared());
+      if (aside && (index != null && index.isUnique() || each.declared() != null && each.declared().unique()))
+        refuseUnique();
       // an index that a supertype passes down stays with it: only the name goes
-      if (index == null || !index.getTypeName().equals(type.getName()) || engine.contains(index.getName()))
+      if (index == null || !index.getTypeName().equals(type.getName()) || engine.containsKey(index.getName()))
         continue;
       final List<String> properties = index.getPropertyNames();
       final TableDefinition definition = TableDefinition.of(type);
@@ -533,12 +536,6 @@ public final class DropPlan {
       final boolean ofKey = !partial && definition != null && (definition.primaryKey() != null
           && definition.primaryKey().columns().equals(properties)
           || definition.uniqueKeys().stream().anyMatch(key -> key.columns().equals(properties)));
-      // the engine refuses to drop the index of a UNIQUE edge type, which a drop at the commit would learn too late
-      if (type instanceof EdgeType edge && edge.isUnique() && index.getName().equals(LocalEdgeType.uniqueIndexName(type.getName()))) {
-        if (each.declared() == null)
-          throw keyIndex(each.name(), type.getName(), type);
-        continue;
-      }
       if (each.declared() == null) {
         if (definition == null)
           throw refused("DROP INDEX of an index of a type that CREATE TABLE of this language did not make",
@@ -558,7 +555,7 @@ public final class DropPlan {
         continue;
       }
       if (index.isUnique() && !partial)
-        for (final Dependency dependency : referring(database, type, index, engine)) {
+        for (final Dependency dependency : referring(type, properties)) {
           if (!statement.cascade())
             throw new PostgreSQLEvaluationException("2BP01", "cannot drop index " + each.name()
                 + " because other objects depend on it: constraint " + dependency.key().name() + " on table "
@@ -566,10 +563,10 @@ public final class DropPlan {
                 + ". Hint: Use DROP ... CASCADE to drop the dependent objects too.");
           keys.add(dependency);
         }
-      engine.add(index.getName());
+      engine.put(index.getName(), index);
     }
     if (aside)
-      return setIndexesAside(found, names, engine, keys);
+      return setIndexesAside(found, names, engine.values());
     requireNothingFollows();
 
     final Deque<Runnable> undo = new ArrayDeque<>();
@@ -583,7 +580,7 @@ public final class DropPlan {
         DeclaredIndexes.remove(each.getKey(), each.getValue());
         undo.push(() -> each.getKey().setCustomValue(DeclaredIndexes.CUSTOM_KEY, before));
       }
-      for (final String index : engine)
+      for (final String index : engine.keySet())
         database.getSchema().dropIndex(index);
       done = true;
     } finally {
@@ -598,13 +595,10 @@ public final class DropPlan {
 
   /**
    * {@code DROP INDEX} in a transaction block (fork issue #1056): the names go now, and the indexes of the engine when the block
-   * commits. A rollback has nothing to build, and a unique index holds its keys until the drop is committed.
+   * commits. A rollback has nothing to build. None of the indexes is unique.
    */
   private PostgreSQLResultSet setIndexesAside(final List<Found> found, final Map<DocumentType, Set<String>> names,
-      final List<String> engine, final List<Dependency> keys) {
-    if (!keys.isEmpty())
-      throw refused("DROP INDEX CASCADE that takes a foreign key, in a transaction block",
-          "Send the DROP on its own, in autocommit");
+      final Collection<TypeIndex> engine) {
     // a leader change can reload the schema, which replaces the types that the commit and the rollback look at
     if (database.getSchema().getEmbedded().isReplicatedNode())
       throw refused("DROP INDEX in a transaction block on a high availability cluster",
@@ -628,8 +622,8 @@ public final class DropPlan {
           finish.add(new Finish(type, () -> dropName(committed, type, mark)));
         }
       }
-      for (final String name : engine) {
-        final TypeIndex index = (TypeIndex) database.getSchema().getIndexByName(name);
+      // the instances that were checked: one that another caller makes under the same name is not dropped
+      for (final TypeIndex index : engine) {
         final DroppedIndexes.Mark mark = DroppedIndexes.index(database, index);
         takeBack.add(mark);
         finish.add(new Finish(index.getDocumentType(), () -> dropPending(committed, mark)));
@@ -662,7 +656,7 @@ public final class DropPlan {
         final DocumentType type = index.getDocumentType();
         // the table may have gone, with its indexes, and another caller may have dropped the index and made one like it
         if (database.getSchema().existsType(type.getName()) && database.getSchema().getType(type.getName()) == type
-            && type.getMaintainedIndexes(false).stream().anyMatch(each -> each == index) && !isNeeded(database, type, index))
+            && type.getMaintainedIndexes(false).stream().anyMatch(each -> each == index) && !isNeeded(type, index))
           database.getSchema().dropIndex(index.getName());
       }
       mark.run();
@@ -670,19 +664,11 @@ public final class DropPlan {
     });
   }
 
-  private static boolean isNeeded(final Database database, final DocumentType type, final TypeIndex index) {
+  private static boolean isNeeded(final DocumentType type, final TypeIndex index) {
     final List<String> properties = index.getPropertyNames();
-    final String condition = index.getCondition();
-    if (DeclaredIndexes.of(type).values().stream().anyMatch(declared -> declared.engine() && declared.columns().equals(properties)
-        && (condition == null ? !declared.partial() : condition.equals(declared.predicate()))))
-      return true;
-    if (condition != null)
-      return false;
-    final TableDefinition definition = TableDefinition.of(type);
-    return definition != null && (definition.primaryKey() != null && definition.primaryKey().columns().equals(properties)
-        || definition.uniqueKeys().stream().anyMatch(key -> key.columns().equals(properties)))
-        || declaredKeys(type).stream().anyMatch(key -> Set.copyOf(key.columns()).equals(Set.copyOf(properties)))
-        || index.isUnique() && !referring(database, type, index, List.of()).isEmpty();
+    return DeclaredIndexes.of(type).values().stream()
+        .anyMatch(declared -> declared.engine() && !declared.partial() && declared.columns().equals(properties))
+        || declaredKeys(type).stream().anyMatch(key -> Set.copyOf(key.columns()).equals(Set.copyOf(properties)));
   }
 
   private static TypeIndex backingIndex(final DocumentType type, final DeclaredIndexes.Index declared) {
@@ -725,16 +711,11 @@ public final class DropPlan {
     return null;
   }
 
-  /**
-   * The foreign keys that need the unique index, when no other index serves them. One that is dropped too, by this statement
-   * ({@code leaving}) or an earlier one of the block, serves none.
-   */
-  private static List<Dependency> referring(final Database database, final DocumentType type, final TypeIndex dropped,
-      final Collection<String> leaving) {
-    final Set<String> columns = Set.copyOf(dropped.getPropertyNames());
-    if (type.getAllIndexes(false).stream().anyMatch(
-        index -> index != dropped && index.isUnique() && Set.copyOf(index.getPropertyNames()).equals(columns)
-            && !DroppedIndexes.hides(index) && !leaving.contains(index.getName())))
+  /** The foreign keys that need a unique index of the type over {@code properties}, when no other index serves them. */
+  private List<Dependency> referring(final DocumentType type, final List<String> properties) {
+    final Set<String> columns = Set.copyOf(properties);
+    if (type.getAllIndexes(false).stream().filter(
+        index -> index.isUnique() && Set.copyOf(index.getPropertyNames()).equals(columns)).count() > 1)
       return List.of();
     final List<Dependency> found = new ArrayList<>();
     for (final DocumentType each : database.getSchema().getTypes())
@@ -745,6 +726,13 @@ public final class DropPlan {
   }
 
   // ------------------------------------------------------------------------------------------------ the schema
+
+  /** In a transaction that goes on, with the messages and hints that any {@code DROP INDEX} had there (fork issue #1056). */
+  private void refuseUnique() {
+    requireNothingFollows();
+    throw new PostgreSQLFeatureNotSupportedException("DROP INDEX of a unique index inside a transaction block is not supported by"
+        + " the postgresql language (" + statement.position() + ")");
+  }
 
   /** What a statement dropped is gone at once, so none is dropped while a later statement can still fail the transaction. */
   private void requireNothingFollows() {

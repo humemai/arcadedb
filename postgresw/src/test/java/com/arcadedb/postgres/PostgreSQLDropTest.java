@@ -74,7 +74,13 @@ class PostgreSQLDropTest extends PostgreSQLSideBySideTestBase {
         sameValues(postgres, arcade, "SELECT constraint_name FROM information_schema.table_constraints WHERE table_name = 'child'"
             + " AND constraint_type = 'FOREIGN KEY'");
 
-        // a transaction block (fork issue #1056): a rollback brings the index back, a commit drops it
+        // a transaction block: PostgreSQL drops a unique index there, the language says what to write
+        arcade.setAutoCommit(false);
+        refused(arcade, "DROP INDEX emp_pkey", "autocommit");
+        arcade.rollback();
+        arcade.setAutoCommit(true);
+
+        // one that is not unique (fork issue #1056): a rollback brings it back, a commit drops it
         both(postgres, arcade, "CREATE INDEX emp_code_name ON emp (code, name)");
         for (final Connection connection : new Connection[] { postgres, arcade })
           connection.setAutoCommit(false);
