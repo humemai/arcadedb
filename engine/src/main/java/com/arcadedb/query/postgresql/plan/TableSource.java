@@ -1673,7 +1673,7 @@ public final class TableSource implements RelationSource {
         pages += stored.getTotalPages();
         bytes += (long) stored.getTotalPages() * stored.getPageSize();
       }
-    return bytes > GlobalConfiguration.MAX_PAGE_RAM.getValueAsLong() * 1024 * 1024 ? pages : 0;
+    return bytes > PageManager.INSTANCE.getStats().maxRAM ? pages : 0;
   }
 
   /** The keys of the sample of {@link #sampledRowsPerKey}. */

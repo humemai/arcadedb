@@ -1796,7 +1796,7 @@ public final class JoinPlanner {
    * Whether the lookups of all left rows return more than {@code most} records, because one key of the index has many rows (fork issue
    * #1095). A key that is unique has one. The others are counted in a sample; where there is none to take, the lookup stays. Under a
    * {@code LIMIT} it stays too, as only some of the left rows are looked up. In a table that the page cache cannot hold (fork issue
-   * #1132) the lookups of a unique key count too, and the records are too many from as many as the table has pages.
+   * #1132) the records of a key that is not unique are too many from as many as the table has pages, however few one key has.
    */
   private boolean readsTooMany(final JoinSource.IndexProbe probe, final RelationSource left, final long leftRows, final long most) {
     final TableSource table = probe.table();
@@ -1805,8 +1805,8 @@ public final class JoinPlanner {
       return false;
     // in a table that the page cache cannot hold, a lookup reads its page from the disk again: more records at random places than
     // the table has pages read more than one scan does (fork issue #1132)
-    // not where the left rows may turn out to be few, which their estimate does not know
-    final long pages = mayReadFewLater(left) ? 0 : table.pagesOverPageCache();
+    // only where the left rows are estimated from tables: a subquery may turn out to give few, which no estimate here knows
+    final long pages = isSizedByTables(left) ? table.pagesOverPageCache() : 0;
     final long each = (pages > 0 ? Math.min(most, pages) : most) / Math.max(1L, leftRows);
     if (each >= UNSAMPLED_ROWS_PER_KEY)
       return false;
@@ -1815,20 +1815,23 @@ public final class JoinPlanner {
     for (final Column column : columns)
       names.add(column.name());
     if (table.table().isUniqueOver(names))
-      return pages > 0 && leftRows > pages;
+      return false;
     final double rows = tables.rowsPerKey()
         .computeIfAbsent(List.of(table.table().name(), table.only(), names), key -> table.sampledRowsPerKey(columns));
     return rows > 0 && rows <= MOST_BUILT_ROWS_PER_KEY
         && (rows > Math.max(most / Math.max(1L, leftRows), FEW_ROWS_PER_KEY) || pages > 0 && leftRows * rows > pages);
   }
 
-  /** Whether a table of these rows is read by the values of a subquery when they are few (fork issue #856). */
-  private static boolean mayReadFewLater(final RelationSource source) {
+  /**
+   * Whether the rows are those of tables and their joins only, none of which is read by the values of a subquery when they are few
+   * (fork issue #856). A derived table is not: such a lookup can be inside it.
+   */
+  private static boolean isSizedByTables(final RelationSource source) {
     if (source instanceof FilteredSource filtered)
-      return mayReadFewLater(filtered.inner());
+      return isSizedByTables(filtered.inner());
     if (source instanceof JoinSource join)
-      return mayReadFewLater(join.left()) || mayReadFewLater(join.right());
-    return source instanceof TableSource table && table.hasLaterLookup();
+      return isSizedByTables(join.left()) && isSizedByTables(join.right());
+    return source instanceof TableSource table && !table.hasLaterLookup();
   }
 
   /** {@link #widest} for a key of the join after the columns that the table is looked up by already. */

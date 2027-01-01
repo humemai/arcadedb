@@ -20,6 +20,7 @@ package com.arcadedb.query.postgresql.plan.join;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
+import com.arcadedb.engine.PageManager;
 import com.arcadedb.query.postgresql.plan.PostgreSQLResultSet;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
@@ -131,22 +132,26 @@ class JoinRowsPerKeyTest extends TestHelper {
 
   @Test
   void moreRandomRowsThanPagesAreScannedWhenTheCacheCannotHoldTheTable() {
-    // 300 rows of one key, and one row of a unique key for each of 100 suppliers: both more than the few pages of the lines
-    final String manyOfAKey = "SELECT count(*) FROM supplier s JOIN line l ON l.supp = s.sid WHERE s.no = 7";
-    final String oneOfAKey = "SELECT count(*) FROM supplier s JOIN line l ON l.lid = s.no";
-    assertThat(plan(oneOfAKey)).contains("INDEX NESTED LOOP INNER").contains("FETCH FROM INDEX line[lid]");
+    // 100 suppliers with 3 lines each: too few rows of one key to count, but 300 records at random in the few pages of the lines
+    final String sql = "SELECT count(*) FROM supplier s JOIN line l ON l.part = s.sid";
+    final String oneSupplier = sql + " WHERE s.no = 7";
+    final String unique = "SELECT count(*) FROM supplier s JOIN line l ON l.lid = s.no";
+    final String derived = "SELECT count(*) FROM (SELECT sid FROM supplier) s JOIN line l ON l.part = s.sid";
 
-    final Object cache = GlobalConfiguration.MAX_PAGE_RAM.getValue();
+    // the page manager reads its size when the first database opens
     GlobalConfiguration.MAX_PAGE_RAM.setValue(0L);
     try {
-      assertThat(plan(manyOfAKey)).contains("HASH JOIN INNER").doesNotContain("INDEX NESTED LOOP");
-      assertThat(count(manyOfAKey)).isEqualTo(300);
-      assertThat(plan(oneOfAKey)).contains("HASH JOIN INNER").doesNotContain("INDEX NESTED LOOP");
-      assertThat(count(oneOfAKey)).isEqualTo(SUPPLIERS);
-      // one row is still looked up
-      assertThat(plan("SELECT count(*) FROM supplier s JOIN line l ON l.lid = s.no WHERE s.no = 7")).contains("INDEX NESTED LOOP");
+      reopenDatabase();
+      assertThat(PageManager.INSTANCE.getStats().maxRAM).isZero();
+      assertThat(plan(sql)).contains("HASH JOIN INNER").doesNotContain("INDEX NESTED LOOP");
+      assertThat(count(sql)).isEqualTo(SUPPLIERS * 3);
+      // 3 records are fewer than the pages, one row of a unique key is not counted, and the rows of a derived table may be few
+      assertThat(plan(oneSupplier)).contains("INDEX NESTED LOOP INNER");
+      assertThat(plan(unique)).contains("INDEX NESTED LOOP INNER");
+      assertThat(plan(derived)).contains("INDEX NESTED LOOP INNER");
     } finally {
-      GlobalConfiguration.MAX_PAGE_RAM.setValue(cache);
+      GlobalConfiguration.MAX_PAGE_RAM.reset();
+      reopenDatabase();
     }
   }
 
