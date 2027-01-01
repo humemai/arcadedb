@@ -498,6 +498,22 @@ class PostgreSQLLanguageInteropTest extends TestHelper {
     }
   }
 
+  @Test
+  void aCheckThatHoldsIsNotCarriedPastARenameOfItsTable() {
+    write(POSTGRESQL, "CREATE TABLE parent (id integer PRIMARY KEY)");
+    write(POSTGRESQL, "CREATE TABLE child (id integer PRIMARY KEY, pid integer REFERENCES parent (id))");
+    write(POSTGRESQL, "CREATE TABLE other (id integer PRIMARY KEY)");
+    write(POSTGRESQL, "INSERT INTO parent VALUES (1)");
+
+    database.transaction(() -> {
+      write(SQL, "INSERT INTO child SET id = 1, pid = 1");
+      write(POSTGRESQL, "INSERT INTO other VALUES (1)");
+      write(POSTGRESQL, "ALTER TABLE parent RENAME TO renamed");
+    });
+
+    assertThat(lines(POSTGRESQL, "SELECT pid FROM child", "pid")).containsExactly("1");
+  }
+
   // KNOWN WRONG ANSWERS
 
   @Test

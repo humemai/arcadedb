@@ -262,16 +262,34 @@ final class ForeignKeyChecks {
   }
 
   /**
-   * Called before a statement of the {@code postgresql} language writes. What waits from before and only reads is left for the
-   * commit, so that the statement does not report what another language broke (fork issue #1105). What has a referential action
-   * is not left: it is acted on at the end of this statement, before a later one can write rows that the action would find.
+   * Called before a statement of the {@code postgresql} language writes. What waits from before and only reads is checked now,
+   * and what does not hold is left for the commit, so that the statement does not report what another language broke (fork issue
+   * #1105). What has a referential action, and what {@code later} puts off, stays for the end of the statement.
    */
   void holdEarlierChecks(final Predicate<ForeignKey> later) {
-    if (pending.values().stream().noneMatch(ForeignKeyChecks::onlyReads))
+    if (pending.isEmpty())
       return;
-    final Map<Id, Note> acting = new LinkedHashMap<>();
-    pending.forEach((id, note) -> (!onlyReads(note) ? acting : later.test(note.key().key()) ? postponed : held).put(id, note));
-    pending = acting;
+    final Map<Id, Note> waiting = new LinkedHashMap<>();
+    for (final Map.Entry<Id, Note> entry : pending.entrySet()) {
+      final Note note = entry.getValue();
+      if (!onlyReads(note) || later.test(note.key().key())) {
+        waiting.put(entry.getKey(), note);
+        continue;
+      }
+      // as act() leaves a note: an action that the key gets later does not find the rows that lost the value before
+      if (note.referencedSide() && !note.records().isEmpty()) {
+        step(note.left());
+        note.records().clear();
+      }
+      try {
+        verify(note);
+      } catch (final ForeignKeyException e) {
+        held.put(entry.getKey(), note);
+      } catch (final StaleIndexException e) {
+        throw e.asWriteConflict();
+      }
+    }
+    pending = waiting;
   }
 
   /** For the commit, which checks what every statement left to it. */
