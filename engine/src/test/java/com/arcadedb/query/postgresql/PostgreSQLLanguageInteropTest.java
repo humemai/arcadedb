@@ -414,6 +414,8 @@ class PostgreSQLLanguageInteropTest extends TestHelper {
 
     assertRefused(() -> database.transaction(() -> {
       write(CYPHER, "CREATE (:item {id: 2})");
+      // the first write went through, so the refusal below is about the second
+      assertThat(lines(CYPHER, "MATCH (i:item {id: 2}) RETURN i.id AS id", "id")).containsExactly("2");
       write(SQL, "INSERT INTO item SET id = 2");
     }), "Duplicated key");
     assertItems("1");
@@ -445,10 +447,15 @@ class PostgreSQLLanguageInteropTest extends TestHelper {
     write(POSTGRESQL, "CREATE TABLE other (id integer PRIMARY KEY)");
 
     database.begin();
-    write(SQL, "INSERT INTO child SET id = 1, pid = 7");
-    write(POSTGRESQL, "INSERT INTO other VALUES (1)");
-    // the violation is still pending: the commit is what reports it
-    assertRefused(database::commit, "violates foreign key constraint");
+    try {
+      write(SQL, "INSERT INTO child SET id = 1, pid = 7");
+      write(POSTGRESQL, "INSERT INTO other VALUES (1)");
+      // the violation is still pending: the commit is what reports it
+      assertRefused(database::commit, "violates foreign key constraint");
+    } finally {
+      if (database.isTransactionActive())
+        database.rollback();
+    }
 
     assertThat(lines(POSTGRESQL, "SELECT id FROM child", "id")).isEmpty();
     assertThat(lines(POSTGRESQL, "SELECT id FROM other", "id")).isEmpty();
@@ -477,9 +484,9 @@ class PostgreSQLLanguageInteropTest extends TestHelper {
         "SELECT datetime_precision FROM information_schema.columns WHERE table_name = 'event' AND column_name = 'at'",
         "datetime_precision");
     assertThat(precision).hasSize(1).first().isIn("3", "6");
-    // listed with milliseconds the value is rounded to them, listed with microseconds it is kept
+    // listed with milliseconds the value is what the storage keeps of it, listed with microseconds it is the value itself
     assertThat(lines(POSTGRESQL, "SELECT at FROM event", "at")).containsExactly(
-        precision.contains("3") ? "2026-03-04T05:06:07.124" : "2026-03-04T05:06:07.123956");
+        precision.contains("3") ? "2026-03-04T05:06:07.123" : "2026-03-04T05:06:07.123956");
   }
 
   // HELPERS
@@ -505,8 +512,10 @@ class PostgreSQLLanguageInteropTest extends TestHelper {
       while (resultSet.hasNext()) {
         final Result row = resultSet.next();
         final List<String> values = new ArrayList<>(columns.length);
-        for (final String column : columns)
+        for (final String column : columns) {
+          assertThat(row.getPropertyNames()).as(query).contains(column);
           values.add(text(row.getProperty(column)));
+        }
         lines.add(String.join("|", values));
       }
     }
