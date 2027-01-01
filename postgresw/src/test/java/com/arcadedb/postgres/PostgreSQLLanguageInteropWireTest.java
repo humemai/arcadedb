@@ -66,6 +66,7 @@ class PostgreSQLLanguageInteropWireTest extends PostgresWireProtocolTestBase {
         try (final ResultSet resultSet = select.executeQuery()) {
           assertThat(resultSet.next()).isTrue();
           assertThat(resultSet.getString(1)).isEqualTo("cypher row");
+          assertThat(resultSet.next()).isFalse();
         }
       }
 
@@ -114,6 +115,16 @@ class PostgreSQLLanguageInteropWireTest extends PostgresWireProtocolTestBase {
 
       assertThatThrownBy(() -> rows(connection, "SELECT id FROM item"))
           .isInstanceOfSatisfying(SQLException.class, e -> assertThat(e.getSQLState()).isEqualTo("25P02"));
+
+      // the driver reports the COMMIT of a failed block as 25P02; either way nothing of the block may be kept
+      try {
+        connection.commit();
+      } catch (final SQLException e) {
+        assertThat(e.getSQLState()).isEqualTo("25P02");
+      }
+      try (final Connection other = connect()) {
+        assertThat(rows(other, "SELECT id FROM item")).isEmpty();
+      }
     }
   }
 

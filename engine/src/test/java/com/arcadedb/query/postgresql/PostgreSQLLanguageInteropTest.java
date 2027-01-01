@@ -145,6 +145,7 @@ class PostgreSQLLanguageInteropTest extends TestHelper {
 
     write(deleter, CYPHER.equals(deleter) ? "MATCH (p:person {id: 1}) DETACH DELETE p" : "DELETE FROM person WHERE id = 1");
 
+    assertPeople("2|'b'", "3|'c'");
     assertEdges("2|3|2002");
   }
 
@@ -401,6 +402,7 @@ class PostgreSQLLanguageInteropTest extends TestHelper {
     run(POSTGRESQL, "SAVEPOINT s");
     write(CYPHER, "CREATE (:item {id: 2})");
     write(SQL, "INSERT INTO item SET id = 3");
+    assertItems("1", "2", "3");
     run(POSTGRESQL, "ROLLBACK TO SAVEPOINT s");
     write(CYPHER, "CREATE (:item {id: 4})");
     run(POSTGRESQL, "COMMIT");
