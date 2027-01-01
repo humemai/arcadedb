@@ -45,4 +45,4 @@ MATCH (a:person)-[r]->(b:city) RETURN a.name, type(r), b.name
 
 `visited` is not there: its one row is a node with the label `visited`. Both tables answer the same joins in `postgresql`.
 
-To make a join table a relationship, name its columns `source_id` and `target_id` when you create it. Renaming the columns of a table that exists does not turn it into a link table.
+To make a join table a relationship, name its columns `source_id` and `target_id` when you create it. The columns of a link table also follow stricter rules than a foreign key, for example each has the type of the key it refers to. When a join table breaks one of them, its notice says which. Renaming the columns of a table that exists does not turn it into a link table.

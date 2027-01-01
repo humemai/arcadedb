@@ -19,15 +19,17 @@
 package com.arcadedb.query.postgresql;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.event.BeforeRecordUpdateListener;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -122,7 +124,7 @@ class PostgreSQLAddColumnTakeOverTest extends TestHelper {
 
   @Test
   void valuesOfTheOtherTypes() {
-    run("sql", "UPDATE person SET b = true, n = 1.25, f = 3, d = date('2026-03-04', 'yyyy-MM-dd'), t = sysdate(), "
+    run("sql", "UPDATE person SET b = true, n = 1.25, f = 3, d = date('2026-03-04', 'yyyy-MM-dd'), t = date('2026-03-04 10:11:12', 'yyyy-MM-dd HH:mm:ss'), "
         + "day = '2026-03-04', doc = {\"a\": [1]}, w = 2.0 WHERE id = 1");
 
     run("postgresql", "ALTER TABLE person ADD COLUMN b boolean, ADD COLUMN n numeric(6,2), ADD COLUMN f float8, "
@@ -157,6 +159,120 @@ class PostgreSQLAddColumnTakeOverTest extends TestHelper {
         .isInstanceOf(PostgreSQLFeatureNotSupportedException.class);
     assertThatThrownBy(() -> run("postgresql", "ALTER TABLE person ADD COLUMN extra serial"))
         .isInstanceOf(PostgreSQLFeatureNotSupportedException.class);
+  }
+
+  @Test
+  void aValueThatWouldBeRoundedOrCutIsRefused() {
+    final String[][] cases = {
+        { "[1.7]", "int[]", "22P02" },
+        { "[1.5, 2]", "bigint[]", "22P02" },
+        { "['1.23456789012']", "real[]", "22P02" },
+        { "'{1.23456789012}'", "real[]", "22P02" },
+        { "[1.23456789012]", "real[]", "22P02" },
+        { "[9007199254740993]", "float8[]", "22P02" },
+        { "1.255", "numeric(6,2)", "22P02" },
+        { "'1.255'", "numeric(6,2)", "22P02" },
+        { "1.23456789012", "real", "22P02" },
+        { "9007199254740993", "float8", "22P02" },
+        { "'abc  '", "varchar(3)", "22P02" },
+        { "'2026-03-04 12:30:00'", "date", "22007" },
+        { "'2026-03-04 00:00:00+02'", "date", "22007" },
+        { "'2026-03-04 12:30:00+02'", "timestamp", "22007" },
+        { "'2026-03-04 12:30:00.1234567'", "timestamp", "22007" },
+        { "'2026-03-04 12:30:00'", "time", "0A000" },
+        { "'now'", "timestamp", "22007" },
+        { "datetime('2026-03-04T12:30:00Z')", "date", "22007" },
+        { "datetime('2026-03-04T00:00:00+02:00')", "date", "22007" },
+        { "datetime('2026-03-04T12:30:00+02:00')", "timestamp", "22007" },
+        { "[datetime('2026-03-04T12:30:00Z')]", "date[]", "22007" } };
+    for (final String[] each : cases) {
+      run("opencypher", "MATCH (p:person {id: 1}) SET p.extra = " + each[0]);
+      final Object before = stored(1, "extra");
+      assertThatThrownBy(() -> run("postgresql", "ALTER TABLE person ADD COLUMN extra " + each[1])).as(each[0] + " " + each[1])
+          .isInstanceOfSatisfying(PostgreSQLEvaluationException.class,
+              e -> assertThat(e.getSqlState()).as(each[0] + " " + each[1]).isEqualTo(each[2]));
+      assertThat(database.getSchema().getType("person").getPropertyIfExists("extra")).isNull();
+      assertThat((Object) stored(1, "extra")).isEqualTo(before);
+    }
+  }
+
+  @Test
+  void digitsBelowAMicrosecondAreNotCut() {
+    final LocalDateTime time = LocalDateTime.of(2026, 3, 4, 12, 30, 0, 123_456_789);
+    database.transaction(() -> database.query("sql", "SELECT FROM person WHERE id = 1").next().getElement().orElseThrow()
+        .asVertex().modify().set("extra", time).save());
+    assertThat((Object) stored(1, "extra")).isEqualTo(time);
+
+    refused("ALTER TABLE person ADD COLUMN extra timestamp", "22007");
+    refused("ALTER TABLE person ADD COLUMN extra text", "22P02");
+    assertThat((Object) stored(1, "extra")).isEqualTo(time);
+  }
+
+  @Test
+  void timesAreConvertedInUtc() {
+    run("opencypher", "MATCH (p:person {id: 1}) SET p.a = datetime('2026-03-04T00:00:00Z'), "
+        + "p.b = datetime('2026-03-04T12:30:00Z'), p.c = localdatetime('2026-03-04T12:30:00'), "
+        + "p.d = datetime('2026-03-04T12:30:00+02:00'), p.e = [datetime('2026-03-04T12:30:00Z')], "
+        + "p.f = [localdatetime('2026-03-04T00:00:00')], p.g = '2026-03-04 00:00:00', p.h = [1.5, 2.0], p.i = 0.1");
+
+    SessionTimeZone.set("Asia/Seoul");
+    try {
+      for (final String column : new String[] { "a date", "b timestamp", "c timestamptz", "d timestamptz", "e timestamp[]",
+          "f date[]", "g date", "h real[]", "i real" })
+        run("postgresql", "ALTER TABLE person ADD COLUMN " + column);
+    } finally {
+      SessionTimeZone.clear();
+    }
+
+    assertThat(run("postgresql", "SELECT a::text, b::text, c::text, d::text, e[1]::text, f[1]::text, g::text, h[1], i "
+        + "FROM person WHERE id = 1")).containsExactly("2026-03-04|2026-03-04 12:30:00|2026-03-04 12:30:00+00|"
+        + "2026-03-04 10:30:00+00|2026-03-04 12:30:00|2026-03-04|2026-03-04|1.5|0.1");
+  }
+
+  @Test
+  void nestedValuesKeepWhatTheyHold() {
+    run("opencypher", "MATCH (p:person {id: 1}) SET p.extra = [1.5, ['a', 9007199254740993], true]");
+    run("sql", "UPDATE person SET meta = {\"a\": {\"b\": [1.25, \"x\"]}} WHERE id = 1");
+
+    run("postgresql", "ALTER TABLE person ADD COLUMN extra jsonb, ADD COLUMN meta jsonb");
+
+    assertThat(run("postgresql", "SELECT extra->1->>1, extra->>0, meta->'a'->'b'->>0 FROM person WHERE id = 1"))
+        .containsExactly("9007199254740993|1.5|1.25");
+  }
+
+  @Test
+  void aVetoedRewriteFailsTheStatement() {
+    run("sql", "UPDATE person SET extra = '42' WHERE id = 1");
+    final BeforeRecordUpdateListener veto = record -> false;
+    database.getEvents().registerListener(veto);
+    try {
+      assertThatThrownBy(() -> run("postgresql", "ALTER TABLE person ADD COLUMN extra int"))
+          .hasMessageContaining("vetoed");
+      assertThatThrownBy(() -> run("postgresql", "ALTER TABLE person ADD COLUMN other int DEFAULT 5"))
+          .hasMessageContaining("vetoed");
+    } finally {
+      database.getEvents().unregisterListener(veto);
+    }
+    assertThat(database.getSchema().getType("person").getPropertyIfExists("extra")).isNull();
+    assertThat(database.getSchema().getType("person").getPropertyIfExists("other")).isNull();
+    assertThat(stored(1, "extra")).isEqualTo("42");
+  }
+
+  @Test
+  void aRowThatHoldsAValueIsNotWritten() {
+    run("sql", "UPDATE person SET extra = 7");
+    final AtomicInteger updates = new AtomicInteger();
+    final BeforeRecordUpdateListener count = record -> {
+      updates.incrementAndGet();
+      return true;
+    };
+    database.getEvents().registerListener(count);
+    try {
+      run("postgresql", "ALTER TABLE person ADD COLUMN extra int DEFAULT 5");
+    } finally {
+      database.getEvents().unregisterListener(count);
+    }
+    assertThat(updates).hasValue(0);
   }
 
   @Test

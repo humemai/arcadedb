@@ -58,6 +58,19 @@ class PostgreSQLJoinTableNoticeTest extends TestHelper {
   }
 
   @Test
+  void aJoinTableThatCannotBeALinkTableSaysWhy() {
+    final String[] tables = {
+        "f (a bigint NOT NULL REFERENCES person, b int NOT NULL REFERENCES city, PRIMARY KEY (a, b))",
+        "g (a int NOT NULL DEFAULT 1 REFERENCES person, b int NOT NULL REFERENCES city, PRIMARY KEY (a, b))",
+        "h (a int NOT NULL REFERENCES person DEFERRABLE, b int NOT NULL REFERENCES city, PRIMARY KEY (a, b))",
+        "i (a int NOT NULL REFERENCES person, b int NOT NULL REFERENCES city, PRIMARY KEY (a, b), CHECK (a <> b))" };
+    for (final String table : tables)
+      assertThat(run("CREATE TABLE " + table)).as(table).singleElement().asString()
+          .contains("Naming a source_id and b target_id is not enough to make it a link table: ")
+          .doesNotContain(": name a source_id");
+  }
+
+  @Test
   void otherTablesSayNothing() {
     // no key over the two, a nullable column, a key with a third column, and one foreign key
     assertThat(run("CREATE TABLE a (a int NOT NULL REFERENCES person, b int NOT NULL REFERENCES city)")).isEmpty();

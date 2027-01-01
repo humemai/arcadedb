@@ -85,8 +85,6 @@ import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 
 import java.math.BigDecimal;
-import java.time.LocalDateTime;
-import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.IdentityHashMap;
@@ -2828,7 +2826,8 @@ public final class AlterTablePlan {
               changed.set(spec.name, value);
             }
           }
-          if (changed == null && filled.isEmpty() && computed.isEmpty())
+          // a row that holds a value of every column with a default is not written for the defaults
+          if (changed == null && computed.isEmpty() && filled.stream().allMatch(spec -> record.get(spec.name) != null))
             continue;
           if (changed == null)
             changed = record.modify();
@@ -2870,10 +2869,31 @@ public final class AlterTablePlan {
   private Object takenOver(final CreateTablePlan.Spec spec, final Object held) {
     final Column column = declared(spec);
     final ColumnType to = column.type();
-    final ColumnType from = UndeclaredColumns.typeOfValue(held);
+    // a time that a record holds is converted in UTC, as records hold times, and not in the zone of the session
+    final Object source = TakenOverValues.inUtc(held, to);
+    // an instant, which a record of a declared type would hold as a time without a zone
+    final ColumnType from = source instanceof OffsetDateTime ? ColumnType.TIMESTAMPTZ : UndeclaredColumns.typeOfValue(source);
     if (from == null)
       throw refused("ADD COLUMN " + spec.name + ", where a record holds a link, a duration, a geometry, or a time with a zone"
           + " under that name,", spec.position, "Add a column of another name, and keep the property for sql and openCypher");
+    // a timestamp has no cast to time that keeps its date
+    if (to == ColumnType.TIME && from == ColumnType.TIMESTAMP)
+      throw notKept(to, held);
+    final Object value = converted(column, source, from);
+    // the input functions and casts round and drop parts without a word: such a value is refused, never written
+    if (!TakenOverValues.keeps(held, value, to))
+      throw notKept(to, held);
+    return value;
+  }
+
+  private static PostgreSQLEvaluationException notKept(final ColumnType to, final Object held) {
+    return new PostgreSQLEvaluationException(TakenOverValues.isDateTime(to.isArray() ? to.elementType() : to) ? "22007" : "22P02",
+        "invalid input syntax for type " + PgType.of(to).displayName() + ": \"" + held + "\". Hint: A record holds this value"
+            + " and the type would not keep all of it: change the value first, or add a column of another type");
+  }
+
+  private static Object converted(final Column column, final Object held, final ColumnType from) {
+    final ColumnType to = column.type();
     final PgType type = PgType.of(from);
     // every value is a JSON value, a string among them
     if (to == ColumnType.JSONB)
@@ -2884,13 +2904,7 @@ public final class AlterTablePlan {
     final Object value = Casts.fromColumn(from == ColumnType.JSONB ? Jsonb.ofStored(held) : held, from, type);
     if (from == to)
       return Assignments.convert(value, type, column);
-    final String text = String.valueOf(Casts.cast(value, type, PgType.TEXT, null));
-    // the input functions of date and time would drop a part of a timestamp without a word
-    if (value instanceof LocalDateTime time && (to == ColumnType.TIME
-        || to == ColumnType.DATE && !time.toLocalTime().equals(LocalTime.MIDNIGHT)))
-      throw new PostgreSQLEvaluationException("22007",
-          "invalid input syntax for type " + PgType.of(to).displayName() + ": \"" + text + "\"");
-    return Assignments.convert(text, PgType.UNKNOWN, column);
+    return Assignments.convert(String.valueOf(Casts.cast(value, type, PgType.TEXT, null)), PgType.UNKNOWN, column);
   }
 
   private static Column declared(final CreateTablePlan.Spec spec) {

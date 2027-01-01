@@ -387,10 +387,14 @@ public final class CreateTablePlan {
           + " because " + String.join(" and ", nullableEnds) + (nullableEnds.size() == 1 ? " is" : " are")
           + " nullable: declare source_id and target_id NOT NULL to make it a link table"));
     final List<String> joined = linkTable ? List.of() : joinColumns(table, columns, primary, unique, checked);
-    if (!joined.isEmpty())
+    if (!joined.isEmpty()) {
+      final String refusal = linkRefusal(table, columns, joined, foreignKeys, written, indexes);
       return answer("CREATE TABLE " + table).withNotices(List.of("table \"" + table + "\" is an ordinary table, not a link table,"
-          + " so openCypher does not see it as a relationship: name " + joined.get(0) + " source_id and " + joined.get(1)
-          + " target_id to make it a link table"));
+          + " so openCypher does not see it as a relationship" + (refusal == null
+          ? ": name " + joined.get(0) + " source_id and " + joined.get(1) + " target_id to make it a link table"
+          : ". Naming " + joined.get(0) + " source_id and " + joined.get(1) + " target_id is not enough to make it a link table: "
+              + refusal)));
+    }
     return answer("CREATE TABLE " + table);
   }
 
@@ -412,6 +416,25 @@ public final class CreateTablePlan {
         || !(database.getSchema().getType(key.referencedType()) instanceof VertexType)))
       return List.of();
     return columns.keySet().stream().filter(ends::contains).toList();
+  }
+
+  /**
+   * Why a join table whose two columns were named {@code source_id} and {@code target_id} would still be no link table, by the
+   * rules of the ends of one, or {@code null} when it would be one.
+   */
+  private String linkRefusal(final String table, final Map<String, Spec> columns, final List<String> joined,
+      final List<ForeignKey> foreignKeys, final List<CreateTableStatement.Constraint> written,
+      final PostgreSQLQueryEngine.IndexGuard indexes) {
+    try {
+      for (final ForeignKey key : foreignKeys)
+        referencedEnd(table, columns.get(key.columns().getFirst()), key, indexes);
+      final Set<String> ends = Set.copyOf(joined);
+      generated(table, columns, ends);
+      checks(table, columns, ends, written, new LinkedHashSet<>());
+      return null;
+    } catch (final PostgreSQLEvaluationException | PostgreSQLFeatureNotSupportedException e) {
+      return e.getMessage();
+    }
   }
 
   // ------------------------------------------------------------------------------------------------ foreign keys
