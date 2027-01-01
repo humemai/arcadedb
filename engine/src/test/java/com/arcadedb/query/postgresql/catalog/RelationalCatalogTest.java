@@ -77,10 +77,10 @@ class RelationalCatalogTest extends TestHelper {
   void theColumnsAreTheSyntheticOnesThenTheDeclaredPropertiesByName() {
     final RelationalCatalog catalog = small();
 
-    assertThat(names(catalog.table("person"))).containsExactly("rid", "age", "city", "name", "pid");
-    assertThat(names(catalog.table("company"))).containsExactly("rid", "cid", "name");
-    assertThat(names(catalog.table("orders"))).containsExactly("rid", "address", "buyer", "oid", "pid", "placed", "tags", "total");
-    assertThat(names(catalog.table("works_at"))).containsExactly("rid", "source_id", "target_id", "since");
+    assertThat(names(catalog.table("person"))).containsExactly("id", "rid", "age", "city", "name", "pid");
+    assertThat(names(catalog.table("company"))).containsExactly("id", "rid", "cid", "name");
+    assertThat(names(catalog.table("orders"))).containsExactly("id", "rid", "address", "buyer", "oid", "pid", "placed", "tags", "total");
+    assertThat(names(catalog.table("works_at"))).containsExactly("id", "rid", "source_id", "target_id", "since");
   }
 
   @Test
@@ -117,7 +117,7 @@ class RelationalCatalogTest extends TestHelper {
     final RelationalCatalog catalog = small();
 
     for (final Table table : catalog.tables()) {
-      assertThat(table.primaryKey().columns()).as(table.name()).containsExactly("rid");
+      assertThat(table.primaryKey().columns()).as(table.name()).containsExactly("id");
       assertThat(table.primaryKey().name()).isEqualTo(table.name() + "_pkey");
     }
 
@@ -137,8 +137,8 @@ class RelationalCatalogTest extends TestHelper {
       for (final Table.ForeignKey foreignKey : table.foreignKeys())
         foreignKeys.add(table.name() + "." + String.join(",", foreignKey.columns()) + " -> " + foreignKey.referencedTable() + "."
             + String.join(",", foreignKey.referencedColumns()));
-    assertThat(foreignKeys).containsExactlyInAnyOrder("works_at.source_id -> person.rid", "works_at.target_id -> company.rid",
-        "orders.buyer -> person.rid");
+    assertThat(foreignKeys).containsExactlyInAnyOrder("works_at.source_id -> person.id", "works_at.target_id -> company.id",
+        "orders.buyer -> person.id");
 
     final List<Table.ForeignKey> worksAt = catalog.table("works_at").foreignKeys();
     assertThat(worksAt).extracting(Table.ForeignKey::name).containsExactly("works_at_source_id_fkey", "works_at_target_id_fkey");
@@ -223,13 +223,13 @@ class RelationalCatalogTest extends TestHelper {
     final RelationalCatalog after = RelationalCatalog.of(database);
 
     assertThat(after.table("city").kind()).isEqualTo(Table.Kind.VERTEX);
-    assertThat(names(after.table("city"))).containsExactly("rid");
+    assertThat(names(after.table("city"))).containsExactly("id", "rid");
     assertThat(after.tables()).hasSize(before.tables().size() + 1);
     assertThat(before.findTable(Identifier.unquoted("city"))).as("a snapshot does not change").isNull();
 
     database.command("sql", "CREATE PROPERTY city.name STRING");
-    assertThat(names(RelationalCatalog.of(database).table("city"))).containsExactly("rid", "name");
-    assertThat(names(after.table("city"))).containsExactly("rid");
+    assertThat(names(RelationalCatalog.of(database).table("city"))).containsExactly("id", "rid", "name");
+    assertThat(names(after.table("city"))).containsExactly("id", "rid");
   }
 
   @Test

@@ -24,7 +24,7 @@ The 25 questions of [#1](https://github.com/humemai/arcadedb/issues/1) about the
 
 | # | question | answer |
 | ---: | --- | --- |
-| 9 | What `id` and `rid` are | Changed by #240, which replaces the choice of #38. The record id is the column `rid` of every table, however its type was made. `id` is only a column that the type declares (the primary key when a unique index covers it), and a table without one answers `42703` for it. A record id is `text`, such as `#12:3`. |
+| 9 | What `id` and `rid` are | Changed by #240, which replaces the choice of #38. The record id is the column `rid` of every table, however its type was made. Changed again by #1097: a type that `CREATE TABLE` did not make and that declares no property `id` shows the record id as `id` too, which is its primary key. Elsewhere `id` is only a column that the type declares (the primary key when a unique index covers it), and a table that `CREATE TABLE` made without one answers `42703` for it. A record id is `text`, such as `#12:3`. |
 | 10 | `source_id` and `target_id` | The record ids of the out and in vertices as text, read from the edge record without loading a vertex. Changed by #213 for an end that declares a unique column of the table at that end (`source_column`, `target_column`): it is the value of that column in the record at the end, with its type. |
 | 11 | Which table the edge foreign keys point to | Only what the edge type declares in its custom metadata (`source_table`, `target_table`). Never inferred from the data; no foreign key without a declaration. A type that connects several vertex types names a common supertype. |
 | 12 | Inheritance | A supertype table includes the rows of its subtypes. `FROM ONLY t` leaves them out. |

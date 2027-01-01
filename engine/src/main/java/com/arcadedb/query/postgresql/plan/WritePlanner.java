@@ -1691,8 +1691,8 @@ public final class WritePlanner {
     // the record id of a table is left out of * and is still a column that a bare name reads (fork issue #1077)
     if (source instanceof TableReference.Table named) {
       final Table table = catalog.findTable(identifier(named.name().get(named.name().size() - 1)));
-      if (table != null && table.findColumn(new Identifier(Column.RID, false)) != null)
-        names.add(Column.RID);
+      if (table != null)
+        table.columns().stream().filter(column -> column.kind() == Column.Kind.IDENTITY).forEach(column -> names.add(column.name()));
     }
     return names;
   }

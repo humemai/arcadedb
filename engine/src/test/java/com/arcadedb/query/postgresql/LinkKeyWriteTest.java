@@ -245,7 +245,6 @@ class LinkKeyWriteTest extends TestHelper {
     assertThat(refusedTable("bigint NOT NULL REFERENCES company")).startsWith("42704");
     assertThat(refusedTable("text NOT NULL REFERENCES person (id)")).startsWith("42804");
     assertThat(refusedTable("int NOT NULL REFERENCES person (id)")).startsWith("0A000").contains("source_id bigint");
-    assertThat(refusedTable("bigint REFERENCES person (id)")).startsWith("0A000");
     assertThat(refusedTable("bigint NOT NULL REFERENCES person (id, name)")).startsWith("42830");
     assertThat(refusal(() -> database.command("postgresql", "CREATE TABLE bad (source_id bigint NOT NULL REFERENCES person (id), "
         + "other text, target_id bigint NOT NULL REFERENCES person (id), "
@@ -262,7 +261,7 @@ class LinkKeyWriteTest extends TestHelper {
 
   @Test
   void theColumnThatARefusalSaysToWriteRuns() {
-    final String refused = refusedTable("int REFERENCES person (id) ON DELETE RESTRICT ON UPDATE CASCADE");
+    final String refused = refusedTable("int NOT NULL REFERENCES person (id) ON DELETE RESTRICT ON UPDATE CASCADE");
     assertThat(refused).startsWith("0A000")
         .contains("Write source_id bigint NOT NULL REFERENCES person (id) ON DELETE RESTRICT ON UPDATE CASCADE");
     final String column = refused.substring(refused.indexOf("Write source_id ") + "Write ".length());

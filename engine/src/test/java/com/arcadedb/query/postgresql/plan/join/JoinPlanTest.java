@@ -426,14 +426,14 @@ class JoinPlanTest extends TestHelper {
   void selectStarExpandsInTableOrderAndKeepsDuplicateLabels() {
     try (final PostgreSQLResultSet resultSet = (PostgreSQLResultSet) database.query("postgresql",
         "SELECT * FROM person p JOIN orders o ON o.pid = p.pid ORDER BY o.oid LIMIT 1")) {
-      assertThat(resultSet.columns()).extracting(PostgreSQLResultSet.Column::name).containsExactly("age", "city", "name", "pid",
-          "address", "buyer", "oid", "pid", "placed", "tags", "total");
+      assertThat(resultSet.columns()).extracting(PostgreSQLResultSet.Column::name).containsExactly("id", "age", "city", "name", "pid",
+          "id", "address", "buyer", "oid", "pid", "placed", "tags", "total");
       final Result first = resultSet.next();
-      assertThat(first.getPropertyNames()).as("the row is a map: the second and later duplicate gets a suffix").contains("pid", "pid_1").hasSize(11);
+      assertThat(first.getPropertyNames()).as("the row is a map: the second and later duplicate gets a suffix").contains("id", "id_1", "pid", "pid_1").hasSize(13);
       assertThat(first.<String>getProperty("name")).isEqualTo("Ada");
       assertThat(first.<Integer>getProperty("oid")).isEqualTo(100);
     }
-    assertThat(rows("SELECT o.* FROM person p JOIN orders o ON o.pid = p.pid WHERE p.pid = 2").get(0)).hasSize(7);
+    assertThat(rows("SELECT o.* FROM person p JOIN orders o ON o.pid = p.pid WHERE p.pid = 2").get(0)).hasSize(8);
   }
   // ---- RIGHT and FULL JOIN (fork issue #57) ----
 

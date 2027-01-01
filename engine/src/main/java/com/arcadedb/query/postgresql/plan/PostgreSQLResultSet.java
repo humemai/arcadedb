@@ -148,6 +148,7 @@ public final class PostgreSQLResultSet extends InternalResultSet {
   }
 
   private final List<Column> columns;
+  private List<String> notices = List.of();
   private final List<String> warnings;
   private       long         affectedRows = -1;
   private       boolean      returnsRows  = true;
@@ -400,6 +401,16 @@ public final class PostgreSQLResultSet extends InternalResultSet {
    */
   public long affectedRows() {
     return affectedRows;
+  }
+
+  /** What the statement tells the client beside its answer, as a PostgreSQL {@code NOTICE} does (fork issue #1100). */
+  public PostgreSQLResultSet withNotices(final List<String> told) {
+    this.notices = List.copyOf(told);
+    return this;
+  }
+
+  public List<String> notices() {
+    return notices;
   }
 
   public PostgreSQLResultSet withAffectedRows(final long affected) {

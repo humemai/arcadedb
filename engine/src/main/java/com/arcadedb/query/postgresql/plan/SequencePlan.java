@@ -227,7 +227,7 @@ public final class SequencePlan {
     if (column.isSerial()) {
       setDefaultText(type, property, CreateTablePlan.nextvalOf(renamed));
       takeBack.add(() -> {
-        final TableDefinition now = TableDefinition.of(database.getSchema().getType(type));
+        final TableDefinition now = TableDefinition.declared(database.getSchema().getType(type));
         if (CreateTablePlan.nextvalOf(renamed).equals(now.defaults().get(property)) && isStillFree(written))
           setDefaultText(type, property, CreateTablePlan.nextvalOf(name));
       });
@@ -266,10 +266,10 @@ public final class SequencePlan {
   /** Writes one default text into the definition as it is now: what another session changed beside it since stays. */
   private void setDefaultText(final String type, final String property, final String text) {
     final DocumentType declaring = database.getSchema().getType(type);
-    final TableDefinition definition = TableDefinition.of(declaring);
+    final TableDefinition definition = TableDefinition.declared(declaring);
     final Map<String, String> defaults = new LinkedHashMap<>(definition.defaults());
     defaults.put(property, text);
-    declaring.setCustomValue(TableDefinition.CUSTOM_KEY, new TableDefinition(definition.columns(), definition.textColumns(),
+    declaring.setCustomValue(TableDefinition.keyOf(declaring), new TableDefinition(definition.columns(), definition.textColumns(),
         definition.primaryKey(), definition.uniqueKeys(), defaults, definition.foreignKeys(), definition.timestamptzColumns(),
         definition.identity(), definition.uuidColumns(), definition.jsonColumns()).toJson());
   }

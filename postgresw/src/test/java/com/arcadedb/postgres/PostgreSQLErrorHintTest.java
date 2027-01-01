@@ -121,7 +121,8 @@ class PostgreSQLErrorHintTest extends PostgreSQLSessionAgainstPostgresTestBase {
         assertThat(answer(own, "ALTER TABLE acc DROP COLUMN IF EXISTS extra")).doesNotStartWith("error");
         assertThat(answer(own, "SELECT extra FROM acc")).isEqualTo("error 42703");
         // sql reads names as they are stored
-        runSuggestion(own, "ALTER TABLE city ADD COLUMN population int");
+        // a column of a type that sql made is added as it is written (fork issue #1099)
+        assertThat(answer(own, "ALTER TABLE city ADD COLUMN population int")).doesNotStartWith("error");
         assertThat(answer(own, "SELECT name, population FROM city")).isEqualTo("rows []");
         runSuggestion(own, "ALTER TABLE CITY DROP COLUMN NAME");
         assertThat(answer(own, "ALTER TABLE acc RENAME TO account")).doesNotStartWith("error");
@@ -151,9 +152,8 @@ class PostgreSQLErrorHintTest extends PostgreSQLSessionAgainstPostgresTestBase {
               + " ON q.rid = k.target_id")).isEqualTo("rows []");
           assertThat(error(own, "SELECT name FROM person WHERE rid = 1").getHint()).contains("compare person.id");
           assertThat(error(own, "SELECT name FROM City WHERE rid = 1").getHint()).contains("name the row by another column");
-          // City declares no column id: the error says to read rid (fork issue #240)
-          assertThat(error(own, "SELECT name FROM City WHERE id = 1").getHint())
-              .isEqualTo("no column id: read rid, or declare id bigserial PRIMARY KEY");
+          // City declares no property id, so its column id is the record id (fork issue #1097)
+          assertThat(error(own, "SELECT name FROM City WHERE id = 1").getHint()).contains("City.id holds record ids");
           // another pair of types keeps PostgreSQL's hint
           assertThat(error(own, "SELECT name FROM person WHERE name = 1").getHint()).contains("explicit type casts");
         }

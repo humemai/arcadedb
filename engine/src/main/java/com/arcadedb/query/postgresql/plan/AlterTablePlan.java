@@ -71,6 +71,7 @@ import com.arcadedb.schema.ForeignKey;
 import com.arcadedb.schema.GeneratedColumn;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.TimeSeriesType;
 import com.arcadedb.schema.Type;
 import com.arcadedb.schema.TypeModifier;
 import com.arcadedb.security.SecurityDatabaseUser;
@@ -204,7 +205,9 @@ public final class AlterTablePlan {
 
   private PostgreSQLResultSet change(final Table table) {
     PostgreSQLQueryEngine.requireSettledIndexes(database, table.documentType());
-    if (TableDefinition.of(table.documentType()) == null)
+    // a type that CREATE TABLE did not make takes new columns (fork issue #1099) and no other change
+    if (TableDefinition.of(table.documentType()) == null && (table.documentType() instanceof TimeSeriesType
+        || !statement.actions().stream().allMatch(AlterTableStatement.AddColumn.class::isInstance)))
       throw madeAnotherWay(table);
     this.table = table.documentType();
 
@@ -312,7 +315,9 @@ public final class AlterTablePlan {
       return;
     final Table table = reshaped ? current(typeName) : found;
     final DocumentType type = table.documentType();
-    final TableDefinition definition = TableDefinition.of(type);
+    final boolean made = TableDefinition.of(type) != null;
+    final TableDefinition declared = TableDefinition.declared(type);
+    final TableDefinition definition = declared != null ? declared : TableDefinition.empty();
 
     // every other action is read, and what the rows say about it checked, before it changes anything
     final Map<String, CreateTablePlan.Spec> added = new LinkedHashMap<>();
@@ -463,6 +468,11 @@ public final class AlterTablePlan {
       }
       }
 
+    if (!made && !constraints.isEmpty())
+      throw refused("A " + constraints.getFirst().kind().name().replace('_', ' ') + " constraint of a column added to a table that"
+          + " CREATE TABLE did not make", constraints.getFirst().position(),
+          "Add the column without it, and then, for a key, run CREATE UNIQUE INDEX");
+
     // as in PostgreSQL, a primary key of the same statement makes its columns NOT NULL first
     final Set<String> keyed = constraints.stream().filter(each -> each.kind() == CreateTableStatement.Kind.PRIMARY_KEY)
         .flatMap(each -> each.columns().stream()).map(Name::value).collect(Collectors.toSet());
@@ -476,8 +486,15 @@ public final class AlterTablePlan {
       if (value)
         required.add(property);
     });
-    for (final CreateTablePlan.Spec spec : added.values())
+    // a subtype shows the columns of its supertypes before the added ones of its own, so a column added here would move those, and
+    // change what an INSERT without a column list writes. A table of CREATE TABLE keeps the order of its declaration
+    if (!added.isEmpty() && !type.getSubTypes().isEmpty() && (!made || hasAddedColumns(type, new HashSet<>())))
+      throw refused("ADD COLUMN on a table with subtypes, which would move the columns of a subtype,", statement.position(),
+          "Add the column to the subtypes that need it, or write CREATE PROPERTY in the sql language");
+    for (final CreateTablePlan.Spec spec : added.values()) {
       checkChildColumns(type, spec, new HashSet<>());
+      requireRecordIdsBelowKept(typeName, spec.name, spec.position);
+    }
     compileGenerated(table, type, added);
     checkRows(table, type, added, required);
     // as PostgreSQL does: the keys first, so that a foreign key of the statement can refer to one of them
@@ -979,8 +996,13 @@ public final class AlterTablePlan {
     if (name.startsWith("@") || Column.RID.equals(name))
       throw refused("A column named " + name + " added to a table", column.position(), "Give the column another name");
     final Column existing = table.findColumn(CreateTablePlan.identifier(column.name()));
+    // the catalog would show a property "ID" in the place of the record id, which queries read as id
+    if (!Column.ID.equals(name) && Column.ID.equalsIgnoreCase(name) && showsRecordIdAsId(table))
+      throw refused("A column named " + name + ", which would take the place of the record id,", column.position(),
+          "Give the column another name");
+    // the record id of a type that CREATE TABLE did not make is the column id, which is there already (fork issue #1097)
     if (added.containsKey(name) || table.documentType().getPolymorphicPropertyIfExists(name) != null
-        || existing != null && existing.kind() != Column.Kind.IDENTITY) {
+        || existing != null && (existing.kind() != Column.Kind.IDENTITY || !existing.isHidden())) {
       if (add.ifNotExists())
         return;
       throw PostgreSQLEvaluationException.duplicateColumn(name, table.name());
@@ -1129,6 +1151,33 @@ public final class AlterTablePlan {
     }
   }
 
+  private static boolean showsRecordIdAsId(final Table table) {
+    final Column recordId = table.identityColumn();
+    return recordId != null && Column.ID.equals(recordId.name()) && !recordId.isHidden();
+  }
+
+  /** Refuses a column {@code id}, in any letter case, that a subtype would show in the place of its record id. */
+  private void requireRecordIdsBelowKept(final String typeName, final String name, final SourcePosition position) {
+    if (!Column.ID.equalsIgnoreCase(name))
+      return;
+    final RelationalCatalog catalog = RelationalCatalog.of(database);
+    for (final String below : withTypesBelow(typeName)) {
+      final Table table = below.equals(typeName) ? null : catalog.findTable(Identifier.quoted(below));
+      if (table != null && showsRecordIdAsId(table))
+        throw refused("A column named " + name + ", which would take the place of the record id of the table " + table.name() + ",",
+            position, "Give the column another name");
+    }
+  }
+
+  /** Whether ADD COLUMN gave a column to a subtype of the type, at any depth. */
+  private static boolean hasAddedColumns(final DocumentType type, final Set<DocumentType> visited) {
+    for (final DocumentType child : type.getSubTypes())
+      // a diamond reaches a child through every path
+      if (visited.add(child) && (child.getCustomValue(TableDefinition.ADDED_KEY) != null || hasAddedColumns(child, visited)))
+        return true;
+    return false;
+  }
+
   /** What the rows say about the statement, before the schema changes. */
   private void checkRows(final Table table, final DocumentType type, final Map<String, CreateTablePlan.Spec> added,
       final Set<String> required) {
@@ -1261,7 +1310,10 @@ public final class AlterTablePlan {
         replacedCounters.add(counter);
     }
 
-    setCustomValue(typeName, TableDefinition.CUSTOM_KEY, changed(table.name(), definition, added, defaults).toJson());
+    final String definitionKey = TableDefinition.keyOf(type);
+    // a type without a definition says by the presence of one that it got a column, so a skipped ADD COLUMN writes none
+    if (TableDefinition.of(type) != null || !added.isEmpty())
+      setCustomValue(typeName, definitionKey, changed(table.name(), definition, added, defaults).toJson());
 
     for (final Map.Entry<String, Boolean> each : notNull.entrySet())
       setNotNull(typeName, each.getKey(), each.getValue());
@@ -1277,8 +1329,8 @@ public final class AlterTablePlan {
         if (counters.containsKey(spec.name))
           replacedCounters.add(counters.get(spec.name));
       }
-      setCustomValue(typeName, TableDefinition.CUSTOM_KEY,
-          changed(table.name(), TableDefinition.of(now.get()), Map.of(), later).toJson());
+      setCustomValue(typeName, definitionKey,
+          changed(table.name(), TableDefinition.declared(now.get()), Map.of(), later).toJson());
     }
     created.forEach((spec, property) -> {
       if (spec.notNull) {
@@ -1845,10 +1897,25 @@ public final class AlterTablePlan {
     final DocumentType type = database.getSchema().getType(typeName);
     // a column whose NOT NULL the statement drops gives its default name back, whichever action comes first
     final Set<String> released = new HashSet<>();
+    final Set<String> dropped = new HashSet<>();
     for (final AlterTableStatement.Action action : statement.actions())
       if (action instanceof AlterTableStatement.SetNotNull set && !set.notNull())
         released.add(set.column().value());
+      else if (action instanceof AlterTableStatement.DropConstraint drop)
+        dropped.add(drop.name().value());
     final Set<String> taken = constraintNames(type, released);
+    // the keys that the catalog shows, such as the one of the record id, which no type declares
+    final Set<String> keys = new HashSet<>();
+    if (table.primaryKey() != null)
+      keys.add(table.primaryKey().name());
+    table.uniqueKeys().forEach(key -> keys.add(key.name()));
+    table.foreignKeys().forEach(key -> keys.add(key.name()));
+    keys.removeAll(dropped);
+    taken.addAll(keys);
+    // the record id, and the ends of an edge, have a NOT NULL that no type declares
+    for (final NotNullConstraints.NotNull shown : NotNullConstraints.of(table))
+      if (!released.contains(shown.column()))
+        taken.add(shown.name());
     final List<String> names = new ArrayList<>(keptNotNullNames(type));
     final JSONObject columns = notNullColumns(type);
     given.forEach((name, of) -> {

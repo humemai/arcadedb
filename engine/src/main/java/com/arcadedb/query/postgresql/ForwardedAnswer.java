@@ -84,7 +84,8 @@ public final class ForwardedAnswer {
 
     // the statement's own limit, for the row limit of the replica; a replica that does not know the member reads past it
     return new JSONObject().put("columns", header).put("rows", rows).put("affected", answer.affectedRows())
-        .put("returnsRows", answer.returnsRows()).put("limit", answer.getStatementLimit());
+        .put("returnsRows", answer.returnsRows()).put("limit", answer.getStatementLimit())
+        .put("notices", new JSONArray(answer.notices()));
   }
 
   /** The leader's answer of a statement that was forwarded under {@link #LANGUAGE}. */
@@ -114,6 +115,14 @@ public final class ForwardedAnswer {
     }
     result.withAffectedRows(answer.getLong("affected")).withStatementLimit(answer.getInt("limit", 0));
     result.forCaller();
+    // a leader of an older build does not send them
+    final JSONArray told = answer.getJSONArray("notices", null);
+    if (told != null) {
+      final List<String> notices = new ArrayList<>(told.length());
+      for (int i = 0; i < told.length(); i++)
+        notices.add(told.getString(i));
+      result.withNotices(notices);
+    }
     return answer.getBoolean("returnsRows") ? result : result.rowless();
   }
 
