@@ -114,7 +114,7 @@ public final class SmallSchemaSql {
 
   private static void createTable(final StringBuilder out, final Table table) {
     final List<String> lines = new ArrayList<>();
-    for (final Column column : table.columns())
+    for (final Column column : inServerOrder(table))
       lines.add("  " + name(column.name()) + " " + column.type().typeName() + (column.nullable() ? "" : " NOT NULL"));
     if (table.primaryKey() != null)
       lines.add("  CONSTRAINT " + name(table.primaryKey().name()) + " PRIMARY KEY (" + names(table.primaryKey().columns()) + ")");
@@ -127,10 +127,20 @@ public final class SmallSchemaSql {
     out.append("CREATE TABLE ").append(name(table.name())).append(" (\n").append(String.join(",\n", lines)).append("\n);\n");
   }
 
+  /**
+   * The listed columns, then the record id the catalog does not list: a real column on the server, and last there, so that an
+   * {@code INSERT} without a column list fills the same columns on the two sides.
+   */
+  private static List<Column> inServerOrder(final Table table) {
+    final List<Column> columns = new ArrayList<>(table.listedColumns());
+    table.columns().stream().filter(column -> !column.isListed()).forEach(columns::add);
+    return columns;
+  }
+
   private static void insert(final StringBuilder out, final Table table, final Document row, final UnaryOperator<String> id) {
     final List<String> columns = new ArrayList<>();
     final List<String> values = new ArrayList<>();
-    for (final Column column : table.columns()) {
+    for (final Column column : inServerOrder(table)) {
       columns.add(name(column.name()));
       values.add(literal(column, row, id));
     }
