@@ -298,21 +298,19 @@ class PostgreSQLUndeclaredColumnTest extends TestHelper {
   void whatNeedsADeclaredPropertyIsRefused() {
     cypher("CREATE (:t {a: 1})");
     assertThat(columns("t")).containsExactly("a");
-    for (final String statement : List.of("ALTER TABLE t DROP COLUMN a", "ALTER TABLE t ADD COLUMN a int",
-        "CREATE INDEX ON t (a)", "CREATE UNIQUE INDEX ON t (a)", "COMMENT ON COLUMN t.a IS 'x'",
+    for (final String statement : List.of("ALTER TABLE t DROP COLUMN a", "CREATE INDEX ON t (a)", "CREATE UNIQUE INDEX ON t (a)", "COMMENT ON COLUMN t.a IS 'x'",
         "CREATE TABLE r (a int REFERENCES t (a))", "ALTER TABLE t RENAME COLUMN a TO b"))
       assertThatThrownBy(() -> run(statement)).as(statement).isInstanceOf(RuntimeException.class);
     assertThat(database.getSchema().getType("t").getPropertyNames()).isEmpty();
   }
 
   @Test
-  void addColumnDeclaresANameOnceNoRecordHoldsIt() {
+  void addColumnDeclaresANameThatRecordsHold() {
     cypher("CREATE (:t {a: 1, extra: 'kept'})");
     assertThat(columns("t")).containsExactly("a", "extra");
-    assertThatThrownBy(() -> run("ALTER TABLE t ADD COLUMN extra text")).hasMessageContaining("REMOVE `extra`");
-    sql("UPDATE t REMOVE extra");
     run("ALTER TABLE t ADD COLUMN extra text");
-    assertThat(rows("SELECT * FROM t")).containsExactly("extra=null a=1");
+    assertThat(database.getSchema().getType("t").existsProperty("extra")).isTrue();
+    assertThat(rows("SELECT * FROM t")).containsExactly("extra=kept a=1");
   }
 
   @Test

@@ -54,6 +54,7 @@ import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Sequences;
 import com.arcadedb.query.postgresql.catalog.Table;
 import com.arcadedb.query.postgresql.catalog.TablesSetAside;
+import com.arcadedb.query.postgresql.catalog.UndeclaredColumns;
 import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.query.postgresql.catalog.TableDefinition;
 import com.arcadedb.query.postgresql.eval.Casts;
@@ -61,6 +62,7 @@ import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
 import com.arcadedb.query.postgresql.eval.Parameters;
 import com.arcadedb.query.postgresql.eval.Format;
+import com.arcadedb.query.postgresql.eval.Jsonb;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.eval.RegClass;
@@ -83,6 +85,8 @@ import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 
 import java.math.BigDecimal;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.IdentityHashMap;
@@ -152,6 +156,8 @@ public final class AlterTablePlan {
   private final Deque<Runnable>     undo             = new ArrayDeque<>();
   /** the counters of serial columns whose default the statement replaced, dropped once the change is final */
   private final List<String>        replacedCounters = new ArrayList<>();
+  /** the added columns under whose names records hold values already (fork issue #1135) */
+  private final Set<String>         takenOver        = new HashSet<>();
   /** whether the statement has changed rows, and whether it has dropped an index that the take-back builds again */
   private boolean                   rowsWritten;
   private boolean                   indexDropped;
@@ -1197,13 +1203,18 @@ public final class AlterTablePlan {
       for (final Iterator<Record> records = StatementGuard.over(database.iterateType(type.getName(), true)); records.hasNext(); ) {
         final Document record = records.next().asDocument(true);
         for (final CreateTablePlan.Spec spec : added.values()) {
-          if (record.has(spec.name))
-            // a property that the table did not declare: adding the column would show it, or write over it
-            throw refused("ADD COLUMN " + spec.name + ", where a record already holds a property of that name that the table"
-                + " does not declare,", spec.position,
-                "Remove the property first, in the sql language: {sql}UPDATE `" + type.getName() + "` REMOVE `" + spec.name
-                    + "`");
-          if (spec.notNull && spec.literal == null && spec.counted == null && spec.generated == null)
+          // a property that the table did not declare, which the column takes over (fork issue #1135)
+          final Object held = record.get(spec.name);
+          if (held != null) {
+            if (spec.counted != null || spec.generated != null)
+              // the engine would give every row a value, over the one it holds
+              throw refused("ADD COLUMN " + spec.name + " with " + (spec.generated != null ? "a generated value" : "a sequence")
+                  + ", where a record already holds a property of that name,", spec.position,
+                  "Remove the property first, in the sql language: {sql}UPDATE `" + type.getName() + "` REMOVE `" + spec.name
+                      + "`");
+            takenOver(spec, held);
+            takenOver.add(spec.name);
+          } else if (spec.notNull && spec.literal == null && spec.counted == null && spec.generated == null)
             throw containsNull(table, spec.name);
         }
         for (final String property : required)
@@ -2792,7 +2803,8 @@ public final class AlterTablePlan {
           CheckExpression.withWordsFixed(spec.generated.text(), declared, database.getSchema()))));
       setGenerated(type.getName(), columns);
     }
-    if (filled.isEmpty() && computed.isEmpty() && required.isEmpty())
+    final List<CreateTablePlan.Spec> kept = added.values().stream().filter(spec -> takenOver.contains(spec.name)).toList();
+    if (kept.isEmpty() && filled.isEmpty() && computed.isEmpty() && required.isEmpty())
       return;
     final ExpressionCompiler compiler = new ExpressionCompiler(new RelationScope(List.of(), catalog), parameters);
     final List<Evaluable> values = filled.stream().map(spec -> spec.literal == null ? null : compiler.compile(spec.literal))
@@ -2804,11 +2816,27 @@ public final class AlterTablePlan {
           for (final String property : required)
             if (!added.containsKey(property) && record.get(property) == null)
               throw containsNull(table, property);
-          if (filled.isEmpty() && computed.isEmpty())
+          MutableDocument changed = null;
+          for (final CreateTablePlan.Spec spec : kept) {
+            final Object held = record.get(spec.name);
+            if (held == null)
+              continue;
+            final Object value = asHeld(table, declared(spec), takenOver(spec, held));
+            if (!Objects.deepEquals(value, held)) {
+              if (changed == null)
+                changed = record.modify();
+              changed.set(spec.name, value);
+            }
+          }
+          if (changed == null && filled.isEmpty() && computed.isEmpty())
             continue;
-          final MutableDocument changed = record.modify();
+          if (changed == null)
+            changed = record.modify();
           for (int i = 0; i < filled.size(); i++) {
             final CreateTablePlan.Spec spec = filled.get(i);
+            // a default is for the rows that had no value
+            if (record.get(spec.name) != null)
+              continue;
             if (values.get(i) == null)
               // PostgreSQL fills the rows of a table in the order it reads them, each with the next value
               changed.set(spec.name, Sequences.next(database, counters.get(spec.name)));
@@ -2834,13 +2862,50 @@ public final class AlterTablePlan {
     }
   }
 
+  /**
+   * The value of a column that ADD COLUMN gives a table, for what a record holds under its name already (fork issue #1135): the
+   * value of the same type, or the one that the input function of the type reads from its text. So a value that the type cannot
+   * hold as it is, such as 1.7 for an integer, fails as the cast of that text does ({@code 22P02}, {@code 22003}).
+   */
+  private Object takenOver(final CreateTablePlan.Spec spec, final Object held) {
+    final Column column = declared(spec);
+    final ColumnType to = column.type();
+    final ColumnType from = UndeclaredColumns.typeOfValue(held);
+    if (from == null)
+      throw refused("ADD COLUMN " + spec.name + ", where a record holds a link, a duration, a geometry, or a time with a zone"
+          + " under that name,", spec.position, "Add a column of another name, and keep the property for sql and openCypher");
+    final PgType type = PgType.of(from);
+    // every value is a JSON value, a string among them
+    if (to == ColumnType.JSONB)
+      return Assignments.convert(Jsonb.ofStored(held), PgType.JSONB, column);
+    // an array or a vector from a list, and a string from its text
+    if (held instanceof String || to.isArray() || to == ColumnType.VECTOR)
+      return Assignments.convert(held, PgType.UNKNOWN, column);
+    final Object value = Casts.fromColumn(from == ColumnType.JSONB ? Jsonb.ofStored(held) : held, from, type);
+    if (from == to)
+      return Assignments.convert(value, type, column);
+    final String text = String.valueOf(Casts.cast(value, type, PgType.TEXT, null));
+    // the input functions of date and time would drop a part of a timestamp without a word
+    if (value instanceof LocalDateTime time && (to == ColumnType.TIME
+        || to == ColumnType.DATE && !time.toLocalTime().equals(LocalTime.MIDNIGHT)))
+      throw new PostgreSQLEvaluationException("22007",
+          "invalid input syntax for type " + PgType.of(to).displayName() + ": \"" + text + "\"");
+    return Assignments.convert(text, PgType.UNKNOWN, column);
+  }
+
+  private static Column declared(final CreateTablePlan.Spec spec) {
+    final Column column = Column.declaration(spec.name, spec.mapped.type()).withModifier(spec.mapped.modifier())
+        .storedAs(spec.mapped.engine());
+    return spec.mapped.enumType() == null ? column : column.withEnum(spec.mapped.enumType());
+  }
+
   /** One value of a default or of a column that gets another type, as a record holds it. */
   private Object stored(final Table table, final CreateTablePlan.Spec spec, final Object value, final PgType from) {
-    final ColumnType type = spec.mapped.type();
-    final Column column = Column.declaration(spec.name, type).withModifier(spec.mapped.modifier())
-        .storedAs(spec.mapped.engine());
-    final Column typed = spec.mapped.enumType() == null ? column : column.withEnum(spec.mapped.enumType());
-    final Object converted = Assignments.convert(value, from, typed);
+    final Column column = declared(spec);
+    return asHeld(table, column, Assignments.convert(value, from, column));
+  }
+
+  private Object asHeld(final Table table, final Column column, final Object converted) {
     if (converted instanceof OffsetDateTime instant)
       return instant.withOffsetSameInstant(ZoneOffset.UTC).toLocalDateTime();
     return StoredValues.applies(column) ? StoredValues.of(database, table, column, converted) : converted;

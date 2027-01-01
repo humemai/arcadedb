@@ -534,6 +534,18 @@ public final class UndeclaredColumns {
   }
 
   /**
+   * The type that a column shows for a value of a record that no property declares, {@code null} for a link, a duration, a
+   * geometry, a time with a zone, and a value of no kind of the engine, which this language reads and does not write.
+   */
+  public static ColumnType typeOfValue(final Object value) {
+    final byte kind = BinaryTypes.getTypeFromValueOrUnknown(value, null);
+    if (kind == -1 || (bit(kind) & (LINKS | kinds(BinaryTypes.TYPE_OFFSET_TIME, BinaryTypes.TYPE_DURATION,
+        BinaryTypes.TYPE_COMPRESSED_GEOMETRY))) != 0)
+      return null;
+    return typeOf(bit(kind));
+  }
+
+  /**
    * Refuses a value that the type of its column cannot show: one of another kind, written since the records were read.
    *
    * @throws PostgreSQLEvaluationException ({@code 42804})
