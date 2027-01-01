@@ -598,8 +598,10 @@ public final class RelationalCatalog {
       final TypeModifier modifier = columnType == ColumnType.VARCHAR || columnType == ColumnType.NUMERIC ? TypeModifier.of(property) : null;
       if (modifier != null && modifier.blank())
         columnType = ColumnType.BPCHAR;
-      // a time series keeps no null for text: a NOTNULL column takes the empty text, which reads as NULL (fork issue #1070)
-      final boolean nullable = !property.isNotNull() || type instanceof TimeSeriesType && property.getType() == Type.STRING;
+      // a time series keeps no null: a NOTNULL column can hold the empty text or NaN (downsampling makes one of the two
+      // infinities), which read as NULL (fork issue #1070)
+      final boolean nullable = !property.isNotNull() || type instanceof TimeSeriesType
+          && (property.getType() == Type.STRING || property.getType() == Type.DOUBLE || property.getType() == Type.FLOAT);
       Column column = new Column(shown, columnType, nullable, Column.Kind.PROPERTY, property.getName(), link);
       // a STRING property that names an enum type that is there (fork issue #492); one whose type is gone is a varchar
       if (property.getType() == Type.STRING && property.getCustomValue(Column.ENUM_KEY) != null
