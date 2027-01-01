@@ -19,6 +19,9 @@
 package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.serializer.BinaryTypes;
+import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.query.postgresql.eval.Jsonb;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.exception.SchemaException;
@@ -39,10 +42,15 @@ import com.arcadedb.schema.Type;
 import com.arcadedb.schema.VertexType;
 
 import java.math.BigDecimal;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.Objects;
 
 /**
@@ -70,7 +78,7 @@ final class StoredValues {
   /** Whether the column is of a type whose values need this form. */
   static boolean applies(final Column column) {
     final ColumnType type = column.type();
-    return type.isArray() || type == ColumnType.JSONB || type == ColumnType.VECTOR;
+    return type.isArray() || type == ColumnType.JSONB || type == ColumnType.VECTOR || column.undeclaredKinds() != 0;
   }
 
   static Object of(final Database database, final Table table, final Column column, final Object value) {
@@ -80,7 +88,7 @@ final class StoredValues {
   static Object of(final Database database, final DocumentType type, final Column column, final Object value) {
     final Property property = type.getPolymorphicPropertyIfExists(column.property());
     if (property == null)
-      return value;
+      return column.undeclaredKinds() == 0 ? value : undeclared(column, value);
     final String embedded = EmbeddedValues.documentType(property);
     if (embedded != null)
       return documents(database, column, property.getType(), embedded, value);
@@ -88,7 +96,7 @@ final class StoredValues {
     switch (property.getType()) {
     case JSON:
       // any JSON value, the JSON null as JSONObject.NULL, which SQL NULL is not
-      return value instanceof com.arcadedb.query.postgresql.eval.Jsonb.Scalar scalar ? scalar.value() : value;
+      return value instanceof Jsonb.Scalar scalar ? scalar.value() : value;
     case MAP:
       return object(column, value);
     case LIST: {
@@ -157,6 +165,67 @@ final class StoredValues {
     default:
       return value;
     }
+  }
+
+  /**
+   * The value of a property that the type does not declare: of the class that the engine stores as the kind that the column
+   * shows, which is what {@code sql} would store. A column of a kind that this language has no type for is not written.
+   */
+  private static Object undeclared(final Column column, final Object value) {
+    final long kinds = column.undeclaredKinds();
+    if (value == null)
+      return null;
+    // only a declared JSON property keeps the JSON null apart from SQL NULL
+    if (value == JSONObject.NULL || value instanceof Jsonb.Scalar scalar && scalar.value() == JSONObject.NULL)
+      throw unsupported(column, "a property that is not declared keeps no JSON null. Hint: Set SQL NULL, or declare the column "
+          + "with ADD COLUMN once no record holds a value of it");
+    if (column.type() == ColumnType.JSONB)
+      return plain(value);
+    if (column.type() == ColumnType.TEXT && (kinds & ~(1L | 1L << BinaryTypes.TYPE_STRING
+        | 1L << BinaryTypes.TYPE_COMPRESSED_STRING)) != 0)
+      throw unsupported(column, "it holds " + (column.isLink() ? "links" : "durations, geometries, or times with a zone")
+          + ", which only sql and openCypher write");
+    // an instant comes as its time in UTC, as a DATETIME property holds a timestamptz
+    if (column.type() == ColumnType.TIMESTAMPTZ && value instanceof LocalDateTime utc)
+      return utc.atZone(ZoneOffset.UTC);
+    if (value instanceof OffsetDateTime instant)
+      return instant.toZonedDateTime().withZoneSameInstant(ZoneOffset.UTC);
+    if (column.type() == ColumnType.UUID)
+      return UUID.fromString(value.toString());
+    if (column.type() == ColumnType.TIME && value instanceof String time)
+      return LocalTime.parse(time);
+    return value;
+  }
+
+  /** A value of {@code jsonb} as the plain objects that {@code sql} stores for the same JSON. */
+  private static Object plain(final Object value) {
+    if (value instanceof Jsonb.Scalar scalar)
+      return plain(scalar.value());
+    if (value == null || value == JSONObject.NULL)
+      return null;
+    if (value instanceof BigDecimal number) {
+      if (number.scale() <= 0) {
+        if (number.compareTo(BigDecimal.valueOf(Integer.MIN_VALUE)) >= 0 && number.compareTo(BigDecimal.valueOf(Integer.MAX_VALUE)) <= 0)
+          return number.intValueExact();
+        if (number.compareTo(BigDecimal.valueOf(Long.MIN_VALUE)) >= 0 && number.compareTo(BigDecimal.valueOf(Long.MAX_VALUE)) <= 0)
+          return number.longValueExact();
+        return number;
+      }
+      final double approximate = number.doubleValue();
+      return Double.isFinite(approximate) && BigDecimal.valueOf(approximate).compareTo(number) == 0 ? (Object) approximate : number;
+    }
+    if (value instanceof List<?> list) {
+      final List<Object> out = new ArrayList<>(list.size());
+      for (final Object item : list)
+        out.add(plain(item));
+      return out;
+    }
+    if (value instanceof Map<?, ?> map) {
+      final Map<Object, Object> out = new LinkedHashMap<>();
+      map.forEach((key, item) -> out.put(key, plain(item)));
+      return out;
+    }
+    return value;
   }
 
   /**

@@ -26,10 +26,11 @@ import com.arcadedb.query.postgresql.catalog.Table;
 import java.util.List;
 
 /**
- * {@code VACUUM} and {@code ANALYZE} (fork issue #386) look up the tables and columns they name, as PostgreSQL does, and change
- * nothing. In PostgreSQL neither changes an answer: {@code VACUUM} gives space back and {@code ANALYZE} gathers the statistics of
- * the planner. The engine gives back the space of deleted records itself, and the planner of the language chooses by the indexes,
- * not by statistics, so there is nothing for either to do.
+ * {@code VACUUM} and {@code ANALYZE} (fork issue #386) look up the tables and columns they name, as PostgreSQL does. In PostgreSQL
+ * neither changes an answer: {@code VACUUM} gives space back and {@code ANALYZE} gathers the statistics of the planner. The engine
+ * gives back the space of deleted records itself, and the planner of the language chooses by the indexes, not by statistics, so
+ * {@code VACUUM} changes nothing, and {@code ANALYZE} only reads the undeclared properties of the records again (fork issue
+ * #1096).
  */
 public final class MaintenancePlan {
   private final RelationalCatalog    catalog;
@@ -40,17 +41,27 @@ public final class MaintenancePlan {
     this.statement = statement;
   }
 
+  /** The tables that the statement names, every table when it names none. */
+  public List<Table> tables() {
+    return statement.targets().isEmpty() ? catalog.tables() : statement.targets().stream().map(this::table).toList();
+  }
+
+  private Table table(final MaintenanceStatement.Target target) {
+    final List<Name> name = target.table().name();
+    return name.size() == 1 ? catalog.table(CreateTablePlan.identifier(name.get(0)))
+        : catalog.table(CreateTablePlan.identifier(name.get(0)), CreateTablePlan.identifier(name.get(1)));
+  }
+
   /** The answer has no column and no row. */
   public PostgreSQLResultSet execute() {
     for (final MaintenanceStatement.Target target : statement.targets()) {
-      final List<Name> name = target.table().name();
-      final Table table = name.size() == 1 ? catalog.table(CreateTablePlan.identifier(name.get(0)))
-          : catalog.table(CreateTablePlan.identifier(name.get(0)), CreateTablePlan.identifier(name.get(1)));
+      final Table table = table(target);
       for (final Name column : target.columns())
         table.column(CreateTablePlan.identifier(column));
     }
     return new PostgreSQLResultSet(List.of(), new PostgreSQLResultSet.Plan(List.of(statement.kind()
-        + ": nothing to do, the engine keeps no planner statistics and gives back the space of deleted records itself"))).rowless()
+        + (statement.analyze() ? ": the columns of undeclared properties are read again, the engine keeps no planner statistics"
+        : ": nothing to do, the engine keeps no planner statistics and gives back the space of deleted records itself")))).rowless()
         .withAffectedRows(0);
   }
 }

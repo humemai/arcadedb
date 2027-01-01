@@ -2072,7 +2072,7 @@ public final class WritePlanner {
    */
   private Object toEngine(final Database db, final Table table, final Column column, final Object value) {
     // an instant of a timestamptz column is held as its time in UTC
-    if (value instanceof OffsetDateTime instant)
+    if (value instanceof OffsetDateTime instant && column.undeclaredKinds() == 0)
       return instant.withOffsetSameInstant(ZoneOffset.UTC).toLocalDateTime();
     if (StoredValues.applies(column))
       return StoredValues.of(db, table, column, value);

@@ -88,6 +88,7 @@ import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.CommitWitnesses;
 import com.arcadedb.query.postgresql.catalog.Identifier;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
+import com.arcadedb.query.postgresql.catalog.UndeclaredColumns;
 import com.arcadedb.query.postgresql.catalog.Sequences;
 import com.arcadedb.query.postgresql.catalog.Table;
 import com.arcadedb.query.postgresql.catalog.TablesSetAside;
@@ -272,11 +273,19 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     final long schemaChanges = database.getExecutionPlanCache().getInvalidationEpoch();
     final long typeChanges = database.getSchema().getEmbedded().getTypesChangeSerial();
     final CatalogSnapshot kept = catalogSnapshot;
-    if (kept != null && kept.schemaChanges() == schemaChanges && kept.typeChanges() == typeChanges)
-      return kept.catalog();
-    final RelationalCatalog built = RelationalCatalog.of(database);
-    catalogSnapshot = new CatalogSnapshot(schemaChanges, typeChanges, built);
-    return built;
+    // the read of the records is bound by the time of the statement, also where one is only described
+    final StatementGuard outer = StatementGuard.begin(database);
+    try {
+      if (kept != null && kept.schemaChanges() == schemaChanges && kept.typeChanges() == typeChanges && kept.catalog().isCurrent())
+        return kept.catalog();
+      final RelationalCatalog built = RelationalCatalog.of(database);
+      catalogSnapshot = new CatalogSnapshot(schemaChanges, typeChanges, built);
+      return built;
+    } catch (final RuntimeException e) {
+      throw StatementGuard.current().translate(e);
+    } finally {
+      StatementGuard.end(outer);
+    }
   }
 
   /** The parsed statements this engine keeps (fork issue #76), for the tests. */
@@ -1430,6 +1439,11 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         if (maintenance.kind() == MaintenanceStatement.Kind.VACUUM && database.isTransactionActive() && (state.open
             || !database.getTransaction().isImplicit() || database.getTransaction().hasChanges()))
           throw new PostgreSQLEvaluationException("25001", "VACUUM cannot run inside a transaction block");
+        if (maintenance.analyze()) {
+          UndeclaredColumns.analyze(database, new MaintenancePlan(catalog(), maintenance).tables());
+          // a list that could not be saved changed no schema
+          catalogSnapshot = null;
+        }
         return new MaintenancePlan(catalog(), maintenance).execute();
       }
       // the time of the transaction, which every clock function and default of the statement answers (fork issue #222)

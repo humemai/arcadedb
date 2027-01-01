@@ -215,6 +215,7 @@ public class LocalDocumentType implements DocumentType {
   // changed by ALTER TYPE ... CUSTOM and read by toJSON() after the schema lock is released: copy-on-write, an unmodifiable
   // map replaced as a whole, so neither a reader nor a schema reload ever sees it half changed (#9989)
   protected volatile Map<String, Object>            custom                       = Collections.emptyMap();
+  private volatile   UnsavedValue                   unsavedColumns;
   // The four bucket lists are copy-on-write: reassigned under the schema mutation lock and read lock-free by query
   // planning through getBuckets(polymorphic)/getBucketIds(polymorphic), both branches of the ternary - the
   // non-polymorphic pair feeds SelectExecutionPlanner's partition pruning and FetchFromSchemaTypesStep exactly as the
@@ -4886,6 +4887,23 @@ public class LocalDocumentType implements DocumentType {
     };
     return recordFileChanges(() -> ForeignKey.CUSTOM_KEY.equals(key) ? schema.changingForeignKeys(change) : change.get(),
         () -> SchemaValueSize.ofEntry(key, value) - SchemaValueSize.ofEntry(key, custom.get(key)));
+  }
+
+  private record UnsavedValue(Object over, String value) {
+  }
+
+  /**
+   * Keeps what the {@code postgresql} language read of the records and could not save in the schema (fork issue #1096), in place
+   * of the saved value {@code over}; {@code null} forgets it.
+   */
+  public void setUnsavedColumns(final Object over, final String value) {
+    unsavedColumns = value == null ? null : new UnsavedValue(over, value);
+  }
+
+  /** {@code saved}, or what was kept in its place while the schema still holds the value that it was read over. */
+  public Object currentColumns(final Object saved) {
+    final UnsavedValue unsaved = unsavedColumns;
+    return unsaved != null && Objects.equals(unsaved.over(), saved) ? unsaved.value() : saved;
   }
 
   /** Not for the load: a value a schema file already holds is restored as it is, whatever its size. */

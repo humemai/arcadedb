@@ -75,6 +75,8 @@ class CountWithoutReadingTest extends TestHelper {
 
   @Test
   void aCountOfTheWholeTableReadsNoRecord() {
+    // the first statement of the language reads the records once, for their undeclared properties (fork issue #1096)
+    rows("SELECT 1 FROM t LIMIT 0");
     counted("SELECT count(*) FROM t", "320");
     counted("SELECT count(*) FROM ONLY t", "300");
     counted("SELECT count(1), count(*) + 1, -count(*) FROM sub", "20|21|-20");
@@ -171,6 +173,8 @@ class CountWithoutReadingTest extends TestHelper {
       b.newEdge(knows.getName(), a).save();
       a.newLightEdge(likes.getName(), b);
     });
+    // the first statement of the language in a database reads the records once, for their undeclared properties (fork #1096)
+    rows("SELECT 1 FROM person LIMIT 0");
     counted("SELECT count(*) FROM person", "2");
     assertThat(rows("SELECT count(*) FROM knows")).containsExactly("2");
     assertThat(rows("SELECT count(*) FROM likes")).containsExactly("1");
