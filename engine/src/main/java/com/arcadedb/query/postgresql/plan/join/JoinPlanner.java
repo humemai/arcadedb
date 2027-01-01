@@ -1466,7 +1466,7 @@ public final class JoinPlanner {
       }
     }
     if (strategy == JoinSource.Strategy.HASH) {
-      probe = probesRight ? indexProbe(join, left, right, candidates, leftRows, start != null) : null;
+      probe = probesRight ? indexProbe(join, left, right, candidates, leftRows, start != null, !keyMayChange) : null;
       if (probe != null)
         strategy = JoinSource.Strategy.INDEX_NESTED_LOOP;
       else
@@ -1719,7 +1719,8 @@ public final class JoinPlanner {
    * a unique index on the join keys alone is read in the place of that lookup (fork issue #997): it finds one row for a left row.
    */
   private JoinSource.IndexProbe indexProbe(final JoinNode join, final RelationSource left, final RelationSource right,
-      final List<Candidate> candidates, final long leftRows, final boolean startBound) {
+      final List<Candidate> candidates, final long leftRows, final boolean startBound,
+      final boolean hashSpills) {
     RelationSource base = right;
     Evaluable filter = null;
     if (right instanceof FilteredSource filteredRight) {
@@ -1783,7 +1784,7 @@ public final class JoinPlanner {
     }
     if (!looksUp) {
       final JoinSource.IndexProbe probe = widest(table, filter, keyOf, columnOf, leftRows <= tableRows / 8);
-      return probe == null || readsTooMany(probe, leftRows, scansFast ? tableRows / 8 : tableRows) ? null : of(probe, derived);
+      return probe == null || hashSpills && readsTooMany(probe, leftRows, scansFast ? tableRows / 8 : tableRows) ? null : of(probe, derived);
     }
     final JoinSource.IndexProbe narrower = fixed == null ? null
         : withLookedUp(table, filter, new HashMap<>(keyOf), columnOf, leftRows <= rightRows / 8, fixed);

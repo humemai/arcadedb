@@ -128,6 +128,14 @@ class JoinRowsPerKeyTest extends TestHelper {
     }
   }
 
+  /** A hash join writes no temporary files for such a key, and would have to hold all rows of one in memory. */
+  @Test
+  void aKeyThatMayChangeKeepsTheLookup() {
+    final String sql = "SELECT count(*) FROM supplier s JOIN line l ON l.supp = s.sid "
+        + "AND l.mode = s.sid + current_setting('extra_float_digits')::int * 0";
+    assertThat(plan(sql)).contains("INDEX NESTED LOOP");
+  }
+
   @Test
   void aTransactionThatWroteTheTableKeepsTheLookup() {
     database.transaction(() -> {
