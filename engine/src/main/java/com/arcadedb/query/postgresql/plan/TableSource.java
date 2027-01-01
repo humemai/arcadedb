@@ -45,6 +45,7 @@ import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.postgresql.StatementGuard;
+import com.arcadedb.query.postgresql.eval.TemporaryFiles;
 import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.ColumnType;
 import com.arcadedb.query.postgresql.catalog.EndKey;
@@ -1572,9 +1573,19 @@ public final class TableSource implements RelationSource {
     return workers() > 1;
   }
 
-  /** Whether a condition on these columns can be tested by the workers of a scan, and on a sample. */
-  public boolean arePlain(final BitSet columns) {
-    return columns.stream().allMatch(this::isPlainValue);
+  /** Whether a condition on these columns can be tested on a sample. */
+  public boolean canSample(final BitSet columns) {
+    return columns.stream().allMatch(this::isSampledValue);
+  }
+
+  /**
+   * Whether a sample can read the column: the columns that the workers of a scan can, and {@code char}, as the sample is read on the
+   * thread of the statement (fork issue #1095).
+   */
+  private boolean isSampledValue(final int i) {
+    final Column column = catalogColumns.get(i);
+    return isPlainValue(i) || types[i] == PgType.BPCHAR && column.kind() == Column.Kind.PROPERTY && column.endKey() == null
+        && !column.isLink();
   }
 
   /** Whether a scan of the table has more than one thread. */
@@ -1595,7 +1606,8 @@ public final class TableSource implements RelationSource {
    */
   public double sampledShare() {
     final TransactionContext transaction = ((DatabaseInternal) database).getTransactionIfExists();
-    if (!filtersOnWorkers() || table.documentType() instanceof TimeSeriesType || transaction != null && transaction.isRepeatableRead())
+    final boolean testable = scanFilter != null && scanFilter.isPure() && IntStream.of(filterColumns).allMatch(this::isSampledValue);
+    if (!testable || table.documentType() instanceof TimeSeriesType || transaction != null && transaction.isRepeatableRead())
       return -1;
     // the edges without a record are in no bucket
     if (table.kind() == Table.Kind.EDGE && table.edgeScan() == Table.EdgeScan.VERTEX_WALK)
@@ -1641,6 +1653,11 @@ public final class TableSource implements RelationSource {
     return read == 0 ? -1 : (kept + 0.5) / (read + 1);
   }
 
+  /** Whether the statement may write temporary files for this database. */
+  public boolean canWriteTemporaryFiles() {
+    return new TemporaryFiles(database).enabled();
+  }
+
   /** The keys of the sample of {@link #sampledRowsPerKey}. */
   static final int SAMPLED_KEYS = 32;
 
@@ -1653,17 +1670,6 @@ public final class TableSource implements RelationSource {
   public double sampledRowsPerKey(final List<Column> columns) {
     final TransactionContext transaction = ((DatabaseInternal) database).getTransactionIfExists();
     if (table.documentType() instanceof TimeSeriesType || transaction != null && transaction.isRepeatableRead())
-      return -1;
-    TypeIndex index = null;
-    for (final TypeIndex candidate : table.documentType().getAllIndexes(false)) {
-      final List<String> names = candidate.getPropertyNames();
-      boolean starts = candidate.getType() == Schema.INDEX_TYPE.LSM_TREE && names.size() >= columns.size();
-      for (int i = 0; starts && i < columns.size(); i++)
-        starts = names.get(i).equals(columns.get(i).property());
-      if (starts && (index == null || names.size() < index.getPropertyNames().size()))
-        index = candidate;
-    }
-    if (index == null)
       return -1;
     final List<LocalBucket> buckets = new ArrayList<>();
     long pages = 0;
@@ -1678,7 +1684,20 @@ public final class TableSource implements RelationSource {
     final int inPage = wanted == 0 ? 0 : (SAMPLED_KEYS + wanted - 1) / wanted;
     double inverses = 0;
     int keys = 0;
+    final StatementGuard guard = StatementGuard.current();
     try {
+      // in the try: an index that another transaction drops meanwhile fails here, also one that is not asked for
+      TypeIndex index = null;
+      for (final TypeIndex candidate : table.documentType().getAllIndexes(false)) {
+        final List<String> names = candidate.getPropertyNames();
+        boolean starts = candidate.getType() == Schema.INDEX_TYPE.LSM_TREE && names.size() >= columns.size();
+        for (int i = 0; starts && i < columns.size(); i++)
+          starts = names.get(i).equals(columns.get(i).property());
+        if (starts && (index == null || names.size() < index.getPropertyNames().size()))
+          index = candidate;
+      }
+      if (index == null)
+        return -1;
       long before = 0;
       int bucket = 0;
       for (int i = 0; i < wanted; i++) {
@@ -1699,6 +1718,7 @@ public final class TableSource implements RelationSource {
             complete = (key[k] = record.get(columns.get(k).property())) != null;
           if (!complete)
             continue;
+          guard.check();
           final long rows = index.estimateRange(key, true, key, true);
           if (rows < 0)
             return -1;
@@ -1709,7 +1729,8 @@ public final class TableSource implements RelationSource {
         }
       }
     } catch (final RuntimeException e) {
-      // the statement meets the same, and says so: this is an estimate
+      // a canceled statement stops here, any other failure the statement meets itself: this is an estimate
+      guard.check();
       return -1;
     }
     return keys == 0 ? -1 : keys / inverses;

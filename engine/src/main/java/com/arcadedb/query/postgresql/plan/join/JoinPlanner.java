@@ -1098,7 +1098,7 @@ public final class JoinPlanner {
           // without the query around it, whose row is not there yet: a condition that reads it does not compile
           final RelationScope asked = new RelationScope(leaf.fields(), catalog, tables.subqueries(), leaf.outputs(), null);
           final Evaluable condition = new ExpressionCompiler(asked, parameters).compileFilter(term, "WHERE");
-          if (condition.isPure() && leaf.table.arePlain(asked.usedColumns())) {
+          if (condition.isPure() && leaf.table.canSample(asked.usedColumns())) {
             plain.add(condition);
             columns.or(asked.usedColumns());
           }
@@ -1792,7 +1792,8 @@ public final class JoinPlanner {
   private boolean readsTooMany(final JoinSource.IndexProbe probe, final long leftRows, final long most) {
     final TableSource table = probe.table();
     final long each = most / Math.max(1L, leftRows);
-    if (each >= UNSAMPLED_ROWS_PER_KEY || tables.stopsEarly() || parameters.isDescribing())
+    // without temporary files a hash join can fail where the lookups, which keep one key at a time, do not
+    if (each >= UNSAMPLED_ROWS_PER_KEY || tables.stopsEarly() || parameters.isDescribing() || !table.canWriteTemporaryFiles())
       return false;
     final List<Column> columns = probe.columns() == null ? List.of(probe.column()) : probe.columns();
     final Set<String> names = new HashSet<>();

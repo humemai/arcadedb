@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.plan.join;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.query.postgresql.plan.PostgreSQLResultSet;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -112,6 +113,19 @@ class JoinRowsPerKeyTest extends TestHelper {
     final String sql = "SELECT count(*) FROM supplier s JOIN line l ON l.supp = s.sid WHERE s.no = 7";
     assertThat(plan(sql)).contains("INDEX NESTED LOOP INNER").contains("FETCH FROM INDEX line[supp]");
     assertThat(count(sql)).isEqualTo(300);
+  }
+
+  @Test
+  void withoutTemporaryFilesTheLookupStays() {
+    database.getConfiguration().setValue(GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT, 0L);
+    try {
+      final String sql = "SELECT count(*) FROM supplier s JOIN line l ON l.supp = s.sid";
+      assertThat(plan(sql)).contains("INDEX NESTED LOOP");
+      assertThat(count(sql)).isEqualTo(4 * LINES);
+    } finally {
+      database.getConfiguration().setValue(GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT,
+          GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT.getDefValue());
+    }
   }
 
   @Test
