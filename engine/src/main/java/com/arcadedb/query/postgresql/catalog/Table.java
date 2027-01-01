@@ -122,7 +122,7 @@ public final class Table {
    * key ({@code end}). A foreign key that the type declares ({@code declared}) refers to a key over properties.
    */
   public record ForeignKey(String name, List<String> columns, String referencedTable, List<String> referencedColumns, Origin origin,
-      com.arcadedb.schema.ForeignKey declared, EndKey end) {
+      com.arcadedb.schema.ForeignKey declared, EndKey end, Set<String> onlyIn) {
     public enum Origin {
       /** A {@code LINK} property: a many-to-one reference to the type it links to. */
       LINK_PROPERTY,
@@ -130,13 +130,15 @@ public final class Table {
       EDGE_SOURCE,
       /** {@code target_id}, from the declared target table of the edge type. */
       EDGE_TARGET,
+      /** {@code source_id} or {@code target_id} with nothing declared, from the records of the edges (fork issue #1098). */
+      EDGE_INFERRED,
       /** A foreign key declared on the type, which the engine checks (fork issue #228). It refers to a key over properties. */
       DECLARED
     }
 
     ForeignKey(final String name, final List<String> columns, final String referencedTable, final List<String> referencedColumns,
         final Origin origin) {
-      this(name, columns, referencedTable, referencedColumns, origin, null, null);
+      this(name, columns, referencedTable, referencedColumns, origin, null, null, null);
     }
 
     /**
@@ -144,7 +146,8 @@ public final class Table {
      * holds record ids, and an end that refers to a key unless it declares another rule.
      */
     public boolean cascadesOnDelete() {
-      return (origin == Origin.EDGE_SOURCE || origin == Origin.EDGE_TARGET) && (end == null || end.onDelete() == Action.CASCADE);
+      return origin == Origin.EDGE_INFERRED
+          || (origin == Origin.EDGE_SOURCE || origin == Origin.EDGE_TARGET) && (end == null || end.onDelete() == Action.CASCADE);
     }
 
     /** When the key is checked (fork issue #958): only a key that the type declares can be deferrable. */
@@ -168,11 +171,12 @@ public final class Table {
     }
 
     /**
-     * Whether the engine holds the key. It holds the ends of an edge. It does not hold a {@code LINK} property: the record a link
-     * points at can be deleted and the link stays, so the key is {@code NOT ENFORCED}.
+     * Whether the engine holds the key. It holds the declared ends of an edge. It does not hold a {@code LINK} property: the record
+     * a link points at can be deleted and the link stays, so the key is {@code NOT ENFORCED}. Nor does it hold a key read from
+     * the records: a later edge may end at another type.
      */
     public boolean enforced() {
-      return origin != Origin.LINK_PROPERTY;
+      return origin != Origin.LINK_PROPERTY && origin != Origin.EDGE_INFERRED;
     }
   }
 
@@ -189,6 +193,7 @@ public final class Table {
 
   private final Ends                ends;
   private final boolean             referencedByKey;
+  private final boolean             ridListedByInference;
   private final String              name;
   private final Kind                kind;
   private final DocumentType        documentType;
@@ -209,9 +214,10 @@ public final class Table {
   Table(final String name, final Kind kind, final DocumentType documentType, final List<Column> columns, final Key primaryKey,
       final List<Key> uniqueKeys, final List<ForeignKey> foreignKeys, final List<String> superTables, final List<String> subTables,
       final EdgeStorage edgeStorage, final String sourceTable, final String targetTable, final List<String> walkFromTables,
-      final Ends ends, final boolean referencedByKey) {
+      final Ends ends, final boolean referencedByKey, final boolean ridListedByInference) {
     this.ends = Objects.requireNonNull(ends);
     this.referencedByKey = referencedByKey;
+    this.ridListedByInference = ridListedByInference;
     this.name = Objects.requireNonNull(name);
     this.kind = Objects.requireNonNull(kind);
     this.documentType = Objects.requireNonNull(documentType);
@@ -277,10 +283,10 @@ public final class Table {
 
   /** This table with only these of its foreign keys. */
   Table withForeignKeys(final List<ForeignKey> keys) {
-    if (keys.size() == foreignKeys.size())
+    if (keys.equals(foreignKeys))
       return this;
     return new Table(name, kind, documentType, columns, primaryKey, uniqueKeys, keys, superTables, subTables, edgeStorage,
-        sourceTable, targetTable, walkFromTables, ends, referencedByKey);
+        sourceTable, targetTable, walkFromTables, ends, referencedByKey, ridListedByInference);
   }
 
   /**
@@ -291,19 +297,19 @@ public final class Table {
     final List<Column> all = new ArrayList<>(columns);
     all.add(new Column(Column.CONTENT, ColumnType.INT8, true, Column.Kind.CONTENT, null, false).hide(false));
     return new Table(name, kind, documentType, all, primaryKey, uniqueKeys, foreignKeys, superTables, subTables, edgeStorage,
-        sourceTable, targetTable, walkFromTables, ends, referencedByKey);
+        sourceTable, targetTable, walkFromTables, ends, referencedByKey, ridListedByInference);
   }
 
   /** This table as a planner sees it without one column: the test of whether a view still plans (fork issue #555). */
   Table withoutColumn(final String column) {
     return new Table(name, kind, documentType, columns.stream().filter(each -> !each.name().equals(column)).toList(), primaryKey,
-        uniqueKeys, foreignKeys, superTables, subTables, edgeStorage, sourceTable, targetTable, walkFromTables, ends, referencedByKey);
+        uniqueKeys, foreignKeys, superTables, subTables, edgeStorage, sourceTable, targetTable, walkFromTables, ends, referencedByKey, ridListedByInference);
   }
 
   /** This table without its primary key, which a grouping query may rely on to read the other columns (fork issue #555). */
   Table withoutPrimaryKey() {
     return new Table(name, kind, documentType, columns, null, uniqueKeys, foreignKeys, superTables, subTables, edgeStorage,
-        sourceTable, targetTable, walkFromTables, ends, referencedByKey);
+        sourceTable, targetTable, walkFromTables, ends, referencedByKey, ridListedByInference);
   }
 
   /** What the ends of an edge table declare about keys; no key and nothing broken for every other table. */
@@ -372,10 +378,13 @@ public final class Table {
 
   /**
    * Whether a name reads the column before one of the same name that is not, and before a column of a query around: every column
-   * that the catalog lists, and the {@code rid} beside {@code id}, which only the catalog and {@code *} leave out.
+   * that the catalog lists, and the {@code rid} beside {@code id}, which only the catalog and {@code *} leave out. A {@code rid}
+   * that the catalog lists for an inferred foreign key alone binds as if it did not: the data changes no statement (fork issue
+   * #1098).
    */
   public boolean bindsAsListed(final Column column) {
-    return column.isListed() || column.kind() == Column.Kind.IDENTITY && column != identityColumn;
+    return column.kind() == Column.Kind.IDENTITY && (column != identityColumn || column.isListed() && !ridListedByInference)
+        || column.kind() != Column.Kind.IDENTITY && column.isListed();
   }
 
   /** The columns that the catalog views show ({@link Column#isListed()}). */
