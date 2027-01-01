@@ -203,6 +203,8 @@ final class DataModifyingWith implements QueryPlan {
     if (own)
       transactions.begin();
     try {
+      if (database instanceof DatabaseInternal internal)
+        internal.getTransaction().holdEarlierForeignKeyChecks();
       for (final Part part : parts)
         if (part.write() == null && !fedByWrite.contains(part.name()) && read.contains(part.name()))
           part.rows().read();

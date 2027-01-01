@@ -84,6 +84,8 @@ public final class WritePlan {
     if (own)
       transactions.begin();
     try {
+      if (database instanceof DatabaseInternal internal)
+        internal.getTransaction().holdEarlierForeignKeyChecks();
       final PostgreSQLResultSet result = body.run(database);
       // as PostgreSQL does at the end of a statement: the referential actions, and the foreign keys checked (fork issue #228)
       if (database instanceof DatabaseInternal internal)

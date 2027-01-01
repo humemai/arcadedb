@@ -47,7 +47,8 @@ import java.util.function.Predicate;
  * that value, so a write that was taken back leaves a note that finds nothing to refuse.
  * <ol>
  * <li>{@link #checkStatement}, at the end of a statement of the {@code postgresql} language and at the start of every commit,
- * runs the referential actions and checks the view of the transaction: {@link ForeignKeyException}.</li>
+ * runs the referential actions and checks the view of the transaction: {@link ForeignKeyException}. A statement does not run
+ * a check that another language left and that only reads: see {@link #holdEarlierChecks()}.</li>
  * <li>{@link #checkCommitted()}, inside the commit and under its file locks, reads the committed state again, because the page
  * versions do not see that one transaction removed a key while another added a record that refers to it. The commit of a
  * transaction that adds a referring record locks the bucket file of the referenced record ({@link #referencedFiles()}), which
@@ -108,6 +109,8 @@ final class ForeignKeyChecks {
   private       Map<Id, Note>           pending = new LinkedHashMap<>();
   // what is checked later than the statement that wrote it, its actions run
   private       Map<Id, Note>           postponed = new LinkedHashMap<>();
+  // what a statement of the postgresql language found waiting and left for the commit; entries are only added, as above
+  private       Map<Id, Note>           held      = new LinkedHashMap<>();
   private final IntHashSet              files   = new IntHashSet();
   // the changes of what is left, the first one of each note since the last mark: a mark is all that is gone back to
   private final List<Step>              steps  = new ArrayList<>();
@@ -146,15 +149,16 @@ final class ForeignKeyChecks {
   }
 
   /** How much waited to be checked, and how much was acted on, when {@link #mark()} was called. */
-  record Mark(Map<Id, Note> postponed, int postponedSize, Map<Id, Note> pending, int pendingSize, int steps) {
+  record Mark(Map<Id, Note> postponed, int postponedSize, Map<Id, Note> pending, int pendingSize, Map<Id, Note> held,
+      int heldSize, int steps) {
   }
 
   /** The checks that wait now, or null for none: a statement that is taken back leaves no other (fork issue #958). */
   Mark mark() {
     keepsSteps = true;
     marked = steps.size();
-    return postponed.isEmpty() && pending.isEmpty() && steps.isEmpty() ? null
-        : new Mark(postponed, postponed.size(), pending, pending.size(), steps.size());
+    return postponed.isEmpty() && pending.isEmpty() && held.isEmpty() && steps.isEmpty() ? null
+        : new Mark(postponed, postponed.size(), pending, pending.size(), held, held.size(), steps.size());
   }
 
   /** To be called before what is left changes. */
@@ -187,6 +191,7 @@ final class ForeignKeyChecks {
     marked = steps.size();
     postponed = mark == null ? new LinkedHashMap<>() : truncate(mark.postponed(), mark.postponedSize());
     pending = mark == null ? new LinkedHashMap<>() : truncate(mark.pending(), mark.pendingSize());
+    held = mark == null ? new LinkedHashMap<>() : truncate(mark.held(), mark.heldSize());
   }
 
   private static Map<Id, Note> truncate(final Map<Id, Note> notes, final int size) {
@@ -254,6 +259,53 @@ final class ForeignKeyChecks {
         e.markPutOff();
       throw e;
     }
+  }
+
+  /**
+   * Called before a statement of the {@code postgresql} language writes. What waits from before and only reads is checked now,
+   * and what does not hold is left for the commit, so that the statement does not report what another language broke (fork issue
+   * #1105). What has a referential action, and what {@code later} puts off, stays for the end of the statement.
+   */
+  void holdEarlierChecks(final Predicate<ForeignKey> later) {
+    if (pending.isEmpty())
+      return;
+    final Map<Id, Note> waiting = new LinkedHashMap<>();
+    for (final Map.Entry<Id, Note> entry : pending.entrySet()) {
+      final Note note = entry.getValue();
+      if (!onlyReads(note) || later.test(note.key().key())) {
+        waiting.put(entry.getKey(), note);
+        continue;
+      }
+      // as act() leaves a note: an action that the key gets later does not find the rows that lost the value before
+      if (note.referencedSide() && !note.records().isEmpty()) {
+        step(note.left());
+        note.records().clear();
+      }
+      try {
+        verify(note);
+      } catch (final ForeignKeyException e) {
+        held.put(entry.getKey(), note);
+      } catch (final StaleIndexException e) {
+        throw e.asWriteConflict();
+      }
+    }
+    pending = waiting;
+  }
+
+  /** For the commit, which checks what every statement left to it. */
+  void releaseHeldChecks() {
+    if (held.isEmpty())
+      return;
+    final Map<Id, Note> due = new LinkedHashMap<>(held);
+    due.putAll(pending);
+    pending = due;
+    held = new LinkedHashMap<>();
+  }
+
+  private static boolean onlyReads(final Note note) {
+    final ForeignKey key = note.key().key();
+    return !note.referencedSide()
+        || key.onDelete() == ForeignKey.Action.NO_ACTION && key.onUpdate() == ForeignKey.Action.NO_ACTION;
   }
 
   /**

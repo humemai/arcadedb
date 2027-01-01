@@ -110,6 +110,7 @@ public final class TruncatePlan {
     if (own)
       transactions.begin();
     try {
+      ((DatabaseInternal) database).getTransaction().holdEarlierForeignKeyChecks();
       // the links first, so that a vertex has none left when it goes
       for (final boolean links : new boolean[] { true, false })
         for (final Map.Entry<String, Boolean> each : tables.entrySet()) {

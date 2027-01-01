@@ -6222,6 +6222,7 @@ public class TransactionContext implements Transaction {
               + " run the transaction on the leader");
         foreignKeys.resolveAgain();
         // what SET CONSTRAINTS and the declarations put off is due now
+        foreignKeys.releaseHeldChecks();
         foreignKeys.checkPostponed(key -> false);
         // A cascade can delete a vertex with a linked edge after the commit path was chosen.
         checkLinkedChangesAreCoordinated();
@@ -7556,6 +7557,13 @@ public class TransactionContext implements Transaction {
     return !indexChanges.isEmpty() || newPages != null && newPages.keySet().stream().anyMatch(page -> page.getFileId() == fileId)
         || modifiedPages != null && modifiedPages.keySet().stream().anyMatch(page -> page.getFileId() == fileId)
         || updatedRecords != null && updatedRecords.keySet().stream().anyMatch(rid -> rid.bucketId == fileId);
+  }
+
+  /** Called before a statement of the {@code postgresql} language writes, see {@code ForeignKeyChecks#holdEarlierChecks}. */
+  public void holdEarlierForeignKeyChecks() {
+    final ForeignKeyChecks checks = indexChanges.getForeignKeyChecks();
+    if (checks != null && status == STATUS.BEGUN)
+      checks.holdEarlierChecks(this::isDeferred);
   }
 
   /**
