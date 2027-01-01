@@ -122,7 +122,7 @@ public final class Table {
    * key ({@code end}). A foreign key that the type declares ({@code declared}) refers to a key over properties.
    */
   public record ForeignKey(String name, List<String> columns, String referencedTable, List<String> referencedColumns, Origin origin,
-      com.arcadedb.schema.ForeignKey declared, EndKey end) {
+      com.arcadedb.schema.ForeignKey declared, EndKey end, Set<String> onlyIn) {
     public enum Origin {
       /** A {@code LINK} property: a many-to-one reference to the type it links to. */
       LINK_PROPERTY,
@@ -130,13 +130,15 @@ public final class Table {
       EDGE_SOURCE,
       /** {@code target_id}, from the declared target table of the edge type. */
       EDGE_TARGET,
+      /** {@code source_id} or {@code target_id} with nothing declared, from the records of the edges (fork issue #1098). */
+      EDGE_INFERRED,
       /** A foreign key declared on the type, which the engine checks (fork issue #228). It refers to a key over properties. */
       DECLARED
     }
 
     ForeignKey(final String name, final List<String> columns, final String referencedTable, final List<String> referencedColumns,
         final Origin origin) {
-      this(name, columns, referencedTable, referencedColumns, origin, null, null);
+      this(name, columns, referencedTable, referencedColumns, origin, null, null, null);
     }
 
     /**
@@ -144,7 +146,8 @@ public final class Table {
      * holds record ids, and an end that refers to a key unless it declares another rule.
      */
     public boolean cascadesOnDelete() {
-      return (origin == Origin.EDGE_SOURCE || origin == Origin.EDGE_TARGET) && (end == null || end.onDelete() == Action.CASCADE);
+      return origin == Origin.EDGE_INFERRED
+          || (origin == Origin.EDGE_SOURCE || origin == Origin.EDGE_TARGET) && (end == null || end.onDelete() == Action.CASCADE);
     }
 
     /** When the key is checked (fork issue #958): only a key that the type declares can be deferrable. */
@@ -168,11 +171,12 @@ public final class Table {
     }
 
     /**
-     * Whether the engine holds the key. It holds the ends of an edge. It does not hold a {@code LINK} property: the record a link
-     * points at can be deleted and the link stays, so the key is {@code NOT ENFORCED}.
+     * Whether the engine holds the key. It holds the declared ends of an edge. It does not hold a {@code LINK} property: the record
+     * a link points at can be deleted and the link stays, so the key is {@code NOT ENFORCED}. Nor does it hold a key read from
+     * the records: a later edge may end at another type.
      */
     public boolean enforced() {
-      return origin != Origin.LINK_PROPERTY;
+      return origin != Origin.LINK_PROPERTY && origin != Origin.EDGE_INFERRED;
     }
   }
 

@@ -188,6 +188,39 @@ class PostgreSQLInferredForeignKeyTest extends TestHelper {
     assertThat(keys()).hasSize(4);
   }
 
+  @Test
+  void anInferredKeyIsListedAsNotEnforcedAndADeclaredOneAsEnforced() {
+    sql("CREATE VERTEX TYPE person");
+    sql("CREATE VERTEX TYPE company");
+    sql("CREATE EDGE TYPE lives CUSTOM source_table = 'company'");
+    cypher("CREATE (:person)-[:lives]->(:person)");
+
+    final List<String> rows = new ArrayList<>();
+    try (final ResultSet result = database.query("postgresql",
+        "SELECT constraint_name, enforced FROM information_schema.table_constraints"
+            + " WHERE constraint_type = 'FOREIGN KEY' ORDER BY 1")) {
+      while (result.hasNext()) {
+        final Result row = result.next();
+        rows.add(row.getProperty("constraint_name") + " " + row.getProperty("enforced"));
+      }
+    }
+    assertThat(rows).containsExactly("lives_source_id_fkey YES", "lives_target_id_fkey NO");
+  }
+
+  @Test
+  void aKeyThatOnlyTheEdgesOfASubtypeSupportIsNotShownToAUserWhoCannotReadIt() {
+    sql("CREATE VERTEX TYPE person");
+    sql("CREATE VERTEX TYPE movie");
+    sql("CREATE EDGE TYPE likes");
+    sql("CREATE EDGE TYPE loves EXTENDS likes");
+    sql("CREATE EDGE TYPE adores EXTENDS likes");
+    sql("CREATE EDGE loves FROM (INSERT INTO person) TO (INSERT INTO movie)");
+
+    asUser(Set.of("loves"), () -> assertThat(keys()).isEmpty());
+    asUser(Set.of("adores"), () -> assertThat(keys()).containsExactly("likes.source_id -> person.id",
+        "likes.target_id -> movie.id", "loves.source_id -> person.id", "loves.target_id -> movie.id"));
+  }
+
   private void asUser(final Set<String> unreadable, final Runnable work) {
     final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContext(((DatabaseInternal) database)
         .getDatabasePath());

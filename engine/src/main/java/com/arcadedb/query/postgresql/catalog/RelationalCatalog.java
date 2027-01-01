@@ -189,7 +189,7 @@ public final class RelationalCatalog {
           else if (end.table() != null)
             referenced.add(end.table());
           else if (end.connected() != null)
-            referenced.add(end.connected());
+            referenced.add(end.connected().table());
       }
       for (final String linkedType : draft.linkTargets.values()) {
         final DocumentType target = schema.getTypeOrNull(linkedType);
@@ -247,7 +247,7 @@ public final class RelationalCatalog {
    * @param connected the one vertex table that the edges of a type that {@code CREATE TABLE} did not make connect at this end,
    *               where nothing is declared: a foreign key of the catalog only, which no statement is planned or checked by
    */
-  private record End(String table, EndKey key, Column column, String broken, String connected) {
+  private record End(String table, EndKey key, Column column, String broken, UndeclaredColumns.Connected connected) {
     End(final String table, final EndKey key, final Column column, final String broken) {
       this(table, key, column, broken, null);
     }
@@ -263,9 +263,10 @@ public final class RelationalCatalog {
     final String named = EdgeEndpoints.declared(type, columnKey);
     if (named == null) {
       // lightweight edges have no records to read the ends of
-      final String connected = declared == null && draft.definition == null && draft.storage == Table.EdgeStorage.REGULAR ?
-          UndeclaredColumns.endOf(type, source, read) : null;
-      final Draft table = connected == null ? null : drafts.get(connected);
+      final UndeclaredColumns.Connected connected =
+          declared == null && draft.definition == null && draft.storage == Table.EdgeStorage.REGULAR ?
+              UndeclaredColumns.endOf(type, source, read) : null;
+      final Draft table = connected == null ? null : drafts.get(connected.table());
       return new End(declaredVertexTable(declared, drafts), null, null, null,
           table != null && table.kind == Table.Kind.VERTEX && table.referable != null ? connected : null);
     }
@@ -378,9 +379,10 @@ public final class RelationalCatalog {
     final List<Table> visible = new ArrayList<>(tables.size());
     for (final Table table : tables)
       if (readable.contains(table.name())) {
-        Table shown = table.withForeignKeys(
-            table.foreignKeys().stream().filter(key -> readable.contains(key.referencedTable())).toList());
-        // a property that only records of subtypes have, none of which the user may read, is not told (fork issue #1096)
+        // a property or a key that only records of subtypes have, none of which the user may read, is not told (fork issue #1096)
+        Table shown = table.withForeignKeys(table.foreignKeys().stream()
+            .filter(key -> readable.contains(key.referencedTable()))
+            .filter(key -> key.onlyIn() == null || !Collections.disjoint(key.onlyIn(), readable)).toList());
         for (final Column column : table.columns())
           if (column.onlyIn() != null && Collections.disjoint(column.onlyIn(), readable))
             shown = shown.withoutColumn(column.name());
@@ -825,7 +827,8 @@ public final class RelationalCatalog {
    */
   private static void addForeignKey(final List<Table.ForeignKey> foreignKeys, final Draft draft, final Map<String, Draft> drafts,
       final End end, final String column, final Table.ForeignKey.Origin origin) {
-    final String table = end.table() != null ? end.table() : end.connected();
+    final UndeclaredColumns.Connected connected = end.connected();
+    final String table = end.table() != null ? end.table() : connected == null ? null : connected.table();
     if (table == null)
       return;
     final String name = foreignKeyName(draft, column);
@@ -834,7 +837,9 @@ public final class RelationalCatalog {
         .anyMatch(type -> declaredKeys(type).stream().anyMatch(key -> key.name().equals(name))))
       return;
     foreignKeys.add(new Table.ForeignKey(name, List.of(column), table,
-        List.of(end.column() == null ? drafts.get(table).referable : end.column().name()), origin, null, end.key()));
+        List.of(end.column() == null ? drafts.get(table).referable : end.column().name()),
+        end.table() == null ? Table.ForeignKey.Origin.EDGE_INFERRED : origin, null, end.key(),
+        end.table() == null ? connected.onlyIn() : null));
   }
 
   private static Table table(final Draft draft, final Schema schema, final Map<String, Draft> drafts, final boolean referenced,
@@ -877,7 +882,7 @@ public final class RelationalCatalog {
         final List<String> referencedColumns = columnsOf(targetDraft, declared.referencedColumns());
         if (columns != null && referencedColumns != null)
           foreignKeys.add(new Table.ForeignKey(declared.name(), columns, targetDraft.name, referencedColumns,
-              Table.ForeignKey.Origin.DECLARED, declared, null));
+              Table.ForeignKey.Origin.DECLARED, declared, null, null));
       }
 
     final List<String> walkFrom = new ArrayList<>();

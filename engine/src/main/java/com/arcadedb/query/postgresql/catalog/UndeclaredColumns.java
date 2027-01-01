@@ -279,20 +279,36 @@ public final class UndeclaredColumns {
   }
 
   /**
+   * The one type at an end of the edges of a table.
+   *
+   * @param table  the name of that type
+   * @param onlyIn the subtypes whose edges alone say so, {@code null} when the type of the table has edges itself
+   */
+  record Connected(String table, Set<String> onlyIn) {
+  }
+
+  /**
    * The type that every edge in the table of an edge type starts at ({@code source}) or ends at: the edges of the type and of its
    * subtypes, which are its rows. {@code null} when they are of several types, of a linked database, unknown, or there are none.
    */
-  static String endOf(final DocumentType type, final boolean source, final Read read) {
+  static Connected endOf(final DocumentType type, final boolean source, final Read read) {
     final List<DocumentType> rows = new ArrayList<>(List.of(type));
     rows.addAll(descendants(type));
     final Set<String> names = new HashSet<>();
+    final Set<String> holders = new HashSet<>();
     for (final DocumentType each : rows) {
       // a table of CREATE TABLE below this one has no list
       if (!listed(each))
         return null;
-      addNames(read.uncommitted().containsKey(each) ? read.uncommitted().get(each) : list(each), source ? FROM : TO, names);
+      final Set<String> own = new HashSet<>();
+      addNames(read.uncommitted().containsKey(each) ? read.uncommitted().get(each) : list(each), source ? FROM : TO, own);
+      if (!own.isEmpty())
+        holders.add(each.getName());
+      names.addAll(own);
     }
-    return names.size() == 1 ? names.iterator().next() : null;
+    if (names.size() != 1)
+      return null;
+    return new Connected(names.iterator().next(), holders.contains(type.getName()) ? null : holders);
   }
 
   /**
