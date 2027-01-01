@@ -121,6 +121,14 @@ public final class ExpressionCompiler {
     }
 
     /**
+     * How many columns {@code relation.*} has for a relation of this query, or of one around it, whether or not its columns can be
+     * read here (fork issue #1086); {@code -1} when there is no such relation.
+     */
+    default int starWidth(final List<Name> qualifier) {
+      return -1;
+    }
+
+    /**
      * Whether this query, or one around it, has a column of this unqualified name that the catalog lists: a column that the catalog
      * does not list, a hidden record id, gives way to such a column inside a subquery (fork issue #157).
      */
@@ -214,6 +222,11 @@ public final class ExpressionCompiler {
   /** {@link Scope#shows} of the scope of this compiler. */
   public boolean shows(final Name column) {
     return scope.shows(column);
+  }
+
+  /** {@link Scope#starWidth} of the scope of this compiler. */
+  public int starWidth(final List<Name> qualifier) {
+    return scope.starWidth(qualifier);
   }
 
   /** {@link Scope#columnIdentity} of the scope of this compiler. */

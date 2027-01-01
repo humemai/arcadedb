@@ -415,7 +415,7 @@ public class SelectPlanner {
    * for each row of them. {@code null} when it reads none.
    */
   private RelationSource planLateral(final TableReference.Subquery reference, final ExpressionCompiler before) {
-    final SubqueryPlanner.CorrelatedRows rows = planCorrelated(reference.query(), before, false);
+    final SubqueryPlanner.CorrelatedRows rows = planCorrelated(reference.query(), reference.query(), before, false);
     if (rows == null)
       return null;
     final String relation = derivedName(reference);
@@ -1376,7 +1376,7 @@ public class SelectPlanner {
 
       @Override
       public CorrelatedRows correlated(final Statement query, final ExpressionCompiler outer) {
-        return planCorrelated(query, outer, true);
+        return planCorrelated(query, query, outer, true);
       }
     };
   }
@@ -1388,26 +1388,27 @@ public class SelectPlanner {
    * indexed column is an index lookup. The answers kept are bounded in number; a subquery that reads many different rows of the
    * outer query costs one plan and one run for each, until {@link CorrelatedGroups} takes over (fork issue #717).
    *
+   * @param key      what {@link #learn} keeps the answer of the first planning under
    * @param grouping whether the rows are those of a value of an expression, which {@link CorrelatedGroups} may compute for all
    *                 keys at once: not for a {@code LATERAL} subquery or an {@code EXISTS}
    */
-  private SubqueryPlanner.CorrelatedRows planCorrelated(final Statement query, final ExpressionCompiler outer,
+  private SubqueryPlanner.CorrelatedRows planCorrelated(final Statement key, final Statement query, final ExpressionCompiler outer,
       final boolean grouping) {
     // to learn it once more at each level of subqueries inside each other would double the work with each level
-    final Planned<Learned> known = reads.learned.get(query);
+    final Planned<Learned> known = reads.learned.get(key);
     if (known != null && known.what().outer().isEmpty())
       return null;
     // planned again while the statement runs: with the WITH queries that are visible here, not those that are defined after it
     final SelectPlanner later = new SelectPlanner(database, catalog, parameters, joinMemoryCap, Map.copyOf(ctes), outerScope, reads);
     later.groupScans = scans;
     later.stopsEarly = stopsEarly;
-    return later.correlatedRows(query, outer, grouping);
+    return later.correlatedRows(key, query, outer, grouping);
   }
 
-  private SubqueryPlanner.CorrelatedRows correlatedRows(final Statement query, final ExpressionCompiler outer,
+  private SubqueryPlanner.CorrelatedRows correlatedRows(final Statement key, final Statement query, final ExpressionCompiler outer,
       final boolean grouping) {
     final int roundReads = reads.roundReads;
-    final Learned learned = learn(query, query, outer);
+    final Learned learned = learn(key, query, outer);
     final OuterBindings discovery = learned.outer();
     final QueryPlan probe = learned.probe();
     if (discovery.isEmpty())
@@ -1836,7 +1837,7 @@ public class SelectPlanner {
     // also for a function or a LATERAL subquery that reads the query around, as in EXISTS (SELECT 1 FROM unnest(t.tags) u ...)
     final boolean correlates = asWritten || query instanceof SelectStatement select && readsInFrom(select.from());
     return around -> {
-      final SubqueryPlanner.CorrelatedRows rows = correlates ? planCorrelated(asked, around, false) : null;
+      final SubqueryPlanner.CorrelatedRows rows = correlates ? planCorrelated(written, asked, around, false) : null;
       if (rows != null)
         return new Evaluable.Node(PgType.BOOL, row -> !rows.rows(row).isEmpty());
       final Subquery subquery = apart.planSubquery(asked);
@@ -1859,19 +1860,31 @@ public class SelectPlanner {
    * The select list of an {@code EXISTS} subquery, whose values nobody reads: a bare column name that the query around shows becomes a
    * constant. PostgreSQL accepts such a name whichever query it takes it from, and {@link UnreadableScope} would refuse it where a
    * table of the subquery hides a column of that name. Not for a grouping or {@code DISTINCT} query, where the name can matter.
+   * <p>
+   * The {@code relation.*} of a table of a query around, which the planning of the subquery alone would not find, becomes one constant
+   * for each of its columns, with {@code DISTINCT} too (fork issue #1086).
    */
   private static List<SelectItem> existsItems(final SelectStatement select, final ExpressionCompiler outer) {
-    if (select.distinct() || !select.distinctOn().isEmpty() || !select.groupBy().isEmpty() || select.having() != null
-        || hasAggregate(select))
+    if (!select.distinctOn().isEmpty() || !select.groupBy().isEmpty() || select.having() != null || hasAggregate(select))
       return select.items();
     final List<SelectItem> items = new ArrayList<>(select.items().size());
-    for (final SelectItem item : select.items())
-      if (item instanceof SelectItem.Projection projection && projection.expression() instanceof Expression.ColumnRef reference
-          && reference.qualifier().isEmpty() && outer.showsHere(reference.column()))
-        items.add(new SelectItem.Projection(projection.position(),
-            new Expression.IntegerLiteral(projection.position(), java.math.BigInteger.ONE), projection.alias()));
+    for (final SelectItem item : select.items()) {
+      if (item instanceof SelectItem.Star star && !star.qualifier().isEmpty()
+          && !names(select.from(), star.qualifier().get(star.qualifier().size() - 1))) {
+        final int width = outer.starWidth(star.qualifier());
+        if (width >= 0) {
+          for (int i = 0; i < width; i++)
+            items.add(constantItem(star.position(), null));
+          continue;
+        }
+      }
+      if (!select.distinct() && item instanceof SelectItem.Projection projection
+          && projection.expression() instanceof Expression.ColumnRef reference && reference.qualifier().isEmpty()
+          && outer.showsHere(reference.column()))
+        items.add(constantItem(projection.position(), projection.alias()));
       else
         items.add(item);
+    }
     return items;
   }
 
@@ -2667,6 +2680,12 @@ public class SelectPlanner {
     @Override
     public boolean shows(final Name column) {
       return inner.shows(column) || outer.shows(column);
+    }
+
+    @Override
+    public int starWidth(final List<Name> qualifier) {
+      final int width = inner.starWidth(qualifier);
+      return width >= 0 ? width : outer.starWidth(qualifier);
     }
 
     @Override
@@ -4097,6 +4116,27 @@ public class SelectPlanner {
     };
   }
 
+  private static SelectItem constantItem(final SourcePosition position, final Name alias) {
+    return new SelectItem.Projection(position, new Expression.IntegerLiteral(position, java.math.BigInteger.ONE), alias);
+  }
+
+  /** Whether an item of {@code FROM} has this name, so that it hides the relation of that name of a query around. */
+  private static boolean names(final List<TableReference> from, final Name relation) {
+    for (final TableReference reference : from) {
+      final Name name = switch (reference) {
+        case TableReference.Table table -> table.alias() != null ? table.alias() : table.name().get(table.name().size() - 1);
+        case TableReference.Subquery subquery -> subquery.alias();
+        case TableReference.Function function -> function.alias() != null ? function.alias() : function.call().name().get(
+            function.call().name().size() - 1);
+        case TableReference.Join join -> null;
+      };
+      if (name != null && name.value().equalsIgnoreCase(relation.value())
+          || reference instanceof TableReference.Join join && names(List.of(join.left(), join.right()), relation))
+        return true;
+    }
+    return false;
+  }
+
   /** Whether an item of a select list is a constant that is written there. */
   private static boolean isConstant(final SelectItem item) {
     return item instanceof SelectItem.Projection projection && isPlain(projection.expression())
@@ -4444,6 +4484,11 @@ public class SelectPlanner {
     @Override
     public boolean showsHere(final Name column) {
       return inputCompiler.showsHere(column);
+    }
+
+    @Override
+    public int starWidth(final List<Name> qualifier) {
+      return inputCompiler.starWidth(qualifier);
     }
 
     @Override
@@ -4988,6 +5033,11 @@ public class SelectPlanner {
     }
 
     /** The whole row of {@code to_jsonb(m)} and {@code row_to_json(m)} in a select list without grouping (fork issue #387). */
+    @Override
+    public int starWidth(final List<Name> qualifier) {
+      return base.starWidth(qualifier);
+    }
+
     @Override
     public List<Name> rowColumns(final Name relation) {
       return base.rowColumns(relation);

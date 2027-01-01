@@ -22,7 +22,10 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.query.postgresql.PostgreSQLErrors;
 import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
+import com.arcadedb.query.postgresql.eval.Parameters;
 import com.arcadedb.query.postgresql.eval.PgType;
+import com.arcadedb.query.postgresql.parser.StatementParser;
+import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
@@ -195,6 +198,46 @@ class CorrelatedExistsSubqueryTest extends TestHelper {
   @ValueSource(strings = { "SELECT * FROM b WHERE b.g = a.g LIMIT 1", "SELECT b.g, 'x', NULL, true FROM b WHERE b.g = a.g ORDER BY 1 LIMIT 1" })
   void plainItemsAreAnsweredWithALimit(final String subquery) {
     assertThat(values("SELECT x FROM a WHERE EXISTS (" + subquery + ") ORDER BY x")).containsExactly("2");
+  }
+
+  /** A star may name a table of a query around the subquery, at any level: its values are not read (fork issue #1086). */
+  @ParameterizedTest
+  @CsvSource(delimiter = ';', value = {
+      "SELECT a.* FROM b WHERE b.g = a.g; 2",
+      "SELECT public.a.* FROM b WHERE b.g = a.g; 2",
+      "SELECT a.*, b.g FROM b WHERE b.g = a.g LIMIT 1; 2",
+      "SELECT DISTINCT a.* FROM b WHERE b.g = a.g; 2",
+      "SELECT a.* FROM b; 1,2,3",
+      "SELECT 1 FROM d WHERE d.k = a.g AND EXISTS (SELECT a.* FROM b WHERE b.g = d.k); 2" })
+  void aStarMayNameATableOfTheQueryAround(final String subquery, final String expected) {
+    assertThat(values("SELECT x FROM a WHERE EXISTS (" + subquery + ") ORDER BY x")).isEqualTo(List.of(expected.split(",")));
+  }
+
+  @Test
+  void aStarMayNameATableOfAGroupingQueryAround() {
+    assertThat(values("SELECT a.g AS x FROM a GROUP BY a.g HAVING EXISTS (SELECT a.* FROM b WHERE b.g = a.g)"))
+        .containsExactly("20");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = { "SELECT nosuch.* FROM b WHERE b.g = a.g", "SELECT nosuch.* FROM b",
+      "SELECT 1 FROM b WHERE b.g = a.g AND EXISTS (SELECT nosuch.* FROM d)" })
+  void aStarOfATableThatIsNowhereIsRefused(final String subquery) {
+    final String statement = "SELECT x FROM a WHERE EXISTS (" + subquery + ") ORDER BY x";
+    assertThatThrownBy(() -> values(statement)).as(statement)
+        .satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).as(e.getMessage()).isEqualTo("42P01"));
+  }
+
+  /** Each level of aggregate subqueries inside each other is not planned twice as often as the one around it. */
+  @Test
+  void nestedAggregateSubqueriesArePlannedABoundedNumberOfTimes() {
+    String sql = "SELECT count(*) AS x FROM b";
+    for (int level = 0; level < 12; level++)
+      sql = "SELECT count(*) AS x FROM b WHERE EXISTS (" + sql + ")";
+    final SelectPlanner planner = new SelectPlanner((DatabaseInternal) database, Parameters.NONE, BuildMemory.FLOOR_CAP_BYTES);
+    planner.planQuery(StatementParser.parse(sql));
+    assertThat(planner.queriesPlanned()).isLessThan(200);
+    assertThat(values(sql)).containsExactly("1");
   }
 
   private List<String> values(final String statement) {
