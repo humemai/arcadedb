@@ -187,6 +187,16 @@ class PostgreSQLCatalogTest extends PostgresWireProtocolTestBase {
     }
   }
 
+  /** Fork issue #1100: the client is told that the table is no link table. */
+  @Test
+  void aTableWithNullableEndsIsCreatedWithANotice() throws Exception {
+    try (final Connection connection = connect(LANGUAGE_OPTION); final Statement statement = connection.createStatement()) {
+      statement.execute("CREATE TABLE pal (id int PRIMARY KEY)");
+      statement.execute("CREATE TABLE pals (source_id int REFERENCES pal, target_id int REFERENCES pal)");
+      assertThat(statement.getWarnings().getMessage()).contains("is an ordinary table, not a link table");
+    }
+  }
+
   @Test
   void getImportedKeysOfADocumentTableIsItsLink() throws Exception {
     try (final Connection connection = connect(LANGUAGE_OPTION)) {

@@ -218,6 +218,7 @@ public class PostgresNetworkExecutor extends Thread {
   static final String SQLSTATE_PROTOCOL_VIOLATION = "08P01";
   static final String SQLSTATE_PROGRAM_LIMIT_EXCEEDED = "54000";
   static final String SQLSTATE_STATEMENT_TOO_COMPLEX  = "54001";
+  private List<String> pendingNotices = List.of();
   private static final String STACK_DEPTH_EXCEEDED    = "stack depth limit exceeded";
   static final String SQLSTATE_INVALID_PARAMETER_VALUE = "22023";
   static final String SQLSTATE_FEATURE_NOT_SUPPORTED = "0A000";
@@ -1303,8 +1304,8 @@ public class PostgresNetworkExecutor extends Thread {
       // No parsed statement: a non-"sql" language (cypher/gremlin/graphql) goes straight to its own engine.
       errorQueryText = portal.query;
       errorQueryOffset = portal.queryOffset;
-      final ResultSet engineAnswer = database.command(portal.language, toEngineText(portal.language, portal.query),
-          server.getConfiguration(), getParams(portal));
+      final ResultSet engineAnswer = keepNotices(database.command(portal.language, toEngineText(portal.language, portal.query),
+          server.getConfiguration(), getParams(portal)));
       // The postgresql language says what its columns are and whether the statement answers with a tag alone (fork issue #12)
       final PostgresLanguageAnswer languageAnswer = PostgresLanguageAnswer.of(engineAnswer, database);
       if (engineAnswer instanceof PostgreSQLResultSet answered && answered.isForwarded())
@@ -2250,8 +2251,8 @@ public class PostgresNetworkExecutor extends Thread {
               // a DROP TABLE of the language in a message of several statements is set aside until the message ends (fork #339)
               if (PostgresQueryLanguages.POSTGRESQL.equals(query.language) && database.isTransactionActive())
                 PostgreSQLQueryEngine.statementOfMessage(database, multiStatementQuery && !explicitTransactionStarted);
-              final ResultSet engineAnswer = database.command(query.language, toEngineText(query.language, query.query),
-                  server.getConfiguration());
+              final ResultSet engineAnswer = keepNotices(database.command(query.language, toEngineText(query.language, query.query),
+                  server.getConfiguration()));
               languageAnswer = PostgresLanguageAnswer.of(engineAnswer, database);
               resultSet = languageAnswer != null ? languageAnswer.rows() : engineAnswer;
             }
@@ -8299,12 +8300,22 @@ public class PostgresNetworkExecutor extends Thread {
     writeMessage("command complete", () -> writeString(tag), 'C', 4 + tag.length() + 1);
   }
 
+  /** Keeps the notices of an answer of the {@code postgresql} language until its CommandComplete is written. */
+  private ResultSet keepNotices(final ResultSet answer) {
+    if (answer instanceof PostgreSQLResultSet answered && !answered.notices().isEmpty())
+      pendingNotices = answered.notices();
+    return answer;
+  }
+
   /**
    * Sends the warnings the statement raised, each as a NoticeResponse of the severity {@code WARNING} and the SQLSTATE
    * {@code 01000}, before its CommandComplete or its ErrorResponse (fork issue #422): the unlock of an advisory lock that the
    * session does not hold.
    */
   private void writeWarnings() {
+    final List<String> notices = pendingNotices;
+    pendingNotices = List.of();
+    notices.forEach(this::writeNotice);
     final List<String> warnings = advisoryLocks != null ? advisoryLocks.takeWarnings() : null;
     if (warnings == null)
       return;

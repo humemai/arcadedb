@@ -305,8 +305,12 @@ public final class CreateTablePlan {
       }
 
     // foreign keys over source_id and over target_id declare a link table; every other one is a key the engine checks
-    final boolean linkTable = ENDS.stream()
+    final boolean bothEnds = ENDS.stream()
         .allMatch(end -> foreignKeys.stream().anyMatch(key -> key.columns().equals(List.of(end))));
+    // a relationship cannot miss an end: with a nullable one the table is an ordinary table with its two foreign keys (fork issue
+    // #1100). An end that refers to a record id is no ordinary foreign key, so that form stays a link table, and is refused
+    final List<String> nullableEnds = !bothEnds ? List.of() : ENDS.stream().filter(end -> !columns.get(end).notNull).toList();
+    final boolean linkTable = bothEnds && (nullableEnds.isEmpty() || refersToRecordId(foreignKeys));
     final List<ForeignKey> endKeys = linkTable ?
         foreignKeys.stream().filter(key -> key.columns().size() == 1 && ENDS.contains(key.columns().get(0))).toList() :
         List.of();
@@ -371,6 +375,10 @@ public final class CreateTablePlan {
       type.setCustomValue(AlterTablePlan.NOT_NULL_NAMES_KEY, new JSONArray(List.copyOf(notNull.keySet())).toString());
       type.setCustomValue(AlterTablePlan.NOT_NULL_COLUMNS_KEY, new JSONObject(notNull).toString());
     }
+    if (bothEnds && !linkTable)
+      return answer("CREATE TABLE " + table).withNotices(List.of("table \"" + table + "\" is an ordinary table, not a link table,"
+          + " because " + String.join(" and ", nullableEnds) + (nullableEnds.size() == 1 ? " is" : " are")
+          + " nullable: declare source_id and target_id NOT NULL to make it a link table"));
     return answer("CREATE TABLE " + table);
   }
 
@@ -912,6 +920,27 @@ public final class CreateTablePlan {
           "leave ON UPDATE out, or write ON UPDATE CASCADE", reference.position());
     };
     return new End(referenced.name(), column.name(), onDelete, onUpdate);
+  }
+
+  /** Whether an end refers to the record id of its table. */
+  private boolean refersToRecordId(final List<ForeignKey> foreignKeys) {
+    for (final ForeignKey key : foreignKeys) {
+      if (key.columns().size() != 1 || !ENDS.contains(key.columns().getFirst()))
+        continue;
+      final CreateTableStatement.Reference reference = key.reference();
+      final Table referenced = catalog.findTable(identifier(reference.table().getLast()));
+      if (referenced == null)
+        continue;
+      final List<Column> found = new ArrayList<>();
+      if (reference.columns().isEmpty()) {
+        if (referenced.primaryKey() != null)
+          referenced.primaryKey().columns().forEach(name -> found.add(referenced.findColumn(Identifier.quoted(name))));
+      } else
+        reference.columns().forEach(name -> found.add(referenced.findColumn(identifier(name))));
+      if (found.stream().anyMatch(column -> column != null && column.kind() == Column.Kind.IDENTITY))
+        return true;
+    }
+    return false;
   }
 
   /** The one column that a foreign key refers to: the one written, else the primary key of the table. */
