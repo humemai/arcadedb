@@ -242,6 +242,18 @@ class CreateIndexTest extends TestHelper {
     });
   }
 
+  /** Fork issue #1103: the refusal names the statement that does make the column unique, and that statement runs. */
+  @Test
+  void aUniqueIndexOverAnIndexedColumnPointsToTheConstraint() {
+    run("CREATE TABLE users (id integer PRIMARY KEY)");
+    run("CREATE TABLE profile (id integer PRIMARY KEY, user_id integer REFERENCES users (id))");
+    assertThatThrownBy(() -> run("CREATE UNIQUE INDEX ON profile (user_id)")).isInstanceOfSatisfying(
+        PostgreSQLFeatureNotSupportedException.class,
+        e -> assertThat(e.getHint()).contains("ALTER TABLE name ADD CONSTRAINT name_key UNIQUE (column)"));
+    run("ALTER TABLE profile ADD CONSTRAINT profile_user_key UNIQUE (user_id)");
+    assertThat(database.getSchema().getType("profile").getPolymorphicIndexByProperties("user_id").isUnique()).isTrue();
+  }
+
   /** Forms that build the same index (fork issue #380), {@link CreateIndexOptionsTest} has the rest. */
   @ParameterizedTest
   @ValueSource(strings = { "CREATE INDEX ON person (id DESC)", "CREATE INDEX ON person (id) WHERE id > 1",
