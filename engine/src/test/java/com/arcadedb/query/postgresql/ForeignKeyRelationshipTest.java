@@ -386,6 +386,23 @@ class ForeignKeyRelationshipTest extends TestHelper {
   }
 
   @Test
+  void aConstraintReplacedBehindASavepoint() {
+    tables("");
+    database.begin();
+    database.command("postgresql", "SAVEPOINT s").close();
+    database.command("postgresql", "ALTER TABLE orders DROP CONSTRAINT orders_person_id_fkey").close();
+    database.command("postgresql", "ROLLBACK TO SAVEPOINT s").close();
+    database.commit();
+    assertThat(links()).containsExactly("10>Ada");
+    database.begin();
+    database.command("postgresql", "SAVEPOINT s").close();
+    database.command("postgresql", "ALTER TABLE orders DROP CONSTRAINT orders_person_id_fkey").close();
+    database.commit();
+    assertThat(links()).isEmpty();
+    assertThat(database.countType("person_id", false)).isZero();
+  }
+
+  @Test
   void theSettingIsReadAtTheDeclaration() {
     ((DatabaseInternal) database).getConfiguration().setValue(GlobalConfiguration.POSTGRESQL_FOREIGN_KEY_RELATIONSHIPS, false);
     tables("");

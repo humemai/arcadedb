@@ -173,18 +173,14 @@ public final class ForeignKeyRelationships {
   }
 
   /**
-   * Drops the edge type of a column that no key uses. Within a transaction, only once it has committed: a rollback, or a rollback to a
-   * savepoint, brings the constraint back, and a dropped file cannot be taken back.
+   * Drops the edge type of a column that no key uses. Behind a savepoint it stays, empty and hidden, for the next key of the column: a
+   * rollback to the savepoint brings the constraint back, and it cannot take back a dropped file.
    */
   private static void dropUnused(final DatabaseInternal database, final String column, final String dropping) {
     final TransactionContext tx = database.getTransactionIfExists();
-    if (tx != null && tx.isActive())
-      tx.addAfterCommitCallback(() -> maintain(database, () -> drop(database.getSchema(), column, null)));
-    else
-      drop(database.getSchema(), column, dropping);
-  }
-
-  private static void drop(final Schema schema, final String column, final String dropping) {
+    if (tx != null && tx.isActive() && tx.hasSavepoints())
+      return;
+    final Schema schema = database.getSchema();
     if (schema.existsType(column) && isManaged(schema.getType(column)) && !isUsed(schema, column, dropping))
       schema.dropType(column);
   }
