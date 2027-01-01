@@ -20,6 +20,7 @@ package com.arcadedb.query.postgresql;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.query.postgresql.catalog.CatalogOids;
 import com.arcadedb.query.postgresql.catalog.DeclaredIndexes;
 import com.arcadedb.query.postgresql.catalog.DroppedIndexes;
@@ -396,6 +397,53 @@ class DropIndexInTransactionTest extends TestHelper {
     run("INSERT INTO l VALUES (1, 1)");
     run("ROLLBACK");
     run("INSERT INTO l VALUES (1, 1)");
+  }
+
+  @Test
+  void aConstraintIsNotBackedByADroppedIndexOfASupertype() {
+    run("CREATE TABLE child (x int)");
+    database.command("sql", "ALTER TYPE child SUPERTYPE +t").close();
+    run("BEGIN");
+    run("DROP INDEX t_b");
+    assertState("ALTER TABLE child ADD CONSTRAINT child_b UNIQUE (b)", "0A000");
+    run("ROLLBACK");
+  }
+
+  @Test
+  void theIndexOfAUniqueLinkTableIsRefusedAtTheDrop() {
+    run("CREATE TABLE l (source_id int NOT NULL REFERENCES t (b) ON DELETE CASCADE,"
+        + " target_id int NOT NULL REFERENCES t (b) ON DELETE CASCADE, UNIQUE (source_id, target_id))");
+    run("BEGIN");
+    assertState("DROP INDEX \"l[@out,@in]\"", "2BP01");
+    run("ROLLBACK");
+    // a name that CREATE INDEX gave to it goes, and the index stays
+    run("CREATE INDEX l_ends ON l (source_id, target_id)");
+    run("BEGIN");
+    run("DROP INDEX l_ends");
+    run("COMMIT");
+    assertThat(database.getSchema().existsIndex("l[@out,@in]")).isTrue();
+    assertThat(DeclaredIndexes.of(database.getSchema().getType("l"))).isEmpty();
+    assertState("DROP INDEX \"l[@out,@in]\"", "2BP01");
+  }
+
+  @Test
+  void theTableIsHeldUntilTheIndexIsDropped() {
+    run("BEGIN");
+    run("DROP INDEX t_a");
+    // a commit of a caller that holds the database lock returns before the index is dropped
+    ((DatabaseInternal) database).executeInReadLock(() -> {
+      database.commit();
+      return null;
+    });
+    // and a transaction does not run what is owed
+    database.begin();
+    try {
+      assertState("ALTER TABLE t ADD CONSTRAINT uq_a UNIQUE (a)", "55P03");
+    } finally {
+      database.rollback();
+    }
+    run("ALTER TABLE t ADD CONSTRAINT uq_a UNIQUE (a)");
+    assertThat(indexNames()).containsExactly("t_b", "t_pkey", "uq_a");
   }
 
   private String indexOn(final String column) {

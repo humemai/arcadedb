@@ -901,7 +901,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       Set<DocumentType> restoring = null;
       if (committed)
         for (final Change change : changes)
-          if (change.finish() instanceof UndoFailedAlter) {
+          if (change.finish() instanceof UndoFailedAlter || change.finish() instanceof DropPlan.Finish) {
             if (restoring == null)
               restoring = Collections.newSetFromMap(new IdentityHashMap<>());
             restoring.add(change.table());
@@ -910,8 +910,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       for (final Change change : changes) {
         final Runnable work = committed ? change.finish() : change.back() instanceof ToSavepoint ? null : change.back();
         if (committed && work instanceof Release release && release.name() instanceof PendingIndex pending) {
-          // A committed index needs no take-back. Only a failed ALTER can still restore this table's
-          // declarations on commit. Release its holds after the last such undo, including on a retry.
+          // A committed index needs no take-back. Only a failed ALTER can still restore this table's declarations on
+          // commit, and a DROP INDEX has yet to drop. Release its holds after the last such step, including on a retry.
           if (restoring != null && restoring.contains(pending.table())) {
             if (afterRestore == null)
               afterRestore = new ArrayDeque<>();
@@ -1389,7 +1389,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
           throw e;
         }
         plan.takeBack().forEach(back -> owed().add(Change.takenBackBy(plan.indexedTable(), back)));
-        plan.finish().forEach(finish -> owed().add(new Change(null, finish, plan.indexedTable(), false, false)));
+        plan.finish().forEach(finish -> owed().add(new Change(null, finish, finish.table(), false, false)));
         plan.setAside().forEach((hidden, name) -> {
           final Owed owed = owed();
           owed.add(new Change(() -> TablesSetAside.putBack(database, hidden, name),

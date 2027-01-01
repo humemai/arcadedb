@@ -44,6 +44,7 @@ import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.ForeignKey;
+import com.arcadedb.schema.LocalEdgeType;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.TypeNameDependant;
 import com.arcadedb.security.SecurityDatabaseUser;
@@ -83,6 +84,14 @@ public final class DropPlan {
   private record Dependency(DocumentType declaring, ForeignKey key) {
   }
 
+  /** What is left of a drop for the commit, which holds the indexes of the table until it is done. */
+  public record Finish(DocumentType table, Runnable work) implements Runnable {
+    @Override
+    public void run() {
+      work.run();
+    }
+  }
+
   /** One name that {@code DROP INDEX} drops: the type of the index, and whether {@code CREATE INDEX} gave the name. */
   private record Found(DocumentType type, String name, DeclaredIndexes.Index declared) {
   }
@@ -118,14 +127,14 @@ public final class DropPlan {
 
   /** What takes back a {@code DROP INDEX} that is set aside, and what is left of it for the commit. */
   private final List<Runnable> takeBack = new ArrayList<>();
-  private final List<Runnable> finish   = new ArrayList<>();
+  private final List<Finish>   finish   = new ArrayList<>();
   private       DocumentType   indexedTable;
 
   public List<Runnable> takeBack() {
     return takeBack;
   }
 
-  public List<Runnable> finish() {
+  public List<Finish> finish() {
     return finish;
   }
 
@@ -524,6 +533,12 @@ public final class DropPlan {
       final boolean ofKey = !partial && definition != null && (definition.primaryKey() != null
           && definition.primaryKey().columns().equals(properties)
           || definition.uniqueKeys().stream().anyMatch(key -> key.columns().equals(properties)));
+      // the engine refuses to drop the index of a UNIQUE edge type, which a drop at the commit would learn too late
+      if (type instanceof EdgeType edge && edge.isUnique() && index.getName().equals(LocalEdgeType.uniqueIndexName(type.getName()))) {
+        if (each.declared() == null)
+          throw keyIndex(each.name(), type.getName(), type);
+        continue;
+      }
       if (each.declared() == null) {
         if (definition == null)
           throw refused("DROP INDEX of an index of a type that CREATE TABLE of this language did not make",
@@ -610,13 +625,14 @@ public final class DropPlan {
           final DroppedIndexes.Mark mark = DroppedIndexes.name(database);
           takeBack.add(mark);
           DeclaredIndexes.hide(type, name, mark.token());
-          finish.add(() -> dropName(committed, type, mark));
+          finish.add(new Finish(type, () -> dropName(committed, type, mark)));
         }
       }
       for (final String name : engine) {
-        final DroppedIndexes.Mark mark = DroppedIndexes.index(database, (TypeIndex) database.getSchema().getIndexByName(name));
+        final TypeIndex index = (TypeIndex) database.getSchema().getIndexByName(name);
+        final DroppedIndexes.Mark mark = DroppedIndexes.index(database, index);
         takeBack.add(mark);
-        finish.add(() -> dropPending(committed, mark));
+        finish.add(new Finish(index.getDocumentType(), () -> dropPending(committed, mark)));
       }
       if (names.size() == 1)
         indexedTable = names.keySet().iterator().next();

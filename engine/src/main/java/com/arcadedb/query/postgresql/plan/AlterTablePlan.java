@@ -2435,6 +2435,10 @@ public final class AlterTablePlan {
       // a key that takes the place of an index that the block dropped keeps it, or makes its own
       if (existing.getTypeName().equals(typeName))
         takeOverDropped(typeName, existing);
+      // the commit of the block drops it, and does not look for the keys of the tables below
+      else if (DroppedIndexes.hides(existing))
+        throw refused("A key over columns whose index the type " + existing.getTypeName()
+            + " passes down, and this transaction block dropped,", statement.position(), "COMMIT the DROP INDEX first");
       if (existing.isUnique())
         return;
       if (!existing.getTypeName().equals(typeName))
