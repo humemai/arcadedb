@@ -94,6 +94,7 @@ import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
@@ -1685,6 +1686,7 @@ public final class TableSource implements RelationSource {
     double inverses = 0;
     int keys = 0;
     final StatementGuard guard = StatementGuard.current();
+    final Map<List<Object>, Long> counted = new HashMap<>();
     try {
       // in the try: an index that another transaction drops meanwhile fails here, also one that is not asked for
       TypeIndex index = null;
@@ -1719,7 +1721,8 @@ public final class TableSource implements RelationSource {
           if (!complete)
             continue;
           guard.check();
-          final long rows = index.estimateRange(key, true, key, true);
+          final TypeIndex counting = index;
+          final long rows = counted.computeIfAbsent(Arrays.asList(key), same -> counting.estimateRange(key, true, key, true));
           if (rows < 0)
             return -1;
           if (rows > 0) {
@@ -1991,7 +1994,8 @@ public final class TableSource implements RelationSource {
         // a text in a date or a timestamp may be a word like 'today', which the clock of the statement gives
         if (stored[i] instanceof String && (types[i] == PgType.DATE || types[i] == PgType.TIMESTAMP))
           return false;
-        into[i] = Casts.fromColumn(stored[i], catalogColumns.get(i).type(), types[i]);
+        // pads a char; the record is only needed for jsonb, which is not tested here
+        into[i] = Casts.fromColumn(catalogColumns.get(i).fromStored(null, stored[i]), catalogColumns.get(i).type(), types[i]);
       }
       return true;
     } catch (final RuntimeException e) {

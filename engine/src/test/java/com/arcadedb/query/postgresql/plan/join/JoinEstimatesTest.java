@@ -104,6 +104,9 @@ class JoinEstimatesTest extends TestHelper {
     final JoinSource padded = join(select + "d.code = 'c3'");
     assertThat(((FilteredSource) ((JoinSource) padded.left()).left()).estimatedRows()).isEqualTo(1);
     assertThat(rows(select + "d.code = 'c3'")).containsExactly("[6000, 3, d3]");
+    // and padded to its declared width, as when it is read
+    final JoinSource width = join(select + "octet_length(d.code) = 8");
+    assertThat(((FilteredSource) ((JoinSource) width.left()).left()).estimatedRows()).isGreaterThan(20);
     // no large table, or one that is read by a lookup: a guess
     final JoinSource small = join("SELECT 1 FROM d, o WHERE d.id = o.n AND d.name = 'd3'");
     assertThat(((FilteredSource) small.left()).estimatedRows()).isEqualTo(6);

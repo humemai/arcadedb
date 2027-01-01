@@ -289,6 +289,12 @@ public final class JoinPlanner {
    */
   static final long UNSAMPLED_ROWS_PER_KEY = 1024;
 
+  /**
+   * A key with more rows than this is looked up too: a hash join keeps all rows of one key in memory at once, which can be more than
+   * it may hold, and a lookup keeps none.
+   */
+  static final long MOST_BUILT_ROWS_PER_KEY = 100_000;
+
   /** A key with no more rows than this is looked up as a unique one is: its few rows are often beside each other. */
   static final long FEW_ROWS_PER_KEY = 8;
 
@@ -1803,7 +1809,7 @@ public final class JoinPlanner {
       return false;
     final double rows = tables.rowsPerKey()
         .computeIfAbsent(List.of(table.table().name(), table.only(), names), key -> table.sampledRowsPerKey(columns));
-    return rows > Math.max(each, FEW_ROWS_PER_KEY);
+    return rows > Math.max(each, FEW_ROWS_PER_KEY) && rows <= MOST_BUILT_ROWS_PER_KEY;
   }
 
   /** {@link #widest} for a key of the join after the columns that the table is looked up by already. */
