@@ -210,6 +210,8 @@ public class SelectPlanner {
     final Map<JoinPlanner.Sampled, Double>               shares     = new HashMap<>();
     /** The shares of a table that its index lookups find, all from samples: {@link #shares} has guesses too. */
     final Map<JoinPlanner.Sampled, Double>               lookupShares = new HashMap<>();
+    /** The rows per key of the index lookups of joins, from samples (fork issue #1095). */
+    final Map<List<Object>, Double>                      rowsPerKey = new HashMap<>();
     /** What planning a subquery told, which is so wherever it is compiled again (fork issues #796 and #830). */
     private final Map<Statement, Planned<Learned>>       learned    = new IdentityHashMap<>();
     /** The keys of {@link #learned} in the order in which they were learned, for {@link SelectPlanner#thrownAway}. */
@@ -471,6 +473,11 @@ public class SelectPlanner {
       @Override
       public Map<JoinPlanner.Sampled, Double> shares() {
         return reads.shares;
+      }
+
+      @Override
+      public Map<List<Object>, Double> rowsPerKey() {
+        return reads.rowsPerKey;
       }
 
       @Override

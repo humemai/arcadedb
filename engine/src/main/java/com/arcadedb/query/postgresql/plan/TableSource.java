@@ -1641,6 +1641,80 @@ public final class TableSource implements RelationSource {
     return read == 0 ? -1 : (kept + 0.5) / (read + 1);
   }
 
+  /** The keys of the sample of {@link #sampledRowsPerKey}. */
+  static final int SAMPLED_KEYS = 32;
+
+  /**
+   * How many rows of the table have one value of these columns, the first ones of an index: the keys of the first records of some
+   * pages spread over the table, each counted in the index without reading the records that have it (fork issue #1095). A record is
+   * more likely to have a key that many rows have, so the harmonic mean is taken, which gives the rows of the table over its
+   * different keys. Below 0 when that cannot be told here, as for {@link #sampledShare}.
+   */
+  public double sampledRowsPerKey(final List<Column> columns) {
+    final TransactionContext transaction = ((DatabaseInternal) database).getTransactionIfExists();
+    if (table.documentType() instanceof TimeSeriesType || transaction != null && transaction.isRepeatableRead())
+      return -1;
+    TypeIndex index = null;
+    for (final TypeIndex candidate : table.documentType().getAllIndexes(false)) {
+      final List<String> names = candidate.getPropertyNames();
+      boolean starts = candidate.getType() == Schema.INDEX_TYPE.LSM_TREE && names.size() >= columns.size();
+      for (int i = 0; starts && i < columns.size(); i++)
+        starts = names.get(i).equals(columns.get(i).property());
+      if (starts && (index == null || names.size() < index.getPropertyNames().size()))
+        index = candidate;
+    }
+    if (index == null)
+      return -1;
+    final List<LocalBucket> buckets = new ArrayList<>();
+    long pages = 0;
+    for (final Bucket bucket : table.documentType().getBuckets(!only)) {
+      if (!(bucket instanceof LocalBucket stored) || hasReadListeners(bucket) || hasWrittenTo(bucket.getFileId()))
+        return -1;
+      buckets.add(stored);
+      pages += stored.getTotalPages();
+    }
+    final int wanted = (int) Math.min(SAMPLED_KEYS, pages);
+    // a table of few pages gives several keys for each of them
+    final int inPage = wanted == 0 ? 0 : (SAMPLED_KEYS + wanted - 1) / wanted;
+    double inverses = 0;
+    int keys = 0;
+    try {
+      long before = 0;
+      int bucket = 0;
+      for (int i = 0; i < wanted; i++) {
+        final long page = (2L * i + 1) * pages / (2L * wanted);
+        while (page - before >= buckets.get(bucket).getTotalPages())
+          before += buckets.get(bucket++).getTotalPages();
+        // by position: an iterator over a page reads a batch of all its records at once
+        final long first = (page - before) * buckets.get(bucket).getMaxRecordsInPage();
+        final long[] positions = new long[inPage];
+        for (int n = 0; n < inPage; n++)
+          positions[n] = first + n;
+        final Iterator<Record> records = buckets.get(bucket).iterator(positions, 0, inPage);
+        while (records.hasNext()) {
+          final Document record = (Document) records.next();
+          final Object[] key = new Object[columns.size()];
+          boolean complete = true;
+          for (int k = 0; complete && k < key.length; k++)
+            complete = (key[k] = record.get(columns.get(k).property())) != null;
+          if (!complete)
+            continue;
+          final long rows = index.estimateRange(key, true, key, true);
+          if (rows < 0)
+            return -1;
+          if (rows > 0) {
+            inverses += 1.0 / rows;
+            ++keys;
+          }
+        }
+      }
+    } catch (final RuntimeException e) {
+      // the statement meets the same, and says so: this is an estimate
+      return -1;
+    }
+    return keys == 0 ? -1 : keys / inverses;
+  }
+
   /** How many workers a parallel scan of the table would have, 1 for none. */
   private int workers() {
     return ParallelRecordScan.plannedWorkers(newContext(), table.documentType().getBucketIds(!only));
