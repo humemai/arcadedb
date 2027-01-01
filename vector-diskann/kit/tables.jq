@@ -67,6 +67,7 @@ def gb: . / 1e9;
 | (if ($bad | length) > 0 then "Left out, not valid: " + ($bad | join(", ")) + "\n" else empty end),
   ($use | map(select(.verdict.throttled == true) | .meta.label) | if length > 0 then "Times left out (thermal throttling over 5%): " + join(", ") + "\n" else empty end),
   ($short[] | "**\(.arm) never reaches \($wanted["\(.rep)/\(.point)"] | sig)** (build r\(.rep): \(.value | sig)). Its pair is not at equal recall.\n"),
+  ([ $use[] | .meta.label as $label | .lines[] | select(.phase == "limit") | "**\(.arm): \(.what)** (\($label), step \(.step)). This is the arm's result.\n" ] | unique[]),
   (if ($targets | length) > 0 then
       "\n## Targets (rescoring off)\n", table(["build", "pair", "ceilings at any effort", "target recall@10"]),
       ($targets[] | row(["r\(.rep)", .point, (.ceilings | to_entries | map("\(.key) \(.value | sig)") | join(", ")), (.recall | sig)])), ""
@@ -93,6 +94,6 @@ def gb: . / 1e9;
             ([ $by[0][] | . as $x | $by[1][] | select(.rep == $x.rep) | select($x.value != 0) | .value / $x.value ]) as $q
             | row([$metric, ($v[0] | spread), ($v[1] | spread), $each[0], $each[1], ($q | spread)])
           else row([$metric, ($v[0] | spread), $each[0]]) end ) ),
-  ( $records | map(select(.group == "leastbuild" or .group == "leastsearch")) | if length == 0 then empty else
+  ( $records | map(select(.group == "leastbuild" or .group == "leastsearch" or .group == "leastsearchcache")) | if length == 0 then empty else
       "\n## Smallest heap (one bisection per arm, n=1)\n", table(["arm", "figure", "value"]),
       (sort_by([.metric, .arm])[] | row([.arm, .metric, (.value | sig)])) end )
