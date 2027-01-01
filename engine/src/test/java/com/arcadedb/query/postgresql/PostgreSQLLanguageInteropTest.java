@@ -442,10 +442,7 @@ class PostgreSQLLanguageInteropTest extends TestHelper {
           : "SELECT id FROM item ORDER BY id", "id")).as(language).containsExactly(expected);
   }
 
-  // KNOWN WRONG ANSWERS
-
   @Test
-  @Disabled("humemai/arcadedb#1105: a postgresql statement reports the foreign key that an earlier sql statement broke")
   void aStatementDoesNotReportTheViolationOfAnEarlierStatementOfAnotherLanguage() {
     write(POSTGRESQL, "CREATE TABLE parent (id integer PRIMARY KEY)");
     write(POSTGRESQL, "CREATE TABLE child (id integer PRIMARY KEY, pid integer REFERENCES parent (id))");
@@ -455,6 +452,8 @@ class PostgreSQLLanguageInteropTest extends TestHelper {
     try {
       write(SQL, "INSERT INTO child SET id = 1, pid = 7");
       write(POSTGRESQL, "INSERT INTO other VALUES (1)");
+      write(POSTGRESQL, "WITH added AS (INSERT INTO other VALUES (2) RETURNING id) SELECT id FROM added");
+      write(POSTGRESQL, "TRUNCATE other");
       // the violation is still pending: the commit is what reports it
       assertRefused(database::commit, "violates foreign key constraint");
     } finally {
@@ -465,6 +464,24 @@ class PostgreSQLLanguageInteropTest extends TestHelper {
     assertThat(lines(POSTGRESQL, "SELECT id FROM child", "id")).isEmpty();
     assertThat(lines(POSTGRESQL, "SELECT id FROM other", "id")).isEmpty();
   }
+
+  @Test
+  void anActionOwedByAnEarlierStatementDoesNotReachRowsWrittenLater() {
+    write(POSTGRESQL, "CREATE TABLE parent (id integer PRIMARY KEY)");
+    write(POSTGRESQL, "CREATE TABLE child (id integer PRIMARY KEY, pid integer REFERENCES parent (id) ON UPDATE CASCADE)");
+    write(POSTGRESQL, "INSERT INTO parent VALUES (1)");
+    write(POSTGRESQL, "INSERT INTO child VALUES (1, 1)");
+
+    database.transaction(() -> {
+      write(SQL, "UPDATE parent SET id = 2 WHERE id = 1");
+      write(POSTGRESQL, "INSERT INTO parent VALUES (1)");
+      write(POSTGRESQL, "INSERT INTO child VALUES (2, 1)");
+    });
+
+    assertThat(lines(POSTGRESQL, "SELECT id, pid FROM child ORDER BY id", "id", "pid")).containsExactly("1|2", "2|1");
+  }
+
+  // KNOWN WRONG ANSWERS
 
   @Test
   @Disabled("humemai/arcadedb#1106: sql and openCypher cut 1.7 to 1 and take 5 for a boolean; PostgreSQL gives 2 and refuses")

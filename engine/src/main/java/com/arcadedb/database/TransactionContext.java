@@ -7558,6 +7558,13 @@ public class TransactionContext implements Transaction {
         || updatedRecords != null && updatedRecords.keySet().stream().anyMatch(rid -> rid.bucketId == fileId);
   }
 
+  /** Called before a statement of the {@code postgresql} language writes, see {@code ForeignKeyChecks#holdEarlierChecks}. */
+  public void holdEarlierForeignKeyChecks() {
+    final ForeignKeyChecks checks = indexChanges.getForeignKeyChecks();
+    if (checks != null && status == STATUS.BEGUN)
+      checks.holdEarlierChecks();
+  }
+
   /**
    * Runs the referential actions of the foreign keys for what was written since the last call, and checks it, as PostgreSQL does at
    * the end of a statement (fork issue #228). The commit does the same for what no call has checked.
