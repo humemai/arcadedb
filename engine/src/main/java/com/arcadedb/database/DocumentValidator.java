@@ -1195,7 +1195,13 @@ public class DocumentValidator {
         throwValidationException(document.getType(), p, ValidationException.Kind.NOT_NULL, "cannot be null, record: " + document);
     }
 
-    final Object fieldValue = document.get(p.getName());
+    Object fieldValue = document.get(p.getName());
+
+    // The record's own array, changed in place: rounded before the indexes are given the value
+    if (p.getEncoding() != null && fieldValue instanceof float[] && !isExactInFloat16(fieldValue)) {
+      document.set(p.getName(), fieldValue);
+      fieldValue = document.get(p.getName());
+    }
 
     if (fieldValue != null) {
       final Pattern regexp = regexpPatternOrRefuse(document, p);

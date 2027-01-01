@@ -82,6 +82,26 @@ class Float16EncodingTest extends TestHelper {
     }
   }
 
+  /** An index must be given what the record stores, also when the caller changed the record's own array before saving. */
+  @Test
+  void anArrayChangedInPlaceIsRoundedBeforeItIsSaved() {
+    createType("Doc", true);
+    final RID[] rid = new RID[1];
+    database.transaction(() -> {
+      final MutableDocument doc = database.newDocument("Doc").set("v", new float[] { 1f, 2f });
+      ((float[]) doc.get("v"))[0] = 1.1f;
+      rid[0] = doc.save().getIdentity();
+      assertThat((float[]) doc.get("v")).as("after the create").containsExactly(rounded(1.1f, 2f));
+    });
+    database.transaction(() -> {
+      final MutableDocument doc = rid[0].asDocument().modify();
+      ((float[]) doc.get("v"))[1] = 2.2f;
+      doc.save();
+      assertThat((float[]) doc.get("v")).as("after the update").containsExactly(rounded(1.1f, 2.2f));
+    });
+    assertThat(vector(rid[0])).containsExactly(rounded(1.1f, 2.2f));
+  }
+
   @Test
   void anElementWrittenInPlaceIsRounded() {
     createType("Doc", true);
