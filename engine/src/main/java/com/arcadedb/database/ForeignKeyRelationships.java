@@ -42,7 +42,7 @@ import java.util.Set;
 
 /**
  * The relationships of the foreign keys of one column (fork issue #1137). A key with {@link ForeignKey#relationship()} also exists as
- * lightweight edges of the edge type named after its column, from the referring vertex to the referenced one, so that openCypher can
+ * edges of the edge type named after its column, from the referring vertex to the referenced one, so that openCypher can
  * follow it. The column is the truth: the engine brings the edges of a row in step with it after every write of the row and of the
  * referenced key, in the same transaction, so a rollback takes both back.
  * <p>
@@ -71,7 +71,7 @@ public final class ForeignKeyRelationships {
   public static void checkDirectWrite(final DocumentType type) {
     if (isManaged(type) && MAINTAINING.get() == null)
       throw new SchemaException("The relationship '" + type.getName() + "' follows the foreign key column '" + type.getName()
-          + "': it cannot be created or deleted directly, change the column instead");
+          + "': it cannot be created, changed, or deleted directly, change the column instead");
   }
 
   /** Refuses the drop of an edge type that a foreign key still maintains. */
@@ -136,7 +136,7 @@ public final class ForeignKeyRelationships {
       final Schema schema = database.getSchema();
       for (final String column : now)
         if (!schema.existsType(column)) {
-          final EdgeType type = schema.buildEdgeType().withName(column).withLightweight(true).create();
+          final EdgeType type = schema.buildEdgeType().withName(column).create();
           type.setCustomValue(CUSTOM_KEY, true);
         }
       syncAll(database, typeName, changed);
@@ -220,35 +220,65 @@ public final class ForeignKeyRelationships {
 
   private static void sync(final DatabaseInternal database, final Vertex row, final Set<String> columns) {
     final RID rid = row.getIdentity();
-    final Map<String, List<RID>> wanted = new LinkedHashMap<>();
+    final Schema schema = database.getSchema();
+    final Map<String, List<ForeignKeys.Resolved>> keys = new LinkedHashMap<>();
     for (final String column : columns)
-      wanted.put(column, new ArrayList<>(1));
-    for (final ForeignKeys.Resolved key : database.getSchema().getEmbedded().getForeignKeys().relationshipsOf(row.getType())) {
-      final String column = key.key().columns().getFirst();
-      final List<RID> targets = wanted.computeIfAbsent(column, name -> new ArrayList<>(1));
-      final Object value = row.get(column);
-      if (value == null)
+      keys.put(column, new ArrayList<>(1));
+    for (final ForeignKeys.Resolved key : schema.getEmbedded().getForeignKeys().relationshipsOf(row.getType()))
+      keys.computeIfAbsent(key.key().columns().getFirst(), name -> new ArrayList<>(1)).add(key);
+
+    for (final Map.Entry<String, List<ForeignKeys.Resolved>> each : keys.entrySet()) {
+      final String column = each.getKey();
+      if (!schema.existsType(column) || !isManaged(schema.getType(column)))
         continue;
-      final List<RID> found = find(database, key.referencedIndex(), new Object[] { value });
-      if (!found.isEmpty() && load(database, found.getFirst()) != null)
-        targets.add(found.getFirst());
-    }
-    for (final Map.Entry<String, List<RID>> each : wanted.entrySet()) {
-      final Schema schema = database.getSchema();
-      if (!schema.existsType(each.getKey()) || !isManaged(schema.getType(each.getKey())))
-        continue;
-      final List<RID> missing = each.getValue();
       // the row again: a relationship added or removed before can have changed the head of its lists
-      final Vertex current = load(database, rid);
-      final List<Edge> extra = new ArrayList<>(1);
-      for (final Edge edge : list(current.getEdges(Vertex.DIRECTION.OUT, each.getKey())))
-        if (!missing.remove(edge.getIn()))
-          extra.add(edge);
+      final List<Edge> extra = list(load(database, rid).getEdges(Vertex.DIRECTION.OUT, column));
+      final List<Vertex> missing = new ArrayList<>(1);
+      for (final ForeignKeys.Resolved key : each.getValue()) {
+        final Object value = load(database, rid).get(column);
+        if (value == null)
+          continue;
+        // a relationship that is right already is kept without looking the key up
+        if (!keep(database, extra, key, value)) {
+          final Vertex target = lookup(database, key, value);
+          if (target != null)
+            missing.add(target);
+        }
+      }
       for (final Edge edge : extra)
         edge.delete();
-      for (final RID target : missing)
-        load(database, rid).newEdge(each.getKey(), load(database, target));
+      for (final Vertex target : missing)
+        load(database, rid).newEdge(column, target);
     }
+  }
+
+  /** Takes out of {@code edges} the one that leads to the row which holds the key value. */
+  private static boolean keep(final DatabaseInternal database, final List<Edge> edges, final ForeignKeys.Resolved key,
+      final Object value) {
+    for (final Iterator<Edge> each = edges.iterator(); each.hasNext(); ) {
+      final RID target = each.next().getIn();
+      if (ForeignKeyChecks.holdsReferenced(database, key, target, new Object[] { value })) {
+        each.remove();
+        found(database, key, value, target);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static Vertex lookup(final DatabaseInternal database, final ForeignKeys.Resolved key, final Object value) {
+    final List<RID> found = find(database, key.referencedIndex(), new Object[] { value });
+    if (found.isEmpty())
+      return null;
+    found(database, key, value, found.getFirst());
+    return load(database, found.getFirst());
+  }
+
+  /** Tells the check of the key which row holds the value, so that it does not look it up again. */
+  private static void found(final DatabaseInternal database, final ForeignKeys.Resolved key, final Object value, final RID target) {
+    final ForeignKeyChecks checks = database.getTransaction().getIndexChanges().getForeignKeyChecks();
+    if (checks != null)
+      checks.found(key, new Object[] { value }, target);
   }
 
   private static List<Edge> list(final Iterable<Edge> edges) {

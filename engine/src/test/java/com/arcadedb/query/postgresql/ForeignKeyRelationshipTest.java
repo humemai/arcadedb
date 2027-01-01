@@ -288,6 +288,7 @@ class ForeignKeyRelationshipTest extends TestHelper {
         { "opencypher", "MATCH ()-[r:person_id]->() DELETE r" },
         { "sql", "CREATE EDGE person_id FROM (SELECT FROM orders) TO (SELECT FROM person)" },
         { "sql", "DELETE FROM person_id" },
+        { "sql", "UPDATE person_id SET x = 1" },
         { "sql", "DROP TYPE person_id UNSAFE" } })
       assertThat(failure(statement[0], statement[1])).as(statement[1]).contains("column");
     assertThatThrownBy(() -> database.transaction(() -> {
@@ -368,6 +369,20 @@ class ForeignKeyRelationshipTest extends TestHelper {
       row.set("person_id", 2);
     });
     assertThat(links()).containsExactly("10>Bob");
+  }
+
+  /** Ordinary edges: they have an id in openCypher, one for each row, however often the row is written. */
+  @Test
+  void oneEdgeRecordForEachRow() {
+    tables("");
+    pg("UPDATE orders SET id = 11 WHERE id = 10");
+    pg("UPDATE orders SET person_id = 2 WHERE id = 11");
+    assertThat(database.countType("person_id", false)).isOne();
+    try (final ResultSet result = database.query("opencypher", "MATCH ()-[r:person_id]->() RETURN id(r) AS id")) {
+      assertThat(result.next().<Object>getProperty("id")).isNotNull();
+    }
+    pg("DELETE FROM orders WHERE id = 11");
+    assertThat(database.countType("person_id", false)).isZero();
   }
 
   @Test

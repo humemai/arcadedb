@@ -1968,6 +1968,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
     // fork issue #228: a foreign key that cannot be checked refuses the writes of its types
     schema.getForeignKeys().checkWritable(record);
+    // fork issue #1137: the relationships of a foreign key are created by writing the column
+    if (record instanceof MutableDocument document && document.getTypeName() != null)
+      ForeignKeyRelationships.checkDirectWrite(document.getType());
 
     // INVOKE EVENT CALLBACKS
     final boolean beforeListened = events.hasBeforeCreateListeners()
@@ -2357,6 +2360,10 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     ReadOnlyScope.checkWrite("update a record");
 
     useCurrentTypeOf(record);
+
+    // fork issue #1137: the relationships of a foreign key are changed by changing the column
+    if (record instanceof Edge edge && record instanceof MutableDocument)
+      ForeignKeyRelationships.checkDirectWrite(edge.getType());
 
     // only the refresh of a materialized view or a continuous aggregate writes its backing type (issue #11020)
     schema.checkBackingTypeWrite(record.getIdentity().getBucketId(), "update a record of");

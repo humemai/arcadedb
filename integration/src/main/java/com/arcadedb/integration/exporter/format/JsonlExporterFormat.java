@@ -200,14 +200,12 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
 
         exportVertices(vertexTypes, graphSerializer);
         exportDocuments(documentTypes, graphSerializer);
-        exportEdges(edgeTypes, graphSerializer);
+        // fork issue #1137: the relationships of a foreign key are its column, which the import writes, and no one creates them directly
+        exportEdges(edgeTypes.stream().filter(name -> !ForeignKeyRelationships.isManaged(database.getSchema().getType(name))).toList(),
+            graphSerializer);
         // NO EDGE TYPE SELECTED, NO EDGE TO FIND: THE WALK READS EVERY VERTEX, SO IT IS SKIPPED RATHER THAN RUN TO FILTER OUT ALL
-        if (!edgeTypes.isEmpty()) {
-          final Set<String> selected = new HashSet<>(edgeTypes);
-          // fork issue #1137: the relationships of a foreign key are its column, which the import writes, and no one creates them directly
-          selected.removeIf(name -> ForeignKeyRelationships.isManaged(database.getSchema().getType(name)));
-          exportLightweightEdges(allVertexTypes, selected, graphSerializer);
-        }
+        if (!edgeTypes.isEmpty())
+          exportLightweightEdges(allVertexTypes, new HashSet<>(edgeTypes), graphSerializer);
         exportTimeSeries(timeSeriesTypes);
       }
       // AN INCOMPLETE TEMP MUST NOT REPLACE THE PREVIOUS GOOD EXPORT: Exporter reports the skipped records

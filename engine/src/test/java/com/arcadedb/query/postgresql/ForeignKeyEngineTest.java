@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.event.AfterRecordReadListener;
@@ -343,6 +344,9 @@ class ForeignKeyEngineTest extends TestHelper {
       "INSERT INTO c VALUES (2, 2) | ALTER TABLE c ADD COLUMN note text",
       "INSERT INTO c VALUES (2, 2) | CREATE TABLE d (p_id integer REFERENCES q)" })
   void aTransactionCommitsBesideAnotherChange(final String write, final String change) throws Exception {
+    // without relationships: a drop of the last constraint of a column drops their edge type, which the open transaction wrote to
+    // (fork issue #1137)
+    ((DatabaseInternal) database).getConfiguration().setValue(GlobalConfiguration.POSTGRESQL_FOREIGN_KEY_RELATIONSHIPS, false);
     tables();
     openWhile(write, change);
     database.commit();

@@ -91,6 +91,8 @@ final class ForeignKeyChecks {
     private       int      times;
     /** where in {@link #steps} its last step is, -1 for none */
     private       int      lastStep = -1;
+    /** for the referring side, the record that held the key when a relationship was made, see {@link #found} */
+    private       RID      target;
   }
 
   /** What was left before a change, to go back to. */
@@ -146,6 +148,28 @@ final class ForeignKeyChecks {
     if (rid != null)
       note.records().add(rid);
     pending.put(id, note);
+  }
+
+  /**
+   * The record that a relationship of the key found under a value a referring record took: the check reads that record instead of
+   * looking the value up again, as long as it still holds it.
+   */
+  void found(final ForeignKeys.Resolved key, final Object[] value, final RID target) {
+    final Note note = all.get(new Id(key.type(), key.key().name(), false, new TransactionIndexContext.ComparableKey(value)));
+    if (note != null)
+      note.left().target = target;
+  }
+
+  /** Whether {@code rid} is a record of the referenced table of the key that holds the value. */
+  static boolean holdsReferenced(final DatabaseInternal database, final ForeignKeys.Resolved key, final RID rid,
+      final Object[] value) {
+    try {
+      final Document row = (Document) database.lookupByRID(rid, true);
+      return row.getType().instanceOf(key.key().referencedType())
+          && holds(key.referencedIndex(), valueOf(row, key.referencedIndex().getPropertyNames()), value);
+    } catch (final RecordNotFoundException e) {
+      return false;
+    }
   }
 
   /** How much waited to be checked, and how much was acted on, when {@link #mark()} was called. */
@@ -405,6 +429,8 @@ final class ForeignKeyChecks {
     if (!note.referencedSide())
       // asked before the lookup, whose answer says whether the referenced table holds the value (fork issue #359)
       SecurityHelper.requireReadOfTable(database, database.getSchema().getType(key.referencedType()), true, key.referencedType());
+    if (!note.referencedSide() && note.left().target != null && holdsReferenced(database, note.key(), note.left().target, note.value()))
+      return;
     if (!find(note.key().referencedIndex(), note.value(), 1).isEmpty())
       return;
     if (missesOwnRows(note))
