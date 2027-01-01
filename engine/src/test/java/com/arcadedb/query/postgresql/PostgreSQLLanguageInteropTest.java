@@ -380,6 +380,7 @@ class PostgreSQLLanguageInteropTest extends TestHelper {
         database.commit();
       else
         database.rollback();
+      assertThat(database.isTransactionActive()).isFalse();
       if (commit)
         assertItems("1", "2", "3");
       else

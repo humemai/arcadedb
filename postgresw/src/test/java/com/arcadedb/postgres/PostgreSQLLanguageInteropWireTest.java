@@ -116,12 +116,8 @@ class PostgreSQLLanguageInteropWireTest extends PostgresWireProtocolTestBase {
       assertThatThrownBy(() -> rows(connection, "SELECT id FROM item"))
           .isInstanceOfSatisfying(SQLException.class, e -> assertThat(e.getSQLState()).isEqualTo("25P02"));
 
-      // the driver reports the COMMIT of a failed block as 25P02; either way nothing of the block may be kept
-      try {
-        connection.commit();
-      } catch (final SQLException e) {
-        assertThat(e.getSQLState()).isEqualTo("25P02");
-      }
+      // the COMMIT of a failed block rolls it back
+      connection.commit();
       // the connection that failed is usable again
       assertThat(rows(connection, "SELECT id FROM item")).isEmpty();
       try (final Connection other = connect()) {
