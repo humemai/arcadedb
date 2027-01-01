@@ -18,6 +18,7 @@
  */
 package com.arcadedb.database;
 
+import com.arcadedb.exception.HeapLimitExceededException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.exception.SchemaException;
@@ -43,6 +44,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 /**
  * The relationships of the foreign keys of one column (fork issue #1137). A key with {@link ForeignKey#relationship()} also exists as
@@ -59,6 +61,9 @@ public final class ForeignKeyRelationships {
   /** A key value of a referenced table that a row took or lost: the rows that hold it are brought in step. */
   record Relink(String type, String name, TransactionIndexContext.ComparableKey value) {
   }
+
+  /** The rows of one transaction of a change of a whole table, halved while they do not fit its heap budget. */
+  private static final int BATCH_ROWS = 5_000;
 
   private static final ThreadLocal<Boolean> MAINTAINING = new ThreadLocal<>();
   /** The rows whose relationships this thread is writing: the first one of a row writes the row itself, which is no change of it. */
@@ -210,24 +215,71 @@ public final class ForeignKeyRelationships {
     final List<String> columns = columns(type.getCustomValue(ForeignKey.CUSTOM_KEY));
     if (columns.isEmpty())
       return columns;
-    maintain(database, () -> {
-      database.transaction(() -> {
-        for (final Iterator<Record> rows = database.iterateType(type.getName(), false); rows.hasNext(); )
-          if (rows.next() instanceof Vertex vertex)
-            for (final String column : columns)
-              if (database.getSchema().existsType(column))
-                for (final Edge edge : list(vertex.getEdges(Vertex.DIRECTION.OUT, column)))
-                  delete(database, edge);
-      }, true);
-    });
+    maintain(database, () -> forEachRow(database, type.getName(), false, rid -> {
+      final Vertex row = load(database, rid);
+      if (row != null)
+        for (final String column : columns)
+          if (database.getSchema().existsType(column))
+            for (final Edge edge : list(row.getEdges(Vertex.DIRECTION.OUT, column)))
+              delete(database, edge);
+    }, () -> {
+    }));
     return columns;
   }
 
   private static void syncAll(final DatabaseInternal database, final String typeName, final Set<String> columns) {
-    database.transaction(() -> {
-      for (final Iterator<Record> rows = database.iterateType(typeName, true); rows.hasNext(); )
-        sync(database, rows.next().getIdentity(), columns, null);
-    }, true);
+    // a transaction that wrote the table while its batches were committed made its relationships without seeing theirs
+    forEachRow(database, typeName, true, rid -> sync(database, rid, columns, null),
+        () -> database.getSchema().getEmbedded().foreignKeysMadeAnew(typeName));
+  }
+
+  /**
+   * Changes the relationships of every row of a table. A table can be larger than one transaction can hold, so the rows are taken in
+   * batches, each committed in a transaction of its own, while the database is held as it is while an index is built. The caller
+   * takes a failure back by running the opposite change. A transaction with writes of its own is the only one that sees them, so its
+   * rows are changed in it. {@code afterBatches} runs before the database is let go.
+   */
+  private static void forEachRow(final DatabaseInternal database, final String typeName, final boolean polymorphic,
+      final Consumer<RID> change, final Runnable afterBatches) {
+    final TransactionContext tx = database.getTransactionIfExists();
+    if (tx != null && tx.isActive() && tx.hasChanges()) {
+      try {
+        database.transaction(() -> {
+          for (final Iterator<Record> rows = database.iterateType(typeName, polymorphic); rows.hasNext(); )
+            change.accept(rows.next().getIdentity());
+        }, true);
+      } catch (final HeapLimitExceededException e) {
+        final HeapLimitExceededException hinted = new HeapLimitExceededException(e.getMessage()
+            + ". The relationships of a foreign key are made in the transaction that wrote the rows: add the constraint in a "
+            + "statement of its own, outside such a transaction");
+        hinted.initCause(e);
+        throw hinted;
+      }
+      return;
+    }
+    database.executeInWriteLock(() -> {
+      final List<RID> batch = new ArrayList<>(BATCH_ROWS);
+      for (final Iterator<Record> rows = database.iterateType(typeName, polymorphic); rows.hasNext(); ) {
+        batch.add(rows.next().getIdentity());
+        if (batch.size() == BATCH_ROWS || !rows.hasNext()) {
+          commit(database, batch, change);
+          batch.clear();
+        }
+      }
+      afterBatches.run();
+      return null;
+    });
+  }
+
+  private static void commit(final DatabaseInternal database, final List<RID> rows, final Consumer<RID> change) {
+    try {
+      database.transaction(() -> rows.forEach(change), false, 1);
+    } catch (final HeapLimitExceededException e) {
+      if (rows.size() == 1)
+        throw e;
+      commit(database, rows.subList(0, rows.size() / 2), change);
+      commit(database, rows.subList(rows.size() / 2, rows.size()), change);
+    }
   }
 
   /**

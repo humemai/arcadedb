@@ -382,6 +382,8 @@ class ForeignKeyEngineTest extends TestHelper {
   @ParameterizedTest
   @ValueSource(booleans = { true, false })
   void aRowIsCommittedWhileAddConstraintReadsTheTable(final boolean wroteBefore) throws Exception {
+    // the relationships of a key are made while the database is held, which no commit gets past (fork issue #1137)
+    database.command("sql", "ALTER DATABASE `arcadedb.postgresql.foreignKeyRelationships` false").close();
     tables();
     database.command("postgresql", "ALTER TABLE c DROP CONSTRAINT fk").close();
     final ExecutorService other = Executors.newSingleThreadExecutor();

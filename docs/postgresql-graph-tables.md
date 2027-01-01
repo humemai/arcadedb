@@ -82,4 +82,12 @@ The database setting `arcadedb.postgresql.foreignKeyRelationships` is on by defa
 
 ## Cost
 
-Each write of a row with such a key, and each change of a referenced key, also writes the edge lists of both nodes. Rows that refer to the same row all write that row's node, so concurrent writers can meet there. Adding a constraint to a table with rows makes all their relationships in one transaction.
+Each write of a row with such a key, and each change of a referenced key, also writes the edge lists of both nodes. Rows that refer to the same row all write that row's node, so concurrent writers can meet there.
+
+## Adding or dropping a constraint on a table with rows
+
+The relationships of a large table do not fit one transaction, so `ADD CONSTRAINT`, `DROP CONSTRAINT`, and `DROP TABLE` make or remove them in batches, each committed in a transaction of its own. The database is held meanwhile, as while an index is built: other sessions wait, and one that wrote the table during that time without committing gets a write conflict and can run again.
+
+A statement that fails takes back the batches it committed. A process that stops in the middle cannot: the constraint can then be declared with some rows not yet linked. Drop it and add it again.
+
+A transaction that has written rows is the only one that sees them, so there the relationships are made in that transaction, within its heap budget (`arcadedb.queryMaxHeapRAM`). The same holds for `ADD COLUMN ... DEFAULT ... REFERENCES`, which fills the rows and links them in one statement and needs about twice the heap of the fill alone. On a large table, add the column first and the constraint in a statement of its own.

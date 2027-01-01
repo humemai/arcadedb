@@ -11108,6 +11108,21 @@ public class LocalSchema implements Schema {
   }
 
   /**
+   * Called under the write lock once the relationships of the rows of {@code typeName} have been made (fork issue #1137): a
+   * transaction that wrote to a table of its keys in the meantime is refused as if the keys were added now.
+   */
+  public void foreignKeysMadeAnew(final String typeName) {
+    final ForeignKeys keys = getForeignKeys();
+    final long now;
+    synchronized (foreignKeysLock) {
+      now = keys.addedAnew(typeName, database.getTransactionManager()::foreignKeyAdded);
+    }
+    final TransactionContext tx = database.getTransactionIfExists();
+    if (tx != null && tx.isActive() && now != 0L)
+      tx.foreignKeysAdded(now);
+  }
+
+  /**
    * Refuses, with a conflict, the commit of a transaction that wrote to a table of a foreign key before another session added the key, or
    * changed what it says (fork issue #1017). The session that added it did not see those records, and the transaction noted nothing to
    * check for them. It can run again, under the key.

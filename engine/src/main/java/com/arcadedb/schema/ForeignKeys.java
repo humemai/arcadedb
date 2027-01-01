@@ -169,6 +169,18 @@ public final class ForeignKeys {
     return lastAddedAt;
   }
 
+  /** Gives the keys of a type the sequence of this moment, which is returned: 0 when the type has none. */
+  long addedAnew(final String typeName, final LongSupplier sequence) {
+    long now = 0L;
+    for (final Map.Entry<Rule, Long> each : addedAt.entrySet())
+      if (each.getKey().type().equals(typeName)) {
+        if (now == 0L)
+          now = sequence.getAsLong();
+        each.setValue(now);
+      }
+    return now;
+  }
+
   /** Asks {@code wroteBefore}, with a type and a sequence, of both types of every key added after {@code since}: the first type it says yes to. */
   String firstTypeWrittenBefore(final long since, final BiPredicate<String, Long> wroteBefore) {
     for (final Map.Entry<Rule, Long> each : addedAt.entrySet())
