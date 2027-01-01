@@ -22,7 +22,9 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.Document;
 import com.arcadedb.database.LocalDatabase;
+import com.arcadedb.database.RID;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.query.sql.executor.Result;
@@ -33,9 +35,12 @@ import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -522,6 +527,61 @@ class PostgreSQLUndeclaredColumnTest extends TestHelper {
 
     run("UPDATE t SET v = v");
     assertThat(rows("SELECT v::text AS v FROM t ORDER BY 1")).isEqualTo(before);
+  }
+
+  /** The classes and values that the records hold under a property, by the property {@code k}. */
+  private Map<Object, String> stored(final String type, final String property) {
+    final Map<Object, String> values = new TreeMap<>();
+    database.transaction(() -> database.iterateType(type, false).forEachRemaining(record -> {
+      final Document document = record.asDocument();
+      final Object value = document.get(property);
+      values.put(document.get("k"), value == null ? "null" : value.getClass().getSimpleName() + " " + value);
+    }));
+    return values;
+  }
+
+  private void mixedRecords() {
+    database.command("sql", "CREATE DOCUMENT TYPE t").close();
+    database.command("sql", "CREATE PROPERTY t.k INTEGER").close();
+    database.command("sql", "CREATE INDEX ON t (k) UNIQUE").close();
+    database.transaction(() -> {
+      database.newDocument("t").set("k", 1).set("v", LocalDate.of(2027, 1, 1)).set("n", 1).set("w", 1).save();
+      final RID link = database.newDocument("t").set("k", 2).set("v", 7).set("n", 1).set("w", 5_000_000_000L).save().getIdentity();
+      database.newDocument("t").set("k", 3).set("v", link).set("n", 1).save();
+      database.newDocument("t").set("k", 4).set("v", 1.5f).set("n", 1).save();
+    });
+    assertThat(types("t")).contains("column_name=v data_type=jsonb", "column_name=w data_type=bigint");
+  }
+
+  @Test
+  void anUpdateThatShowsTheSameValueLeavesTheStoredPropertyAsItWas() {
+    mixedRecords();
+    final Map<Object, String> values = stored("t", "v");
+    final Map<Object, String> widths = stored("t", "w");
+
+    for (final String statement : List.of("UPDATE t SET v = v, w = w", "UPDATE t SET v = v, n = n + 1",
+        "INSERT INTO t (k) VALUES (1), (2), (3), (4) ON CONFLICT (k) DO UPDATE SET v = t.v, w = t.w, n = t.n + 1",
+        "MERGE INTO t USING (VALUES (1), (2), (3), (4)) AS s (k) ON t.k = s.k "
+            + "WHEN MATCHED THEN UPDATE SET v = t.v, w = t.w")) {
+      run(statement);
+      assertThat(stored("t", "v")).as(statement).isEqualTo(values);
+      assertThat(stored("t", "w")).as(statement).isEqualTo(widths);
+    }
+    assertThat(query("sql", "SELECT n FROM t WHERE k = 1")).containsExactly("n=3");
+
+    run("UPDATE t SET v = '\"2027-01-02\"'::jsonb, w = w + 1 WHERE k = 1");
+    assertThat(stored("t", "v").get(1)).isEqualTo("String 2027-01-02");
+    assertThat(stored("t", "w").get(1)).isEqualTo("Long 2");
+  }
+
+  @Test
+  void aMovedEdgeKeepsTheStoredPropertyThatItShowsAsBefore() {
+    cypher("CREATE (:p {k: 1})-[:e {k: 1, v: date('2027-01-01')}]->(:p {k: 2}), (:p {k: 3})-[:e {k: 2, v: 7}]->(:p {k: 4})");
+    assertThat(types("e")).contains("column_name=v data_type=jsonb");
+    final Map<Object, String> values = stored("e", "v");
+
+    run("UPDATE e SET source_id = target_id, v = v");
+    assertThat(stored("e", "v")).isEqualTo(values);
   }
 
   @Test

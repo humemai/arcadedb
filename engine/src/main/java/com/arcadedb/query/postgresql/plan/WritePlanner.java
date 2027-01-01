@@ -56,12 +56,15 @@ import com.arcadedb.query.postgresql.ast.WithWriteStatement;
 import com.arcadedb.query.postgresql.ast.WriteStatement;
 import com.arcadedb.query.postgresql.ast.WriteValue;
 import com.arcadedb.query.postgresql.catalog.Column;
+import com.arcadedb.query.postgresql.catalog.ColumnType;
 import com.arcadedb.query.postgresql.catalog.Identifier;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Table;
 import com.arcadedb.query.postgresql.catalog.Views;
+import com.arcadedb.query.postgresql.eval.Casts;
 import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
+import com.arcadedb.query.postgresql.eval.Jsonb;
 import com.arcadedb.query.postgresql.eval.Parameters;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.TransactionClock;
@@ -92,6 +95,7 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Stream;
@@ -856,7 +860,10 @@ public final class WritePlanner {
       if (column.isSynthetic())
         continue;
       Object value = values[i];
-      if (value == DEFAULT) {
+      if (showsAlready(record, column, value)) {
+        // still one of the columns that were set, for the keys that are checked again
+        changed.add(column.property());
+      } else if (value == DEFAULT) {
         value = defaultOf(table, column);
         changed.add(column.property());
         if (value == null)
@@ -872,6 +879,23 @@ public final class WritePlanner {
       }
     }
     return changed;
+  }
+
+  /**
+   * Whether a record holds, under a property that its type does not declare, what the row already shows as {@code value}. Such a
+   * property holds a value of any class, such as a date or a link in a {@code jsonb} column, and writing back what the row shows
+   * would store another class, so the property stays as it is.
+   */
+  private static boolean showsAlready(final Document record, final Column column, final Object value) {
+    // a text column is refused, or stores the text that it shows
+    if (value == DEFAULT || column.undeclaredKinds() == 0 || column.type() == ColumnType.TEXT || !record.has(column.property())
+        || record.getType().getPolymorphicPropertyIfExists(column.property()) != null)
+      return false;
+    final Object shown = Casts.fromColumn(column.read(record), column.type(), PgType.of(column.type()));
+    if (shown == null || value == null)
+      return shown == value;
+    // by the text for jsonb: 1 and 1.0 are equal numbers that show differently
+    return column.type() == ColumnType.JSONB ? Jsonb.write(shown).equals(Jsonb.write(value)) : Objects.deepEquals(shown, value);
   }
 
   /**
@@ -1359,7 +1383,7 @@ public final class WritePlanner {
       properties.put(name, old.get(name));
     for (int i = 0; i < columns.size(); i++) {
       final Column column = columns.get(i);
-      if (column.kind() != Column.Kind.PROPERTY)
+      if (column.kind() != Column.Kind.PROPERTY || showsAlready(old, column, values[i]))
         continue;
       Object value = values[i];
       if (value == DEFAULT)
