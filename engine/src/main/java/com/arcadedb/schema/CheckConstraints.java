@@ -22,6 +22,7 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.CheckConstraintException;
+import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.query.postgresql.catalog.NotValidConstraints;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.plan.CheckExpression;
@@ -80,12 +81,16 @@ public final class CheckConstraints {
    * Saves a row that a change of its table writes again (fork issue #971). This write is not checked against the constraints that
    * were added {@code NOT VALID}: the values are the ones that were there, and PostgreSQL does not check them there either. Every
    * other write, one that a trigger makes meanwhile too, is checked against them.
+   *
+   * @throws RecordVetoedException when a before-update listener refuses the write, so that the change of the table fails as a
+   *                               whole and does not leave the row as it was
    */
   public static void saveRewritten(final MutableDocument record) {
     final Record before = REWRITTEN.get();
     REWRITTEN.set(record);
     try {
-      record.save();
+      if (!record.saveReportingVeto())
+        throw RecordVetoedException.ofUpdate(record.getTypeName(), record.getIdentity());
     } finally {
       REWRITTEN.set(before);
     }

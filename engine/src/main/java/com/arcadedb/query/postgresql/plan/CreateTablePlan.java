@@ -58,6 +58,7 @@ import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import com.arcadedb.schema.TypeModifier;
+import com.arcadedb.schema.VertexType;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.serializer.json.JSONArray;
@@ -81,6 +82,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * {@code CREATE TABLE} (fork issue #118). A table is a vertex type. A table that declares both ends of an edge, the columns
@@ -384,7 +386,60 @@ public final class CreateTablePlan {
       return answer("CREATE TABLE " + table).withNotices(List.of("table \"" + table + "\" is an ordinary table, not a link table,"
           + " because " + String.join(" and ", nullableEnds) + (nullableEnds.size() == 1 ? " is" : " are")
           + " nullable: declare source_id and target_id NOT NULL to make it a link table"));
+    final List<String> joined = linkTable ? List.of() : joinColumns(table, columns, primary, unique, checked);
+    if (!joined.isEmpty()) {
+      final String refusal = linkRefusal(table, columns, joined, foreignKeys, written, indexes);
+      // the names of the ends may be on other columns already, which a column list cannot have twice
+      final String taken = columns.keySet().stream()
+          .filter(name -> !joined.contains(name) && (name.equals("source_id") || name.equals("target_id")))
+          .collect(Collectors.joining(" and "));
+      final String first = taken.isEmpty() ? "" : "give the other column " + taken + " another name, then ";
+      return answer("CREATE TABLE " + table).withNotices(List.of("table \"" + table + "\" is an ordinary table, not a link table,"
+          + " so openCypher does not see it as a relationship" + (refusal == null
+          ? ": " + first + "name " + joined.get(0) + " source_id and " + joined.get(1) + " target_id to make it a link table"
+          : ". Naming " + joined.get(0) + " source_id and " + joined.get(1) + " target_id is not enough to make it a link table: "
+              + refusal)));
+    }
     return answer("CREATE TABLE " + table);
+  }
+
+  /**
+   * The two columns of a join table, in the order declared, else none (fork issue #1136): the table has two foreign keys, each of
+   * one {@code NOT NULL} column, to tables whose rows are vertices, and the two columns together are its primary key or a unique
+   * key. Such a table would be a relationship in openCypher if its columns were named {@code source_id} and {@code target_id}.
+   */
+  private List<String> joinColumns(final String table, final Map<String, Spec> columns, final Key primary, final List<Key> unique,
+      final List<com.arcadedb.schema.ForeignKey> foreignKeys) {
+    if (foreignKeys.size() != 2 || foreignKeys.stream().anyMatch(key -> key.columns().size() != 1))
+      return List.of();
+    final Set<String> ends = foreignKeys.stream().map(key -> key.columns().get(0)).collect(Collectors.toSet());
+    if (ends.size() != 2 || ends.stream().anyMatch(end -> !columns.get(end).notNull)
+        || Stream.concat(Stream.ofNullable(primary), unique.stream()).noneMatch(key -> Set.copyOf(key.columns()).equals(ends)))
+      return List.of();
+    // a link table refers to a table of vertices only, and one that refers to itself is no join table
+    if (foreignKeys.stream().anyMatch(key -> key.referencedType().equals(table)
+        || !(database.getSchema().getType(key.referencedType()) instanceof VertexType)))
+      return List.of();
+    return columns.keySet().stream().filter(ends::contains).toList();
+  }
+
+  /**
+   * Why a join table whose two columns were named {@code source_id} and {@code target_id} would still be no link table, by the
+   * rules of the ends of one, or {@code null} when it would be one.
+   */
+  private String linkRefusal(final String table, final Map<String, Spec> columns, final List<String> joined,
+      final List<ForeignKey> foreignKeys, final List<CreateTableStatement.Constraint> written,
+      final PostgreSQLQueryEngine.IndexGuard indexes) {
+    try {
+      for (final ForeignKey key : foreignKeys)
+        referencedEnd(table, columns.get(key.columns().getFirst()), key, indexes);
+      final Set<String> ends = Set.copyOf(joined);
+      generated(table, columns, ends);
+      checks(table, columns, ends, written, new LinkedHashSet<>());
+      return null;
+    } catch (final PostgreSQLEvaluationException | PostgreSQLFeatureNotSupportedException e) {
+      return e.getMessage();
+    }
   }
 
   // ------------------------------------------------------------------------------------------------ foreign keys

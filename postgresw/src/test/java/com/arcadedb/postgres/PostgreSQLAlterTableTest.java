@@ -92,13 +92,11 @@ class PostgreSQLAlterTableTest extends PostgreSQLSideBySideTestBase {
         compare("defaults of a row of sql", "    6|5|true|\n",
             answer(arcade, "SELECT id, importance, gone::text FROM facts WHERE id = 6", false).replaceFirst("^[^\n]*\n", ""));
 
-        // a property that the table does not declare is neither shown nor written over
+        // a property that the table does not declare is not shown until a column of its name takes it over (#1135)
         run(arcade, "{sql} UPDATE facts SET extra = 'kept' WHERE id = 1");
-        refused(arcade, "ALTER TABLE facts ADD COLUMN extra text", "{sql}UPDATE `facts` REMOVE `extra`");
-        run(arcade, "{sql} UPDATE facts REMOVE extra");
         run(arcade, "ALTER TABLE facts ADD COLUMN extra text");
-        compare("the column after the removal", "    0|\n",
-            answer(arcade, "SELECT count(extra) AS n FROM facts", false).replaceFirst("^[^\n]*\n", ""));
+        compare("the column that took the value over", "    1|kept|\n",
+            answer(arcade, "SELECT count(extra) AS n, max(extra) AS v FROM facts", false).replaceFirst("^[^\n]*\n", ""));
 
         assertThat(failures).as(String.join("\n", failures)).isEmpty();
       }

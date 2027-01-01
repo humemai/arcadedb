@@ -54,6 +54,7 @@ import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Sequences;
 import com.arcadedb.query.postgresql.catalog.Table;
 import com.arcadedb.query.postgresql.catalog.TablesSetAside;
+import com.arcadedb.query.postgresql.catalog.UndeclaredColumns;
 import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.query.postgresql.catalog.TableDefinition;
 import com.arcadedb.query.postgresql.eval.Casts;
@@ -152,6 +153,8 @@ public final class AlterTablePlan {
   private final Deque<Runnable>     undo             = new ArrayDeque<>();
   /** the counters of serial columns whose default the statement replaced, dropped once the change is final */
   private final List<String>        replacedCounters = new ArrayList<>();
+  /** the added columns under whose names records hold values already (fork issue #1135) */
+  private final Set<String>         takenOver        = new HashSet<>();
   /** whether the statement has changed rows, and whether it has dropped an index that the take-back builds again */
   private boolean                   rowsWritten;
   private boolean                   indexDropped;
@@ -711,9 +714,7 @@ public final class AlterTablePlan {
         throw new PostgreSQLEvaluationException("42611",
             "cannot specify USING when altering type of generated column. Detail: Column \"" + column.name()
                 + "\" is a generated column.");
-      if (!ViewDependencies.readingColumn(database, now, table.name(), column.name()).isEmpty())
-        throw new PostgreSQLEvaluationException("0A000", "cannot alter type of a column used by a view or rule. Hint: Drop the view"
-            + " first, change the type, and make the view again");
+      refuseUsedByView(now, table, column);
       if (CreateTablePlan.serialType(change.type()) != null)
         throw new PostgreSQLEvaluationException("42704",
             "type \"" + change.type().name().get(change.type().name().size() - 1) + "\" does not exist");
@@ -1193,17 +1194,28 @@ public final class AlterTablePlan {
       final Set<String> required) {
     if (added.isEmpty() && required.isEmpty())
       return;
+    // a column that openCypher or sql made may get another type here, which a view that reads it does not survive
+    for (final CreateTablePlan.Spec spec : added.values()) {
+      final Column shown = table.findColumn(Identifier.quoted(spec.name));
+      if (shown != null && (shown.type() != spec.mapped.type() || !Objects.equals(shown.modifier(), declared(spec).modifier())))
+        refuseUsedByView(RelationalCatalog.of(database), table, shown);
+    }
     database.transaction(() -> {
       for (final Iterator<Record> records = StatementGuard.over(database.iterateType(type.getName(), true)); records.hasNext(); ) {
         final Document record = records.next().asDocument(true);
         for (final CreateTablePlan.Spec spec : added.values()) {
-          if (record.has(spec.name))
-            // a property that the table did not declare: adding the column would show it, or write over it
-            throw refused("ADD COLUMN " + spec.name + ", where a record already holds a property of that name that the table"
-                + " does not declare,", spec.position,
-                "Remove the property first, in the sql language: {sql}UPDATE `" + type.getName() + "` REMOVE `" + spec.name
-                    + "`");
-          if (spec.notNull && spec.literal == null && spec.counted == null && spec.generated == null)
+          // a property that the table did not declare, which the column takes over (fork issue #1135)
+          final Object held = record.get(spec.name);
+          if (held != null) {
+            if (spec.counted != null || spec.generated != null)
+              // the engine would give every row a value, over the one it holds
+              throw refused("ADD COLUMN " + spec.name + " with " + (spec.generated != null ? "a generated value" : "a sequence")
+                  + ", where a record already holds a property of that name,", spec.position,
+                  "Remove the property first, in the sql language: {sql}UPDATE `" + type.getName() + "` REMOVE `" + spec.name
+                      + "`");
+            takenOver(table, spec, held);
+            takenOver.add(spec.name);
+          } else if (spec.notNull && spec.literal == null && spec.counted == null && spec.generated == null)
             throw containsNull(table, spec.name);
         }
         for (final String property : required)
@@ -1364,6 +1376,12 @@ public final class AlterTablePlan {
       then.setMandatory(wasMandatory);
       then.setNotNull(wasNotNull);
     });
+  }
+
+  private void refuseUsedByView(final RelationalCatalog now, final Table table, final Column column) {
+    if (!ViewDependencies.readingColumn(database, now, table.name(), column.name()).isEmpty())
+      throw new PostgreSQLEvaluationException("0A000", "cannot alter type of a column used by a view or rule. Hint: Drop the view"
+          + " first, change the type, and make the view again");
   }
 
   private Table current(final String typeName) {
@@ -2792,7 +2810,8 @@ public final class AlterTablePlan {
           CheckExpression.withWordsFixed(spec.generated.text(), declared, database.getSchema()))));
       setGenerated(type.getName(), columns);
     }
-    if (filled.isEmpty() && computed.isEmpty() && required.isEmpty())
+    final List<CreateTablePlan.Spec> kept = added.values().stream().filter(spec -> takenOver.contains(spec.name)).toList();
+    if (kept.isEmpty() && filled.isEmpty() && computed.isEmpty() && required.isEmpty())
       return;
     final ExpressionCompiler compiler = new ExpressionCompiler(new RelationScope(List.of(), catalog), parameters);
     final List<Evaluable> values = filled.stream().map(spec -> spec.literal == null ? null : compiler.compile(spec.literal))
@@ -2804,11 +2823,29 @@ public final class AlterTablePlan {
           for (final String property : required)
             if (!added.containsKey(property) && record.get(property) == null)
               throw containsNull(table, property);
-          if (filled.isEmpty() && computed.isEmpty())
+          MutableDocument changed = null;
+          for (final CreateTablePlan.Spec spec : kept) {
+            final Object held = record.get(spec.name);
+            // a stored JSON null stays as it is: a write of it could leave SQL NULL
+            if (held == null || held == JSONObject.NULL)
+              continue;
+            final Object value = asHeld(table, declared(spec), takenOver(table, spec, held));
+            if (!Objects.deepEquals(value, held)) {
+              if (changed == null)
+                changed = record.modify();
+              changed.set(spec.name, value);
+            }
+          }
+          // a row that holds a value of every column with a default is not written for the defaults
+          if (changed == null && computed.isEmpty() && filled.stream().allMatch(spec -> record.get(spec.name) != null))
             continue;
-          final MutableDocument changed = record.modify();
+          if (changed == null)
+            changed = record.modify();
           for (int i = 0; i < filled.size(); i++) {
             final CreateTablePlan.Spec spec = filled.get(i);
+            // a default is for the rows that had no value
+            if (record.get(spec.name) != null)
+              continue;
             if (values.get(i) == null)
               // PostgreSQL fills the rows of a table in the order it reads them, each with the next value
               changed.set(spec.name, Sequences.next(database, counters.get(spec.name)));
@@ -2834,13 +2871,46 @@ public final class AlterTablePlan {
     }
   }
 
+  /**
+   * The value of a column that ADD COLUMN gives a table, for what a record holds under its name already (fork issue #1135):
+   * {@link TakenOverValues} says which it takes over, and any other is refused.
+   */
+  private Object takenOver(final Table table, final CreateTablePlan.Spec spec, final Object held) {
+    final Column column = declared(spec);
+    final Object value = TakenOverValues.of(held, column);
+    if (value != TakenOverValues.REFUSED)
+      return value;
+    final String relation = Format.quoteIdent(table.name());
+    final String name = Format.quoteIdent(spec.name);
+    final String type = PgType.of(column.type()).displayName();
+    final ColumnType kind = UndeclaredColumns.typeOfValue(held);
+    final String hint;
+    if (kind == null)
+      hint = "Give the column another name";
+    else if (TableDefinition.of(table.documentType()) == null)
+      // such a table takes no ALTER COLUMN TYPE (fork issue #1099), and shows the property as a column already
+      hint = "Add a column of another name, and copy the values: UPDATE " + relation + " SET new_column = " + name + "::" + type;
+    else
+      hint = "Add the column with the type of the values, ALTER TABLE " + relation + " ADD COLUMN " + name + " "
+          + PgType.of(kind).displayName() + ", then convert it: ALTER TABLE " + relation + " ALTER COLUMN " + name + " TYPE " + type
+          + " USING " + name + "::" + type;
+    throw new PostgreSQLEvaluationException("42804", "column \"" + spec.name + "\" of type " + type + " cannot take over the value \""
+        + held + "\" that a record holds as it is. Hint: " + hint);
+  }
+
+  private static Column declared(final CreateTablePlan.Spec spec) {
+    final Column column = Column.declaration(spec.name, spec.mapped.type()).withModifier(spec.mapped.modifier())
+        .storedAs(spec.mapped.engine());
+    return spec.mapped.enumType() == null ? column : column.withEnum(spec.mapped.enumType());
+  }
+
   /** One value of a default or of a column that gets another type, as a record holds it. */
   private Object stored(final Table table, final CreateTablePlan.Spec spec, final Object value, final PgType from) {
-    final ColumnType type = spec.mapped.type();
-    final Column column = Column.declaration(spec.name, type).withModifier(spec.mapped.modifier())
-        .storedAs(spec.mapped.engine());
-    final Column typed = spec.mapped.enumType() == null ? column : column.withEnum(spec.mapped.enumType());
-    final Object converted = Assignments.convert(value, from, typed);
+    final Column column = declared(spec);
+    return asHeld(table, column, Assignments.convert(value, from, column));
+  }
+
+  private Object asHeld(final Table table, final Column column, final Object converted) {
     if (converted instanceof OffsetDateTime instant)
       return instant.withOffsetSameInstant(ZoneOffset.UTC).toLocalDateTime();
     return StoredValues.applies(column) ? StoredValues.of(database, table, column, converted) : converted;
