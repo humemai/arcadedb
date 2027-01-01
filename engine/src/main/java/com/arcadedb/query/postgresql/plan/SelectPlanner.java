@@ -173,9 +173,10 @@ public class SelectPlanner {
     Map<SelectItem.Star, List<Expression.ColumnRef>> stars;
     /**
      * The name of the first output column of each planned {@code SELECT} whose list starts with a {@code *}: only its plan knows it,
-     * and an unaliased scalar subquery of it is named after that column (fork issue #1091).
+     * and an unaliased scalar subquery of it is named after that column (fork issue #1091). By identity: two statements that are
+     * written alike can read different relations of one name.
      */
-    final Map<Statement, String> starred = new HashMap<>();
+    final Map<Statement, String> starred = new IdentityHashMap<>();
     /** The references that name the target of a write, by identity. */
     final Set<TableReference.Table> targets = Collections.newSetFromMap(new IdentityHashMap<>());
     final List<String> tables = new ArrayList<>();
@@ -766,13 +767,27 @@ public class SelectPlanner {
     final boolean outerStopsEarly = stopsEarly;
     stopsEarly = select.limit() != null && select.orderBy().isEmpty() && select.groupBy().isEmpty() && !hasAggregate(select);
     try {
-      final SelectPlan plan = planSelect(select, keepUnknown);
-      if (written.items().get(0) instanceof SelectItem.Star && !plan.columns().isEmpty())
+      final SelectPlan plan = planSelect(written, select, keepUnknown);
+      // EXISTS can have a list without an item
+      if (!written.items().isEmpty() && written.items().get(0) instanceof SelectItem.Star && !plan.columns().isEmpty())
         reads.starred.put(written, plan.columns().get(0).name());
       return plan;
     } finally {
       namedColumns = outerNames;
       stopsEarly = outerStopsEarly;
+    }
+  }
+
+  /**
+   * The names of the columns that {@link SelectListUnnest} gave a {@link SelectListUnnest#PLANNED_NAME} to, as their names were not
+   * known before the subqueries in them were planned.
+   */
+  private void nameAsWritten(final SelectStatement written, final List<PostgreSQLResultSet.Column> columns) {
+    for (int i = 0; i < columns.size(); i++) {
+      final PostgreSQLResultSet.Column column = columns.get(i);
+      if (column.name().startsWith(SelectListUnnest.PLANNED_NAME) && written.items().get(i) instanceof SelectItem.Projection projection)
+        columns.set(i, new PostgreSQLResultSet.Column(columnName(projection.expression()), column.typeName(), column.table(),
+            column.ordinal(), column.modified()));
     }
   }
 
@@ -828,7 +843,7 @@ public class SelectPlanner {
     }
   }
 
-  private SelectPlan planSelect(final SelectStatement select, final boolean keepUnknown) {
+  private SelectPlan planSelect(final SelectStatement asWritten, final SelectStatement select, final boolean keepUnknown) {
     // PostgreSQL takes the terms that every branch of an OR has in common out of it before it plans
     // (prepqual.c); a statement that is only described stays as written, as the first place of a parameter in the text gives its type
     final Expression written = parameters.isDescribing() ? select.where() : OrFactoring.factor(select.where());
@@ -1055,6 +1070,8 @@ public class SelectPlanner {
           origin == null ? 0 : origin.ordinal(), modified.get(i)));
       recordIds.set(i, compiler.recordIdColumn(asts.get(i)) != null);
     }
+    if (select != asWritten)
+      nameAsWritten(asWritten, columns);
 
     // a join that no edge, link or index supports: the plan says so, and the engine writes the log line once per statement
     final List<String> warnings = JoinWarnings.of(source);
@@ -5048,11 +5065,11 @@ public class SelectPlanner {
   }
 
   /** The name of the first column of a query: PostgreSQL names the column of a scalar subquery after it. */
-  private static String firstColumnName(final Statement query, final Map<Statement, String> starred) {
+  private static String firstColumnName(final Statement query, final Function<Statement, String> starred) {
     return switch (query) {
-      case SelectStatement select -> select.items().get(0) instanceof SelectItem.Projection projection
+      case SelectStatement select -> !select.items().isEmpty() && select.items().get(0) instanceof SelectItem.Projection projection
           ? (projection.alias() != null ? projection.alias().value() : outputName(projection.expression(), starred))
-          : starred.getOrDefault(select, "?column?");
+          : starred.apply(select);
       case SetOperationStatement set -> firstColumnName(set.left(), starred);
       case WithStatement with -> firstColumnName(with.body(), starred);
       default -> "?column?";
@@ -5061,15 +5078,20 @@ public class SelectPlanner {
 
   /** {@link #outputName} of an expression that was compiled, so that the subqueries in it have been planned. */
   private String columnName(final Expression expression) {
-    return outputName(expression, reads.starred);
+    return outputName(expression, query -> reads.starred.getOrDefault(query, "?column?"));
   }
 
   /** The name PostgreSQL gives an output column that has no alias ({@code FigureColname} of {@code parse_target.c}). */
   static String outputName(final Expression expression) {
-    return outputName(expression, Map.of());
+    return outputName(expression, query -> "?column?");
   }
 
-  private static String outputName(final Expression expression, final Map<Statement, String> starred) {
+  /** Whether {@link #outputName} of the expression is the name of a column of a {@code *}, which only a plan knows. */
+  static boolean isNamedByItsPlan(final Expression expression) {
+    return !outputName(expression, query -> "a").equals(outputName(expression, query -> "b"));
+  }
+
+  private static String outputName(final Expression expression, final Function<Statement, String> starred) {
     if (expression instanceof Expression.ColumnRef reference)
       return reference.column().value();
     if (expression instanceof Expression.UnaryOp unary && unary.operator().isCollation())

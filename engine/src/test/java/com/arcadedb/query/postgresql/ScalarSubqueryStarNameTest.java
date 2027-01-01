@@ -66,4 +66,27 @@ class ScalarSubqueryStarNameTest extends TestHelper {
     assertThat(rows("SELECT 1 AS marker FROM (SELECT (SELECT * FROM one)) s NATURAL JOIN (SELECT 'Ada'::varchar AS name) t"))
         .containsExactly("marker=1");
   }
+
+  @Test
+  void anExistsWithoutAnItemIsABoolean() {
+    assertThat(rows("SELECT EXISTS (SELECT FROM one)")).containsExactly("exists=true");
+    assertThat(rows("SELECT EXISTS (SELECT FROM one WHERE name = 'Grace')")).containsExactly("exists=false");
+  }
+
+  @Test
+  void distinctOnBesideAFunctionThatReturnsRows() {
+    assertThat(rows("SELECT DISTINCT ON (1) (SELECT * FROM one), generate_series(1, 2) FROM one ORDER BY 1"))
+        .containsExactly("name=Ada generate_series=1", "name=Ada generate_series=2");
+    assertThat(rows("SELECT DISTINCT ON (1) (SELECT * FROM one)::varchar, generate_series(1, 2) ORDER BY 1"))
+        .containsExactly("name=Ada generate_series=1", "name=Ada generate_series=2");
+    assertThat(rows("SELECT DISTINCT ON (1) (SELECT * FROM one)::varchar AS given, generate_series(1, 2) ORDER BY 1"))
+        .containsExactly("given=Ada generate_series=1", "given=Ada generate_series=2");
+  }
+
+  @Test
+  void aStarOfOneScopeDoesNotNameAnEqualOneOfAnother() {
+    database.transaction(() -> database.command("postgresql",
+        "CREATE VIEW v AS WITH x(b) AS (SELECT ARRAY[1]) SELECT ((SELECT * FROM x))[1]").close());
+    assertThat(rows("WITH x(a) AS (SELECT ARRAY[1]) SELECT ((SELECT * FROM x))[(SELECT * FROM v)]")).containsExactly("a=1");
+  }
 }
