@@ -2597,6 +2597,45 @@ class DiskAnnIndexTest {
     }
   }
 
+  /** A search that sees the new graph must also see the rows it lacks; one still on the old graph keeps the old one's. */
+  @Test
+  void theRowsANewGraphLacksAreNotedBeforeItAnswers() {
+    final float[][] data = vectors(ROWS, 1);
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
+        final Database db = create(factory, data, new ArrayList<>(), NATIVE)) {
+      final LSMVectorIndex index = index(db);
+      final int lackedByOld = 7;
+      final int lackedByNew = 11;
+      NativeGraphRoom.unread(index, lackedByOld);
+      final NativeVectorGraph next = new FaultyProvider().create(NativeVectorGraph.Distance.COSINE, 28, 32, 100, 1.2f, 8,
+          Arrays.copyOf(data, 256), ROWS);
+      final List<String> missing = new ArrayList<>();
+      final AtomicInteger seenNew = new AtomicInteger();
+      // publish() reads the set on both sides of the swap: look at what a search would see each time
+      final Set<Integer> lacked = new AbstractSet<>() {
+        @Override
+        public Iterator<Integer> iterator() {
+          final boolean swapped = NativeGraphRoom.graph(index) == next;
+          final int wanted = swapped ? lackedByNew : lackedByOld;
+          if (swapped)
+            seenNew.incrementAndGet();
+          if (IntStream.of(NativeGraphRoom.noted(index)).noneMatch(id -> id == wanted))
+            missing.add(swapped ? "new graph without its unread row" : "old graph without its unread row");
+          return List.of(lackedByNew).iterator();
+        }
+
+        @Override
+        public int size() {
+          return 1;
+        }
+      };
+      NativeGraphRoom.publish(index, next, lacked);
+      assertThat(seenNew.get()).isPositive();
+      assertThat(missing).isEmpty();
+      assertThat(NativeGraphRoom.noted(index)).containsOnly(lackedByNew);
+    }
+  }
+
   @Test
   void anExplicitBuildOfALoadedGraphBuildsItAnew() {
     final float[][] data = vectors(ROWS, 1);

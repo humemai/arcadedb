@@ -15,6 +15,10 @@
  */
 package com.arcadedb.index.vector;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.util.Set;
+
 /** What the tests need of {@link NativeGraphPath} about its memory. */
 public final class NativeGraphRoom {
   private NativeGraphRoom() {
@@ -29,5 +33,52 @@ public final class NativeGraphRoom {
 
   public static long byDefault(final long memory, final long heap) {
     return NativeGraphPath.defaultLimit(memory, heap);
+  }
+
+  /** The graph that answers for {@code index}. */
+  public static NativeVectorGraph graph(final LSMVectorIndex index) {
+    return (NativeVectorGraph) field(index.nativeGraph(), "graph");
+  }
+
+  /** The ids a search of {@code index} ranks beside what its graph answers. */
+  public static int[] noted(final LSMVectorIndex index) {
+    try {
+      final Method noted = NativeGraphPath.class.getDeclaredMethod("noted");
+      noted.setAccessible(true);
+      return (int[]) noted.invoke(index.nativeGraph());
+    } catch (final ReflectiveOperationException e) {
+      throw new AssertionError(e);
+    }
+  }
+
+  /** Notes {@code id} as a row that the graph lacks. */
+  @SuppressWarnings("unchecked")
+  public static void unread(final LSMVectorIndex index, final int id) {
+    ((Set<Integer>) field(index.nativeGraph(), "unread")).add(id);
+  }
+
+  /** Puts {@code next}, which lacks the rows of {@code unread}, in place of the graph, as a build does. */
+  public static void publish(final LSMVectorIndex index, final NativeVectorGraph next, final Set<Integer> unread) {
+    try {
+      for (final Method method : NativeGraphPath.class.getDeclaredMethods())
+        if (method.getName().equals("publish")) {
+          method.setAccessible(true);
+          method.invoke(index.nativeGraph(), next, 1L, unread, null, new double[0]);
+          return;
+        }
+      throw new AssertionError("no publish");
+    } catch (final ReflectiveOperationException e) {
+      throw new AssertionError(e);
+    }
+  }
+
+  private static Object field(final NativeGraphPath path, final String name) {
+    try {
+      final Field field = NativeGraphPath.class.getDeclaredField(name);
+      field.setAccessible(true);
+      return field.get(path);
+    } catch (final ReflectiveOperationException e) {
+      throw new AssertionError(e);
+    }
   }
 }
