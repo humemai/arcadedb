@@ -1784,7 +1784,8 @@ public final class JoinPlanner {
     }
     if (!looksUp) {
       final JoinSource.IndexProbe probe = widest(table, filter, keyOf, columnOf, leftRows <= tableRows / 8);
-      return probe == null || hashSpills && readsTooMany(probe, leftRows, scansFast ? tableRows / 8 : tableRows) ? null : of(probe, derived);
+      return probe == null || hashSpills && readsTooMany(probe, left, leftRows, scansFast ? tableRows / 8 : tableRows) ? null
+          : of(probe, derived);
     }
     final JoinSource.IndexProbe narrower = fixed == null ? null
         : withLookedUp(table, filter, new HashMap<>(keyOf), columnOf, leftRows <= rightRows / 8, fixed);
@@ -1794,23 +1795,40 @@ public final class JoinPlanner {
   /**
    * Whether the lookups of all left rows return more than {@code most} records, because one key of the index has many rows (fork issue
    * #1095). A key that is unique has one. The others are counted in a sample; where there is none to take, the lookup stays. Under a
-   * {@code LIMIT} it stays too, as only some of the left rows are looked up.
+   * {@code LIMIT} it stays too, as only some of the left rows are looked up. In a table that the page cache cannot hold (fork issue
+   * #1132) the lookups of a unique key count too, and the records are too many from as many as the table has pages.
    */
-  private boolean readsTooMany(final JoinSource.IndexProbe probe, final long leftRows, final long most) {
+  private boolean readsTooMany(final JoinSource.IndexProbe probe, final RelationSource left, final long leftRows, final long most) {
     final TableSource table = probe.table();
-    final long each = most / Math.max(1L, leftRows);
     // without temporary files a hash join can fail where the lookups, which keep one key at a time, do not
-    if (each >= UNSAMPLED_ROWS_PER_KEY || tables.stopsEarly() || parameters.isDescribing() || !table.canWriteTemporaryFiles())
+    if (tables.stopsEarly() || parameters.isDescribing() || !table.canWriteTemporaryFiles())
+      return false;
+    // in a table that the page cache cannot hold, a lookup reads its page from the disk again: more records at random places than
+    // the table has pages read more than one scan does (fork issue #1132)
+    // not where the left rows may turn out to be few, which their estimate does not know
+    final long pages = mayReadFewLater(left) ? 0 : table.pagesOverPageCache();
+    final long each = (pages > 0 ? Math.min(most, pages) : most) / Math.max(1L, leftRows);
+    if (each >= UNSAMPLED_ROWS_PER_KEY)
       return false;
     final List<Column> columns = probe.columns() == null ? List.of(probe.column()) : probe.columns();
     final Set<String> names = new HashSet<>();
     for (final Column column : columns)
       names.add(column.name());
     if (table.table().isUniqueOver(names))
-      return false;
+      return pages > 0 && leftRows > pages;
     final double rows = tables.rowsPerKey()
         .computeIfAbsent(List.of(table.table().name(), table.only(), names), key -> table.sampledRowsPerKey(columns));
-    return rows > Math.max(each, FEW_ROWS_PER_KEY) && rows <= MOST_BUILT_ROWS_PER_KEY;
+    return rows > 0 && rows <= MOST_BUILT_ROWS_PER_KEY
+        && (rows > Math.max(most / Math.max(1L, leftRows), FEW_ROWS_PER_KEY) || pages > 0 && leftRows * rows > pages);
+  }
+
+  /** Whether a table of these rows is read by the values of a subquery when they are few (fork issue #856). */
+  private static boolean mayReadFewLater(final RelationSource source) {
+    if (source instanceof FilteredSource filtered)
+      return mayReadFewLater(filtered.inner());
+    if (source instanceof JoinSource join)
+      return mayReadFewLater(join.left()) || mayReadFewLater(join.right());
+    return source instanceof TableSource table && table.hasLaterLookup();
   }
 
   /** {@link #widest} for a key of the join after the columns that the table is looked up by already. */

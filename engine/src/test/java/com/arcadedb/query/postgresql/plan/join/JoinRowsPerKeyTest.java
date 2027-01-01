@@ -32,7 +32,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * The rows that one lookup returns count in the choice between an index nested loop and a hash join (fork issue #1095): 100
  * suppliers with 25 different numbers, and 6000 lines of which each of 20 numbers of a supplier has 300, and each of 2000 parts
- * has 3.
+ * has 3. In a table that the page cache cannot hold, the lookups count against the pages of the table (fork issue #1132).
  */
 class JoinRowsPerKeyTest extends TestHelper {
   private static final int SUPPLIERS = 100;
@@ -52,6 +52,7 @@ class JoinRowsPerKeyTest extends TestHelper {
     line.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "supp");
     line.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "part");
     line.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "mode", "lid");
+    line.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, "lid");
 
     database.transaction(() -> {
       for (int i = 0; i < SUPPLIERS; i++)
@@ -125,6 +126,27 @@ class JoinRowsPerKeyTest extends TestHelper {
     } finally {
       database.getConfiguration().setValue(GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT,
           GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT.getDefValue());
+    }
+  }
+
+  @Test
+  void moreRandomRowsThanPagesAreScannedWhenTheCacheCannotHoldTheTable() {
+    // 300 rows of one key, and one row of a unique key for each of 100 suppliers: both more than the few pages of the lines
+    final String manyOfAKey = "SELECT count(*) FROM supplier s JOIN line l ON l.supp = s.sid WHERE s.no = 7";
+    final String oneOfAKey = "SELECT count(*) FROM supplier s JOIN line l ON l.lid = s.no";
+    assertThat(plan(oneOfAKey)).contains("INDEX NESTED LOOP INNER").contains("FETCH FROM INDEX line[lid]");
+
+    final Object cache = GlobalConfiguration.MAX_PAGE_RAM.getValue();
+    GlobalConfiguration.MAX_PAGE_RAM.setValue(0L);
+    try {
+      assertThat(plan(manyOfAKey)).contains("HASH JOIN INNER").doesNotContain("INDEX NESTED LOOP");
+      assertThat(count(manyOfAKey)).isEqualTo(300);
+      assertThat(plan(oneOfAKey)).contains("HASH JOIN INNER").doesNotContain("INDEX NESTED LOOP");
+      assertThat(count(oneOfAKey)).isEqualTo(SUPPLIERS);
+      // one row is still looked up
+      assertThat(plan("SELECT count(*) FROM supplier s JOIN line l ON l.lid = s.no WHERE s.no = 7")).contains("INDEX NESTED LOOP");
+    } finally {
+      GlobalConfiguration.MAX_PAGE_RAM.setValue(cache);
     }
   }
 
