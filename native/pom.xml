@@ -447,6 +447,8 @@
                         <!-- GET /api/v1/openapi.json serializes the swagger OpenAPI models with Jackson, which finds their
                              properties by reflection: without this every model is an empty bean and the document is {} (#10573). -->
                         <buildArg>--features=com.arcadedb.nativeimage.OpenApiModelReflectionFeature</buildArg>
+                        <!-- The postgresql language walks its parse tree through the records' components, by reflection. -->
+                        <buildArg>--features=com.arcadedb.nativeimage.PostgreSqlAstReflectionFeature</buildArg>
                         <!-- JVector's distances as C, compiled for the -march above: the builder makes no SIMD instructions of the Vector
                              API (#10072) or of a Java loop. The exports are the parts of the builder the feature uses. -->
                         <buildArg>--features=com.arcadedb.nativeimage.VectorKernelsFeature</buildArg>
