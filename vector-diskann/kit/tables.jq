@@ -38,11 +38,13 @@ def gb: . / 1e9;
     elif $l.phase == "write" then
         r("insert: commit p50 ms"; $l.commit.p50_us / 1000; true), r("insert: commit p99 ms"; $l.commit.p99_us / 1000; true),
         r("insert: wall s of the commits"; $l.insert_seconds; true), r("insert: CPU s of the commits"; $l.insert_cpu_seconds; true),
+        # an arm that did not catch up has no time until nothing is left: what was waited is the kit's limit, not the arm's time
+        (select($l.settled != false) |
         r("insert: wall s after the last commit until nothing is left"; $l.settle_seconds; true),
         r("insert: CPU s after the last commit until nothing is left"; $l.settle_cpu_seconds; true),
         r("insert: wall s, first commit until nothing is left"; $l.insert_seconds + $l.settle_seconds; true),
         r("insert: CPU s, first commit until nothing is left"; $l.insert_cpu_seconds + $l.settle_cpu_seconds; true),
-        r("insert: graph rebuild s, until nothing is left"; $l.rebuild_seconds_settled; true),
+        r("insert: graph rebuild s, until nothing is left"; $l.rebuild_seconds_settled; true)),
         r("insert beside a searcher and a writer: rows/s"; $l.beside.rows_per_second; true),
         r("insert beside: search p99 ms"; $l.beside.search.p99_us / 1000; true)
     elif $l.phase == "close" and $m.group == "insert" then r("insert: close s"; $l.seconds; true), r("insert: close CPU s"; $l.cpu_seconds; true)

@@ -57,21 +57,24 @@ case "$GROUP" in
     leastsearch|leastsearchcache) [ -z "$WHAT" ] || usage "$GROUP takes nothing after it"; LEAST=("${ARMS[@]}") ;;
     *) [ -z "$WHAT" ] || usage "$GROUP takes nothing after it" ;;
 esac
-STORE="${STORE_DIR:-$HERE/store}/$SIZE-r$REP"
+# absolute: the engine is run from inside the label's folder
+STORE_ROOT="$(realpath -m -- "${STORE_DIR:-$HERE/store}")"; WORK_ROOT="$(realpath -m -- "${WORK:-$HERE/work}")"
+STORE="$STORE_ROOT/$SIZE-r$REP"
 # the vectors: rows from the start of the file; inserts take the rows after the first N
 BASE="$DATA/wikipedia_base_prefix10M.bin"; [ "$SIZE" != 20k ] || BASE="$DATA/wikipedia_base_prefix1M.bin"
 if [ "$SIZE-$GROUP" = 10m-insert ]; then
     BASE="$DATA/wikipedia_base_prefix10500K.bin"; [ -e "$BASE" ] || BASE="$DATA/wikipedia_base.bin"
 fi
-# GB of disk that must be free for the store and the work folder: a build keeps the rows and 5 databases and works on a copy of one, the
-# other groups copy one. A database is about 4.5 GB per million rows (7 is allowed for below 10m)
-if [ "$SIZE" = 10m ]; then need=60; [ "$GROUP" != build ] || need=300
-else need=$(( N / 1000 * 7 * 2 / 1000 + 3 )); [ "$GROUP" != build ] || need=$(( N / 1000 * 7 * 8 / 1000 + 3 )); fi
+# GB of disk that must be free: every group works on a copy of one database in the work folder; a build also keeps the rows and 5 databases
+# in the store, which the other groups only read. A database is about 4.5 GB per million rows (7 is allowed for below 10m)
+if [ "$SIZE" = 10m ]; then need_work=60; total=300
+else need_work=$(( N / 1000 * 7 * 2 / 1000 + 3 )); total=$(( N / 1000 * 7 * 8 / 1000 + 3 )); fi
+need_store=0; [ "$GROUP" != build ] || need_store=$(( total - need_work ))
 # 10m: the default native limit, half of what the heap leaves, is below the size of the graph
 NATIVE_MB=""; [ "$SIZE" != 10m ] || NATIVE_MB=12288
 if [ -n "${DRY:-}" ]; then
     echo "label $OUT: n=$N heap=$HEAP cap=$MEM limit=$LIMIT q=$Q warm=$WARM seconds=$SECS settle=$SETTLE native_mb=${NATIVE_MB:-default}"
-    echo "base=$BASE store=$STORE need_gb=$need least=${LEAST[*]-} batch=${BATCH:--}"
+    echo "base=$BASE store=$STORE need_store_gb=$need_store need_work_gb=$need_work least=${LEAST[*]-} batch=${BATCH:--}"
     exit 0
 fi
 O="$HERE/$OUT"; [ ! -e "$O" ] || { echo "$O exists: a label runs once" >&2; exit 2; }
@@ -98,31 +101,36 @@ if [ "$GROUP" = compare ]; then
     tail -1 "$O/summary.md"; exit 0
 fi
 
-# the inputs: the queries whole, and the rows from the start of the file to beyond the last one any label writes
+# the inputs: the queries whole, and the rows from the start of the file to beyond the last one this label reads (inputs.txt has one line for
+# each length): 10m reads 10M rows and its inserts up to 10.5M, the smaller sizes at most 1.25M (20k: 1M)
+case "$SIZE-$GROUP" in 20k-*) base_bytes=3072000008 ;; 10m-insert) base_bytes=32256000008 ;; 10m-*) base_bytes=30720000008 ;; *) base_bytes=3840000008 ;; esac
 QUERIES="$DATA/wikipedia_query.bin"
 for f in "$J/java" "$BASE" "$QUERIES" "$HERE/lib/libarcadedb_diskann.so"; do [ -e "$f" ] || { echo "missing $f" >&2; exit 2; }; done
 checked=0
 while read -r want bytes name; do
-    case "$name" in "${BASE##*/}"|"${QUERIES##*/}") ;; *) continue ;; esac
+    case "$name $bytes" in "${BASE##*/} $base_bytes"|"${QUERIES##*/} "*) ;; *) continue ;; esac
     have="$(head -c "$bytes" "$DATA/$name" | sha256sum | cut -d' ' -f1)"
     [ "$have" = "$want" ] || { echo "changed input $DATA/$name (first $bytes bytes)" >&2; exit 2; }
     checked=$((checked + 1))
 done < "$HERE/inputs.txt"
 [ "$checked" = 2 ] || { echo "inputs.txt does not name both inputs" >&2; exit 2; }
-if [ "$SIZE-$GROUP" = 10m-insert ]; then
-    rows=$(( ($(stat -Lc %s "$BASE") - 8) / 3072 ))
-    [ "$rows" -ge 10500000 ] || { echo "$BASE has $rows rows, 10500000 are needed for inserts" >&2; exit 2; }
-fi
+# hashing leaves the rows in the file cache, where a process in a scope reads them without being charged: at 10m, out again
+[ "$SIZE" != 10m ] || dd if="$BASE" iflag=nocache count=0 status=none || exit 2
 
 systemd-run --user --scope -q true || { echo "no systemd --user scope on this host: the memory limit per process needs one" >&2; exit 2; }
-W="${WORK:-$HERE/work}/$OUT"; [ ! -e "$W" ] || { echo "$W exists" >&2; exit 2; }
+W="$WORK_ROOT/$OUT"; [ ! -e "$W" ] || { echo "$W exists" >&2; exit 2; }
 [ "$GROUP" = build ] || [ -s "$STORE/efforts.jsonl" ] || { echo "run $SIZE-build-r$REP first" >&2; exit 2; }
-mkdir -p "$STORE" "${WORK:-$HERE/work}" || exit 2
-# the store's disk; what the store of this label already holds counts as free
-free=$(df -BG --output=avail "$STORE" | tail -1 | tr -dc 0-9)
-held=$(du -s -BG "$STORE" | cut -f1 | tr -dc 0-9)
-[ "$GROUP" != build ] || free=$((free + held))
-[ "$free" -gt "$need" ] || { echo "$need GB of disk needed, $free free" >&2; exit 2; }
+mkdir -p "$STORE" "$WORK_ROOT" || exit 2
+# each disk for what is written to it, both together when they are one; what the store of this label already holds counts as free for a build
+free_gb() { df -BG --output=avail "$1" | tail -1 | tr -dc 0-9; }
+enough() { [ "$1" -gt "$2" ] || { echo "$2 GB of disk needed for $3, $1 free" >&2; exit 2; }; }
+held=0; [ "$GROUP" != build ] || held=$(du -s -BG "$STORE" | cut -f1 | tr -dc 0-9)
+if [ "$(stat -c %d "$STORE")" = "$(stat -c %d "$WORK_ROOT")" ]; then
+    enough $(( $(free_gb "$STORE") + held )) $(( need_store + need_work )) "$STORE and $WORK_ROOT"
+else
+    [ "$need_store" = 0 ] || enough $(( $(free_gb "$STORE") + held )) "$need_store" "$STORE"
+    enough "$(free_gb "$WORK_ROOT")" "$need_work" "$WORK_ROOT"
+fi
 mkdir -p "$O" "$W/tmp" || exit 2
 trap 'rm -rf -- "${W:?}"' EXIT
 cd "$O" || exit 2  # the engine writes its log folder into the working directory
@@ -151,10 +159,17 @@ arm_limit() {
     printf '{"arm":"%s","phase":"limit","step":"%s","what":"%s"}\n' "$1" "$2" "$3" >> "$R"
     [ "$GROUP" != build ] || { mkdir -p "$STORE/$1" && echo "$3" > "$STORE/$1/limit"; }
 }
-# kit NAME MODE [key=value ...]: one process, its status in statuses.tsv
+# whether the scope reached its own memory limit and the kernel killed for it; a kill by a person, or for the host's memory, is neither
+oom_killed() { awk '$1 == "oom" && $2 > 0 { full = 1 } $1 == "oom_kill" && $2 > 0 { killed = 1 } END { exit !(full && killed) }' "$1" 2>/dev/null; }
+# kit NAME MODE [key=value ...]: one process, its status in statuses.tsv and in VERDICT
 kit() {
     local name=$1 mode=$2 start=$SECONDS code verdict what="" a; shift 2
-    systemd-run --user --scope -q ${SCOPE_SLICE:+--slice="$SCOPE_SLICE"} -p MemoryMax="$MEM" -p MemorySwapMax=0 -- timeout -k 30 "$LIMIT" "$J/java" -Xms"$HEAP" -Xmx"$HEAP" \
+    # a shell stays in the scope to keep its memory.events, which go with the scope; on TERM, which systemd sends the scope after an OOM kill,
+    # it waits for its child all the same
+    systemd-run --user --scope -q ${SCOPE_SLICE:+--slice="$SCOPE_SLICE"} -p MemoryMax="$MEM" -p MemorySwapMax=0 -- bash -c '
+        events=$0; cg=; while IFS= read -r line; do case $line in 0::*) cg=${line#0::} ;; esac; done < /proc/self/cgroup
+        trap : TERM; "$@"; code=$?
+        while read -r key value; do echo "$key $value"; done < "/sys/fs/cgroup$cg/memory.events" > "$events"; exit $code' "$O/$name.events" timeout -k 30 "$LIMIT" "$J/java" -Xms"$HEAP" -Xmx"$HEAP" \
         -XX:+AlwaysPreTouch -XX:ActiveProcessorCount=4 "${options[@]}" ${CACHE_MB:+-Darcadedb.maxPageRAM=$CACHE_MB} -cp "$CP" com.arcadedb.index.vector.diskann.kit.KitE "$mode" out="$R" base="$BASE" queries="$QUERIES" \
         threads=4 q=$Q warm=$WARM seconds=$SECS n=$N degree=$DEGREE beam=$BEAM bits_key=graphCodeBits similarity=COSINE row_bits=32 selfsample=2000 "$@" > "$O/$name.log" 2>&1
     code=$?
@@ -162,13 +177,14 @@ kit() {
     else
         verdict="FAILED (exit $code)"
         if [ "$code" = 124 ] || { [ "$code" = 137 ] && [ $((SECONDS - start)) -ge "$LIMIT" ]; }; then what="over $LIMIT s"
-        elif [ "$code" = 137 ] || grep -q 'java\.lang\.OutOfMemoryError' "$O/$name.log"; then what="out of memory"; fi
+        elif grep -q 'java\.lang\.OutOfMemoryError' "$O/$name.log" || { [ "$code" = 137 ] && oom_killed "$O/$name.events"; }; then what="out of memory"; fi
         # a step of one arm; rows and truth belong to all of them
         for a in "${ARMS[@]}"; do
             [ -n "$what" ] && [[ "$name" == *-"$a" ]] || continue
             verdict="RESULT ($what)"; arm_limit "$a" "$name" "$what"
         done
     fi
+    VERDICT=$verdict
     printf '%s\t%s\t%s\n' "$name" "$verdict" $((SECONDS - start)) | tee -a "$ST"
     return $code
 }
@@ -241,7 +257,7 @@ least() {
     low=64
     [ "$task" = build ] || db_of "$a" || return 1
     attempt() {
-        now=""; code=setup
+        now=""; code=setup; VERDICT=""
         jq -c 'select(.phase == "meta" or .phase == "target" or .phase == "effort")' "$r_was" > "$seen" || return 1
         if [ "$task" = build ]; then fresh "$ROWS/db" || return 1; else fresh "$DB" || return 1; fi
         [ -z "$outside" ] || MEM="$(($1 + outside + 512))M"
@@ -253,9 +269,12 @@ least() {
         code=$?; now="$(speed "$task" "$a" "$seen")"; HEAP=$heap_was; MEM=$mem_was; R=$r_was; ST=$st_was; CACHE_MB=""; return $code
     }
     if ! attempt "$high" || [ -z "$now" ]; then
-        local why_not; why_not="$(tail -1 "$O/least-tries.tsv" | cut -f2)"
-        case "$why_not" in
-            RESULT*) arm_limit "$a" "least-$task-$a" "with the full heap: ${why_not#RESULT }"; note "least-$task-$a" "$why_not" ;;
+        # of this attempt only: a build that ended well may still have saved no graph, which its record says
+        if [ "$task" = build ] && [ "$VERDICT" = ok ] && jq -es --arg a "$a" 'any(.[]; .arm == $a and .phase == "build" and (.graph_saved | not))' "$seen" > /dev/null; then
+            VERDICT="RESULT (no graph saved)"
+        fi
+        case "$VERDICT" in
+            RESULT*) arm_limit "$a" "least-$task-$a" "with the full heap: ${VERDICT#RESULT }"; note "least-$task-$a" "$VERDICT" ;;
             *) note "least-$task-$a" "FAILED (with the full heap)" ;;
         esac
         return 1
