@@ -93,7 +93,7 @@ public record TableDefinition(List<String> columns, Set<String> textColumns, Tab
 
   /** The custom value that holds what {@link #declared} reads, and takes what is declared from now on. */
   public static String keyOf(final DocumentType type) {
-    return type.getCustomValue(CUSTOM_KEY) != null ? CUSTOM_KEY : ADDED_KEY;
+    return of(type) != null ? CUSTOM_KEY : ADDED_KEY;
   }
 
   /** A definition that declares nothing, which the first added column of a type without a definition starts from. */

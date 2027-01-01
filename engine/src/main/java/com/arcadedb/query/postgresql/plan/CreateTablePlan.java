@@ -931,6 +931,8 @@ public final class CreateTablePlan {
       final Table referenced = catalog.findTable(identifier(reference.table().getLast()));
       if (referenced == null)
         continue;
+      // before a column is looked up: the error for an ambiguous name lists the columns
+      requireRead(referenced, reference);
       final List<Column> found = new ArrayList<>();
       if (reference.columns().isEmpty()) {
         if (referenced.primaryKey() != null)

@@ -92,6 +92,44 @@ class PostgreSQLAddColumnOnOtherTypeTest extends TestHelper {
   }
 
   @Test
+  void aTypeWithSubtypesTakesNoColumnThatWouldMoveTheColumnsOfItsSubtypes() {
+    database.command("sql", "CREATE VERTEX TYPE parent").close();
+    database.command("sql", "CREATE VERTEX TYPE child EXTENDS parent").close();
+    run("ALTER TABLE child ADD COLUMN a int");
+
+    assertThatThrownBy(() -> run("ALTER TABLE parent ADD COLUMN b int")).isInstanceOf(PostgreSQLFeatureNotSupportedException.class)
+        .hasMessageContaining("subtypes");
+    // nothing to add, so nothing moves
+    run("ALTER TABLE parent ADD COLUMN IF NOT EXISTS id int");
+    assertThat(database.getSchema().getType("parent").getPropertyIfExists("b")).isNull();
+    database.transaction(() -> run("INSERT INTO child VALUES (7)"));
+    assertThat(rows("SELECT a FROM child")).containsExactly("a=7");
+  }
+
+  @Test
+  void aTableWhoseSubtypeGotAColumnTakesNoColumn() {
+    run("CREATE TABLE parent (k int)");
+    database.command("sql", "CREATE VERTEX TYPE child EXTENDS parent").close();
+    run("ALTER TABLE parent ADD COLUMN l int");
+    run("ALTER TABLE child ADD COLUMN a int");
+
+    assertThatThrownBy(() -> run("ALTER TABLE parent ADD COLUMN b int")).isInstanceOf(PostgreSQLFeatureNotSupportedException.class)
+        .hasMessageContaining("subtypes");
+    assertThat(database.getSchema().getType("parent").getPropertyIfExists("b")).isNull();
+  }
+
+  @Test
+  void aDefinitionThatCannotBeReadIsNotReplaced() {
+    movie();
+    database.command("sql", "ALTER TYPE movie CUSTOM postgresql_table = 'garbage'").close();
+    run("ALTER TABLE movie ADD COLUMN year int");
+
+    assertThat(rows("SELECT column_name FROM information_schema.columns WHERE table_name = 'movie' ORDER BY ordinal_position"))
+        .containsExactly("column_name=id", "column_name=year");
+    assertThat(database.getSchema().getType("movie").getCustomValue("postgresql_table")).isEqualTo("garbage");
+  }
+
+  @Test
   void theOtherChangesAreStillRefused() {
     movie();
     run("ALTER TABLE movie ADD COLUMN year int");

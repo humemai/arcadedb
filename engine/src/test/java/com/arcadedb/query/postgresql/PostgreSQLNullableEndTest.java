@@ -23,6 +23,7 @@ import com.arcadedb.query.postgresql.plan.PostgreSQLResultSet;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.VertexType;
+import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -64,6 +65,20 @@ class PostgreSQLNullableEndTest extends TestHelper {
     assertThat(run("CREATE TABLE c (source_id int REFERENCES person, target_id int REFERENCES person, PRIMARY KEY (source_id, target_id))"))
         .isEmpty();
     assertThat(database.getSchema().getType("c")).isInstanceOf(EdgeType.class);
+  }
+
+  @Test
+  void theNoticeReachesAReplicaThatForwardsTheStatement() {
+    run("CREATE TABLE person (id int PRIMARY KEY)");
+
+    try (final ResultSet answer = database.command("postgresql",
+        "CREATE TABLE knows (source_id int REFERENCES person, target_id int REFERENCES person)")) {
+      final JSONObject sent = new JSONObject().put(ForwardedAnswer.FIELD,
+          ForwardedAnswer.toJSON((PostgreSQLResultSet) answer, 0, row -> {
+          }));
+      assertThat(ForwardedAnswer.fromJSON(new JSONObject(sent.toString())).notices())
+          .isEqualTo(((PostgreSQLResultSet) answer).notices()).hasSize(1);
+    }
   }
 
   @Test

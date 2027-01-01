@@ -44,6 +44,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -65,8 +66,8 @@ import java.util.Set;
  * <ul>
  * <li><b>The record id is {@code rid}</b> (fork issue #240, which replaces the choice of #38). The record id as text
  * ({@code #12:3}) is the column {@code rid} of every table, however its type was made. A table whose type {@code CREATE TABLE}
- * did not make and that declares no property {@code id} shows it as the column {@code id} too (fork issue #1097), so that its
- * relationships can be joined as in any PostgreSQL schema: {@code id} is then what {@code *} and the catalog show, the primary
+ * did not make and that declares no property {@code id}, in any letter case, shows it as the column {@code id} too (fork issue
+ * #1097), so that its relationships can be joined as in any PostgreSQL schema: {@code id} is then what {@code *} and the catalog show, the primary
  * key, and what foreign keys refer to, and {@code rid} is read by name only, as a system column of PostgreSQL is. When the type
  * declares a property {@code id}, that property is the column {@code id}, and the primary key of its table when a unique index
  * covers it alone; the record id is then {@code rid}, a unique key of the table. Otherwise the record id is the primary key.</li>
@@ -544,7 +545,9 @@ public final class RelationalCatalog {
     final TableDefinition definition = TableDefinition.of(type);
     // the record id is rid, and is shown as id too where that name is free, see the class comment
     final boolean recordIds = !(type instanceof TimeSeriesType);
-    final boolean shownAsId = recordIds && definition == null && !properties.containsKey(Column.ID);
+    // an unquoted id names a property of any letter case, which the record id must not take over
+    final boolean shownAsId = recordIds && definition == null
+        && properties.keySet().stream().noneMatch(property -> Column.ID.equals(property.toLowerCase(Locale.ROOT)));
     final String rid = recordIds && !properties.containsKey(Column.RID) ? Column.RID : null;
     final String identity = shownAsId ? Column.ID : rid;
     final List<Column> columns = new ArrayList<>();
@@ -837,7 +840,8 @@ public final class RelationalCatalog {
         uniqueKeys.add(new Table.Key(draft.name + "_" + draft.referable + "_key", List.of(draft.referable)));
         uniqueKeys.sort(Comparator.comparing((Table.Key key) -> String.join(",", key.columns())));
       }
-    } else if (draft.definition == null && Column.RID.equals(draft.referable)
+    } else if (draft.definition == null
+        && columns.stream().noneMatch(column -> column.kind() == Column.Kind.IDENTITY && Column.ID.equals(column.name()))
         && columns.stream().anyMatch(column -> column.kind() != Column.Kind.IDENTITY)) {
       // fork issue #1077: a rid that is the only name of the record id is left out of * and of an INSERT without a column list; the
       // catalog still lists it. A record id shown as id is in * (fork issue #1097), and Table#insertColumns leaves it out

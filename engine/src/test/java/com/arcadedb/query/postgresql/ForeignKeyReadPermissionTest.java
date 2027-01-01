@@ -75,6 +75,7 @@ class ForeignKeyReadPermissionTest {
     run("CREATE TABLE likes (source_id text NOT NULL REFERENCES person (rid) ON DELETE CASCADE,"
         + " target_id text NOT NULL REFERENCES secretperson (rid) ON DELETE CASCADE)");
     run("CREATE TABLE own (v varchar(7))");
+    run("CREATE TABLE secretcase (\"Code\" int UNIQUE, \"CODE\" int UNIQUE)");
     database.getSchema().createDocumentType("linked").createProperty("ref", Type.LINK, "secret");
     person = rid("person");
     secretRow = rid("secret");
@@ -113,6 +114,10 @@ class ForeignKeyReadPermissionTest {
             + " target_id text NOT NULL REFERENCES secretperson (rid) ON DELETE CASCADE)"))
       softly.assertThat(answer("postgresql", statement)).as(statement)
           .isEqualTo("SecurityException: permission denied for table secretperson");
+    // with a nullable end the columns are looked at to tell which kind of table this is
+    final String nullable = "CREATE TABLE probe (source_id int REFERENCES person (id), target_id int REFERENCES secretcase (code))";
+    softly.assertThat(answer("postgresql", nullable)).as(nullable)
+        .isEqualTo("SecurityException: permission denied for table secretcase");
     softly.assertAll();
 
     assertThat(database.getSchema().existsType("probe")).isFalse();

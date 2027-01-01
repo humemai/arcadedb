@@ -486,6 +486,11 @@ public final class AlterTablePlan {
       if (value)
         required.add(property);
     });
+    // a subtype shows the columns of its supertypes before the added ones of its own, so a column added here would move those, and
+    // change what an INSERT without a column list writes. A table of CREATE TABLE keeps the order of its declaration
+    if (!added.isEmpty() && !type.getSubTypes().isEmpty() && (!made || hasAddedColumns(type)))
+      throw refused("ADD COLUMN on a table with subtypes, which would move the columns of a subtype,", statement.position(),
+          "Add the column to the subtypes that need it, or write CREATE PROPERTY in the sql language");
     for (final CreateTablePlan.Spec spec : added.values())
       checkChildColumns(type, spec, new HashSet<>());
     compileGenerated(table, type, added);
@@ -1138,6 +1143,14 @@ public final class AlterTablePlan {
               "child table \"" + child.getName() + "\" has different type for column \"" + spec.name + "\"");
       checkChildColumns(child, spec, visited);
     }
+  }
+
+  /** Whether ADD COLUMN gave a column to a subtype of the type, at any depth. */
+  private static boolean hasAddedColumns(final DocumentType type) {
+    for (final DocumentType child : type.getSubTypes())
+      if (child.getCustomValue(TableDefinition.ADDED_KEY) != null || hasAddedColumns(child))
+        return true;
+    return false;
   }
 
   /** What the rows say about the statement, before the schema changes. */

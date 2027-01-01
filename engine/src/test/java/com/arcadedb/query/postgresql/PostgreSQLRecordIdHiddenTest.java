@@ -136,6 +136,30 @@ class PostgreSQLRecordIdHiddenTest extends TestHelper {
   }
 
   @Test
+  void anEdgeTypeWithALightweightSubtypeAndItsOwnIdKeepsRidOutOfStar() {
+    for (final String statement : List.of("CREATE VERTEX TYPE v", "CREATE EDGE TYPE base", "CREATE PROPERTY base.id INTEGER",
+        "CREATE EDGE TYPE light EXTENDS base LIGHTWEIGHT", "CREATE VERTEX v", "CREATE EDGE base FROM (SELECT FROM v) TO (SELECT FROM v)"))
+      database.transaction(() -> database.command("sql", statement).close());
+    final String vertex = database.iterateType("v", false).next().getIdentity().toString();
+
+    assertThat(columns("SELECT * FROM base")).containsExactly("source_id", "target_id", "id");
+    database.transaction(
+        () -> database.command("postgresql", "INSERT INTO base VALUES ('" + vertex + "', '" + vertex + "', 7)").close());
+    assertThat(values("SELECT id FROM base WHERE id = 7")).containsExactly(7);
+  }
+
+  @Test
+  void aPropertyIdOfAnotherLetterCaseIsStillWhatIdNames() {
+    database.command("sql", "CREATE VERTEX TYPE person").close();
+    database.command("sql", "CREATE PROPERTY person.ID INTEGER").close();
+    database.transaction(() -> database.command("postgresql", "INSERT INTO person VALUES (7)").close());
+    database.transaction(() -> database.command("postgresql", "UPDATE person SET id = 8 WHERE id = 7").close());
+
+    assertThat(columns("SELECT * FROM person")).containsExactly("ID");
+    assertThat(values("SELECT id FROM person")).containsExactly(8);
+  }
+
+  @Test
   void aMergeSourceStillGivesItsRecordIdByABareName() {
     database.command("sql", "CREATE VERTEX TYPE person").close();
     database.command("sql", "CREATE PROPERTY person.name STRING").close();
