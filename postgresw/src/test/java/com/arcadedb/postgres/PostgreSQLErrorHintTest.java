@@ -160,20 +160,22 @@ class PostgreSQLErrorHintTest extends PostgreSQLSessionAgainstPostgresTestBase {
     });
   }
 
-  /** A schema statement inside a transaction, say how to go on. */
+  /** A statement that a transaction block does not take says how to go on. */
   @Test
   void aTransactionSaysHowToGoOn() throws Exception {
     compare((postgres, arcade) -> {
       for (final boolean simple : new boolean[] { true, false })
         try (final Connection own = arcade.connect(simple)) {
           assertThat(answer(own, "CREATE TABLE t" + simple + " (a int)")).doesNotStartWith("error");
+          assertThat(answer(own, "CREATE TABLE p" + simple + " (id int PRIMARY KEY)")).doesNotStartWith("error");
+          assertThat(answer(own, "CREATE TABLE c" + simple + " (p int REFERENCES p" + simple + ")")).doesNotStartWith("error");
           own.setAutoCommit(false);
           final String create = "CREATE INDEX idx" + simple + " ON t" + simple + " (a)";
           assertThat(answer(own, create)).doesNotStartWith("error");
-          final ServerErrorMessage drop = error(own, "DROP INDEX idx" + simple);
+          final ServerErrorMessage drop = error(own, "DROP TABLE c" + simple);
           assertThat(drop).isNotNull();
           assertThat(drop.getSQLState()).isEqualTo("0A000");
-          assertThat(drop.getHint()).contains("autocommit=True").contains("isolation_level=\"AUTOCOMMIT\"");
+          assertThat(drop.getHint()).contains("send the DROP on its own, in autocommit");
           // the block is aborted
           final ServerErrorMessage savepoint = error(own, "ROLLBACK TO SAVEPOINT a");
           assertThat(savepoint.getSQLState()).isEqualTo("3B001");

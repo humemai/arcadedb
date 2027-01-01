@@ -672,11 +672,14 @@ public final class RelationalCatalog {
       primaryKey = null;
       final List<List<String>> indexed = DeclaredIndexes.of(type).values().stream().filter(each -> each.unique() && !each.partial())
           .map(DeclaredIndexes.Index::columns).toList();
+      // nor is one that a DROP INDEX of a transaction block is yet to drop
+      final List<List<String>> dropped = DroppedIndexes.of(type).stream().map(DroppedIndexes.Pending::properties).toList();
       final List<Table.Key> others = new ArrayList<>(uniqueKeys.size());
       for (final Table.Key key : uniqueKeys)
         if (definition.primaryKey() != null && key.columns().equals(definition.primaryKey().columns()))
           primaryKey = definition.primaryKey();
-        else if (definition.uniqueName(key.columns(), null) != null || !indexed.contains(key.columns()))
+        else if (definition.uniqueName(key.columns(), null) != null
+            || !indexed.contains(key.columns()) && !dropped.contains(key.columns()))
           others.add(new Table.Key(definition.uniqueName(key.columns(), key.name()), key.columns()));
       uniqueKeys.clear();
       uniqueKeys.addAll(others);

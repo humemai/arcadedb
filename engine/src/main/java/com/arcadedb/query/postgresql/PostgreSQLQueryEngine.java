@@ -1368,16 +1368,11 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         final boolean message = active && !state.open && Boolean.TRUE.equals(transaction.getAttachment(MESSAGE));
         final boolean followed = active && Boolean.TRUE.equals(transaction.getAttachment(FOLLOWED));
         // a table dropped in a transaction block that the caller opened is set aside the same way: COMMIT drops it, ROLLBACK
-        // gives it back with its rows, as in PostgreSQL (fork issue: DROP TABLE in a block)
+        // gives it back with its rows, as in PostgreSQL (fork issue: DROP TABLE in a block). An index of one is dropped at the
+        // commit (fork issue #1056)
         final boolean block = active && (state.open || !transaction.isImplicit());
-        final boolean aside = active && drop.kind() == DropStatement.Kind.TABLE && (block
+        final boolean aside = active && (drop.kind() == DropStatement.Kind.TABLE || drop.kind() == DropStatement.Kind.INDEX) && (block
             || (transaction.isImplicit() || message) && (message || followed || transaction.hasChanges()));
-        // the schema is not transactional, and a rollback could not bring dropped rows back (fork issue #230); a transaction
-        // that a server opened around one request is not a block, unless it has changes of its own
-        if (active && !aside && (state.open || !transaction.isImplicit() || transaction.hasChanges()))
-          throw new PostgreSQLFeatureNotSupportedException("DROP " + drop.kind() + " inside a transaction block is not supported"
-              + " by the postgresql language, because a rollback would not bring back what it drops (" + drop.position() + ")");
-        // nor DROP INDEX when the server says that statements follow it, whose failure rolls that transaction back (fork issue #335)
         final DropPlan plan = new DropPlan(database, catalog(), drop, followed, aside);
         final PostgreSQLResultSet dropped;
         try {
@@ -1389,6 +1384,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
                   () -> TablesSetAside.putBack(database, hidden, name))));
           throw e;
         }
+        plan.takeBack().forEach(back -> owed().add(Change.takenBackBy(plan.indexedTable(), back)));
+        plan.finish().forEach(finish -> owed().add(new Change(null, finish, plan.indexedTable(), false, false)));
         plan.setAside().forEach((hidden, name) -> {
           final Owed owed = owed();
           owed.add(new Change(() -> TablesSetAside.putBack(database, hidden, name),
@@ -2094,7 +2091,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
    * SQLSTATE {@code 25001} before anything is looked up (fork issue #380): in a block of {@code BEGIN} or of the caller, in a
    * simple query message with several statements, after writes of a run of messages before one {@code Sync}, and when statements
    * follow it in such a run. PostgreSQL runs one that comes first in a run and keeps its index when a later statement fails; the
-   * language refuses it, as it does {@code DROP}, because that failure would take the index back. One that follows only reads of
+   * language refuses it, because that failure would take the index back. One that follows only reads of
    * its run runs, where PostgreSQL refuses it: nothing is attached to the transaction to say that a read ran, because that would
    * keep the database from taking back a failed statement of the caller's transaction.
    */

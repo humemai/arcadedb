@@ -40,6 +40,7 @@ import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.ast.SelectItem;
 import com.arcadedb.query.postgresql.ast.SelectStatement;
 import com.arcadedb.query.postgresql.ast.SourcePosition;
+import com.arcadedb.query.postgresql.catalog.DroppedIndexes;
 import com.arcadedb.query.postgresql.catalog.NotValidConstraints;
 import com.arcadedb.query.postgresql.catalog.ClockDefault;
 import com.arcadedb.query.postgresql.catalog.Column;
@@ -1625,6 +1626,11 @@ public final class AlterTablePlan {
         throw refused("RENAME COLUMN to " + to + ", where a record already holds a property of that name that the table does"
             + " not declare,", statement.position(),
             "Remove the property first, in the sql language: {sql}UPDATE `" + typeName + "` REMOVE `" + to + "`");
+
+    // the commit of the block finds the index that it is to drop by its columns
+    if (DroppedIndexes.isPending(type, pending -> pending.properties().contains(from)))
+      throw refused("RENAME COLUMN of a column of an index that this transaction block dropped", statement.position(),
+          "COMMIT the DROP INDEX first");
 
     final TableDefinition definition = TableDefinition.of(type);
     // the checks and keys that name the column are taken off while the rows change, and put back under the new name
