@@ -287,8 +287,12 @@ const LARGEST_HALF: f32 = 65504.0;
 /// 32 and 16 bits: a code is the numbers of the row, with nothing taken off them (no center, no scale) and nothing trained, so there is
 /// nothing to save either. Cosine rows come at unit length, and are walked by squared L2 like the 8-bit ones.
 ///
-/// For dot products the row is the one of [`Sphere`], and the distance is `1 - dot` of the library's inner product: the query has the length
-/// 1, so the order is the one of the dot products for rows longer than the longest of the sample too.
+/// For dot products the row is the one of [`Sphere`], compared by the library's inner product: the query has the length 1, so the order is the
+/// one of the dot products for rows longer than the longest of the sample too. A search ranks by `-dot` as it is; pruning and inserts take
+/// `1 - dot`, the distance of rows on a sphere (added to a search's, the 1 would make ties of small dot products).
+///
+/// At 16 bits a dot product row has a float32 in front: what its numbers were divided by to fit into float16. It is 1 unless the row is more
+/// than [`LARGEST_HALF`] times as long as the longest of the sample.
 struct Plain {
     /// the numbers in a code
     len: usize,
@@ -318,18 +322,27 @@ impl Plain {
         Self { len, dot, distance }
     }
 
+    /// The bytes of the factor in front of the numbers.
+    fn head(&self) -> usize {
+        match self.distance {
+            PlainDistance::Half(_) if self.dot => size_of::<f32>(),
+            _ => 0,
+        }
+    }
+
     fn code_bytes(&self) -> usize {
-        self.len
-            * match self.distance {
-                PlainDistance::Full(_) => size_of::<f32>(),
-                PlainDistance::Half(_) => size_of::<Half>(),
-            }
+        let size = match self.distance {
+            PlainDistance::Full(_) => size_of::<f32>(),
+            PlainDistance::Half(_) => size_of::<Half>(),
+        };
+        self.head() + self.len * size
     }
 
     fn encode(&self, out: &mut [u8], v: &[f32]) -> ANNResult<()> {
         if v.len() != self.len || out.len() != self.code_bytes() {
             return Err(err("wrong length of a code"));
         }
+        let (head, out) = out.split_at_mut(self.head());
         match self.distance {
             PlainDistance::Full(_) => {
                 for (to, x) in out.as_chunks_mut::<4>().0.iter_mut().zip(v) {
@@ -337,9 +350,17 @@ impl Plain {
                 }
             }
             PlainDistance::Half(_) => {
+                let factor = if head.is_empty() {
+                    1.0
+                } else {
+                    let most = v.iter().fold(0.0f32, |most, x| most.max(x.abs()));
+                    let factor = (most / LARGEST_HALF).max(1.0);
+                    head.copy_from_slice(&factor.to_le_bytes());
+                    factor
+                };
                 let v: Vec<f32> = v
                     .iter()
-                    .map(|x| x.clamp(-LARGEST_HALF, LARGEST_HALF))
+                    .map(|x| (x / factor).clamp(-LARGEST_HALF, LARGEST_HALF))
                     .collect();
                 let mut half = vec![Half::default(); v.len()];
                 diskann_wide::arch::dispatch2(
@@ -355,12 +376,14 @@ impl Plain {
         Ok(())
     }
 
-    /// Squared L2, or `1 - dot`.
+    /// Squared L2, or `-dot`: what a search ranks by.
     #[inline]
-    fn between(&self, x: &[u8], y: &[u8]) -> Option<f32> {
+    fn ranked(&self, x: &[u8], y: &[u8]) -> Option<f32> {
         if x.len() != self.code_bytes() || y.len() != self.code_bytes() {
             return None;
         }
+        let (a, x) = x.split_at(self.head());
+        let (b, y) = y.split_at(self.head());
         // SAFETY (both arms): each code holds `len` numbers of that size (checked above), which need not be aligned, and any bytes are a number.
         // The targets are all little-endian, as the codes are.
         let d = match &self.distance {
@@ -378,13 +401,24 @@ impl Plain {
         if !self.dot {
             return Some(d);
         }
+        let factor = |head: &[u8]| {
+            head.first_chunk()
+                .map_or(1.0, |b| f64::from(f32::from_le_bytes(*b)))
+        };
         // the library's inner product is minus the dot product. Rows far longer than the sample's can add up to infinities of both signs
-        let d = 1.0 + d;
+        let d = f64::from(d) * factor(a) * factor(b);
         Some(if d.is_nan() {
             f32::MAX
         } else {
-            d.clamp(f32::MIN, f32::MAX)
+            d.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32
         })
+    }
+
+    /// Squared L2, or `1 - dot`: the distance the graph is built with.
+    #[inline]
+    fn between(&self, x: &[u8], y: &[u8]) -> Option<f32> {
+        let d = self.ranked(x, y)?;
+        Some(if self.dot { (1.0 + d).min(f32::MAX) } else { d })
     }
 }
 
@@ -615,7 +649,7 @@ impl Coder {
                 v.push(0.0);
                 let mut code = vec![0; p.code_bytes()];
                 p.encode(&mut code, &v)?;
-                Ok(Query::Code(code))
+                Ok(Query::Dot(code))
             }
             Inner::PerRow(p) => {
                 let mut code = vec![0; p.code_bytes()];
@@ -670,6 +704,7 @@ impl Coder {
     pub fn distance(&self, query: &Query, code: &[u8]) -> Option<f32> {
         match (&self.inner, query) {
             (Inner::Plain(_) | Inner::PerRow(_), Query::Code(q)) => self.between(q, code),
+            (Inner::Plain(p), Query::Dot(q)) => p.ranked(q, code),
             (Inner::PerRow(p), Query::Dot(q)) => {
                 let (code, number) = split(code)?;
                 Some((p.between(q, code)? + number * number.abs()) as f32)
@@ -682,8 +717,8 @@ impl Coder {
         }
     }
 
-    /// What [`Coder::distance`] gave, as the distance the database reports: squared L2, `1 - cosine`, or `-(1 + dot) / 2`. It keeps the
-    /// order. `length` is the query's, which a dot product needs.
+    /// What [`Coder::distance`] gave a [`Coder::query`], as the distance the database reports: squared L2, `1 - cosine`, or `-(1 + dot) / 2`.
+    /// A squared L2 beyond float32 is `f32::MAX`, as the database's own is. It keeps the order. `length` is the query's, which a dot product needs.
     pub fn in_database_scale(&self, length: f64, d: f32) -> f32 {
         let d = f64::from(d);
         let scaled = match &self.inner {
@@ -698,8 +733,10 @@ impl Coder {
                     Inner::PerRow(_) => {
                         (2.0 * s.longest * s.longest - d / scaled) * length / (2.0 * s.longest)
                     }
+                    // d = -dot / (length * longest)
+                    Inner::Plain(_) => -d * length * s.longest,
                     // d = 1 - dot / (length * longest)
-                    Inner::Plain(_) | Inner::Spherical(..) => (1.0 - d) * length * s.longest,
+                    Inner::Spherical(..) => (1.0 - d) * length * s.longest,
                 };
                 -(1.0 + dot) / 2.0
             }
@@ -708,7 +745,7 @@ impl Coder {
                 Inner::Plain(_) | Inner::PerRow(_) => d / scaled / 2.0,
                 Inner::Spherical(..) => d,
             },
-            (None, _) => d / scaled,
+            (None, _) => (d / scaled).min(f64::from(f32::MAX)),
         };
         out as f32
     }
@@ -914,10 +951,10 @@ mod tests {
                     let dot: f64 = pairs.map(|(x, y)| f64::from(*x) * f64::from(*y)).sum();
                     let cos = dot / squared_length(&query).sqrt() / longest;
                     // the spherical one is half of it
-                    let exact = if width == 8 {
-                        2.0 * (longest * scale).powi(2) * (1.0 - cos)
-                    } else {
-                        1.0 - cos
+                    let exact = match width {
+                        8 => 2.0 * (longest * scale).powi(2) * (1.0 - cos),
+                        32 | 16 => -cos,
+                        _ => 1.0 - cos,
                     };
                     // the turned codes hold the number behind the row too, so a short row is no more exact there
                     let near = match width {
@@ -1036,6 +1073,52 @@ mod tests {
                 }
                 // no code of another length has a distance
                 assert!(coder.between(&[0; 3], &coded(&coder, &rows[0])).is_none());
+            }
+        }
+    }
+
+    /// Rows whose dot products differ, and what the database is told about them.
+    fn reported(coder: &Coder, query: &[f32], rows: [&[f32]; 2]) -> [f32; 2] {
+        let asked = coder.query(query).unwrap();
+        let length = squared_length(query).sqrt();
+        rows.map(|v| {
+            let d = coder.distance(&asked, &coded(coder, v)).unwrap();
+            coder.in_database_scale(length, d)
+        })
+    }
+
+    #[test]
+    fn small_dot_products_are_no_ties() {
+        let coder = trained(&[1.0, 0.0, 0.0, 1.0], 2, 32, Metric::InnerProduct);
+        let d = reported(&coder, &[1e9, 0.0], [&[1e-8, 1.0], &[2e-8, 1.0]]);
+        for (d, exact) in d.into_iter().zip([-5.5f32, -10.5]) {
+            assert!((d - exact).abs() < 1e-4, "{d} {exact}");
+        }
+    }
+
+    #[test]
+    fn a_dot_product_row_far_longer_than_the_sample_is_not_clipped_at_16_bits() {
+        let coder = trained(&[1e-6, 0.0, 0.0, 1e-6], 2, 16, Metric::InnerProduct);
+        // two numbers, the one of the sphere, and the factor
+        assert_eq!(coder.code_bytes(), 4 + 3 * 2);
+        let d = reported(&coder, &[1.0, 0.0], [&[1.0, 0.0], &[2.0, 0.0]]);
+        for (d, exact) in d.into_iter().zip([-1.0f32, -1.5]) {
+            assert!((d - exact).abs() < 1e-3, "{d} {exact}");
+        }
+        // between rows the factors of both count: dot / longest^2 = 2e12
+        let (a, b) = (coded(&coder, &[1.0, 0.0]), coded(&coder, &[2.0, 0.0]));
+        let between = coder.between(&a, &b).unwrap();
+        assert!((between / -2e12 - 1.0).abs() < 1e-3, "{between}");
+    }
+
+    #[test]
+    fn a_squared_l2_past_float32_is_its_largest_as_in_the_database() {
+        for width in [32, 8] {
+            let coder = trained(&[0.0, 1.0, 2.0, 3.0], 1, width, Metric::L2);
+            let d = reported(&coder, &[0.0], [&[2e19], &[1.0]]);
+            assert!(d[0] <= f32::MAX && d[0] > d[1], "{width}: {d:?}");
+            if width == 32 {
+                assert_eq!(d[0], f32::MAX);
             }
         }
     }

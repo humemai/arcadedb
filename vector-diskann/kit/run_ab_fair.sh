@@ -244,11 +244,13 @@ build_all() {
     jq -c 'select(.phase == "target" or .phase == "effort")' "$R" > "$STORE/efforts.jsonl"
 }
 
-# what a try with a smaller heap is judged by: the time of the build, or searches a second with 4 threads
+# what a try with a smaller heap is judged by: the time of the build, or searches a second with 4 threads. No speed for searches that read
+# stored vectors with rescoring off: they did not measure the arm's walk
 speed() {
     case "$1" in
         build) jq -r --arg a "$2" 'select(.arm == $a and .phase == "build" and .graph_saved) | .complete_seconds' "$3" | tail -1 ;;
-        search|searchcache) jq -rs --arg a "$2" 'map(select(.arm == $a and .phase == "search" and .threads == 4)) | max_by(.effort).searches_per_second // empty' "$3" ;;
+        search|searchcache) jq -rs --arg a "$2" 'if $a != "jvector-float" and any(.[]; .arm == $a and .phase == "recall" and .stored_vectors_read > 0) then empty
+            else map(select(.arm == $a and .phase == "search" and .threads == 4)) | max_by(.effort).searches_per_second // empty end' "$3" ;;
     esac
 }
 # least TASK ARM: halves the range between a heap that is enough and one that is not, on a scale of ratios, until they are 10% apart. A try's
