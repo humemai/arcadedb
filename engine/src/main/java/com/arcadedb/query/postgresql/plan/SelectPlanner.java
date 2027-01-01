@@ -171,6 +171,11 @@ public class SelectPlanner {
     final Set<String>  ctes   = new HashSet<>();
     /** The columns of each {@code *} that a view writes into its text, {@code null} unless one is being made. */
     Map<SelectItem.Star, List<Expression.ColumnRef>> stars;
+    /**
+     * The name of the first output column of each planned {@code SELECT} whose list starts with a {@code *}: only its plan knows it,
+     * and an unaliased scalar subquery of it is named after that column (fork issue #1091).
+     */
+    final Map<Statement, String> starred = new HashMap<>();
     /** The references that name the target of a write, by identity. */
     final Set<TableReference.Table> targets = Collections.newSetFromMap(new IdentityHashMap<>());
     final List<String> tables = new ArrayList<>();
@@ -761,7 +766,10 @@ public class SelectPlanner {
     final boolean outerStopsEarly = stopsEarly;
     stopsEarly = select.limit() != null && select.orderBy().isEmpty() && select.groupBy().isEmpty() && !hasAggregate(select);
     try {
-      return planSelect(select, keepUnknown);
+      final SelectPlan plan = planSelect(select, keepUnknown);
+      if (written.items().get(0) instanceof SelectItem.Star && !plan.columns().isEmpty())
+        reads.starred.put(written, plan.columns().get(0).name());
+      return plan;
     } finally {
       namedColumns = outerNames;
       stopsEarly = outerStopsEarly;
@@ -932,7 +940,7 @@ public class SelectPlanner {
           groupingScope.preferred = -1;
         final Evaluable output = keepUnknown ? compiled : listCompiler.resolveOutput(compiled);
         outputs.add(output);
-        names.add(projection.alias() != null ? projection.alias().value() : outputName(projection.expression()));
+        names.add(projection.alias() != null ? projection.alias().value() : columnName(projection.expression()));
         asts.add(projection.expression());
         modified.add(TypeModifiers.of(projection.expression(), scope));
       }
@@ -5040,25 +5048,35 @@ public class SelectPlanner {
   }
 
   /** The name of the first column of a query: PostgreSQL names the column of a scalar subquery after it. */
-  private static String firstColumnName(final Statement query) {
+  private static String firstColumnName(final Statement query, final Map<Statement, String> starred) {
     return switch (query) {
       case SelectStatement select -> select.items().get(0) instanceof SelectItem.Projection projection
-          ? (projection.alias() != null ? projection.alias().value() : outputName(projection.expression())) : "?column?";
-      case SetOperationStatement set -> firstColumnName(set.left());
-      case WithStatement with -> firstColumnName(with.body());
+          ? (projection.alias() != null ? projection.alias().value() : outputName(projection.expression(), starred))
+          : starred.getOrDefault(select, "?column?");
+      case SetOperationStatement set -> firstColumnName(set.left(), starred);
+      case WithStatement with -> firstColumnName(with.body(), starred);
       default -> "?column?";
     };
   }
 
+  /** {@link #outputName} of an expression that was compiled, so that the subqueries in it have been planned. */
+  private String columnName(final Expression expression) {
+    return outputName(expression, reads.starred);
+  }
+
   /** The name PostgreSQL gives an output column that has no alias ({@code FigureColname} of {@code parse_target.c}). */
   static String outputName(final Expression expression) {
+    return outputName(expression, Map.of());
+  }
+
+  private static String outputName(final Expression expression, final Map<Statement, String> starred) {
     if (expression instanceof Expression.ColumnRef reference)
       return reference.column().value();
     if (expression instanceof Expression.UnaryOp unary && unary.operator().isCollation())
-      return outputName(unary.operand());
+      return outputName(unary.operand(), starred);
     // a subscript keeps the name of what it subscripts
     if (expression instanceof Expression.Subscript subscript)
-      return outputName(subscript.base());
+      return outputName(subscript.base(), starred);
     if (expression instanceof Expression.FunctionCall call) {
       // the column of percentile_cont(0.5) WITHIN GROUP (...) is named percentile_cont
       final String function = call.name().get(call.name().size() - 1).value();
@@ -5070,15 +5088,15 @@ public class SelectPlanner {
     if (expression instanceof Expression.SpecialFunction special)
       return special.kind().name().toLowerCase(Locale.ROOT);
     if (expression instanceof Expression.Case when)
-      return keepsItsName(when.otherwise()) ? outputName(when.otherwise()) : "case";
+      return keepsItsName(when.otherwise()) ? outputName(when.otherwise(), starred) : "case";
     if (expression instanceof Expression.ArrayConstructor)
       return "array";
     if (expression instanceof Expression.Exists)
       return "exists";
     if (expression instanceof Expression.ScalarSubquery subquery)
-      return subquery.array() ? "array" : firstColumnName(subquery.query());
+      return subquery.array() ? "array" : firstColumnName(subquery.query(), starred);
     if (expression instanceof Expression.Cast cast)
-      return keepsItsName(cast.operand()) ? outputName(cast.operand()) : cast.type().name().get(cast.type().name().size() - 1);
+      return keepsItsName(cast.operand()) ? outputName(cast.operand(), starred) : cast.type().name().get(cast.type().name().size() - 1);
     return "?column?";
   }
 
