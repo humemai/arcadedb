@@ -406,6 +406,8 @@ class PostgreSQLLanguageInteropTest extends TestHelper {
     run(POSTGRESQL, "ROLLBACK TO SAVEPOINT s");
     write(CYPHER, "CREATE (:item {id: 4})");
     run(POSTGRESQL, "COMMIT");
+    // the block is over: what is read now is what was committed
+    assertThat(database.isTransactionActive()).isFalse();
     assertItems("1", "4");
   }
 

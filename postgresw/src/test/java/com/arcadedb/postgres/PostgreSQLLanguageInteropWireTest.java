@@ -122,6 +122,8 @@ class PostgreSQLLanguageInteropWireTest extends PostgresWireProtocolTestBase {
       } catch (final SQLException e) {
         assertThat(e.getSQLState()).isEqualTo("25P02");
       }
+      // the connection that failed is usable again
+      assertThat(rows(connection, "SELECT id FROM item")).isEmpty();
       try (final Connection other = connect()) {
         assertThat(rows(other, "SELECT id FROM item")).isEmpty();
       }
