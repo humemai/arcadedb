@@ -33,7 +33,9 @@ import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.log.LogManager;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -112,17 +114,23 @@ public final class ConsistentKeyLookup {
    * the state that was read is dropped as dangling. {@code null} when there are more than {@link #MAX_ENTRIES} entries
    */
   public static List<IndexCursorEntry> lookup(final DatabaseInternal database, final Index index, final List<Object[]> keys) {
-    return lookup(database, index, keys, index::get, true);
+    return lookup(database, index, keys, false, index::get, true);
   }
 
   private static List<IndexCursorEntry> lookup(final DatabaseInternal database, final Index index, final List<Object[]> keys,
-      final Function<Object[], IndexCursor> open, final boolean exactKeys) {
+      final boolean forQuery, final Function<Object[], IndexCursor> open, final boolean exactKeys) {
     // The read events run code of the application, which may commit: not while the lookup compares commits or holds them off
     final DeferredReadEvents events = new DeferredReadEvents(database);
+    final List<Object[]> allKeys = forQuery && exactKeys && index instanceof TypeIndex typeIndex ? withEqualNumbers(typeIndex, keys) : keys;
     final List<IndexCursorEntry> loaded;
     events.begin();
     try {
-      loaded = lookupConsistently(database, index, keys, open, exactKeys);
+      loaded = lookupConsistently(database, index, allKeys, open, exactKeys);
+      if (loaded != null && allKeys != keys) {
+        // a list indexed BY ITEM can hold both spellings of one number
+        final Set<RID> found = new HashSet<>();
+        loaded.removeIf(entry -> !found.add(entry.record.getIdentity()));
+      }
     } finally {
       events.end();
     }
@@ -131,6 +139,25 @@ public final class ConsistentKeyLookup {
     if (observer != null && entries != null)
       observer.run();
     return entries;
+  }
+
+  /**
+   * The keys with, next to each, the ones its large numbers are looked up under too ({@link TypeIndex#equalNumberKeys}, issue #16311).
+   * Done here rather than under the read of one key, so that every entry is checked against the key it was found under.
+   */
+  private static List<Object[]> withEqualNumbers(final TypeIndex index, final List<Object[]> keys) {
+    List<Object[]> all = null;
+    for (int i = 0; i < keys.size(); i++) {
+      final List<Object[]> equalKeys = index.equalNumberKeys(keys.get(i));
+      if (equalKeys != null && all == null)
+        all = new ArrayList<>(keys.subList(0, i));
+      if (all != null)
+        if (equalKeys != null)
+          all.addAll(equalKeys);
+        else
+          all.add(keys.get(i));
+    }
+    return all != null ? all : keys;
   }
 
   private static List<IndexCursorEntry> fireReadEvents(final DeferredReadEvents events, final List<IndexCursorEntry> loaded) {
@@ -254,7 +281,7 @@ public final class ConsistentKeyLookup {
   public static IndexCursor lookupCursorForQuery(final Database database, final TypeIndex index, final List<Object[]> keys) {
     if (!(database instanceof DatabaseInternal internal))
       return null;
-    final List<IndexCursorEntry> entries = lookup(internal, index, keys, index::getForQuery, true);
+    final List<IndexCursorEntry> entries = lookup(internal, index, keys, true, index::getOneKeyForQuery, true);
     return entries == null ? null : new TempIndexCursor(entries);
   }
 
@@ -275,7 +302,7 @@ public final class ConsistentKeyLookup {
    */
   public static IndexCursor getForQuery(final Database database, final TypeIndex index, final Object[] key) {
     if (database instanceof DatabaseInternal internal) {
-      final List<IndexCursorEntry> entries = lookup(internal, index, List.<Object[]>of(key), index::getForQuery, true);
+      final List<IndexCursorEntry> entries = lookup(internal, index, List.<Object[]>of(key), true, index::getOneKeyForQuery, true);
       if (entries != null)
         return new TempIndexCursor(entries);
     }
@@ -290,7 +317,7 @@ public final class ConsistentKeyLookup {
    */
   public static IndexCursor prefixForQuery(final Database database, final TypeIndex index, final Object[] prefix) {
     if (database instanceof DatabaseInternal internal) {
-      final List<IndexCursorEntry> entries = lookup(internal, index, List.<Object[]>of(prefix), index::prefixForQuery, true);
+      final List<IndexCursorEntry> entries = lookup(internal, index, List.<Object[]>of(prefix), true, index::onePrefixForQuery, true);
       if (entries != null)
         return new TempIndexCursor(entries);
     }
@@ -303,7 +330,7 @@ public final class ConsistentKeyLookup {
    * manager to sample: the caller then reads each prefix on its own.
    */
   public static IndexCursor prefixesForQuery(final Database database, final TypeIndex index, final List<Object[]> prefixes) {
-    final List<IndexCursorEntry> entries = database instanceof DatabaseInternal internal ? lookup(internal, index, prefixes, index::prefixForQuery, true) : null;
+    final List<IndexCursorEntry> entries = database instanceof DatabaseInternal internal ? lookup(internal, index, prefixes, true, index::onePrefixForQuery, true) : null;
     return entries == null ? null : new TempIndexCursor(entries);
   }
 
@@ -315,7 +342,7 @@ public final class ConsistentKeyLookup {
   public static IndexCursor betweenForQuery(final Database database, final TypeIndex index, final Object[] from, final Object[] to) {
     if (database instanceof DatabaseInternal internal) {
       final List<IndexCursorEntry> entries = lookup(internal, index, List.<Object[]>of(from),
-          key -> index.rangeForQuery(true, key, true, to, true), false);
+          true, key -> index.rangeForQuery(true, key, true, to, true), false);
       if (entries != null)
         return new TempIndexCursor(entries);
     }

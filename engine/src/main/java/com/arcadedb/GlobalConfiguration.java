@@ -31,7 +31,9 @@ import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.Callable;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.IPAddressBlocklist;
+import com.arcadedb.utility.ProcessMemory;
 import com.arcadedb.utility.SystemVariableResolver;
+import com.arcadedb.utility.UrlRedaction;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -178,31 +180,31 @@ public enum GlobalConfiguration {
     return impl;
   }),
 
-  MAX_PAGE_RAM("arcadedb.maxPageRAM", SCOPE.DATABASE, "Maximum amount of pages (in MB) to keep in RAM. When unset it is a quarter of the maximum JVM heap. A value above 80% of the heap is reduced to half of it", Long.class, 4 * 1024, // 4GB
+  MAX_PAGE_RAM("arcadedb.maxPageRAM", SCOPE.DATABASE, "Maximum amount of pages (in MB) to keep in RAM. When unset it is a quarter of the maximum JVM heap, or of the memory of the machine or container when that is lower. A value above 80% of the heap is reduced to half of it", Long.class, 4 * 1024, // 4GB
       new Callable<>() {
         @Override
         public Object call(final Object value) {
           final long maxRAM = ((long) value) * 1024 * 1024; // VALUE IN MB
 
-          if (maxRAM > Runtime.getRuntime().maxMemory() * 80 / 100) {
-            final long newValueBytes = Runtime.getRuntime().maxMemory() / 2;
+          if (maxRAM > ProcessMemory.usableHeapBytes() * 80 / 100) {
+            final long newValueBytes = ProcessMemory.usableHeapBytes() / 2;
             final long newValueMB = newValueBytes / 1024 / 1024;
             if (LogManager.instance() != null)
               LogManager.instance()
-                  .log(this, Level.WARNING, "Setting '%s=%s' is > than 80%% of maximum heap (%s). Decreasing it to %s",
+                  .log(this, Level.WARNING, "Setting '%s=%s' is > than 80%% of the maximum heap, or of the memory of the machine or container when that is lower (%s). Decreasing it to %s",
                       MAX_PAGE_RAM.key, FileUtils.getSizeAsString(maxRAM),
-                      FileUtils.getSizeAsString(Runtime.getRuntime().maxMemory()), FileUtils.getSizeAsString(newValueBytes));
+                      FileUtils.getSizeAsString(ProcessMemory.usableHeapBytes()), FileUtils.getSizeAsString(newValueBytes));
             else
               System.out.println(
-                  "Setting '%s=%s' is > than 80%% of maximum heap (%s). Decreasing it to %s".formatted(MAX_PAGE_RAM.key,
-                      FileUtils.getSizeAsString(maxRAM), FileUtils.getSizeAsString(Runtime.getRuntime().maxMemory()),
+                  "Setting '%s=%s' is > than 80%% of the maximum heap, or of the memory of the machine or container when that is lower (%s). Decreasing it to %s".formatted(MAX_PAGE_RAM.key,
+                      FileUtils.getSizeAsString(maxRAM), FileUtils.getSizeAsString(ProcessMemory.usableHeapBytes()),
                       FileUtils.getSizeAsString(newValueBytes)));
 
             return newValueMB;
           }
           return value;
         }
-      }, value -> Runtime.getRuntime().maxMemory() / 4 / 1024 / 1024),
+      }, value -> ProcessMemory.usableHeapBytes() / 4 / 1024 / 1024),
 
   INITIAL_PAGE_CACHE_SIZE("arcadedb.initialPageCacheSize", SCOPE.DATABASE, "Initial number of entries for page cache",
       Integer.class, 65535),
@@ -337,7 +339,7 @@ public enum GlobalConfiguration {
       reaches the shards opened after the change and not those already open; reopen the database to apply it \
       everywhere.""",
       Long.class, 4L, null, value -> {
-        final long maxHeap = Runtime.getRuntime().maxMemory();
+        final long maxHeap = ProcessMemory.usableHeapBytes();
         if (maxHeap == Long.MAX_VALUE)
           // Heap is unbounded (no -Xmx): keep the floor rather than a budget derived from a number that means
           // "no limit".
@@ -354,7 +356,7 @@ public enum GlobalConfiguration {
       arcadedb.timeSeriesDecodedBlockCacheRAM.""",
       Long.class, 16L * 1024 * 1024, null, value -> {
         final long floor = 16L * 1024 * 1024;
-        final long maxHeap = Runtime.getRuntime().maxMemory();
+        final long maxHeap = ProcessMemory.usableHeapBytes();
         // Heap is unbounded (no -Xmx): keep the floor rather than a budget derived from a number that means "no limit".
         return maxHeap == Long.MAX_VALUE ? floor : Math.max(floor, maxHeap / 32);
       }),
@@ -367,7 +369,7 @@ public enum GlobalConfiguration {
       as two bytes per character plus 128 bytes. A database whose dictionary is already larger still opens. 0 or a negative \
       value disables the limit. When left at the default it auto-scales with the JVM max heap (heap/32, never below 8MB).""",
       Long.class, 8L, null, value -> {
-        final long maxHeap = Runtime.getRuntime().maxMemory();
+        final long maxHeap = ProcessMemory.usableHeapBytes();
         // Heap is unbounded (no -Xmx): keep the floor rather than a budget derived from a number that means "no limit".
         return maxHeap == Long.MAX_VALUE ? 8L : Math.max(8L, maxHeap / 32 / 1024 / 1024);
       }),
@@ -931,7 +933,8 @@ public enum GlobalConfiguration {
       and concatenated back in order, so the parallelism applies WITHIN a file too and a database made of one \
       dominant file still scales. -1 (the default) sizes the pool automatically at half the available processors, \
       capped at 8, leaving room for the live workload the backup is running alongside; 0 selects the legacy \
-      single-threaded java.util.zip.ZipOutputStream writer, kept as an escape hatch. The archive is an ordinary ZIP \
+      single-threaded java.util.zip.ZipOutputStream writer, kept as an escape hatch. A count above the available \
+      processors is reduced to them when the backup runs. The archive is an ordinary ZIP \
       whichever value is used: old backups restore and new backups restore with the unchanged restore path. Peak heap \
       for the parallel path is bounded by construction at two chunks in flight per thread, each holding one input and \
       one output buffer of about the 1 MB chunk size - so roughly 4 MB per thread, ~32 MB of buffers at 8 threads. That \
@@ -1148,7 +1151,8 @@ public enum GlobalConfiguration {
       the postgresql language, including SELECT/UPDATE/DELETE/MATCH/TRAVERSE and the openCypher algo.* procedures. A per-statement SQL \
       TIMEOUT clause is enforced alongside it and the earlier of the two wins, so a statement may ask for less \
       time than this setting allows but not for more. A Gremlin traversal is checked on every pass of a repeat() loop, \
-      whatever the loop does. The other polyglot scripting \
+      whatever the loop does. The functions of a library and the triggers a statement runs, JavaScript included, share \
+      its deadline. The commands of the other polyglot scripting \
       engines are NOT covered - they have their own arcadedb.polyglotCommand.timeout - and neither is regular \
       expression backtracking, which arcadedb.command.regexTimeout bounds separately. On an HA follower a write \
       forwarded to the leader is waited for this long plus arcadedb.ha.quorumTimeout and \
@@ -1235,8 +1239,10 @@ public enum GlobalConfiguration {
       a SET value, a CREATE EDGE endpoint: its bytes are charged to the budget while the list is built, and given back when it is returned) and the rows of a user defined SQL function (against this cap only: no bytes are charged for \
       the body of a function) and the elements of the arrays and objects a user defined JavaScript function answers, the records a MATCH prefetches, the vertices a MATCH while:/maxDepth: walk holds along its current path and the \
       values an aggregate that keeps them holds, like list(), set(), percentile() or the ts.* windows; in OpenCypher also the rows \
-      a Cartesian product or a hash join buffers, UNION, collect(), the eager materialization ahead of a write, the rows a CALL that only reads holds ahead of a write, and the rows the \
-      YIELD/WHERE clause of a SHOW command produces, the objects a GraphQL query builds for one row of its answer, and the lists an expression builds, like a list comprehension or a concatenation, from 8192 elements on), and the distinct dimensions a sparse vector search names. If exceeded, the query fails with a CommandExecutionException. Negative number means no limit. \
+      a Cartesian product or a hash join buffers, UNION, collect(), the eager materialization ahead of a write, the rows a CALL that only reads holds ahead of a write (those a CALL that can write holds count against arcadedb.queryMaxHeapRAM alone), and the rows the \
+      YIELD/WHERE clause of a SHOW command produces, the objects a GraphQL query builds for one row of its answer, and the lists an expression builds, like a list comprehension or a concatenation, from 8192 elements on), the distinct dimensions a sparse vector search names, and in Gremlin the collections the steps build (fold(), group(), groupCount(), \
+      tree(), aggregate(), an element counted once per occurrence in a list), the traversers order(), sample(), barrier(), tail() and the \
+      passes of a repeat() hold, the values dedup() remembers and the results toList(), toSet() and next(n) collect in a script. If exceeded, the query fails with a CommandExecutionException. Negative number means no limit. \
       This setting is intended as a safety measure against excessive resource consumption from a single query (eg. prevent OutOfMemory). \
       When left at the default it auto-scales with the JVM max heap (roughly one element every 2KB of heap, never below 500000), so \
       large-cardinality analytical queries (eg. top-N-by-aggregate over millions of distinct keys) complete out of the box on servers \
@@ -1246,7 +1252,7 @@ public enum GlobalConfiguration {
       arcadedb.queryMaxHeapRAM bounds what all the queries running at once hold together.""",
       Long.class, 500_000L, null, value -> {
         // Auto-scale the default with the JVM max heap: roughly one element every 2KB, never below the historical 500000 floor.
-        final long maxHeap = Runtime.getRuntime().maxMemory();
+        final long maxHeap = ProcessMemory.usableHeapBytes();
         if (maxHeap == Long.MAX_VALUE)
           // Heap is unbounded (no -Xmx): keep the conservative floor rather than an effectively unlimited cap.
           return 500_000L;
@@ -1258,20 +1264,41 @@ public enum GlobalConfiguration {
       database: the rows an ORDER BY sorts, the keys a DISTINCT or a UNION remembers, the groups a GROUP BY keeps, the result \
       of a LET subquery, the records a TRAVERSE has visited and the rows it keeps queued to expand, the records a MATCH prefetches, the record addresses an UPDATE reads ahead \
       of its writes, the cursors a sparse vector search keeps open for the dimensions it names, the values an aggregate like list() or percentile() holds, and in OpenCypher also the values collect() gathers, the rows a Cartesian product or a hash join buffers, the eager \
-      materialization ahead of a write, the rows a CALL that only reads holds ahead of a write and the records a label write (SET n:Label, REMOVE n:Label) replaced until its statement ends, the rows the YIELD/WHERE clause of a SHOW command produces, the objects the rows of a GraphQL answer hold until its result set is closed, the rows of a buffered HTTP answer (application/json) and of an MCP answer until it has been sent, the rows, portals and prepared statements a Postgres connection holds and the row it is sending, the temporary ids a gRPC graph batch load keeps until it ends, or the record addresses an index range reads ahead of a write to its key; also the texts and lists an expression or a LET builds, from 64KB on (a single text an expression builds is limited to 100 million characters whatever the budget, and so are the JSON of a value in an HTTP or MCP answer and a list or map in a Postgres answer when the budget is disabled). Every \
+      materialization ahead of a write, the rows a CALL that only reads holds ahead of a write, the rows a CALL that can write holds while it runs for every input row, and the records a label write (SET n:Label, REMOVE n:Label) replaced until its statement ends, the rows the YIELD/WHERE clause of a SHOW command produces, the objects the rows of a GraphQL answer hold until its result set is closed, the rows and the buckets a TIMESERIES read holds, the rows of a buffered HTTP answer (application/json) and of an MCP answer until it has been sent, the rows, portals and prepared statements a Postgres connection holds and the row it is sending, the temporary ids a gRPC graph batch load keeps until it ends, the collections and the traversers the steps of a Gremlin traversal hold until it is closed, the record addresses an index range reads ahead of a write to its key, or what a transaction holds until it ends (the pages it creates or modifies, the records it writes and the index entries it queues); also the texts and lists an expression or a LET builds, from 64KB on (a single text an expression builds is limited to 100 million characters whatever the budget, and so are the JSON of a value in an HTTP or MCP answer and a list or map in a Postgres answer when the budget is disabled). Every \
       buffer reserves its estimated size from this budget as it grows and gives it \
       back when it is released, so many large queries running together cannot exhaust the heap even when each one stays \
-      below arcadedb.queryMaxHeapElementsAllowedPerOp. A query whose buffers would take the reservations past the budget \
+      below arcadedb.queryMaxHeapElementsAllowedPerOp. When there is no room left, the results that wait for their client to \
+      read on (a Postgres portal, a Bolt stream, a MongoDB cursor) are closed first, the one idle for the longest first, and the \
+      next read of a closed one fails. A query whose buffers would take the reservations past the budget \
       fails with a QueryHeapBudgetExceededException, which is transient: the same query can succeed once the others release \
       what they hold (HTTP answers it with 503). A query that alone needs more than the whole budget fails with a \
-      CommandExecutionException instead, since no retry can help it. The first 256KB a query buffers are not reserved, so \
-      small queries never contend on the budget. When left at the default it is half of the JVM max heap. 0 or a negative \
+      CommandExecutionException instead, since no retry can help it. A transaction that alone needs more than the whole \
+      budget fails the same way at the write that asked: it has to be rolled back and its work done again in smaller transactions (in OpenCypher, \
+      CALL { ... } IN TRANSACTIONS); a commit, a recovery and a replicated change are never refused. The first 256KB a query buffers are not reserved, so \
+      small queries never contend on the budget. When left at the default it is half of the JVM max heap, or of the memory of the machine or container when that is lower. 0 or a negative \
       value disables the budget""",
       Long.class, 0L, null, value -> {
         // Half of the JVM max heap. A JVM that reports no max heap has no half to take.
-        final long maxHeap = Runtime.getRuntime().maxMemory();
+        final long maxHeap = ProcessMemory.usableHeapBytes();
         return maxHeap == Long.MAX_VALUE ? 0L : maxHeap / 2 / 1024 / 1024;
       }),
+
+  QUERY_MEMORY_PRESSURE_THRESHOLD("arcadedb.queryMemoryPressureThreshold", SCOPE.JVM, """
+      Percentage of memory left under which the queries give way to protect the process (issue #16310). The other limits count what the \
+      queries hold; this one looks at what the heap can still take before the machine or the container runs out of memory, which can \
+      happen well before -Xmx when -Xmx is larger than the memory really available: the operating system then kills the process with \
+      no OutOfMemoryError. Nothing happens while the memory available covers everything the heap may still grow by. Below this \
+      percentage a scan asks for a garbage collection, which the JVM would not start before -Xmx, the page cache gives back half of \
+      its memory, the scans read the smallest batches and a parallel scan goes on with one worker. Below half of it the page cache \
+      gives back three quarters, every scan waits for the collection and, unless \
+      arcadedb.queryMaxConcurrent is 0, new requests wait in its queue. Below a quarter of it a scan waits up to one second \
+      for the memory to come back, then its query fails with a QueryHeapBudgetExceededException, which is transient (HTTP answers it with \
+      503). The collection is an explicit one: with a collector that is not concurrent it stops the JVM for its duration, and it is \
+      repeated only when it makes room, otherwise after 5 seconds and 20 times its duration at least; with \
+      -XX:+DisableExplicitGC it does not run and the rest applies. A warning in the log reports these collections and what to change: they \
+      mean that -Xmx is too large for the memory available. A commit, a recovery and a replicated change are never refused. The memory available is known on Linux (where the limit of \
+      the container counts too, and the memory used to cache files is available) and on Windows, not on macOS. 0 disables it""",
+      Integer.class, 30),
 
   QUERY_MAX_CONCURRENT("arcadedb.queryMaxConcurrent", SCOPE.JVM, """
       Maximum number of requests of remote clients (HTTP, Postgres, Bolt, Redis, gRPC, Gremlin Server, MCP, MongoDB) that \
@@ -1279,9 +1306,9 @@ public enum GlobalConfiguration {
       or when the heap the running queries hold reserved is above arcadedb.queryAdmissionHeapWatermark, waits in a queue \
       and starts in arrival order (FIFO) as soon as both allow it, instead of running at once and risking a refusal from \
       arcadedb.queryMaxHeapRAM. The wait happens before anything of the request runs, never in the middle of it (except \
-      for a result read over several messages: a large Bolt PULL and a gRPC stream take a slot for each batch of rows they \
-      read, and hold none while they wait for the client), and a query started from inside a \
-      running one shares its slot. A request that waits longer than arcadedb.queryQueueTimeout, \
+      for a result sent in several batches: a large Bolt PULL, a gRPC stream, a Postgres COPY TO STDOUT and a Postgres \
+      cursor take a slot for each batch of rows they read, and hold none while they wait for the client), and a query \
+      started from inside a running one shares its slot. A request that waits longer than arcadedb.queryQueueTimeout, \
       or that finds arcadedb.queryQueueMaxSize requests already waiting, fails with a QueryAdmissionException, which is \
       transient (HTTP answers it with 503). Waiting requests park the thread that received them, so keep \
       arcadedb.queryQueueMaxSize below arcadedb.server.httpWorkerThreads to leave HTTP threads for the other requests. The \
@@ -1328,11 +1355,24 @@ public enum GlobalConfiguration {
         // reference that holds it) and rendering it in a JSON response costs about as much again, so heap/160 keeps
         // the worst case around a quarter of the heap. Never below the 1000000 floor, so the common
         // "UNWIND range(1, 1000000)" data-generation idiom keeps working on small footprints.
-        final long maxHeap = Runtime.getRuntime().maxMemory();
+        final long maxHeap = ProcessMemory.usableHeapBytes();
         if (maxHeap == Long.MAX_VALUE)
           // Heap is unbounded (no -Xmx): keep a conservative cap rather than an effectively unlimited one.
           return 10_000_000L;
         return Math.max(1_000_000L, Math.min(Integer.MAX_VALUE, maxHeap / 160));
+      }),
+
+  QUERY_MAX_STATEMENT_LENGTH("arcadedb.queryMaxStatementLength", SCOPE.DATABASE, """
+      Maximum length in characters of a SQL or OpenCypher statement, or of a SQL script. A longer one is refused with a client \
+      error before it is parsed, whichever protocol it comes from: a parsed statement takes many times the memory of its text, so \
+      large amounts of data are better sent as parameters, in several statements or through a bulk import. Raise it only if a \
+      legitimate statement needs it. What the database holds already (the body of a function or a trigger, the query of a \
+      materialized view) and the commands of an import are not refused. When left at the default it scales with the JVM max \
+      heap: the bytes of the heap divided by 2048, about 1000000 characters with a 2 GB heap. 0 or a negative value disables it""",
+      Long.class, 1_000_000L, null, value -> {
+        final long maxHeap = ProcessMemory.usableHeapBytes();
+        // Heap is unbounded (no -Xmx): the limit of a 2 GB heap rather than none
+        return maxHeap == Long.MAX_VALUE ? 1_000_000L : Math.max(1L, maxHeap / 2048);
       }),
 
   QUERY_INDEX_MAX_SELECTIVITY("arcadedb.queryIndexMaxSelectivity", SCOPE.DATABASE, """
@@ -1404,7 +1444,7 @@ public enum GlobalConfiguration {
       may always queue one batch, so a full pool slows a parallel scan down without stopping it. A queued row is charged with \
       the whole page image it keeps in the heap, not with the size of its record (issue #15315). When left at the default it is \
       an eighth of the JVM max heap, never below 16 MB nor above 200 MB. 0 or a negative value disables the pool""",
-      Long.class, 200L, null, value -> Math.clamp(Runtime.getRuntime().maxMemory() / 8 / 1024 / 1024, 16L, 200L)),
+      Long.class, 200L, null, value -> Math.clamp(ProcessMemory.usableHeapBytes() / 8 / 1024 / 1024, 16L, 200L)),
 
   QUERY_PARALLEL_SCAN_MAX_BATCH_BYTES("arcadedb.queryParallelScanMaxBatchBytes", SCOPE.DATABASE,
       """
@@ -2040,23 +2080,28 @@ public enum GlobalConfiguration {
       place.""", Integer.class, 4),
 
   NETWORK_MAX_PREAUTH_CONNECTIONS("arcadedb.network.maxPreAuthConnections", SCOPE.SERVER, """
-      Maximum number of connections a binary wire-protocol listener (Postgres, Redis, BOLT) or the gRPC server may
-      hold in the phase before authentication, which for gRPC lasts until a call of the connection is authenticated.
-      Each accepted socket costs one file descriptor, and one thread or the memory of its calls, before the client has
-      proved who it is, and the handshake timeout (arcadedb.network.socketTimeout) only bounds how long each one
-      may stay there, not how many there can be. Past this cap the listener closes further connections
-      immediately and goes back to accepting. The cap is per listener, so a flood against one protocol cannot use
-      up the budget that lets clients of another log in. 0 means unlimited.""", Integer.class, 500),
+      Maximum number of connections a binary wire-protocol listener (Postgres, Redis, BOLT, MongoDB) or the gRPC server
+      may hold in the phase before authentication, which for gRPC lasts until a call of the connection is authenticated.
+      Each accepted socket costs one file descriptor, and one thread or, for MongoDB and gRPC, the memory of its requests,
+      before the client has proved who it is, and the handshake timeout (arcadedb.network.socketTimeout) only bounds how
+      long each one may stay there, not how many there can be. Past this cap the listener closes, for each connection it
+      admits, the oldest unauthenticated connection of the client address that holds the most of them. The cap is per
+      listener, so the connections to one protocol cannot use up the budget that lets clients of another log in; the
+      standard and the xDS gRPC server share one. The MongoDB listener counts the unauthenticated connections that have
+      sent a request (the ones a driver monitors the server with) apart from the others, up to the same maximum. 0 means
+      unlimited.""", Integer.class, 500),
 
   NETWORK_PREAUTH_TIMEOUT("arcadedb.network.preAuthTimeout", SCOPE.SERVER, """
-      Maximum time, in milliseconds, a binary wire-protocol connection (Postgres, Redis, BOLT, gRPC) may stay in the
-      phase before authentication, counted from the moment it is accepted: past it the connection is closed whatever it is
-      doing. The handshake timeout (arcadedb.network.socketTimeout) closes a connection that sends NOTHING for that
+      Maximum time, in milliseconds, a binary wire-protocol connection (Postgres, Redis, BOLT, MongoDB, gRPC) may stay in
+      the phase before authentication, counted from the moment it is accepted: past it the connection is closed whatever
+      it is doing. The handshake timeout (arcadedb.network.socketTimeout) closes a connection that sends NOTHING for that
       long, so a client that keeps sending a few bytes, or a command it is refused for, would otherwise hold its
       pre-authentication slot (arcadedb.network.maxPreAuthConnections) for ever, and enough of them lock every other
-      client out of the listener. A gRPC connection that only asks for the health of the server is closed too, after the
-      answers it waits for, and its client connects again at its next call. The deadline is checked once a second, so a connection is closed up to about one
-      second after it. 0 disables the limit.""", Long.class, 30_000L),
+      client out of the listener. The deadline is checked once a second, so a connection is closed up to about one second
+      after it. A gRPC connection that only asks for the health of the server is closed too: its open calls get two
+      seconds to end, and its client connects again at its next call. An unauthenticated MongoDB connection that has sent
+      a request is closed instead after four times this value, and no less than 2 minutes, without another one. 0
+      disables the limit.""", Long.class, 30_000L),
 
   NETWORK_USE_SSL("arcadedb.ssl.enabled", SCOPE.SERVER, "Use SSL for client connections", Boolean.class, false),
 
@@ -2508,8 +2553,8 @@ public enum GlobalConfiguration {
 
   SERVER_HTTP_STREAMING_WRITE_TIMEOUT("arcadedb.server.httpStreamingWriteTimeout", SCOPE.SERVER,
       """
-      Budget in milliseconds a single blocking write of a STREAMED HTTP response may make no progress for: \
-      the newline-delimited answer of the bulk-load /api/v1/batch endpoint, the newline-delimited query \
+      Budget in milliseconds a single blocking write of an HTTP response may make no progress for. It covers \
+      the STREAMED responses: the newline-delimited answer of the bulk-load /api/v1/batch endpoint, the newline-delimited query \
       encoding of /query and /command (Accept: application/x-ndjson), the Server-Sent Events of the AI chat and \
       of the long-running server commands, a follower's relay of any of them, and the download of a backup \
       archive. Their size grows with the size of a load, a result set, a conversation or a database, so a \
@@ -2524,7 +2569,10 @@ public enum GlobalConfiguration {
       server-side pause BETWEEN two writes never trips it, and a large response sent to a slow but reading \
       client restarts it with every chunk. It applies on HTTP/2 too, where only the stream of the response is \
       ended and progress also depends on the client granting window, so a client that reads very slowly can be cut. \
-      Set to 0, or to any negative value, to leave streamed writes unbounded (WARNING: restores the indefinite \
+      The same budget covers the write of a BUFFERED response to a request that sent a body (the answer of \
+      /query and /command, an error, a replayed answer, a Prometheus remote read): a client that reads nothing of \
+      it for this long has its connection (on HTTP/2, the stream) closed. \
+      Set to 0, or to any negative value, to leave these writes unbounded (WARNING: restores the indefinite \
       block). Default is 1 minute""",
       Integer.class, 60_000), // 1 MINUTE DEFAULT
 
@@ -2659,16 +2707,17 @@ public enum GlobalConfiguration {
       from a loopback peer - the same precondition the gRPC `CreateApiToken` RPC has applied since 26.10.1. The token \
       is the one response field on the HTTP API that the server can never reproduce and that authenticates its holder, \
       so over a cleartext listener to a remote client it is readable by anything on the path. \
-      Default is false, which keeps the behaviour this route has always had: Studio's own token UI mints over the very \
-      same route, so enforcing by default would break every Studio deployment served over plain HTTP from a host that \
-      is not the operator's own. When it is false and the transport is unprotected the mint is still logged at WARNING. \
+      Default is true since 27.1.1 (issue #7823): an unprotected mint is refused with HTTP 412, which Studio's token \
+      UI renders as an actionable message. This breaks any remote client, Studio included, that mints over plain HTTP \
+      from a host that is not the server's own; such a deployment moves to HTTPS, or sets this explicitly to false to \
+      restore the earlier behaviour, in which the mint is allowed and logged at WARNING. \
+      `GET /api/v1/server/security/export` and `POST /api/v1/server/security/import`, whose document carries the password \
+      hashes, always require such a connection, whatever this setting is. \
       A TLS-terminating reverse proxy in front of a cleartext listener presents as a remote cleartext peer unless the \
       operator lists it in `arcadedb.server.apiTokenTrustedProxies`: this setting reads the live connection, and the \
       X-Forwarded-Proto and RFC 7239 Forwarded headers only from a peer on that list, never from an arbitrary client \
-      (issues #7372, #7804, #7822). \
-      The default flips to true in 27.1.1. Until then an unprotected mint is allowed and logged; from 27.1.1 it is \
-      refused unless this is explicitly set back to false""",
-      Boolean.class, false),
+      (issues #7372, #7804, #7822)""",
+      Boolean.class, true),
 
   SERVER_API_TOKEN_TRUSTED_PROXIES("arcadedb.server.apiTokenTrustedProxies", SCOPE.SERVER,
       """
@@ -3022,6 +3071,9 @@ public enum GlobalConfiguration {
       arcadedb.ha.clusterName and the root password (arcadedb.server.rootPassword, or the content of the file at \
       arcadedb.server.rootPasswordPath); the derived token is never stored, so changing either input changes the token \
       at the next start of each node, and nodes holding different tokens refuse each other's requests. \
+      Once every node of the cluster runs a version that checks it, a derived token is accepted only while the \
+      configured root password is the root user's current one: after the root user's password is changed, set an \
+      explicit token on every node and restart them all. \
       SECURITY: set an explicit high-entropy value in production. The derivation uses a fixed public salt, so a weak \
       root password plus a reachable replication HTTP port could let an attacker forge the token and impersonate the \
       root user via forwarded-user authentication. The replication HTTP port must never be exposed to untrusted networks.""",
@@ -3931,12 +3983,13 @@ public enum GlobalConfiguration {
       Read when the server starts. A non-positive value disables the bound. Default is 1000""", Integer.class, 1000),
 
   GRPC_MAX_CONCURRENT_TRANSACTIONS("arcadedb.grpc.maxConcurrentTransactions", SCOPE.SERVER,
-      "Maximum number of gRPC transactions open at the same time. A non-positive value disables the bound. Default is 1000",
+      "Maximum number of gRPC transactions open at the same time, the one an InsertStream or InsertBidirectional call holds "
+          + "counting as one. A non-positive value disables the bound. Default is 1000",
       Integer.class, 1000),
 
   GRPC_MAX_CONCURRENT_TRANSACTIONS_PER_PRINCIPAL("arcadedb.grpc.maxConcurrentTransactionsPerPrincipal", SCOPE.SERVER,
-      "Maximum number of gRPC transactions one user may have open at the same time. A non-positive value disables the bound. "
-          + "Default is 100", Integer.class, 100),
+      "Maximum number of gRPC transactions one user may have open at the same time, the one an InsertStream or "
+          + "InsertBidirectional call holds counting as one. A non-positive value disables the bound. Default is 100", Integer.class, 100),
 
   GRPC_REFLECTION_ENABLED("arcadedb.grpc.reflection.enabled", SCOPE.SERVER,
       "Whether the gRPC server reflection service is exposed. Default is true", Boolean.class, true),
@@ -3956,7 +4009,8 @@ public enum GlobalConfiguration {
       "Compression algorithm used when arcadedb.grpc.compression.force is true. Default is 'gzip'", String.class, "gzip"),
 
   GRPC_TX_MAX_IDLE_MS("arcadedb.grpc.tx.maxIdleMs", SCOPE.SERVER,
-      "Milliseconds a gRPC transaction may sit idle before the reaper rolls it back. Default is 300000 (5 minutes)", Long.class,
+      "Milliseconds a gRPC transaction may sit idle before the reaper rolls it back. An InsertStream or InsertBidirectional call "
+          + "that holds a transaction and receives nothing for that long is ended. Default is 300000 (5 minutes)", Long.class,
       300_000L),
 
   GRPC_TX_MAX_AGE_MS("arcadedb.grpc.tx.maxAgeMs", SCOPE.SERVER,
@@ -5479,7 +5533,9 @@ public enum GlobalConfiguration {
       return "*****";
 
     if (this == SERVER_DEFAULT_DATABASES && value instanceof String databases && !databases.isEmpty())
-      return redactDefaultDatabaseCredentials(databases);
+      // the URLs of the {commands} segments lose their user information and query string too. BEFORE the credentials, because a
+      // URL may hold the characters the entries are split on, and reading it as entries removes what marks where it ends
+      return redactDefaultDatabaseCredentials(redactCommandUrls(databases));
 
     if (value instanceof Class<?> clazz)
       return clazz.getName();
@@ -5488,11 +5544,35 @@ public enum GlobalConfiguration {
   }
 
   /**
+   * Masks the URLs of the {@code {commands}} segments, and of nothing else: in a credential block the URL rules would remove
+   * the field separators {@link #redactDefaultDatabaseCredentials} finds the password by.
+   */
+  private static String redactCommandUrls(final String databases) {
+    int block = databases.indexOf("]{");
+    if (block < 0)
+      return databases;
+
+    final StringBuilder redacted = new StringBuilder(databases.length());
+    int copied = 0;
+    while (block >= 0) {
+      final int begin = block + 2;
+      int end = databases.indexOf('}', begin);
+      if (end < 0)
+        end = databases.length();
+      redacted.append(databases, copied, begin).append(UrlRedaction.redactStartupCommands(databases.substring(begin, end)));
+      copied = end;
+      block = databases.indexOf("]{", end);
+    }
+    return redacted.append(databases, copied, databases.length()).toString();
+  }
+
+  /**
    * Replaces the password of every {@code db[user:password[:group],...]} credential in a
    * {@code arcadedb.server.defaultDatabases} value, and NOTHING else: the database names, every separator, the
    * user names, the group each user is granted and any trailing {@code {commands}} segment are copied through
    * exactly as written. What an operator needs from this report is which databases exist and who may reach them
-   * with which role; the password is the only field that cannot be shown.
+   * with which role; the password is the only field of this block that cannot be shown. The URLs of the commands segment
+   * are masked before this runs, by {@link #redactCommandUrls}.
    * <p>
    * That is why this copies by default and replaces one span, rather than splitting the value up and
    * reassembling it: reassembly silently normalises what it did not think to preserve - a trailing {@code ';'},
@@ -5655,6 +5735,20 @@ public enum GlobalConfiguration {
 
   public SCOPE getScope() {
     return scope;
+  }
+
+  /**
+   * Refuses to set this setting on one database when its scope is not {@link SCOPE#DATABASE}, for the commands that do so
+   * ({@code ALTER DATABASE} and {@code set database setting}). Such a setting belongs to the whole process, and
+   * storing it puts whatever it holds, a password included, in the database's {@code configuration.json} (issue #15541). A
+   * check of the command only: a setting replicated by a peer that accepted it is still applied.
+   *
+   * @param name the setting as the caller spelled it, for the message
+   */
+  public void checkSettablePerDatabase(final String name) {
+    if (scope != SCOPE.DATABASE)
+      throw new IllegalArgumentException("Setting '" + name + "' has " + scope + " scope and cannot be set per database"
+          + (scope == SCOPE.SERVER ? ": use SET SERVER SETTING instead" : ""));
   }
 
   /**

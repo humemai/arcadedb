@@ -26,7 +26,6 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DatabaseLinks;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.DatabaseIsClosedException;
-import com.arcadedb.exception.LinkedRecordsNotSupportedException;
 import com.arcadedb.exception.DatabaseIsReopeningException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.TransactionException;
@@ -35,6 +34,7 @@ import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.postgresql.SessionState;
 import com.arcadedb.query.sql.executor.QueryAdmissionGate;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.StoredCodeUser;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ForwardedRequestIdContext;
 import com.arcadedb.server.HAReadConsistency;
@@ -155,13 +155,13 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
     if (database == null || "true".equalsIgnoreCase(declared))
       return execute(exchange, user, database, payload);
     if (UndeclaredLinkedRIDs.REFUSE_TYPED.equals(declared))
-      return UndeclaredLinkedRIDs.callTyped(() -> execute(exchange, user, database, payload));
+      return UndeclaredLinkedRIDs.callTyped(database, () -> execute(exchange, user, database, payload));
 
     // WHETHER THE DATABASE HAS LINKS OR NOT: THE COMMAND CAN CREATE THE FIRST ONE, AND A REPLICA MAY NOT HAVE APPLIED IT YET
-    return UndeclaredLinkedRIDs.call(() -> {
+    return UndeclaredLinkedRIDs.call(database, () -> {
       final ExecutionResponse response = execute(exchange, user, database, payload);
       if (response != null && response.getResponse() != null && refusesLinkedRIDs(database, response.getResponse()))
-        throw LinkedRecordsNotSupportedException.undeclared(LINKED_RIDS_HEADER);
+        throw UndeclaredLinkedRIDs.refusal();
       return response;
     });
   }
@@ -242,6 +242,8 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
         final SecurityDatabaseUser currentUser = current.getCurrentUser();
         if (currentUser == null || !currentUser.equals(user.getDatabaseUser(database)))
           current.setCurrentUser(user != null ? user.getDatabaseUser(database) : null);
+        if (exchange.getAttachment(FORWARDED_STORED_CODE) != null)
+          current.setCurrentUser(StoredCodeUser.of(current.getCurrentUser()));
 
         // A session request attaches its QuerySession in setTransactionInThreadLocal above. A non-session
         // request must never inherit a stale session from a thread-context reused on this pooled thread,

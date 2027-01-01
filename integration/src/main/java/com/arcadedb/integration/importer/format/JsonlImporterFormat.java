@@ -60,6 +60,7 @@ import com.arcadedb.integration.importer.Parser;
 import com.arcadedb.integration.importer.SourceSchema;
 import com.arcadedb.integration.misc.ValueTypeHints;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.StatementLengthLimit;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.LocalDocumentType;
@@ -457,7 +458,7 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
     // guard in load()): a caller-managed transaction is never ours to commit piecemeal, only to accumulate into and
     // hand back to whoever owns it (issue #6561). ownsTransaction is that question, answered once in load().
     if (scope.ownsTransaction() && !scope.skipOnRowError() && (context.parsed.get() % commitEvery == 0
-        || timeSeriesSamplesSinceCommit >= commitEvery)) {
+        || timeSeriesSamplesSinceCommit >= commitEvery || ImporterTransactions.isBatchLarge(scope.ownTx()[0]))) {
       ImporterTransactions.commitOwnTransaction(database, scope.txOpen(), scope.ownTx()[0]);
       ImporterTransactions.beginOwnTransaction(database, scope.txOpen(), scope.ownTx());
       timeSeriesSamplesSinceCommit = 0;
@@ -1065,7 +1066,9 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
    */
   private void restoreDeferredDefaults(final DatabaseInternal database, final ImporterContext context) {
     final Schema schema = database.getSchema();
-    for (final DeferredDefault deferred : deferredDefaults)
+    for (final DeferredDefault deferred : deferredDefaults) {
+      // The default was accepted by the database it comes from, whatever the maximum length of a statement is here
+      final long outerLength = StatementLengthLimit.allow(Long.MAX_VALUE);
       try {
         if (schema.existsType(deferred.type()) && schema.getType(deferred.type()).existsProperty(deferred.property()))
           schema.getType(deferred.type()).getProperty(deferred.property()).setDefaultValue(deferred.value());
@@ -1073,7 +1076,10 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
         context.warnings.incrementAndGet();
         LogManager.instance().log(this, Level.WARNING, "Cannot restore the default %s of property '%s.%s': %s", e, deferred.value(),
             deferred.type(), deferred.property(), e.getMessage());
+      } finally {
+        StatementLengthLimit.restore(outerLength);
       }
+    }
     deferredDefaults.clear();
   }
 
@@ -1133,7 +1139,14 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
 
     final LocalSchema schema = database.getSchema().getEmbedded();
 
-    final int failures = schema.restoreSchemaMembersFromJSON(importedSchema, LocalSchema.SchemaMemberSource.IMPORTED_FILE);
+    // The definitions were accepted by the database they come from, whatever the maximum length of a statement is here
+    final int failures;
+    final long outerLength = StatementLengthLimit.allow(Long.MAX_VALUE);
+    try {
+      failures = schema.restoreSchemaMembersFromJSON(importedSchema, LocalSchema.SchemaMemberSource.IMPORTED_FILE);
+    } finally {
+      StatementLengthLimit.restore(outerLength);
+    }
     if (failures > 0) {
       // Warnings and not errors, and counted rather than thrown: by this point every type and every record is in,
       // and refusing the whole restore over one trigger whose type the target already had under another name is
@@ -2050,7 +2063,7 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
       // same batch. Same ownsTransaction gate as load()'s own periodic commit, and for the same
       // reason (issue #6561): skip mode never reaches here when the caller owns the transaction (rejected eagerly
       // in load()), and the default mode must not commit a transaction it doesn't own either.
-      if (ownsTransaction && !skipOnRowError && ++reconciled % commitEvery == 0) {
+      if (ownsTransaction && !skipOnRowError && (++reconciled % commitEvery == 0 || ImporterTransactions.isBatchLarge(ownTx[0]))) {
         ImporterTransactions.commitOwnTransaction(database, txOpen, ownTx[0]);
         ImporterTransactions.beginOwnTransaction(database, txOpen, ownTx);
       }

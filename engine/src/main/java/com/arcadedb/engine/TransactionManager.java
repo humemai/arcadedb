@@ -60,6 +60,7 @@ import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.Predicate;
 import java.util.logging.Level;
 
 public class TransactionManager {
@@ -133,8 +134,14 @@ public class TransactionManager {
   // transactions open across them
   private final AtomicLong                   indexRegistrationSequence = new AtomicLong();
   private final Map<String, Long>            indexRegisteredAt   = new ConcurrentHashMap<>();
+  // While a schema load publishes indexes it binds for the first time, see indexesBeingRegistered() (#16289)
+  private volatile boolean                   registeringIndexes;
   // The number the last change of the partitioning of a type took from the sequence above (#16118)
   private volatile long                      lastPartitioningChange;
+  // #14770: the sequence of the last constraint declared on a property, see constraintDeclared()
+  private volatile long                      lastConstraintDeclaration;
+  // The last of them that came with a reload of the schema
+  private volatile long                      lastReloadedDeclaration;
   private final AtomicLong                   logFileCounter      = new AtomicLong();
   private final LockManager<Integer, Object> fileIdsLockManager  = new LockManager<>();
   private final AtomicLong                   statsPagesWritten   = new AtomicLong();
@@ -519,6 +526,16 @@ public class TransactionManager {
   }
 
   /**
+   * {@link #getIndexRegistrationSequence()} for a transaction that begins. One that begins while a schema load publishes new indexes
+   * counts as older than them (issue #16289): it can write before they are published and read after.
+   */
+  public long getIndexRegistrationSequenceAtBegin() {
+    // The sequence first: read after the announcement moved it, the flag is still up or the end of the publication moves it again
+    final long sequence = indexRegistrationSequence.get();
+    return registeringIndexes ? sequence - 1 : sequence;
+  }
+
+  /**
    * Called once a bucket index is bound to its type and so staged by every write that follows, under the schema's write lock. AFTER
    * the binding and not before: a transaction that began between the two would otherwise hold the new sequence, save its record
    * without the index there to queue an entry, and never learn at its commit that it owes one.
@@ -529,6 +546,49 @@ public class TransactionManager {
    */
   public void indexRegistered(final String indexName) {
     indexRegisteredAt.put(indexName, indexRegistrationSequence.incrementAndGet());
+  }
+
+  /**
+   * Called by a schema load right BEFORE it publishes bucket indexes it binds to their type for the first time: the way a replica gets
+   * the indexes its leader creates (issue #16289). {@link #indexRegistered} is enough on the node that runs the {@code CREATE INDEX}
+   * because the database write lock keeps the readers out until it is done. A load publishes under the readers and the writers, so until
+   * {@link #indexesRegistered} every transaction that wrote to the bucket of one of these indexes counts as having written before it.
+   */
+  public void indexesBeingRegistered(final Collection<String> indexNames) {
+    registeringIndexes = true;
+    for (final String indexName : indexNames)
+      indexRegisteredAt.put(indexName, Long.MAX_VALUE);
+    indexRegistrationSequence.incrementAndGet();
+  }
+
+  /**
+   * Called once the indexes given to {@link #indexesBeingRegistered} are published, or are not going to be.
+   *
+   * @param published tells whether an index of that name is there now
+   */
+  public void indexesRegistered(final Collection<String> indexNames, final Predicate<String> published) {
+    for (final String indexName : indexNames)
+      if (published.test(indexName))
+        indexRegistered(indexName);
+      else
+        indexUnregistered(indexName);
+    registeringIndexes = false;
+  }
+
+  /**
+   * Called when a schema load finds an index under another name than the previous load did: the new name has the registration too, and
+   * the old one keeps it for the readers of the previous schema, until {@link #retainIndexRegistrations}.
+   */
+  public void indexRenamedByLoad(final String oldName, final String newName) {
+    final Long sequence = indexRegisteredAt.get(oldName);
+    if (sequence != null)
+      indexRegisteredAt.put(newName, sequence);
+  }
+
+  /** Called when a schema load replaced the schema: forgets the registrations of the indexes that are gone. */
+  public void retainIndexRegistrations(final Predicate<String> exists) {
+    if (!indexRegisteredAt.isEmpty())
+      indexRegisteredAt.keySet().removeIf(exists.negate());
   }
 
   /**
@@ -565,6 +625,37 @@ public class TransactionManager {
   }
 
   /**
+   * Called when a property is declared, or a constraint of one is, under the schema's write lock (issue #14770). The statement checked the
+   * committed records, and a transaction that wrote records before this call checks its own at its commit (see
+   * {@code TransactionContext#refuseRecordsViolatingADeclaration}). Shares the sequence of the index registrations for the reason
+   * {@link #materializedViewListenersRegistered} gives.
+   *
+   * @return the sequence the declaration took
+   */
+  public long constraintDeclared() {
+    final long sequence = indexRegistrationSequence.incrementAndGet();
+    lastConstraintDeclaration = sequence;
+    return sequence;
+  }
+
+  /** As {@link #constraintDeclared()}, for what a reload of the schema declared: it replaces the types, instead of changing them. */
+  public long constraintDeclaredByReload() {
+    final long sequence = constraintDeclared();
+    lastReloadedDeclaration = sequence;
+    return sequence;
+  }
+
+  /** The sequence of the last {@link #constraintDeclaredByReload()}, 0 when there was none since the database was opened. */
+  public long getLastReloadedDeclaration() {
+    return lastReloadedDeclaration;
+  }
+
+  /** The sequence of the last {@link #constraintDeclared()} of any property, 0 when there was none since the database was opened. */
+  public long getLastConstraintDeclaration() {
+    return lastConstraintDeclaration;
+  }
+
+  /**
    * Called when a foreign key is seen for the first time (fork issue #1017): a transaction that wrote to one of its tables before left
    * no note for the key, see {@code LocalSchema#refuseForeignKeysAddedSince}. Shares the sequence of the index registrations, as the
    * listeners of the views do.
@@ -573,11 +664,6 @@ public class TransactionManager {
    */
   public long foreignKeyAdded() {
     return indexRegistrationSequence.incrementAndGet();
-  }
-
-  /** The sequence {@link #indexRegistered} gave the index, 0 for one that was there when the database was opened. */
-  public long getIndexRegisteredAt(final String indexName) {
-    return indexRegisteredAt.getOrDefault(indexName, 0L);
   }
 
   /** Called when an index is renamed (a type rename, a vector index compaction): the registration goes with it. */
@@ -593,6 +679,12 @@ public class TransactionManager {
   /** Called when an index is dropped, so the registrations do not outlive the indexes they describe. */
   public void indexUnregistered(final String indexName) {
     indexRegisteredAt.remove(indexName);
+  }
+
+  /** The sequence the bucket index took when it was bound to its type, -1 when it was not since the database was opened. */
+  public long getIndexRegisteredAt(final String indexName) {
+    final Long sequence = indexRegisteredAt.get(indexName);
+    return sequence != null ? sequence : -1L;
   }
 
   /** The indexes bound to their type after {@code sequence} was taken, and still there, with the sequence each took. */

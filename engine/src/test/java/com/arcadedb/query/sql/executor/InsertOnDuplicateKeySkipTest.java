@@ -279,6 +279,61 @@ public class InsertOnDuplicateKeySkipTest extends TestHelper {
     assertThat(database.countType("gen", true)).isEqualTo(1);
   }
 
+  /** The save replaces a value given to a generated column, so the key that is asked about is the generated one. */
+  @Test
+  void doesNotSkipARecordWhoseSuppliedGeneratedValueIsNotTheOneSaved() {
+    database.command("postgresql", "CREATE TABLE gen (a integer, g integer GENERATED ALWAYS AS (a * 2) STORED)");
+    database.command("sql", "CREATE INDEX ON gen (g) UNIQUE");
+    database.command("sql", "INSERT INTO gen SET a = 1");
+
+    final Result saved = database.command("sql", "INSERT INTO gen SET a = 2, g = 2 ON DUPLICATE KEY SKIP").next();
+    assertThat(saved.<Integer>getProperty("g")).isEqualTo(4);
+    final Result skipped = database.command("sql", "INSERT INTO gen SET a = 1, g = 100 ON DUPLICATE KEY SKIP").next();
+    assertThat(skipped.<Boolean>getProperty("@skipped")).isTrue();
+    assertThat(database.countType("gen", true)).isEqualTo(2);
+  }
+
+  /** Generating a column rounds the columns to their modifiers first, so every unique index is asked about again. */
+  @Test
+  void skipsARecordThatIsADuplicateOnceItsValuesAreRounded() {
+    database.command("postgresql",
+        "CREATE TABLE priced (price numeric(4,1), a integer, g integer GENERATED ALWAYS AS (a * 2) STORED)");
+    database.command("sql", "CREATE INDEX ON priced (price) UNIQUE");
+    database.command("sql", "CREATE INDEX ON priced (g) UNIQUE");
+    database.command("sql", "INSERT INTO priced SET price = 1.2, a = 1");
+
+    final Result skipped = database.command("sql", "INSERT INTO priced SET price = 1.24, a = 2 ON DUPLICATE KEY SKIP").next();
+    assertThat(skipped.<Boolean>getProperty("@skipped")).isTrue();
+    assertThat(database.countType("priced", true)).isEqualTo(1);
+  }
+
+  /** A partial index reads the rounded value too: a record its condition is not true for is no duplicate. */
+  @Test
+  void keepsARecordThatLeavesAPartialIndexOnceItsValuesAreRounded() {
+    database.command("postgresql",
+        "CREATE TABLE ranged (code text, price numeric(4,1), a integer, g integer GENERATED ALWAYS AS (a * 2) STORED)");
+    database.command("postgresql", "CREATE UNIQUE INDEX ranged_code ON ranged (code) WHERE price > 1.2");
+    database.command("sql", "CREATE INDEX ON ranged (g) UNIQUE");
+    database.command("sql", "INSERT INTO ranged SET code = 'x', price = 1.3, a = 1");
+
+    final Result inserted = database.command("sql", "INSERT INTO ranged SET code = 'x', price = 1.24, a = 2 ON DUPLICATE KEY SKIP")
+        .next();
+    assertThat(inserted.<Boolean>getProperty("@skipped")).isNull();
+    assertThat(database.countType("ranged", true)).isEqualTo(2);
+  }
+
+  /** A generated column that no unique index reads is not evaluated for a record that is skipped. */
+  @Test
+  void skipsADuplicateWithoutEvaluatingAGeneratedColumnThatNoIndexReads() {
+    database.command("postgresql", "CREATE TABLE ratio (id integer, a integer, g integer GENERATED ALWAYS AS (10 / a) STORED)");
+    database.command("sql", "CREATE INDEX ON ratio (id) UNIQUE");
+    database.command("sql", "INSERT INTO ratio SET id = 1, a = 2");
+
+    final Result skipped = database.command("sql", "INSERT INTO ratio SET id = 1, a = 0 ON DUPLICATE KEY SKIP").next();
+    assertThat(skipped.<Boolean>getProperty("@skipped")).isTrue();
+    assertThat(database.countType("ratio", true)).isEqualTo(1);
+  }
+
   @Test
   void skipsARecordWhoseKeyComesFromADefault() {
     createCouponTypeWithDefaultCode();
@@ -346,6 +401,58 @@ public class InsertOnDuplicateKeySkipTest extends TestHelper {
       assertThat(result.stream().map(row -> row.<Long>getProperty("position")).toList()).containsExactly(null, null, 1L);
       result.close();
       assertThat(counter.calls.get()).isEqualTo(1);
+    }
+  }
+
+  /** A composite key with one part set and the other from a default: asked about before the default, it is the key (a, null). */
+  @Test
+  void aCompositeKeyIsAskedAboutWithThePartThatComesFromADefault() {
+    database.command("sql", "CREATE DOCUMENT TYPE Seat");
+    database.command("sql", "CREATE PROPERTY Seat.room STRING");
+    database.command("sql", "CREATE PROPERTY Seat.row STRING (default 'A')");
+    database.command("sql", "CREATE INDEX ON Seat (room, row) UNIQUE");
+    database.command("sql", "INSERT INTO Seat SET room = 'r1', n = 1");
+    database.command("sql", "INSERT INTO Seat SET room = 'r2', row = null, n = 2");
+    database.commit();
+    database.begin();
+
+    final ResultSet result = database.command("sql",
+        "INSERT INTO Seat CONTENT [ {\"room\":\"r1\",\"n\":3}, {\"room\":\"r2\",\"n\":4}, {\"room\":\"r1\",\"row\":\"B\",\"n\":5} ] ON DUPLICATE KEY SKIP");
+    // (r1, 'A') is taken
+    final Result skipped = result.next();
+    assertThat(skipped.<Boolean>getProperty("@skipped")).isTrue();
+    assertThat(skipped.<List<Object>>getProperty("@duplicateKeys")).containsExactly("r1", "A");
+    // (r2, null) is taken, and this record is (r2, 'A'): it is not a duplicate
+    assertThat(result.next().<Boolean>getProperty("@skipped")).isNull();
+    assertThat(result.next().<Boolean>getProperty("@skipped")).isNull();
+    result.close();
+
+    database.commit();
+    database.begin();
+    final ResultSet rows = database.query("sql", "SELECT n FROM Seat ORDER BY n");
+    assertThat(rows.stream().map(row -> row.<Integer>getProperty("n")).toList()).containsExactly(1, 2, 4, 5);
+  }
+
+  /** With two unique indexes, a duplicate on the key the record sets is found before the default of the other key is evaluated. */
+  @Test
+  void aRecordSkippedForTheKeyItSetsEvaluatesNoDefaultOfAnotherKey() {
+    createProductTypeWithUniqueSku();
+    try (final Counter counter = new Counter()) {
+      database.getSchema().getType("Product").createProperty("position", Type.LONG).setDefaultValue("numbers_of_a_test()");
+      database.command("sql", "CREATE INDEX ON Product (position) UNIQUE");
+      database.command("sql", "INSERT INTO Product SET sku = 'A1', position = 2");
+      counter.calls.set(0);
+
+      final ResultSet result = database.command("sql",
+          "INSERT INTO Product CONTENT [ {\"sku\":\"A1\"}, {\"sku\":\"A2\"}, {\"sku\":\"A3\"}, {\"sku\":\"A4\"} ] ON DUPLICATE KEY SKIP");
+      // A1: a duplicate by its sku, no default. A2: position 1. A3: position 2, a duplicate by its default. A4: position 3
+      final List<Result> rows = result.stream().toList();
+      result.close();
+      assertThat(rows.stream().map(row -> row.<Boolean>getProperty("@skipped")).toList()).containsExactly(true, null, true, null);
+      assertThat(rows.stream().map(row -> row.<Long>getProperty("position")).toList()).containsExactly(null, 1L, 2L, 3L);
+      assertThat(rows.get(0).<String>getProperty("@duplicateIndex")).isEqualTo("Product[sku]");
+      assertThat(rows.get(2).<String>getProperty("@duplicateIndex")).isEqualTo("Product[position]");
+      assertThat(counter.calls.get()).isEqualTo(3);
     }
   }
 

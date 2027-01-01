@@ -218,10 +218,49 @@ Each item is one issue and one PR, opened as a sub-issue of #15593. The order fo
 
 **Tier 3: the rare and the large.**
 
-7. `CALL`/`FOREACH` interleaved with `MATCH` (line 383), and a `MATCH` after a write (`MATCH_AFTER_WRITE`). The write after a row source (line 376), listed here at first as a write before one, moved with item 2 in #15799.
+7. `CALL`/`FOREACH` interleaved with `MATCH` (line 383), and a `MATCH` after a write (`MATCH_AFTER_WRITE`). The write after a row source (line 376), listed here at first as a write before one, moved with item 2 in #15799. Split in two: step 5a is a `CALL` that only reads, step 5b is everything that writes before the `MATCH`.
+
+   **Done in step 5a:** a statement with a `CALL` or a `FOREACH` is planned by its runs of `MATCH` clauses, and a run before or after a `CALL` that only reads is planned by the optimizer. What it needed:
+   - the names a `CALL` leaves on the row are exact: the columns of a `YIELD`, those a procedure declares for a `YIELD *` or for no `YIELD`, and those of a subquery, with a `RETURN *`, a `UNION` and a `REPORT STATUS`. The columns of a function are known only when it runs, so a run after its `YIELD *` stays on the steps (`UNKNOWN_COLUMNS_OF_A_CALL`);
+   - what a `CALL` reads of the row is listed: the arguments and the `WHERE` of a procedure, and the names a subquery imports. A relationship none of them reads is not loaded;
+   - the gate names a subquery too. It let `MATCH ... CALL { ... }` through, and the executor then dropped the plan of the optimizer and ran the steps (`canUseOptimizedPhysicalPlan`), which the census and the comparison of both paths took for a planned statement. The comparison now fails on a plan the statement does not run on;
+   - the `WHERE` of a `SEARCH` is read by the clause as its arguments are.
+
+   Two answers changed. A relationship only the `WHERE` of a `SEARCH` read was taken for an unused one, on both paths, and the search found nothing. And after a `CALL { ... RETURN * }` that hands out a relationship, the steps took its name in a later `MATCH` for a new relationship, and answered too many rows. Both paths now match the one on the row, as they do when the `RETURN` lists it.
+
+   Still on the steps after step 5a: a run after a `FOREACH`, a procedure that may write or a body that writes (`MATCH_AFTER_WRITE`). `CALL_OR_FOREACH` is now only the reason a whole statement is planned by its runs.
+
+   **Done in step 5b:** a run after a write is planned by the optimizer: after a `CREATE`, `MERGE`, `SET`, `REMOVE`, `DELETE` or `FOREACH`, a procedure that may write, or a subquery that writes, in a body too. `MATCH_AFTER_WRITE` is gone. What it needed:
+   - one barrier for the whole run. Where a write can change what any clause of the run reads, every row is written before the run starts. The step builder asked clause by clause, which would have put a barrier inside the run;
+   - the run reads its first input row before any operator opens a scan. A join may open its other side first, which was before the write;
+   - the nodes, relationships and paths a `CREATE` or a `MERGE` binds count as names of the input row;
+   - no Graph Analytical View in a run after a write: a view holds the graph from before the statement. For the same reason the labels of their ends do not prove two hops apart there: the statement may create the first node with both labels;
+   - a write of a subtype counts as a write of what the run reads by the name of the supertype. The analyzer compared names only. The steps hid most of that gap, as they look up again for each row, and a hash join does not. A `MERGE` that looks up a supertype still has the gap, on both paths.
+
+   Two answers changed. With a node that gets its second label in the statement, as in `CREATE (:A:N)-[:S]->(:M) WITH 1 AS o MATCH (x:A)-[:S]->(y)<-[:S]-(z:N)`, the steps used one relationship for both hops the first time the statement ran. The optimizer does not. And where the row holds a node the statement deleted, and the pattern of the later `MATCH` finds nothing from it, the steps could fail with a `DeletedEntityException` as they read a property of the node first. The optimizer answers no row.
+
+   Still on the steps: a run after a `CALL { } IN TRANSACTIONS` that writes (`MATCH_AFTER_COMMITTED_BATCHES`), as each batch commits before the run reads for its rows.
+
+   **Done in step 5c:** a run before a `CALL { }` or a `FOREACH` that writes is planned by the optimizer, and so are the runs of a statement with several `MERGE`, or a `MERGE` and a `DELETE`. `WRITES_IN_A_BODY` is gone, and `SEVERAL_MERGES_OR_MERGE_WITH_DELETE` is now only the reason a whole statement is planned by its runs. The step builder already weighed what a body writes against what is read before it, so a planned run gets the barriers its steps had.
+
+   A run of a statement that calls a user-defined function, in any clause, keeps the steps (`FUNCTION_THAT_MAY_WRITE`). A plan calls a function that reads no variable of the row once for all the rows, and may read for later rows before the function ran for them, or after it changed them: `UNWIND range(1, 100) AS k MATCH (a:A) WHERE a.id = k AND a.x > 0 RETURN count(my.hide(k + 1))` counted 50 where the steps, which read a batch of 100 rows ahead, count 100. A barrier in front of the run makes that right, but it holds every input row, so a bulk load that cleans its key with a function (`WITH my.clean(row.id) AS k MATCH (:A {id: k})`) failed past the 1,048,576 rows a barrier may hold. Planning these runs needs to know what a function does, which its definition does not say for JavaScript and Java.
+
+   This ends item 7. Still on the steps from it: a run after a `CALL { } IN TRANSACTIONS` that writes (`MATCH_AFTER_COMMITTED_BATCHES`), and one of a statement with a user-defined function (`FUNCTION_THAT_MAY_WRITE`).
 8. Inline node `WHERE` and dynamic labels (line 315).
+
+   **Done in step 5d:** dynamic labels, and a nameless node with a property map. Inline node `WHERE` was already moved into the clause's `WHERE` when the statement is parsed.
+
+   - A label the parameters or literals tell, `(n:$($label))`, is resolved when the plan is made (`KnownLabels`), so the node is found as if the label were written: by index, range or type scan. The plan cache keeps one plan per set of labels, for a statement and for a subquery body. A plan for a label that names no type is not kept, so made-up names do not fill the cache.
+   - A label the row tells, `(n:$(row.label))`, is resolved for each left row by `MultiTypeIndexNestedLoopJoin`, which seeks or walks the types of that label only. Where the rows do not hold what the label reads before the node is reached, the label is a filter.
+   - A node whose label another node tells is not what a pattern starts from when it can start elsewhere: finding it first reads, and asks the user for, every type.
+   - A value that is no label, `(n:$(5))`, keeps the statement on the steps (`VALUE_THAT_IS_NO_LABEL`), which say so to the first row that reaches it, before they look for a vertex.
+   - A label read from the clock, a random value or the line of a `LOAD CSV` (`linenumber()`, `file()`), `(n:$(toString(date())))`, keeps the statement on the steps too (`LABEL_KNOWN_ONLY_AS_IT_RUNS`): the clock of a statement starts when it runs, not when it is planned. The line belongs to the row, though no variable names it. A run of `MATCH` clauses that calls `linenumber()` or `file()` anywhere stays on the steps for the same reason (new route `LINE_OF_A_CSV`, found by the review of #16346): the plan of a run tested such a filter before the row was at hand and lost the rows.
+   - Nodes that tell each other's labels are entered by any of them, as no order serves them all.
+   - The types of a resolved label are refused as written ones are, whether a row reaches the pattern or not: time-series types, and types the user may not read. The steps refused them only once a row did.
+   - `NODE_WHERE_OR_DYNAMIC_LABELS` and `ANONYMOUS_NODE_PROPERTIES` are gone, and so are `NODE_PROPERTIES_PARAMETER` and `RELATIONSHIP_PROPERTIES_PARAMETER`, which nothing could reach: the parser refuses `(n $props)` and `[r $props]` in a `MATCH`.
 9. Quantified path patterns (line 303). Deletes `QuantifiedPathStep`.
 10. `shortestPath`/`allShortestPaths` (line 279). Deletes `ShortestPathStep`.
+11. The routes the items above left (step 5g): `DISCONNECTED_INLINE_RELATIONSHIP_PREDICATE`, `RELATIONSHIP_FILTER_READS_THE_PATTERN`, `NAME_BOUND_BY_LATER_CLAUSE`, `FILTER_JOINS_ON_A_PATH`, `RELATIONSHIP_BOUND_BEFORE`, `RANGE_FROM_THE_INPUT_ROW`, `FUNCTION_THAT_MAY_WRITE`, `MATCH_AFTER_COMMITTED_BATCHES`, `UNKNOWN_COLUMNS_OF_A_CALL`.
 
 **Last step: delete the gate and the legacy `MATCH` machinery.** This removes `MatchNodeStep`, `MatchRelationshipStep` and `MatchStepBuilder`, and the optimizer-failure fallback to the legacy path goes with them. See "Open" below.
 

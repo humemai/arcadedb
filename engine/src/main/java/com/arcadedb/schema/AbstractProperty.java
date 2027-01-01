@@ -560,6 +560,15 @@ public abstract class AbstractProperty implements Property {
     return Collections.unmodifiableMap(copy);
   }
 
+  /** What setting {@code values} over {@code current} adds to the schema document, negative when it removes some. */
+  static long growthOfCustomValues(final Map<String, Object> current, final Map<String, Object> values) {
+    long growth = 0L;
+    for (final Map.Entry<String, Object> entry : values.entrySet())
+      growth += SchemaValueSize.ofEntry(entry.getKey(), entry.getValue()) - SchemaValueSize.ofEntry(entry.getKey(),
+          current.get(entry.getKey()));
+    return growth;
+  }
+
   @Override
   public JSONObject toJSON() {
     final JSONObject json = new JSONObject();
@@ -608,12 +617,13 @@ public abstract class AbstractProperty implements Property {
     if (o == null || getClass() != o.getClass())
       return false;
     final AbstractProperty property = (AbstractProperty) o;
-    return id == property.id && Objects.equals(name, property.name) && Objects.equals(type, property.type) && Objects.equals(ofType,
+    return getId() == property.getId() && Objects.equals(name, property.name) && Objects.equals(type, property.type) && Objects.equals(ofType,
         property.ofType);
   }
 
   @Override
   public int hashCode() {
-    return id;
+    // Not the id, which a property read while the dictionary did not hold its name learns later (issue #16334)
+    return Objects.hashCode(name);
   }
 }

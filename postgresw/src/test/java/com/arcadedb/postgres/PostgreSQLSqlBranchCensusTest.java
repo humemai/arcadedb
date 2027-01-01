@@ -74,7 +74,9 @@ class PostgreSQLSqlBranchCensusTest {
       Map.entry("return \"sql\".equalsIgnoreCase(language) ? transactionControlOf(parseStatement(text)) : null;",
           "SQL only: the spellings the SQL grammar accepts for BEGIN and COMMIT; the wire's own PostgresTransactionStatement "
               + "recognizes PostgreSQL's for both languages, and for the postgresql language reads a comment as white space (fork "
-              + "issue #236), decided in the branch before this line")));
+              + "issue #236), decided in the branch before this line"),
+      Map.entry("case \"sql\", \"sqlscript\" -> StatementLengthLimit.checkSql(database, query.query);",
+          "the maximum statement length is that of the SQL and openCypher parsers: the postgresql language has none")));
 
   private static Path sourceFile() {
     Path directory = Path.of(System.getProperty("basedir", "")).toAbsolutePath();

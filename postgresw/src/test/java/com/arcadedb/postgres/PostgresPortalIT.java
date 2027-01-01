@@ -56,6 +56,7 @@ import static com.arcadedb.postgres.PostgresWireMessages.sendParse;
 import static com.arcadedb.postgres.PostgresWireMessages.sendParseWithTypes;
 import static com.arcadedb.postgres.PostgresWireMessages.sendSimpleQuery;
 import static com.arcadedb.postgres.PostgresWireMessages.sendSync;
+import static com.arcadedb.postgres.PostgresWireMessages.sqlStateOf;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
@@ -89,6 +90,48 @@ class PostgresPortalIT extends PostgresWireProtocolTestBase {
    * @author Luca Garulli (l.garulli@arcadedata.com)
    */
   // Regression: #6458
+  /**
+   * The {@code statement_timeout} of a query of the postgresql language covers the sending of its rows (fork issue #875), the last
+   * ones included: a client that does not read them is not told that the statement completed once the time is over.
+   */
+  @Test
+  void aLastWriteThatOutlastsTheStatementTimeoutIsNotAnsweredAsComplete() throws Exception {
+    try (final Socket socket = new Socket()) {
+      // little room on the way, so the server is still writing while this client does not read
+      socket.setReceiveBufferSize(4096);
+      socket.connect(new InetSocketAddress("localhost", getServerPostgresPort()), 2000);
+      socket.setSoTimeout(30_000);
+      final DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+      final DataInputStream in = new DataInputStream(socket.getInputStream());
+
+      final ByteArrayOutputStream body = new ByteArrayOutputStream();
+      for (final String value : List.of("user", "root", "database", getDatabaseName(), "options", "-c arcadedb.language=postgresql"))
+        writeCString(body, value);
+      body.write(0);
+      out.writeInt(4 + 4 + body.size());
+      out.writeInt(196608);
+      out.write(body.toByteArray());
+      out.flush();
+      readMessage(in);
+      sendPasswordMessage(out, DEFAULT_PASSWORD_FOR_TESTS);
+      readMessageOfType(in, 'Z');
+
+      runSimpleQueryToCompletion(out, in, "SET statement_timeout = '3s'");
+      // a short row and then the long one: both are in the last write
+      sendParse(out, "", "SELECT CASE WHEN x = 1 THEN 'a' ELSE repeat('b', 32000000) END FROM generate_series(1, 2) x");
+      sendBind(out, "", "");
+      sendExecute(out, "", 0);
+      sendSync(out);
+
+      // nothing is read until the time of the statement is over
+      Thread.sleep(6_000);
+
+      final List<WireMessage> answer = readUntilReadyForQuery(in);
+      assertThat(messageTypesOf(answer)).doesNotContain('C').contains('E');
+      assertThat(sqlStateOf(answer)).isEqualTo("57014");
+    }
+  }
+
   /**
    * Reproduces the exact defects the issue reports, at the wire level, on a client that never sends a
    * Describe('P') for the portal - unlike pgjdbc, which always does and so never actually reaches the buggy

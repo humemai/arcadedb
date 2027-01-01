@@ -112,6 +112,12 @@ class MatchSegmentTest extends TestHelper {
             List.of(segment(1, 1, 1, Set.of(), LegacyRoute.RANGE_FROM_THE_INPUT_ROW))),//
         Arguments.of("UNWIND ['a'] AS p MATCH (n:A) WHERE n.id STARTS WITH p RETURN n",
             List.of(segment(1, 1, 1, Set.of(), LegacyRoute.RANGE_FROM_THE_INPUT_ROW))),//
+        // the line of a LOAD CSV belongs to the input row, though no variable names it; a later clause may read it
+        Arguments.of("LOAD CSV FROM 'f' AS x MATCH (n:A {id: linenumber()}) RETURN n",
+            List.of(segment(1, 1, 1, Set.of(), LegacyRoute.LINE_OF_A_CSV))),//
+        Arguments.of("LOAD CSV FROM 'f' AS x MATCH (n:A) WHERE FILE() = 'f' RETURN n",
+            List.of(segment(1, 1, 1, Set.of(), LegacyRoute.LINE_OF_A_CSV))),//
+        Arguments.of("LOAD CSV FROM 'f' AS x MATCH (n:A {id: x[0]}) RETURN linenumber()", List.of(segment(1, 1, 1, Set.of(), null))),//
         Arguments.of("UNWIND [1] AS x MATCH (n:A) WHERE n.id > 3 RETURN n", List.of(segment(1, 1, 1, Set.of(), null))),//
         Arguments.of("UNWIND [1] AS x MATCH (n:B) WHERE n.id > x RETURN n", List.of(segment(1, 1, 1, Set.of(), null))),//
         // nor one on a node a relationship of the input row binds
@@ -181,9 +187,22 @@ class MatchSegmentTest extends TestHelper {
         Arguments.of("MATCH p = (a:A)-[:R]->(b) MATCH (b)-[:S]->(c) RETURN p", List.of(segment(0, 1, 2, Set.of(), null))),//
         Arguments.of("MATCH p = (a:A)-[:R*1..2]->(b) WHERE length(p) = 1 MATCH (b)-[:S]->(c) RETURN p",
             List.of(segment(0, 1, 2, Set.of(), null))),//
-        // a clause before the segment whose bindings are not modelled
-        Arguments.of("CALL { MATCH (a:A) RETURN a } MATCH (a)-[:R]->(b) RETURN b",
-            List.of(segment(1, 1, 1, Set.of("a"), LegacyRoute.CALL_OR_FOREACH))));
+        // a CALL that only reads: the names it leaves on the row are known
+        Arguments.of("CALL { MATCH (a:A) RETURN a } MATCH (a)-[:R]->(b) RETURN b", List.of(segment(1, 1, 1, Set.of("a"), null))),//
+        Arguments.of("CALL { MATCH (a:A)-[:R]->(b) RETURN * } MATCH (a)-[:R]->(b) RETURN b", List.of(segment(1, 1, 1, Set.of("a", "b"), null))),//
+        Arguments.of("CALL { MATCH (a:A)-[:R]->(b) RETURN b UNION MATCH (b:B) RETURN b } MATCH (a)-[:R]->(b) RETURN b",
+            List.of(segment(1, 1, 1, Set.of("b"), null))),//
+        Arguments.of("MATCH (a:A) CALL path.subgraphNodes(a, {}) YIELD node AS b MATCH (a)-[:R]->(b) RETURN b",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a", "b"), null))),//
+        Arguments.of("MATCH (a:A) CALL path.subgraphNodes(a, {}) YIELD * MATCH (a)-[:R]->(node) RETURN node",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a", "node"), null))),//
+        Arguments.of("MATCH (a:A) CALL (a) { RETURN 1 AS x } IN TRANSACTIONS ON ERROR CONTINUE REPORT STATUS AS b MATCH (a)-[:R]->(b) RETURN b",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a", "b"), null))),//
+        // of a function they are not, whatever comes after it
+        Arguments.of("MATCH (a:A) CALL abs(1) YIELD * MATCH (a)-[:R]->(b) RETURN b",
+            List.of(segment(0, 0, 1, Set.of(), null), segment(2, 2, 1, Set.of("a"), LegacyRoute.UNKNOWN_COLUMNS_OF_A_CALL))),//
+        Arguments.of("CALL { CALL abs(1) YIELD * RETURN * } WITH 1 AS one MATCH (a:A) RETURN a",
+            List.of(segment(2, 2, 1, Set.of(), LegacyRoute.UNKNOWN_COLUMNS_OF_A_CALL))));
   }
 
   @ParameterizedTest
@@ -232,9 +251,9 @@ class MatchSegmentTest extends TestHelper {
         Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) CREATE (n)-[:R]->(:B)", null),//
         Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) CALL (n) { MATCH (n)-[:R]->(b) RETURN count(b) AS c } SET n.x = c", null),//
         Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) CALL merge.node(['B'], {id: k}) YIELD node RETURN node", null),//
-        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) FOREACH (x IN [n] | DELETE x)", LegacyRoute.WRITES_IN_A_BODY),//
-        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) CALL (n) { SET n.x = 1 } RETURN k", LegacyRoute.WRITES_IN_A_BODY),//
-        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) SET n.x = my.own(k)", LegacyRoute.WRITES_IN_A_BODY),//
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) FOREACH (x IN [n] | DELETE x)", null),//
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) CALL (n) { SET n.x = 1 } RETURN k", null),//
+        Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) SET n.x = my.own(k)", LegacyRoute.FUNCTION_THAT_MAY_WRITE),//
         // a DELETE waits for the rows after it, behind a WITH or not (#15817)
         Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) WITH n DELETE n", null),//
         Arguments.of("UNWIND [1] AS k MATCH (n:A {id: k}) WITH n AS m, k DETACH DELETE m", null),//
@@ -254,7 +273,12 @@ class MatchSegmentTest extends TestHelper {
         // what keeps a segment of a statement that only reads on the steps keeps these too
         Arguments.of("UNWIND [1] AS k MATCH (n:A) WHERE n.id > k SET n.x = k", LegacyRoute.RANGE_FROM_THE_INPUT_ROW),//
         Arguments.of("UNWIND [1] AS k MATCH p = (n:A {id: k})-[:R]->(b) SET n.x = k", null),//
-        Arguments.of("UNWIND [1] AS k CALL (k) { CREATE (:B {id: k}) } MATCH (n:A {id: k}) SET n.x = k", LegacyRoute.CALL_OR_FOREACH));
+        Arguments.of("UNWIND [1] AS k CALL (k) { CREATE (:B {id: k}) } MATCH (n:A {id: k}) SET n.x = k", null),//
+        Arguments.of("UNWIND [1] AS k CALL (k) { CREATE (:B {id: k}) } IN TRANSACTIONS MATCH (n:A {id: k}) RETURN n", LegacyRoute.MATCH_AFTER_COMMITTED_BATCHES),//
+        Arguments.of("UNWIND [1] AS k CALL (k) { CALL (k) { CREATE (:B {id: k}) } IN TRANSACTIONS } MATCH (n:A {id: k}) RETURN n", LegacyRoute.MATCH_AFTER_COMMITTED_BATCHES),//
+        Arguments.of("UNWIND [1] AS k CALL (k) { MATCH (b:B) RETURN b } IN TRANSACTIONS MATCH (n:A {id: k}) RETURN n", null),//
+        Arguments.of("UNWIND [1] AS k CALL merge.node(['B'], {id: k}) YIELD node MATCH (n:A {id: k}) RETURN n", null),//
+        Arguments.of("UNWIND [1] AS k FOREACH (x IN [k] | CREATE (:B {id: x})) WITH k MATCH (n:A {id: k}) RETURN n", null));
   }
 
   @ParameterizedTest
@@ -264,14 +288,14 @@ class MatchSegmentTest extends TestHelper {
     assertThat(planner(statement, query).segmentRoute(MatchSegment.of(statement).getFirst())).as(query).isEqualTo(route);
   }
 
-  /** A segment reads for each input row what a write before it left for that row: it keeps the steps, and the segment before does not. */
+  /** The write is done for every row where the segment may read what it wrote (#15593). */
   @ParameterizedTest
   @ValueSource(strings = { "CREATE (:B {id: a.id})", "MERGE (:B {id: a.id})", "SET a.x = 1", "REMOVE a.x", "DELETE a", "DETACH DELETE a" })
-  void aSegmentAfterAWriteKeepsTheSteps(final String write) {
+  void aSegmentAfterAWriteIsPlanned(final String write) {
     final String query = "UNWIND [1] AS k MATCH (a:A {id: k}) " + write + " WITH k MATCH (b:B {id: k}) RETURN b";
     final CypherStatement statement = parse(query);
     assertThat(MatchSegment.of(statement).stream().map(planner(statement, query)::segmentRoute).toList()).as(query)
-        .containsExactly(null, LegacyRoute.MATCH_AFTER_WRITE);
+        .containsExactly(null, null);
   }
 
   @Test
@@ -283,6 +307,10 @@ class MatchSegmentTest extends TestHelper {
     assertThat(segment("MATCH (a:A)-[r:R]->(b) WITH *, 1 AS k MATCH (b)-[:S]->(c) RETURN c", 1).boundNames())
         .containsExactlyInAnyOrder("a", "r", "b", "k");
     assertThat(segment("MATCH (a:A) RETURN a", 0).boundNames()).isEmpty();
+    assertThat(segment("MATCH (a:A) CREATE p = (a)-[r:R]->(b:B) MATCH (c) RETURN c", 1).boundNames())
+        .containsExactlyInAnyOrder("a", "p", "r", "b");
+    assertThat(segment("MATCH (a:A) MERGE p = (a)-[r:R]->(b:B) MATCH (c) RETURN c", 1).boundNames())
+        .containsExactlyInAnyOrder("a", "p", "r", "b");
   }
 
   @Test
@@ -322,8 +350,25 @@ class MatchSegmentTest extends TestHelper {
 
   @Test
   void aClauseWhoseReadsAreUnknownReadsEverything() {
-    assertThat(segment("MATCH (a:A) WITH a, 1 AS k MATCH (a)-[r:R]->(b) CALL db.labels() YIELD label RETURN b, label", 1).readLater())
+    assertThat(segment("MATCH (a:A) WITH a, 1 AS k MATCH (a)-[r:R]->(b) CALL (*) { RETURN 1 AS one } RETURN b, one", 1).readLater())
         .containsExactlyInAnyOrder("a", "k", "r", "b");
+  }
+
+  /** A function the WHERE of a SEARCH calls may write, as one of any other WHERE. */
+  @Test
+  void aFunctionInTheWhereOfASearchMayWrite() {
+    final String search = "MATCH (d:Doc) SEARCH d IN (VECTOR INDEX `Doc[vector]` FOR [0.0, 1.0] WHERE %s LIMIT 3) RETURN d";
+    assertThat(parse(search.formatted("lib.unknown(d.i) = 1")).hasUnconfirmedFunctionCall()).isTrue();
+    assertThat(parse(search.formatted("abs(d.i) = 1")).hasUnconfirmedFunctionCall()).isFalse();
+  }
+
+  @Test
+  void aCallReadsItsArgumentsAndABodyWhatItImports() {
+    final String match = "MATCH (a:A) WITH a, 1 AS k MATCH (a)-[r:R]->(b) ";
+    assertThat(segment(match + "CALL db.labels() YIELD label WHERE label <> k RETURN label", 1).readLater()).containsExactly("k");
+    assertThat(segment(match + "CALL algo.bfs(a, 'R', 'OUT', k) YIELD node RETURN node", 1).readLater()).containsExactlyInAnyOrder("a", "k");
+    assertThat(segment(match + "CALL (r) { RETURN r.w AS w } RETURN w, b", 1).readLater()).containsExactlyInAnyOrder("r", "b");
+    assertThat(segment(match + "CALL { WITH r RETURN r.w AS w } RETURN w", 1).readLater()).containsExactly("r");
   }
 
   @Test
@@ -347,10 +392,10 @@ class MatchSegmentTest extends TestHelper {
 
   @Test
   void aSegmentOnTheStepsHasNoPlan() {
-    final String query = "MATCH (a:A) WITH a MATCH (a)-[:R]->(b:$('B')) RETURN b";
+    final String query = "MATCH (a:A) WITH a MATCH p = shortestPath((a)-[:R*]->(b:B)) RETURN b";
     final CypherStatement statement = parse(query);
     final CypherExecutionPlanner planner = planner(statement, query);
-    assertThat(planner.segmentRoute(MatchSegment.of(statement).get(1))).isEqualTo(LegacyRoute.NODE_WHERE_OR_DYNAMIC_LABELS);
+    assertThat(planner.segmentRoute(MatchSegment.of(statement).get(1))).isEqualTo(LegacyRoute.SHORTEST_PATH);
     // and the statement, refused for the shape of that clause, keeps the steps of its every run
     assertThat(planner.createExecutionPlan(database.getConfiguration()).getPhysicalPlan()).isNull();
   }

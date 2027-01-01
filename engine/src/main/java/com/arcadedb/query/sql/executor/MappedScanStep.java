@@ -88,14 +88,14 @@ final class MappedScanStep extends AbstractExecutionStep {
       if (positions != null) {
         // A bucket dropped since the index was read holds none of the records any more
         final Bucket bucket = context.getDatabase().getSchema().getBucketByIdIfExists(bucketId);
-        if (bucket instanceof LocalBucket local)
-          iterator = local.iterator(positions, nextPosition, toPosition);
-        else
+        if (bucket instanceof LocalBucket local) {
+          final BucketIterator scan = local.iterator(positions, nextPosition, toPosition);
+          scan.stopWhenOutOfMemory(guard);
+          iterator = scan;
+        } else
           nextPosition = toPosition;
-      } else if (fromPage > -1)
-        iterator = ((LocalBucket) context.getDatabase().getSchema().getBucketById(bucketId)).iterator(fromPage, toPage);
-      else
-        iterator = context.getDatabase().getSchema().getBucketById(bucketId).iterator();
+      } else
+        iterator = RidPageRange.open(context.getDatabase().getSchema().getBucketById(bucketId), null, fromPage, toPage, false, context);
       mapper = mapperPerUnit.get();
     }
     final ParallelRecordScan.RowMapper mapper = this.mapper;

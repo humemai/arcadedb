@@ -18,6 +18,7 @@
  */
 package com.arcadedb.database;
 
+import com.arcadedb.schema.CreatorScope;
 import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.util.concurrent.Callable;
@@ -66,6 +67,57 @@ public final class CallerUser {
     } finally {
       context.setCurrentUser(previous);
     }
+  }
+
+  /**
+   * Wraps a background task of the engine so that the triggers its reads fire run as the user the CALLING thread has at the time of
+   * this call, or, when it has none, as one who may read the records of the database and nothing else. The task itself keeps running
+   * with no user: what it reads makes a structure every user shares, whoever happened to start it. A task handed over by the task is
+   * given the same user. Nothing is wrapped without a security manager (embedded use).
+   */
+  public static Runnable bindTriggers(final DatabaseInternal database, final Runnable task) {
+    return bindTriggers(database, triggerUser(database), task);
+  }
+
+  /** Who the triggers of a task handed over now by the calling thread run as, see {@link #bindTriggers}. Null without a security manager. */
+  public static LinkedCommit.TriggerUser triggerUser(final DatabaseInternal database) {
+    if (database.getSecurity() == null)
+      return null;
+
+    final DatabaseContext.DatabaseContextTL callerContext = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
+    SecurityDatabaseUser user = callerContext != null ? callerContext.getCurrentUser() : null;
+    if (user == null && callerContext != null && callerContext.getTriggerUser() != null)
+      user = callerContext.getTriggerUser().user();
+    return new LinkedCommit.TriggerUser(user != null ? user : CreatorScope.nobody(database), true);
+  }
+
+  /** As {@link #bindTriggers(DatabaseInternal, Runnable)}, for work made necessary by who {@link #triggerUser} answered earlier. */
+  public static Runnable bindTriggers(final DatabaseInternal database, final LinkedCommit.TriggerUser triggerUser, final Runnable task) {
+    if (triggerUser == null)
+      return task;
+
+    return () -> {
+      DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
+      final boolean created = context == null;
+      if (created)
+        try {
+          context = DatabaseContext.INSTANCE.init(database);
+        } catch (final RuntimeException e) {
+          // The first use of the database by the task fails the same way: it is the one that reports it and releases who waits for it
+          task.run();
+          return;
+        }
+
+      final LinkedCommit.TriggerUser previous = context.getTriggerUser();
+      context.setTriggerUser(triggerUser);
+      try {
+        task.run();
+      } finally {
+        context.setTriggerUser(previous);
+        if (created)
+          DatabaseContext.INSTANCE.removeContext(database.getDatabasePath());
+      }
+    };
   }
 
   /**

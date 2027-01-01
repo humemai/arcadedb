@@ -86,6 +86,9 @@ class TransactionContextStatementStateTest {
     CLASSIFICATION.put("insertReservationBuckets", MARKED);
     CLASSIFICATION.put("insertReservationPages", MARKED);
     CLASSIFICATION.put("insertReservationSlots", MARKED);
+    // The heap the transaction is accounted for: one count, cut back to what it was when the statement began. What a record is accounted
+    // for on its own is journaled with the record
+    CLASSIFICATION.put("heap", MARKED);
     // Fork issue #292: the checks of a query language at the commit. They only take things in: the savepoint takes the mark of each
     // when the statement begins, drops the checks the statement registered, and cuts the others back to their marks
     CLASSIFICATION.put("commitChecks", MARKED);
@@ -162,6 +165,8 @@ class TransactionContextStatementStateTest {
     CLASSIFICATION.put("requester", NOT_STATEMENT_STATE);
     CLASSIFICATION.put("statement", NOT_STATEMENT_STATE);
     CLASSIFICATION.put("pooledStatement", NOT_STATEMENT_STATE);
+    // Only where an appending transaction looks for room first: the page is read before it is used, see LocalBucket.findAvailableSpace
+    CLASSIFICATION.put("lastAppendedPage", NOT_STATEMENT_STATE);
     CLASSIFICATION.put("running", NOT_STATEMENT_STATE);
     CLASSIFICATION.put("savepoints", NOT_STATEMENT_STATE);
     CLASSIFICATION.put("spareJournals", NOT_STATEMENT_STATE);

@@ -78,6 +78,8 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
   // #10955: set when the properties were loaded from stored content that did not fully decode, so the map lacks what could not be
   // read. Saving such a record would rewrite it without that data: the update is refused instead. Null when nothing was lost
   private   String              undecodableContent;
+  // What the running transaction accounts this record for, see TransactionHeap: it means nothing once that transaction ended
+  int                           transactionHeap;
   // queued for the commit when a savepoint was set: the next access shows it to the journal before the caller can change it
   private   boolean             watchedBySavepoint;
   // queued for the commit by a call made outside any statement: the caller has the object, and may have things taken from it
@@ -557,12 +559,15 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
   private void putProperty(final String name, final Object value) {
     if (isReservedName(name))
       setMetadata(name, value);
-    else
+    else {
+      // the value is converted to the type the property is declared as now (issue #16329)
+      useCurrentType();
       // a primitive array nested in a list or a map (what the HTTP params parser leaves at any depth) is stored as the list it
       // stands for, like the same value written as a literal or from Java (issue #10488); a query Result, as the value or nested
       // in it, as the record or the map it stands for, before the schema conversion sees it, so a declared property takes what an
       // undeclared one takes (issue #10737)
       map.put(name, convertValueToSchemaType(name, setTransformValue(Type.toRecordValue(value), name), type));
+    }
   }
 
   /**
@@ -998,6 +1003,7 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
    * declared type (issue #14979). Only the written element is converted, never the rest of the collection.
    */
   public Object convertCollectionElement(final String name, final Object element) {
+    useCurrentType();
     final Property property = type != null ? type.getPolymorphicPropertyIfExists(name) : null;
     if (element == null || property == null || property.getOfType() == null)
       return element;

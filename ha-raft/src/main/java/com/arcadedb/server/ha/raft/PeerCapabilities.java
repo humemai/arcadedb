@@ -190,6 +190,27 @@ public final class PeerCapabilities {
   public static final String SECURITY_BACKUP_PERMISSION = "security-backup-permission";
 
   /**
+   * This node accepts a cluster token derived from the configured root password only while that password is the root
+   * user's.
+   * <p>
+   * Not an entry and not a section: it is a rule every node has to apply together, because a node that applies it refuses
+   * the requests of one that still sends such a token. So no node applies it before every peer has advertised this token;
+   * until then the derived token is accepted as before. See {@link ClusterTokenProvider#isTokenInForce()}.
+   */
+  public static final String DERIVED_TOKEN_CHECK = "derived-token-check";
+
+  /**
+   * This node reads the {@code subMillisKeys} marker of an index entry of the schema, and keeps every digit of the DATETIME_MICROS and
+   * DATETIME_NANOS keys of an index that carries it (issues #16039 and #16367).
+   * <p>
+   * Not a Raft section: with {@code arcadedb.dateTimeImplementation} set to a {@code Date} or a {@code Calendar}, a build that predates
+   * the marker cuts every such key it writes or looks up to milliseconds, and any node can commit. So under those settings an index is
+   * created with the cut keys while any peer has not advertised this token, or its pages would hold both forms. Withholding costs what
+   * the cut keys always cost, until a {@code REBUILD INDEX} once every peer is upgraded.
+   */
+  public static final String SUB_MILLIS_KEYS = "sub-millis-keys";
+
+  /**
    * As the leader, this node reads a {@code regclass} or {@code regtype} parameter that a follower forwards as one (fork issue
    * #842). A build that predates it refuses the kind, so a follower sends the name as a plain string to a cluster with such a peer.
    */
@@ -217,7 +238,7 @@ public final class PeerCapabilities {
   public static final Set<String> LOCAL = Set.of(SCHEMA_DELTA, SECURITY_PRECONDITION, SECURITY_GROUPS_ENTRY,
       SECURITY_API_TOKENS_ENTRY, TX_PREPARED_AT_INDEX, SCHEMA_FILE_RENAMES, DATABASE_CONFIGURATION_ENTRY,
       TX_FULLTEXT_CORPUS_DELTAS, FIXED_WIDTH_FLOAT_ARRAYS, RESTORE_FENCE, TS_DOWNSAMPLED_GRANULARITY,
-      SECURITY_BACKUP_PERMISSION, DATABASE_LINKS, POSTGRESQL_OBJECT_PARAMETERS, INDEX_KEY_RULES,
+      SECURITY_BACKUP_PERMISSION, DATABASE_LINKS, DERIVED_TOKEN_CHECK, SUB_MILLIS_KEYS, POSTGRESQL_OBJECT_PARAMETERS, INDEX_KEY_RULES,
       POSTGRESQL_ENUM_ARRAY_PARAMETERS);
 
   private PeerCapabilities() {

@@ -40,8 +40,6 @@ public enum LegacyRoute {
   SHORTEST_PATH,
   /** A quantified path pattern (#4531). */
   QUANTIFIED_PATH,
-  /** A relationship property map given as a whole parameter, -[r $props]->. */
-  RELATIONSHIP_PROPERTIES_PARAMETER,
   /** The property map or the WHERE of a relationship reads a name another part of the pattern binds (#15593). */
   RELATIONSHIP_FILTER_READS_THE_PATTERN,
   /**
@@ -49,12 +47,6 @@ public enum LegacyRoute {
    * plan reads the path above the product of the two, where the steps look the other nodes up for each path (#15593).
    */
   FILTER_JOINS_ON_A_PATH,
-  /** An inline node WHERE or dynamic labels. */
-  NODE_WHERE_OR_DYNAMIC_LABELS,
-  /** A node property map given as a whole parameter, (n $props). */
-  NODE_PROPERTIES_PARAMETER,
-  /** An inline property map on an anonymous node no relationship binds. */
-  ANONYMOUS_NODE_PROPERTIES,
   /**
    * A write after a clause that introduces or reshapes rows (WITH, UNWIND, LOAD CSV, ...). Planned by its runs of MATCH clauses, as
    * {@link #MATCH_AFTER_NON_MATCH} is (#15799).
@@ -65,21 +57,32 @@ public enum LegacyRoute {
    * run routed on its own: it keeps this route only when the optimizer plans none of them.
    */
   MATCH_AFTER_NON_MATCH,
-  /** A CALL or FOREACH clause. */
+  /**
+   * A CALL, of a procedure or of a subquery, or a FOREACH. The statement is planned by its runs of MATCH clauses instead (#15593), as
+   * one with {@link #MATCH_AFTER_NON_MATCH} is.
+   */
   CALL_OR_FOREACH,
-  /** More than one MERGE, or a MERGE together with a DELETE. */
+  /**
+   * More than one MERGE, or a MERGE together with a DELETE. The statement is planned by its runs of MATCH clauses instead (#15593), as
+   * one with {@link #MATCH_AFTER_NON_MATCH} is.
+   */
   SEVERAL_MERGES_OR_MERGE_WITH_DELETE,
   /**
-   * A run of MATCH clauses after a CREATE, MERGE, SET, REMOVE or DELETE (#15799): the steps read for each of its input rows what the
-   * write left for that row.
+   * A run of MATCH clauses after a CALL { } IN TRANSACTIONS that writes (#15593): each batch commits before the run reads for its
+   * rows, and the steps read for each of them what its batch left.
    */
-  MATCH_AFTER_WRITE,
+  MATCH_AFTER_COMMITTED_BATCHES,
   /**
-   * A run of MATCH clauses of a statement that writes in a body: a FOREACH or a CALL { } that writes after the run, or a function that
-   * may run a body of its own anywhere (#15799). No read/write barrier holds back every write of such a body, so the rows the steps
-   * read after it, a pull batch at a time, depend on what it wrote for the rows before.
+   * A run of MATCH clauses of a statement that calls a user-defined function, in any clause (#15593). The function may write, or answer
+   * another value at each call, and how often a plan calls it, and which rows it reads before the next call, are the plan's own. A call
+   * after the run counts too: it can change what the run reads for the next row, and the steps read a batch of rows ahead of it.
    */
-  WRITES_IN_A_BODY,
+  FUNCTION_THAT_MAY_WRITE,
+  /**
+   * A run of MATCH clauses after a CALL whose columns only the run knows (#15593): a {@code YIELD *}, or no YIELD, of a function or
+   * of a procedure the engine does not know. A name of the pattern may be one of them.
+   */
+  UNKNOWN_COLUMNS_OF_A_CALL,
   /** A run of MATCH clauses whose pattern names a path or a variable-length relationship an earlier clause bound (#15769). */
   RELATIONSHIP_BOUND_BEFORE,
   /**
@@ -88,5 +91,10 @@ public enum LegacyRoute {
    * {@code UNWIND $rows AS lo MATCH (n:T) WHERE n.id > lo}. The steps read the range in the index for each input row (#15778). It
    * is the only route of a part that holds no node of the input rows: every other such part is joined onto them by the optimizer.
    */
-  RANGE_FROM_THE_INPUT_ROW
+  RANGE_FROM_THE_INPUT_ROW,
+  /**
+   * A run of MATCH clauses that calls {@code linenumber()} or {@code file()} (#15593). They answer for the row of the LOAD CSV and name no
+   * variable of it, so a plan takes a filter with one for a filter that reads no row, and tests it where the row is not at hand.
+   */
+  LINE_OF_A_CSV
 }

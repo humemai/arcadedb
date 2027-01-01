@@ -51,6 +51,7 @@ import com.arcadedb.index.IntegralKeyBound.RangeBound;
 import com.arcadedb.index.PendingIndexRemovals;
 import com.arcadedb.index.RangeIndex;
 import com.arcadedb.index.StaleIndexException;
+import com.arcadedb.index.SubMillisKeys;
 import com.arcadedb.index.TempIndexCursor;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.log.LogManager;
@@ -114,6 +115,8 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
    * again once {@code REBUILD INDEX} has written every entry under its canonical key.
    */
   private volatile     boolean                       mayHoldLegacyKeys;
+  /** Whether the DATETIME_MICROS and DATETIME_NANOS keys keep every digit of the record (issue #16039). */
+  private final        SubMillisKeys                 subMillisKeys = new SubMillisKeys();
   /**
    * The schema entry key of an LSM_TREE index whose entries are all under their canonical key, see {@link #mayHoldLegacyKeys}. A HASH
    * index carries it for the same reason (issue #14794).
@@ -203,7 +206,7 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
     } catch (final LSMTreeIndexMutable.MissingHeaderException e) {
       LogManager.instance().log(LSMTreeIndex.class, Level.SEVERE,
           "Index file '%s' (fileId=%d) is not loaded: %s. It is the trace of an index compaction that did not complete; "
-              + "if an index needs it, run 'REBUILD INDEX' on that index", null, filePath, id, e.getMessage());
+              + "if an index needs it, run 'REBUILD INDEX' on that index or 'CHECK DATABASE FIX'", null, filePath, id, e.getMessage());
       return null;
     }
   }
@@ -454,6 +457,7 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
     // spelled another way
     mayHoldLegacyKeys = Schema.INDEX_TYPE.LSM_TREE.name().equals(indexJSON.getString("type", Schema.INDEX_TYPE.LSM_TREE.name()))
         && !indexJSON.getBoolean(CANONICAL_KEYS, false);
+    subMillisKeys.load(indexJSON);
     updateCaseInsensitiveKeys();
   }
 
@@ -629,6 +633,7 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
       json.put("where", metadata.where);
     if (!mayHoldLegacyKeys)
       json.put(CANONICAL_KEYS, true);
+    subMillisKeys.save(json, mutable.binaryKeyTypes);
     return json;
   }
 
@@ -873,6 +878,31 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
   }
 
   /**
+   * Finds both bounds on every mutable page and in every compacted series, as opening a cursor does for one of them, and counts the
+   * entries between the two positions: exact on a page, by the average of the leaves for the whole ones between two of a series.
+   */
+  @Override
+  public long estimateRange(final Object[] lowerKeys, final boolean lowerInclusive, final Object[] upperKeys,
+      final boolean upperInclusive) {
+    checkIsValid();
+    final byte[] keyTypes = mutable.binaryKeyTypes;
+    if (IntegralKeyBound.hasInexactNumberItem(keyTypes, lowerKeys) || IntegralKeyBound.hasInexactNumberItem(keyTypes, upperKeys)) {
+      // The keys that bound the same entries, as range() reads them
+      final RangeBound lower = IntegralKeyBound.mapNumberRangeBound(keyTypes, lowerKeys, true, lowerInclusive);
+      final RangeBound upper = IntegralKeyBound.mapNumberRangeBound(keyTypes, upperKeys, false, upperInclusive);
+      return lower == null || upper == null || IntegralKeyBound.isEmptyKeyRange(keyTypes, lower.key(), upper.key()) ? 0L :
+          estimateRange(lower.key(), lower.inclusive(), upper.key(), upper.inclusive());
+    }
+    if (!canReadAsKeys(lowerKeys) || !canReadAsKeys(upperKeys))
+      return 0L;
+    return readLive(() -> {
+      final LSMTreeIndexAbstract.ProbeRange range = mutable.probeRange(lowerKeys, lowerInclusive, upperKeys, upperInclusive);
+      final LSMTreeIndexCompacted compacted = mutable.getSubIndex();
+      return mutable.estimateRange(range) + (compacted != null ? compacted.estimateRange(range) : 0L);
+    });
+  }
+
+  /**
    * What a cursor that is opened now reads: the files, how many pages they have, and the version of the last page of the mutable file,
    * where every change is added. Cursors opened between two calls that answer the same read the same entries, as one cursor would.
    */
@@ -1041,6 +1071,12 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
    */
   public void markKeysCanonical() {
     mayHoldLegacyKeys = false;
+    subMillisKeys.markComplete();
+  }
+
+  /** See {@link SubMillisKeys}. */
+  public SubMillisKeys getSubMillisKeys() {
+    return subMillisKeys;
   }
 
   /**
@@ -1202,7 +1238,7 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
   @Override
   public void put(final Object[] keys, final RID[] rids) {
     checkIsValid();
-    putConverted(convertKeys(keys), rids);
+    putConverted(convertWrittenKeys(keys), rids);
   }
 
   private void putConverted(final Object[] convertedKeys, final RID[] rids) {
@@ -1221,7 +1257,7 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
   @Override
   public void remove(final Object[] keys) {
     checkIsValid();
-    final Object[] convertedKeys = convertKeys(keys);
+    final Object[] convertedKeys = convertWrittenKeys(keys);
 
     if (getDatabase().getTransaction().getStatus() == TransactionContext.STATUS.BEGUN)
       // KEY REMOVED AT COMMIT TIME (IN A LOCK)
@@ -1242,7 +1278,7 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
   @Override
   public void remove(final Object[] keys, final Identifiable rid) {
     checkIsValid();
-    final Object[] convertedKeys = convertKeys(keys);
+    final Object[] convertedKeys = convertWrittenKeys(keys);
     removeConverted(convertedKeys, rid);
 
     // #12160, #12233: the entry an older build wrote for this record's value goes too
@@ -1684,7 +1720,7 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
   /** The keys of the stored record {@code rid} as a build writes them: a value the key type cannot read is refused naming the record. */
   Object[] normalizeKeysForBulkBuild(final Object[] keys, final RID rid) {
     try {
-      return convertKeys(keys);
+      return convertWrittenKeys(keys);
     } catch (final IllegalArgumentException e) {
       // the conversion to the key type (Type#convert) raises it for a value it cannot read and for nothing else
       throw IndexInternal.unreadableStoredKey(this, rid, e);
@@ -1694,6 +1730,12 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
   @Override
   public Object[] convertLookupKeys(final Object[] keys) {
     return convertKeys(keys);
+  }
+
+  @Override
+  public Object[] convertWrittenKeys(final Object[] keys) {
+    // the array is the one convertKeys() has just allocated
+    return LSMTreeIndexAbstract.toWrittenKeys(convertKeys(keys), mutable.binaryKeyTypes);
   }
 
   protected RWLockContext getLock() {

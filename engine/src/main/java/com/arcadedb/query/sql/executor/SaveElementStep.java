@@ -40,6 +40,7 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.parser.Identifier;
 import com.arcadedb.schema.CheckConstraints;
 import com.arcadedb.schema.ContinuousAggregateRefresher;
+import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.schema.Type;
@@ -52,10 +53,9 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.Date;
+import java.util.Collections;
 import java.util.HashSet;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.logging.Level;
@@ -125,7 +125,11 @@ public class SaveElementStep extends AbstractExecutionStep {
       // resolved once per distinct type name seen rather than on every single row of a CONTENT [...] batch.
       private String          cachedTypeName;
       private List<TypeIndex> cachedUniqueIndexes;
-      private Set<String>     cachedNamesReadByUnique;
+      // for each unique index, the properties it reads that the save can give a value, null when it has none; and, for the record at
+      // hand, whether the index waits for them. Both null when no unique index of the type reads such a property
+      private String[][]      cachedDefaultedKeys;
+      private boolean         cachedGenerates;
+      private boolean[]       awaitsDefaults;
 
       /**
        * @return the row to pass on, {@code null} when a listener vetoed the write
@@ -169,15 +173,26 @@ public class SaveElementStep extends AbstractExecutionStep {
             if (!docType.getName().equals(cachedTypeName)) {
               cachedTypeName = docType.getName();
               cachedUniqueIndexes = docType.getMaintainedIndexes(true).stream().filter(TypeIndex::isUniqueIfPresent).toList();
-              final Set<String> names = new LinkedHashSet<>();
-              for (final TypeIndex index : cachedUniqueIndexes)
-                names.addAll(LocalDocumentType.namesReadBy(docType, index));
-              cachedNamesReadByUnique = names;
+              cachedDefaultedKeys = defaultedKeysOf(docType, cachedUniqueIndexes);
+              cachedGenerates = readsGeneratedColumn(context, docType, cachedUniqueIndexes);
+              awaitsDefaults = cachedDefaultedKeys == null ? null : new boolean[cachedDefaultedKeys.length];
             }
-            // a new record is asked about as it is going to be saved
-            if (modifiableDoc.getIdentity() == null && isReadBeforeSave(context, modifiableDoc, cachedNamesReadByUnique))
+            // A key the save is going to complete from a default is asked about with the default in it (issue #16061). The indexes
+            // whose key the record holds already are asked first: a record that is a duplicate on one of them is skipped with no
+            // default evaluated, so a default with a side effect (a sequence) is not spent on a record that is not saved.
+            // A generated column replaces what the statement gave and rounds the other columns to their modifiers, so where a unique
+            // index reads one, a new record is completed before any index is asked. Elsewhere a duplicate is skipped with no
+            // generation expression evaluated, which could fail the statement for a record that is not saved
+            final boolean newRecord = modifiableDoc.getIdentity() == null;
+            final boolean completeFirst = newRecord && cachedGenerates;
+            final boolean keyFromDefault = newRecord && !cachedGenerates && markIndexesAwaitingDefaults(modifiableDoc,
+                cachedDefaultedKeys, awaitsDefaults);
+            DuplicateKeyConflict conflict = completeFirst ? null :
+                findDuplicateKeyConflict(modifiableDoc, cachedUniqueIndexes, keyFromDefault ? awaitsDefaults : null);
+            if (completeFirst || conflict == null && keyFromDefault) {
               completeForTheProbe(context, modifiableDoc);
-            final DuplicateKeyConflict conflict = findDuplicateKeyConflict(modifiableDoc, cachedUniqueIndexes);
+              conflict = findDuplicateKeyConflict(modifiableDoc, cachedUniqueIndexes, null);
+            }
             if (conflict != null)
               return skippedResult(modifiableDoc, conflict);
           }
@@ -191,20 +206,73 @@ public class SaveElementStep extends AbstractExecutionStep {
     };
   }
 
-  /**
-   * Whether the probe of the unique indexes reads something of a new record that only the save gives it: a key, or a column of the
-   * condition of a partial index, that is left out and has a default, or that is a generated column. For any other record the probe
-   * needs no default, and a skipped record evaluates none.
-   */
-  private static boolean isReadBeforeSave(final CommandContext context, final MutableDocument doc, final Set<String> read) {
-    if (read.isEmpty())
-      return false;
-    final Set<String> withDefault = doc.getType().getPolymorphicPropertiesWithDefaultDefined();
-    for (final String name : read)
-      if (withDefault.contains(name) && !doc.has(name))
-        return true;
+  private static boolean readsGeneratedColumn(final CommandContext context, final DocumentType type,
+      final List<TypeIndex> uniqueIndexes) {
     final CheckConstraints checks = ((DatabaseInternal) context.getDatabase()).getSchema().getEmbedded().getCheckConstraints();
-    return !checks.hasNoGeneratedColumn() && !Collections.disjoint(checks.generatedColumns(doc.getTypeName()), read);
+    if (checks.hasNoGeneratedColumn())
+      return false;
+
+    final List<String> generated = checks.generatedColumns(type.getName());
+    for (final TypeIndex index : uniqueIndexes)
+      if (!Collections.disjoint(LocalDocumentType.namesReadBy(type, index), generated))
+        return true;
+    return false;
+  }
+
+  /**
+   * For each unique index, the properties it reads (its key, and the columns of the condition of a partial one) that have a default.
+   * Resolved once per type and statement, with the unique indexes, instead of once per record.
+   *
+   * @return {@code null} when no unique index of the type reads such a property, which is the common case
+   */
+  private static String[][] defaultedKeysOf(final DocumentType type, final List<TypeIndex> uniqueIndexes) {
+    final Set<String> withDefault = type.getPolymorphicPropertiesWithDefaultDefined();
+    if (withDefault.isEmpty())
+      return null;
+
+    String[][] result = null;
+    for (int i = 0; i < uniqueIndexes.size(); i++) {
+      final List<String> keyProperties = List.copyOf(LocalDocumentType.namesReadBy(type, uniqueIndexes.get(i)));
+      int defaulted = 0;
+      for (int k = 0; k < keyProperties.size(); k++)
+        if (withDefault.contains(keyProperties.get(k)))
+          defaulted++;
+      if (defaulted == 0)
+        continue;
+
+      final String[] names = new String[defaulted];
+      for (int k = 0, n = 0; k < keyProperties.size(); k++)
+        if (withDefault.contains(keyProperties.get(k)))
+          names[n++] = keyProperties.get(k);
+      if (result == null)
+        result = new String[uniqueIndexes.size()][];
+      result[i] = names;
+    }
+    return result;
+  }
+
+  /**
+   * Marks the unique indexes that read a default the record does not carry: one set to NULL on purpose is carried, and keeps its
+   * NULL (issue #10194).
+   *
+   * @return whether any index is marked
+   */
+  private static boolean markIndexesAwaitingDefaults(final MutableDocument doc, final String[][] defaultedKeys,
+      final boolean[] awaitsDefaults) {
+    if (defaultedKeys == null)
+      return false;
+
+    boolean any = false;
+    for (int i = 0; i < defaultedKeys.length; i++) {
+      boolean missing = false;
+      final String[] names = defaultedKeys[i];
+      if (names != null)
+        for (int k = 0; k < names.length && !missing; k++)
+          missing = !doc.has(names[k]);
+      awaitsDefaults[i] = missing;
+      any |= missing;
+    }
+    return any;
   }
 
   /**
@@ -234,10 +302,22 @@ public class SaveElementStep extends AbstractExecutionStep {
    * whether a null key gets a physical index entry, not whether an all-null key is exempt from uniqueness. A
    * composite key with only SOME null components is not exempt: it is still a real key that must be probed.
    *
+   * @param awaitsDefaults the indexes to leave out because the save completes their key from a default (see
+   *                       {@link #markIndexesAwaitingDefaults}), {@code null} to probe every index
+   *
    * @return the conflicting index/RID, or {@code null} if no unique index on this type is violated
    */
-  private static DuplicateKeyConflict findDuplicateKeyConflict(final MutableDocument doc, final List<TypeIndex> uniqueIndexes) {
-    for (final TypeIndex index : uniqueIndexes) {
+  private static DuplicateKeyConflict findDuplicateKeyConflict(final MutableDocument doc, final List<TypeIndex> uniqueIndexes,
+      final boolean[] awaitsDefaults) {
+    for (int i = 0; i < uniqueIndexes.size(); i++) {
+      if (awaitsDefaults != null && awaitsDefaults[i])
+        continue;
+
+      final TypeIndex index = uniqueIndexes.get(i);
+      // Created after this transaction wrote to the type (issue #14689): it cannot tell a key the transaction holds already, and a skipped
+      // probe would turn the duplicate to skip into the failure of the commit
+      index.requireVisibleToTransaction();
+
       // A concurrent CREATE/DROP INDEX (issue #8859): an index still being populated holds only part of the keys, and one
       // dropped since the list was built is gone. Neither can tell a duplicate, the commit-time check still enforces uniqueness
       if (!index.isReadyForQueries())
@@ -252,8 +332,8 @@ public class SaveElementStep extends AbstractExecutionStep {
 
         final List<String> keyProperties = index.getPropertyNames();
         final Object[] keyValues = new Object[keyProperties.size()];
-        for (int i = 0; i < keyProperties.size(); i++)
-          keyValues[i] = doc.get(keyProperties.get(i));
+        for (int k = 0; k < keyProperties.size(); k++)
+          keyValues[k] = doc.get(keyProperties.get(k));
 
         if (index.isExemptFromUniqueness(keyValues))
           continue;

@@ -60,6 +60,7 @@ import com.arcadedb.query.opencypher.ast.UnwindClause;
 import com.arcadedb.query.opencypher.ast.VariableExpression;
 import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.opencypher.ast.WithClause;
+import com.arcadedb.query.opencypher.executor.operators.EdgeIndexSeek;
 import com.arcadedb.query.opencypher.executor.operators.EdgeTypeScan;
 import com.arcadedb.query.opencypher.executor.operators.GAVExpandAll;
 import com.arcadedb.query.opencypher.executor.operators.InListValues;
@@ -127,6 +128,7 @@ import com.arcadedb.query.sql.executor.QueryStatistics;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.executor.StatementDeadlineScope;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.query.sql.parser.ExplainResultSet;
 
@@ -677,6 +679,18 @@ public class CypherExecutionPlan {
       return new IteratorResultSet(new ArrayList<ResultInternal>().iterator());
     }
 
+    final StatementDeadlineScope.Scope outerScope = StatementDeadlineScope.enter(context);
+    final ResultSet rows;
+    try {
+      rows = runSteps(rootStep, context);
+    } finally {
+      StatementDeadlineScope.exit(outerScope);
+    }
+    // The rows of a write are held already, those of a read are produced while they are iterated
+    return statement.isReadOnly() ? StatementDeadlineScope.bind(context, rows) : rows;
+  }
+
+  private ResultSet runSteps(final AbstractExecutionStep rootStep, final BasicCommandContext context) {
     // Execute the step chain
     final ResultSet resultSet;
     try {
@@ -847,6 +861,11 @@ public class CypherExecutionPlan {
     return physicalPlan != null && physicalPlan.hasSegments();
   }
 
+  /** Whether the statement runs on {@link #getPhysicalPlan}, all of it or some of its runs of MATCH clauses. */
+  public boolean runsPhysicalPlan() {
+    return hasSegmentPlans() || canUseOptimizedPhysicalPlan();
+  }
+
   private boolean canUseOptimizedPhysicalPlan() {
     return physicalPlan != null && physicalPlan.getRootOperator() != null
         && !statement.hasUnwindBeforeMatch() && !statement.hasSubquery()
@@ -989,6 +1008,8 @@ public class CypherExecutionPlan {
     if (subqueryPlans != null && reusable != null && reusable.serves(seedNames, outerContext)) {
       subqueryPlans.chainReused();
       reusable.seedStep.seed(seedRow);
+      if (!statement.isReadOnly())
+        MatchedContent.of(reusable.context).bodyRuns(statement.getClausesInOrder());
       return reusable.rootStep.syncPull(reusable.context, batchSize);
     }
 
@@ -1014,6 +1035,9 @@ public class CypherExecutionPlan {
       HeldCollectionRefresher.inherit(context, outerContext);
       // ...and the record of what the statement created, which the body and the outer clauses write alike (issue #14551)
       CreatedReadonlyRecords.inherit(context, outerContext);
+      // ...and what the records the statement writes held before, which selected the rows of the outer clauses (issue #16158)
+      MatchedContent.inherit(context, outerContext);
+      MatchedContent.of(context).bodyRuns(statement.getClausesInOrder());
     }
     inheritCommandDeadline(context, outerContext);
     CypherFunctionHelper.inheritStatementTime(context, outerContext);
@@ -1766,6 +1790,7 @@ public class CypherExecutionPlan {
     SubqueryPlans.install(context, null, statement, bodyPlanner);
 
     final HeldRows results = new HeldRows(OperationHeapLimit.of(context, "PROFILE result"));
+    final StatementDeadlineScope.Scope outerScope = StatementDeadlineScope.enter(context);
     try {
       AbstractExecutionStep rootStep = null;
       boolean countPushedDown = false;
@@ -1836,6 +1861,8 @@ public class CypherExecutionPlan {
       // The rows kept so far are not answered to anyone: their heap goes back now, not when the garbage collector finds the context
       results.close();
       throw e;
+    } finally {
+      StatementDeadlineScope.exit(outerScope);
     }
   }
 
@@ -2118,6 +2145,8 @@ public class CypherExecutionPlan {
         return scan.getVariable();
       if (root instanceof EdgeTypeScan scan)
         return scan.parallelVariable();
+      if (root instanceof EdgeIndexSeek seek)
+        return seek.parallelVariable();
       // An adaptive range scan that may give way to a label scan, which then runs in the workers (issue #11873)
       return root instanceof NodeIndexRangeScan rangeScan && rangeScan.mayServeInParallel() ? rangeScan.getVariable() : null;
     }
@@ -2134,6 +2163,8 @@ public class CypherExecutionPlan {
         return scan.newStep(ctx).planParallelRows(ctx, filters);
       // A range read to decide and then served sequentially hands this step the rows that serve it, so the range is read
       // once (issue #13761); close() closes them whether or not they were pulled
+      if (root instanceof EdgeIndexSeek seek)
+        return seek.planParallelRows(ctx, filters, rows -> operatorResults = rows);
       return root instanceof NodeIndexRangeScan rangeScan ?
           rangeScan.planParallelRows(ctx, filters, skipInScan, rows -> operatorResults = rows) : null;
     }

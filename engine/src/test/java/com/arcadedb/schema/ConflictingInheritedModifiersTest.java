@@ -19,6 +19,8 @@
 package com.arcadedb.schema;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.exception.SchemaException;
@@ -26,6 +28,8 @@ import org.junit.jupiter.api.Test;
 
 import java.io.File;
 import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -184,6 +188,79 @@ class ConflictingInheritedModifiersTest extends TestHelper {
     assertThat(refused).containsExactly(TypeModifier.CUSTOM_KEY);
     assertThat(property.getCustomValue("description")).isEqualTo("x");
     assertThat(property.getCustomValue(TypeModifier.CUSTOM_KEY)).isEqualTo("3");
+  }
+
+  /** A database that limits the schema document admits what is set, not the modifier that is refused. */
+  @Test
+  void aRefusedModifierTakesNoRoomInTheSchemaDocument() {
+    declare("A", "name", "STRING", "3");
+    declare("B", "name", "STRING", "3");
+    sql("CREATE DOCUMENT TYPE C EXTENDS A, B");
+    final LocalProperty first = (LocalProperty) database.getSchema().getType("B").getProperty("name");
+    final LocalProperty property = (LocalProperty) database.getSchema().getType("A").getProperty("name");
+
+    final LocalDatabase local = (LocalDatabase) database;
+    final DatabaseInternal previous = local.getWrappedDatabaseInstance();
+    final long[] room = { Long.MAX_VALUE };
+    final long[] asked = new long[1];
+    local.setWrappedDatabaseInstance((DatabaseInternal) Proxy.newProxyInstance(DatabaseInternal.class.getClassLoader(),
+        new Class<?>[] { DatabaseInternal.class }, (proxy, method, args) -> {
+          if ("limitsSchemaDocumentSize".equals(method.getName()))
+            return true;
+          if ("refuseSchemaDocumentSize".equals(method.getName())) {
+            asked[0] = Math.max(asked[0], (long) args[1]);
+            return (long) args[1] > room[0] ? "no room" : null;
+          }
+          try {
+            return method.invoke(local, args);
+          } catch (final InvocationTargetException e) {
+            throw e.getCause();
+          }
+        }));
+    try {
+      first.setCustomValues(Map.of("description", "x"), null);
+      room[0] = asked[0];
+
+      final Map<String, Object> values = new LinkedHashMap<>();
+      values.put(TypeModifier.CUSTOM_KEY, "500000");
+      values.put("description", "x");
+      final List<String> refused = new ArrayList<>();
+      property.setCustomValues(values, (key, e) -> refused.add(key));
+
+      assertThat(refused).containsExactly(TypeModifier.CUSTOM_KEY);
+      assertThat(property.getCustomValue("description")).isEqualTo("x");
+    } finally {
+      local.setWrappedDatabaseInstance(previous);
+    }
+  }
+
+  /** The conflict is what is told, also when there is no room for the modifier that is refused. */
+  @Test
+  void aSingleRefusedModifierIsToldAsAConflictWithoutRoomInTheSchemaDocument() {
+    declare("A", "name", "STRING", "3");
+    declare("B", "name", "STRING", "3");
+    sql("CREATE DOCUMENT TYPE C EXTENDS A, B");
+
+    final LocalDatabase local = (LocalDatabase) database;
+    final DatabaseInternal previous = local.getWrappedDatabaseInstance();
+    local.setWrappedDatabaseInstance((DatabaseInternal) Proxy.newProxyInstance(DatabaseInternal.class.getClassLoader(),
+        new Class<?>[] { DatabaseInternal.class }, (proxy, method, args) -> {
+          if ("limitsSchemaDocumentSize".equals(method.getName()))
+            return true;
+          if ("refuseSchemaDocumentSize".equals(method.getName()))
+            return (long) args[1] > 0 ? "no room" : null;
+          try {
+            return method.invoke(local, args);
+          } catch (final InvocationTargetException e) {
+            throw e.getCause();
+          }
+        }));
+    try {
+      assertThatThrownBy(() -> sql("ALTER PROPERTY A.name CUSTOM " + TypeModifier.CUSTOM_KEY + " = '500000'"))
+          .hasStackTraceContaining("Cannot give the property 'A.name'").hasStackTraceContaining("type 'B' declares it");
+    } finally {
+      local.setWrappedDatabaseInstance(previous);
+    }
   }
 
   @Test

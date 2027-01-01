@@ -350,7 +350,7 @@ public class LocalEdgeType extends LocalDocumentType implements EdgeType {
           + "' before dropping the index that enforces it");
 
     final String indexName = uniqueIndexName(type.getName());
-    if (schema.existsIndex(indexName))
+    if (schema.existsIndex(indexName) || schema.getUnavailableIndex(indexName) != null)
       schema.dropIndex(indexName);
   }
 }
