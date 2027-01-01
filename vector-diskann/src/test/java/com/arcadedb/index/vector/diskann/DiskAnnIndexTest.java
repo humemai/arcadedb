@@ -21,6 +21,7 @@ import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
+import com.arcadedb.event.BeforeRecordReadListener;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.index.IndexInternal;
@@ -2556,6 +2557,38 @@ class DiskAnnIndexTest {
           index.replicatedApplyConcluded();
         }
         deleteSnapshots();
+      }
+    }
+  }
+
+  @Test
+  void aRowThatCouldNotBeReadDuringABuildIsTriedAgain() throws Exception {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString())) {
+      create(factory, data, rids, NATIVE).close();
+      deleteSnapshots();
+      try (final Database db = factory.open()) {
+        final RID victim = rids.get(5);
+        final AtomicBoolean broken = new AtomicBoolean(true);
+        final AtomicInteger refused = new AtomicInteger();
+        final BeforeRecordReadListener listener = rid -> {
+          if (broken.get() && rid.equals(victim)) {
+            refused.incrementAndGet();
+            throw new IllegalStateException("not readable now");
+          }
+          return true;
+        };
+        db.getEvents().registerListener(listener);
+        search(db, data[0]);
+        assertThat(stat(db, "nativeGraphBuilds")).isEqualTo(1);
+        assertThat(refused.get()).isPositive();
+        broken.set(false);
+        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (!search(db, data[5]).contains(victim) && System.nanoTime() < deadline)
+          Thread.sleep(20);
+        assertThat(search(db, data[5])).contains(victim);
+        db.getEvents().unregisterListener(listener);
       }
     }
   }

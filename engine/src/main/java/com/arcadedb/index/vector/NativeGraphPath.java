@@ -1155,6 +1155,8 @@ final class NativeGraphPath {
       absent.clear();
       absent.addAll(unread);
       this.unread.retainAll(caught == null ? Set.of() : caught.waiting());
+      // a read that failed may work the next time: tried again like that of a replicated row, and dropped there if it has no vector
+      this.unread.addAll(unread);
       noRoomUntil = 0;
       if (caught != null && !caught.waiting().isEmpty()) {
         absent.addAll(caught.waiting());
