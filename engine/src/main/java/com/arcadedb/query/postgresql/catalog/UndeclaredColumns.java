@@ -23,23 +23,28 @@ import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.LocalDatabase;
+import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.DatabaseIsReadOnlyException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.graph.Edge;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.postgresql.StatementGuard;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
+import com.arcadedb.query.postgresql.plan.TableSource;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.TimeSeriesType;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.serializer.BinaryTypes;
+import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.IntHashSet;
 
@@ -51,6 +56,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -67,12 +73,16 @@ import java.util.logging.Level;
  * every replica as any schema change does. A type that has no record is not listed, and so is read again the next time.
  * <p>
  * The value is JSON: {@code columns}, each name with the kinds of value under it, one bit {@code 1L << binary type} each, and
- * {@code recordId}, true when a view reads the table and {@code id} has to stay the record id.
+ * {@code recordId}, true when a view reads the table and {@code id} has to stay the record id. An edge type has {@code from} and
+ * {@code to} too, read from the same records (fork issue #1098): the names of the vertex types its edges start and end at, with
+ * an empty name for one that is no type of this database.
  */
 public final class UndeclaredColumns {
   private static final String CUSTOM_KEY = "postgresql_undeclared";
   private static final String COLUMNS    = "columns";
   private static final String RECORD_ID  = "recordId";
+  private static final String FROM       = "from";
+  private static final String TO         = "to";
 
   private static final long TEXTS     = kinds(BinaryTypes.TYPE_STRING, BinaryTypes.TYPE_COMPRESSED_STRING);
   private static final long INT2S     = kinds(BinaryTypes.TYPE_BYTE, BinaryTypes.TYPE_SHORT);
@@ -139,7 +149,7 @@ public final class UndeclaredColumns {
   static Read readUnlisted(final Database database, final List<DocumentType> types) {
     final List<DocumentType> unlisted = new ArrayList<>();
     for (final DocumentType type : types)
-      if (listed(type) && !list(type).has(COLUMNS))
+      if (listed(type) && (!list(type).has(COLUMNS) || type instanceof EdgeType && !list(type).has(FROM)))
         unlisted.add(type);
     return read((DatabaseInternal) database, unlisted, false);
   }
@@ -184,11 +194,16 @@ public final class UndeclaredColumns {
           guard.check();
           committed = !hasPendingChanges(database, type);
           final Map<String, Long> columns = new LinkedHashMap<>();
+          final Set<String> from = new LinkedHashSet<>();
+          final Set<String> to = new LinkedHashSet<>();
           final JSONObject before = list(type);
           // what a transaction of this thread deleted is not seen here, and a rollback brings it back: ANALYZE then drops no name
-          if (again && !committed)
+          if (again && !committed) {
             forEachColumn(before, (name, kinds) -> columns.merge(name, kinds, (a, b) -> a | b));
-          final boolean records = readRecords(database, (LocalDocumentType) type, columns);
+            addNames(before, FROM, from);
+            addNames(before, TO, to);
+          }
+          final boolean records = readRecords(database, (LocalDocumentType) type, columns, from, to);
           keepViewedId(views, type, before, columns);
 
           if (recordIds.get(type))
@@ -197,6 +212,10 @@ public final class UndeclaredColumns {
             final JSONObject names = new JSONObject();
             columns.forEach(names::put);
             list.put(COLUMNS, names);
+            if (type instanceof EdgeType) {
+              list.put(FROM, new JSONArray(from));
+              list.put(TO, new JSONArray(to));
+            }
           } else
             empty.add(type);
         } catch (final RuntimeException e) {
@@ -220,15 +239,22 @@ public final class UndeclaredColumns {
     });
   }
 
-  /** Adds the names that the records of the type hold and it does not declare; true when it has a record. */
+  /**
+   * Adds the names that the records of the type hold and it does not declare, and for edges the types of their ends; true when it
+   * has a record.
+   */
   private static boolean readRecords(final DatabaseInternal database, final LocalDocumentType type,
-      final Map<String, Long> columns) {
+      final Map<String, Long> columns, final Set<String> from, final Set<String> to) {
     final StatementGuard guard = StatementGuard.current();
     boolean records = false;
     for (final Iterator<Record> iterator = database.iterateType(type.getName(), false); iterator.hasNext(); ) {
       guard.tick();
       final Document record = iterator.next().asDocument(true);
       records = true;
+      if (record instanceof Edge edge) {
+        from.add(typeNameAt(database, edge.getOut()));
+        to.add(typeNameAt(database, edge.getIn()));
+      }
       for (final Map.Entry<String, Object> property : record.toMap(false).entrySet())
         if (type.getPolymorphicPropertyIfExists(property.getKey()) == null) {
           final byte kind = BinaryTypes.getTypeFromValueOrUnknown(property.getValue(), null);
@@ -237,6 +263,36 @@ public final class UndeclaredColumns {
         }
     }
     return records;
+  }
+
+  /** The name of the type of the record at an end, empty for a record of a linked database. */
+  private static String typeNameAt(final DatabaseInternal database, final RID end) {
+    final DocumentType type = TableSource.isLocal(end) ? database.getSchema().getTypeByBucketId(end.getBucketId()) : null;
+    return type == null ? "" : type.getName();
+  }
+
+  private static void addNames(final JSONObject list, final String end, final Set<String> names) {
+    final JSONArray saved = list.getJSONArray(end, null);
+    if (saved != null)
+      for (int i = 0; i < saved.length(); i++)
+        names.add(saved.getString(i));
+  }
+
+  /**
+   * The type that every edge in the table of an edge type starts at ({@code source}) or ends at: the edges of the type and of its
+   * subtypes, which are its rows. {@code null} when they are of several types, of a linked database, unknown, or there are none.
+   */
+  static String endOf(final DocumentType type, final boolean source, final Read read) {
+    final List<DocumentType> rows = new ArrayList<>(List.of(type));
+    rows.addAll(descendants(type));
+    final Set<String> names = new HashSet<>();
+    for (final DocumentType each : rows) {
+      // a table of CREATE TABLE below this one has no list
+      if (!listed(each))
+        return null;
+      addNames(read.uncommitted().containsKey(each) ? read.uncommitted().get(each) : list(each), source ? FROM : TO, names);
+    }
+    return names.size() == 1 ? names.iterator().next() : null;
   }
 
   /**

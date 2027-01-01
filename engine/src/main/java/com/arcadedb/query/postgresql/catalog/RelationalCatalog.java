@@ -181,13 +181,15 @@ public final class RelationalCatalog {
     final Map<String, List<End>> ends = new HashMap<>();
     for (final Draft draft : drafts.values()) {
       if (draft.kind == Table.Kind.EDGE) {
-        final List<End> pair = List.of(end(draft, Column.Kind.SOURCE, drafts), end(draft, Column.Kind.TARGET, drafts));
+        final List<End> pair = List.of(end(draft, Column.Kind.SOURCE, drafts, read), end(draft, Column.Kind.TARGET, drafts, read));
         ends.put(draft.name, pair);
         for (final End end : pair)
           if (end.key() != null)
             referencedByKey.add(end.key().table());
           else if (end.table() != null)
             referenced.add(end.table());
+          else if (end.connected() != null)
+            referenced.add(end.connected());
       }
       for (final String linkedType : draft.linkTargets.values()) {
         final DocumentType target = schema.getTypeOrNull(linkedType);
@@ -242,19 +244,31 @@ public final class RelationalCatalog {
    * @param key    the key it refers to, {@code null} for the record id
    * @param column the column of that key as its table shows it, {@code null} for the record id
    * @param broken why a declaration of a key cannot be followed, {@code null} when it can or there is none
+   * @param connected the one vertex table that the edges of a type that {@code CREATE TABLE} did not make connect at this end,
+   *               where nothing is declared: a foreign key of the catalog only, which no statement is planned or checked by
    */
-  private record End(String table, EndKey key, Column column, String broken) {
+  private record End(String table, EndKey key, Column column, String broken, String connected) {
+    End(final String table, final EndKey key, final Column column, final String broken) {
+      this(table, key, column, broken, null);
+    }
   }
 
   /** The declaration of one end of an edge table, see {@link EdgeEndpoints}. */
-  private static End end(final Draft draft, final Column.Kind kind, final Map<String, Draft> drafts) {
+  private static End end(final Draft draft, final Column.Kind kind, final Map<String, Draft> drafts,
+      final UndeclaredColumns.Read read) {
     final EdgeType type = (EdgeType) draft.type;
     final boolean source = kind == Column.Kind.SOURCE;
     final String declared = source ? EdgeEndpoints.sourceTable(type) : EdgeEndpoints.targetTable(type);
     final String columnKey = source ? EdgeEndpoints.SOURCE_COLUMN_KEY : EdgeEndpoints.TARGET_COLUMN_KEY;
     final String named = EdgeEndpoints.declared(type, columnKey);
-    if (named == null)
-      return new End(declaredVertexTable(declared, drafts), null, null, null);
+    if (named == null) {
+      // lightweight edges have no records to read the ends of
+      final String connected = declared == null && draft.definition == null && draft.storage == Table.EdgeStorage.REGULAR ?
+          UndeclaredColumns.endOf(type, source, read) : null;
+      final Draft table = connected == null ? null : drafts.get(connected);
+      return new End(declaredVertexTable(declared, drafts), null, null, null,
+          table != null && table.kind == Table.Kind.VERTEX && table.referable != null ? connected : null);
+    }
 
     // a declared key is followed or the table is refused: record ids in its place would be another answer to the same statement
     final Draft target = declaredType(declared, drafts);
@@ -805,11 +819,22 @@ public final class RelationalCatalog {
     return columns.size() == properties.size() ? columns : null;
   }
 
-  /** The foreign key of one end of an edge table: to its key, or to the record id, which the engine keeps by deleting the link. */
-  private static Table.ForeignKey endForeignKey(final Draft draft, final Map<String, Draft> drafts, final End end,
-      final String column, final Table.ForeignKey.Origin origin) {
-    return new Table.ForeignKey(foreignKeyName(draft, column), List.of(column), end.table(),
-        List.of(end.column() == null ? drafts.get(end.table()).referable : end.column().name()), origin, null, end.key());
+  /**
+   * Adds the foreign key of one end of an edge table, if it has one: to its key, or to the record id, which the engine keeps by
+   * deleting the link.
+   */
+  private static void addForeignKey(final List<Table.ForeignKey> foreignKeys, final Draft draft, final Map<String, Draft> drafts,
+      final End end, final String column, final Table.ForeignKey.Origin origin) {
+    final String table = end.table() != null ? end.table() : end.connected();
+    if (table == null)
+      return;
+    final String name = foreignKeyName(draft, column);
+    // a declared foreign key keeps its name
+    if (end.table() == null && withSuperTypes(draft.type).stream()
+        .anyMatch(type -> declaredKeys(type).stream().anyMatch(key -> key.name().equals(name))))
+      return;
+    foreignKeys.add(new Table.ForeignKey(name, List.of(column), table,
+        List.of(end.column() == null ? drafts.get(table).referable : end.column().name()), origin, null, end.key()));
   }
 
   private static Table table(final Draft draft, final Schema schema, final Map<String, Draft> drafts, final boolean referenced,
@@ -823,10 +848,8 @@ public final class RelationalCatalog {
       final End target = ends.get(1);
       sourceTable = source.table();
       targetTable = target.table();
-      if (sourceTable != null)
-        foreignKeys.add(endForeignKey(draft, drafts, source, Column.SOURCE_ID, Table.ForeignKey.Origin.EDGE_SOURCE));
-      if (targetTable != null)
-        foreignKeys.add(endForeignKey(draft, drafts, target, Column.TARGET_ID, Table.ForeignKey.Origin.EDGE_TARGET));
+      addForeignKey(foreignKeys, draft, drafts, source, Column.SOURCE_ID, Table.ForeignKey.Origin.EDGE_SOURCE);
+      addForeignKey(foreignKeys, draft, drafts, target, Column.TARGET_ID, Table.ForeignKey.Origin.EDGE_TARGET);
       referToKey(draft, Column.Kind.SOURCE, source);
       referToKey(draft, Column.Kind.TARGET, target);
       declaration = new Table.Ends(source.key(), target.key(), source.broken() != null ? source.broken() : target.broken());

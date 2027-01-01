@@ -35,8 +35,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 /** What the catalog shows of a constraint that was added {@code NOT VALID} (fork issue #971), as PostgreSQL 18 shows it. */
 class PostgreSQLNotValidWireTest extends PostgresWireProtocolTestBase {
 
+  // of the one table: the database of the tests has edges, whose foreign keys are listed too (fork issue #1098)
   private static final String CONSTRAINTS = "SELECT conname, convalidated, pg_get_constraintdef(oid) FROM pg_constraint"
-      + " WHERE contype IN ('c', 'f') ORDER BY conname";
+      + " WHERE contype IN ('c', 'f') AND conrelid = 't'::regclass ORDER BY conname";
 
   @Override
   public void setTestConfiguration() {
