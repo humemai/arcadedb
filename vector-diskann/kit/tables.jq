@@ -6,10 +6,12 @@ def spread: if length == 0 then "-" elif length == 1 then (.[0] | sig) else "\(m
 def row(cells): "| " + (cells | map(tostring) | join(" | ")) + " |";
 def table(head): row(head), row(head | map("---"));
 # the pairs that claims are about, each at its own target
+# set: the label's set of arms, "" or "float" (run_ab.sh)
 def pairs: [
-  {name: "int8 against 8 bit", point: "int8", arms: ["jvector-int8", "diskann-8"]},
-  {name: "binary against 1 bit", point: "binary", arms: ["jvector-binary", "diskann-1"]},
-  {name: "float against 8 bit", point: "int8", arms: ["jvector-float", "diskann-8"]}];
+  {set: "", name: "int8 against 8 bit", point: "int8", arms: ["jvector-int8", "diskann-8"]},
+  {set: "", name: "binary against 1 bit", point: "binary", arms: ["jvector-binary", "diskann-1"]},
+  {set: "", name: "float against 8 bit", point: "int8", arms: ["jvector-float", "diskann-8"]},
+  {set: "float", name: "float against 32 bit", point: "float", arms: ["jvector-float", "diskann-32"]}];
 def gb: . / 1e9;
 [inputs | . + {file: input_filename}] as $all
 | ($all | group_by(.file) | map({meta: (map(select(.phase == "meta")) | first), verdict: (map(select(.phase == "verdict")) | last), lines: .})
@@ -18,7 +20,7 @@ def gb: . / 1e9;
 | ($files | map(select($mode == "label" or (.verdict.ok == true)))) as $use
 # one record per figure: group, batch, repeat, arm, the search point if it is one's, metric, value
 | [ $use[] | .meta as $m | (.verdict.throttled != true) as $times_ok | .lines[] | . as $l
-    | {group: $m.group, batch: $m.batch, rep: $m.rep, arm: $l.arm} as $k
+    | {set: ($m.set // ""), group: $m.group, batch: $m.batch, rep: $m.rep, arm: $l.arm} as $k
     | def r($metric; $value; $timed): select($value != null and ($timed | not or $times_ok)) | $k + {point: null, metric: $metric, value: $value};
       def p($metric; $value; $timed): r($metric; $value; $timed) | .point = $l.point;
     if $l.phase == "build" then
@@ -74,9 +76,9 @@ def gb: . / 1e9;
    else empty end),
   ([ $records[] | select(.metric == "search: test-query recall@10") | $wanted["\(.rep)/\(.point)"] as $w | select($w != null) | select((.value - $w) | fabs > 0.005)
       | "\(.arm) r\(.rep): \(.value | sig), wanted \($w | sig)" ] | if length > 0 then "**Test-query recall more than 0.005 from the target:** " + join("; ") + "\n" else empty end),
-  ( $records | map(select(.group == "build" or .group == "search" or .group == "rescore" or .group == "insert")) | group_by([.group, .batch])[]
+  ( $records | map(select(.group == "build" or .group == "search" or .group == "rescore" or .group == "insert")) | group_by([.set, .group, .batch])[]
     | . as $g | $g[0] as $f
-    | pairs[] as $pair
+    | pairs[] | select(.set == $f.set) as $pair
     | ($g | map(select((.arm as $a | $pair.arms | index($a)) and (.point == null or .point == $pair.point)))) as $mine
     | select(($mine | length) > 0)
     # an index without codes has nothing to rescore

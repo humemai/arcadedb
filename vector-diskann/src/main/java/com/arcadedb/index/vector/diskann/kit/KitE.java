@@ -380,6 +380,9 @@ public final class KitE {
           final double most = base.dimensions * bits / 8 + (number("degree") + 2) * 4 + 64 + 0.25 * base.dimensions * bits / 8;
           if (rowBytes > most)
             throw new IllegalStateException(arm + " takes " + rowBytes + " native bytes per row, more than " + bits + "-bit codes and links need");
+          // 16 and 32 bits hold the vector itself: less than it would be narrower codes under this name
+          if (bits >= 16 && rowBytes < base.dimensions * bits / 8)
+            throw new IllegalStateException(arm + " takes " + rowBytes + " native bytes per row, less than its " + bits + "-bit vectors");
         }
       }
       files(line, path);

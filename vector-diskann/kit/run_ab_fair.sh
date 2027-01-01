@@ -2,7 +2,9 @@
 # run_ab.sh LABEL (or OUT=LABEL bash run_ab.sh): DiskANN3 beside JVector inside ArcadeDB at matched recall. A label runs once and gives
 # LABEL/summary.md (verdict on its last line), LABEL/results.jsonl, and one log per process. README.md says what is compared.
 #
-# LABEL is SIZE-GROUP[-WHAT]-rN
+# LABEL is [float-]SIZE-GROUP[-WHAT]-rN
+#   float- the other set of arms: jvector-float and diskann-32, both on the float32 vectors themselves, at one target of their own. Its own
+#          store (float-SIZE-rN), so the same GROUPs run, but for rescore (nothing to rescore) and leastbuild-jvint8/jvbinary. 20k, 100k, 1m.
 #   SIZE   20k (smoke), 100k, 1m, 10m
 #   GROUP  build      CREATE INDEX of the five arms, the recall ceiling of each quantized arm, the target of each pair, and the search effort of
 #                     each arm for its target; keeps them in store/SIZE-rN
@@ -13,7 +15,7 @@
 #          leastsearchcache   leastsearch with the page cache of every try at 3/4 of its heap (default: a quarter). Needs build-rN
 #          compare    the comparison table of every label of this size in this kit folder
 #          clean      deletes store/SIZE-rN
-#   ARM    jvfloat, jvint8, jvbinary, disk (the two DiskANN3 arms)
+#   ARM    jvfloat, jvint8, jvbinary, disk (the DiskANN3 arms of the set)
 # Arms run one after another, each in its own process; r2 runs them in reverse order, so each pair's first arm alternates.
 #
 # An arm that runs out of memory, runs over its time limit, saves no graph, or does not catch up after inserts has that as its result
@@ -28,8 +30,9 @@ J="${JAVA:-$HOME/build-scratch/study-106-20261123/jdk25/bin}"
 DATA="${DATA:-$HOME/build-scratch/mmdb-data/vectors}/wiki-cohere-768"
 DEGREE=32; BEAM=100; BUILD_THREADS=4
 usage() { echo "label $OUT: $1. See the head of run_ab.sh" >&2; exit 2; }
-[[ "$OUT" =~ ^(20k|100k|1m|10m)-(build|search|rescore|insert|leastbuild|leastsearchcache|leastsearch|compare|clean)(-[a-z0-9]+)?-r([1-9])$ ]] || usage "not a label"
-SIZE="${BASH_REMATCH[1]}"; GROUP="${BASH_REMATCH[2]}"; WHAT="${BASH_REMATCH[3]#-}"; REP="${BASH_REMATCH[4]}"
+[[ "$OUT" =~ ^(float-)?(20k|100k|1m|10m)-(build|search|rescore|insert|leastbuild|leastsearchcache|leastsearch|compare|clean)(-[a-z0-9]+)?-r([1-9])$ ]] || usage "not a label"
+SET="${BASH_REMATCH[1]%-}"; SIZE="${BASH_REMATCH[2]}"; GROUP="${BASH_REMATCH[3]}"; WHAT="${BASH_REMATCH[4]#-}"; REP="${BASH_REMATCH[5]}"
+PREFIX="${SET:+$SET-}"
 # seconds: warm-up, one search measurement, the longest wait for the index to catch up
 case "$SIZE" in
     20k) N=20000; heap=2g; mem=5G; limit=1800; Q=1000; WARM=2; SECS=2; SETTLE=300 ;;
@@ -42,6 +45,15 @@ HEAP="${HEAP:-$heap}"; MEM="${MEM:-$mem}"; LIMIT="${LIMIT:-$limit}"
 ARMS=(jvector-float diskann-8 jvector-int8 jvector-binary diskann-1)
 # the quantized arms: they search with rescoring off, and each pair of them shares a target (.97, or lower when one cannot reach it)
 QUANT=(jvector-int8 diskann-8 jvector-binary diskann-1)
+DISK=(diskann-8 diskann-1)
+# QUANT: the arms that search for a common target, and so need a ceiling
+if [ "$SET" = float ]; then
+    ARMS=(jvector-float diskann-32); QUANT=("${ARMS[@]}"); DISK=(diskann-32)
+    [ "$GROUP" != rescore ] || usage "the float set has nothing to rescore"
+    # the 32 bit graph of 10M rows does not fit beside the heap on the host the 10m settings are for
+    [ "$SIZE" != 10m ] || usage "the float set runs up to 1m"
+    [[ "$GROUP-$WHAT" != leastbuild-jvint8 && "$GROUP-$WHAT" != leastbuild-jvbinary ]] || usage "no such arm in the float set"
+fi
 BATCH=""; LEAST=()
 case "$GROUP" in
     rescore) [ -z "$WHAT" ] && [ "$REP" = 1 ] || usage "rescore is one run: SIZE-rescore-r1" ;;
@@ -51,13 +63,13 @@ case "$GROUP" in
             jvfloat) LEAST=(jvector-float) ;;
             jvint8) LEAST=(jvector-int8) ;;
             jvbinary) LEAST=(jvector-binary) ;;
-            disk) LEAST=(diskann-8 diskann-1) ;;
+            disk) LEAST=("${DISK[@]}") ;;
             *) usage "no such arm" ;;
         esac ;;
     leastsearch|leastsearchcache) [ -z "$WHAT" ] || usage "$GROUP takes nothing after it"; LEAST=("${ARMS[@]}") ;;
     *) [ -z "$WHAT" ] || usage "$GROUP takes nothing after it" ;;
 esac
-STORE="${STORE_DIR:-$HERE/store}/$SIZE-r$REP"
+STORE="${STORE_DIR:-$HERE/store}/$PREFIX$SIZE-r$REP"
 # the vectors: rows from the start of the file; inserts take the rows after the first N
 BASE="$DATA/wikipedia_base_prefix10M.bin"; [ "$SIZE" != 20k ] || BASE="$DATA/wikipedia_base_prefix1M.bin"
 if [ "$SIZE-$GROUP" = 10m-insert ]; then
@@ -69,6 +81,9 @@ if [ "$SIZE" = 10m ]; then need=60; [ "$GROUP" != build ] || need=300
 else need=$(( N / 1000 * 7 * 2 / 1000 + 3 )); [ "$GROUP" != build ] || need=$(( N / 1000 * 7 * 8 / 1000 + 3 )); fi
 # 10m: the default native limit, half of what the heap leaves, is below the size of the graph
 NATIVE_MB=""; [ "$SIZE" != 10m ] || NATIVE_MB=12288
+# float set: the 32 bit graph is 3.2 GB per million rows, and the default limit (half of what the heap leaves of the process's cap) is too
+# close to it, and below it in the tries with a small heap
+if [ "$SET" = float ]; then NATIVE_MB=1024; [ "$SIZE" != 1m ] || NATIVE_MB=8192; fi
 if [ -n "${DRY:-}" ]; then
     echo "label $OUT: n=$N heap=$HEAP cap=$MEM limit=$LIMIT q=$Q warm=$WARM seconds=$SECS settle=$SETTLE native_mb=${NATIVE_MB:-default}"
     echo "base=$BASE store=$STORE need_gb=$need least=${LEAST[*]-} batch=${BATCH:--}"
@@ -87,9 +102,9 @@ if [ "$GROUP" = clean ]; then
 fi
 if [ "$GROUP" = compare ]; then
     mkdir -p "$O" || exit 2
-    files=("$HERE/$SIZE"-*/results.jsonl)
+    files=("$HERE/$PREFIX$SIZE"-*/results.jsonl)
     [ -e "${files[0]}" ] || { echo "no results of size $SIZE" >&2; exit 2; }
-    { echo "# DiskANN3 beside JVector inside ArcadeDB: $SIZE, all labels"
+    { echo "# DiskANN3 beside JVector inside ArcadeDB: $PREFIX$SIZE, all labels"
       echo
       echo "JVector's PRODUCT mode was not measured, so no conclusion is drawn about it. JVector INT8 has no final ranking on floats in ArcadeDB."
       echo
@@ -116,7 +131,7 @@ fi
 
 systemd-run --user --scope -q true || { echo "no systemd --user scope on this host: the memory limit per process needs one" >&2; exit 2; }
 W="${WORK:-$HERE/work}/$OUT"; [ ! -e "$W" ] || { echo "$W exists" >&2; exit 2; }
-[ "$GROUP" = build ] || [ -s "$STORE/efforts.jsonl" ] || { echo "run $SIZE-build-r$REP first" >&2; exit 2; }
+[ "$GROUP" = build ] || [ -s "$STORE/efforts.jsonl" ] || { echo "run $PREFIX$SIZE-build-r$REP first" >&2; exit 2; }
 mkdir -p "$STORE" "${WORK:-$HERE/work}" || exit 2
 # the store's disk; what the store of this label already holds counts as free
 free=$(df -BG --output=avail "$STORE" | tail -1 | tr -dc 0-9)
@@ -129,7 +144,7 @@ cd "$O" || exit 2  # the engine writes its log folder into the working directory
 
 CP="$(find "$HERE/lib" -name '*.jar' | LC_ALL=C sort | tr '\n' ':')"
 R="$O/results.jsonl"; ST="$O/statuses.tsv"; : > "$ST"
-printf '{"arm":"all","phase":"meta","label":"%s","group":"%s","batch":%s,"rep":%s}\n' "$OUT" "$GROUP" "${BATCH:-null}" "$REP" > "$R"
+printf '{"arm":"all","phase":"meta","label":"%s","set":"%s","group":"%s","batch":%s,"rep":%s}\n' "$OUT" "$SET" "$GROUP" "${BATCH:-null}" "$REP" > "$R"
 throttled() { cat /sys/devices/system/cpu/cpu0/thermal_throttle/package_throttle_total_time_ms 2>/dev/null || echo 0; }
 T0=$(throttled); S0=$SECONDS
 order=("${ARMS[@]}")
@@ -180,7 +195,7 @@ fresh() { rm -rf -- "${W:?}/db" && cp -r "$1" "$W/db" && cold "$W/db"; }
 # the rows without an index: kept by the build of this repetition
 rows_of() {
     ROWS="$STORE/rows"; [ ! -e "$ROWS/done" ] || return 0
-    [ "$GROUP" = build ] || { note rows "FAILED (run $SIZE-build-r$REP first)"; return 1; }
+    [ "$GROUP" = build ] || { note rows "FAILED (run $PREFIX$SIZE-build-r$REP first)"; return 1; }
     rm -rf -- "${STORE:?}/rows"; mkdir -p "$ROWS" && kit rows rows db="$ROWS/db" rids="$ROWS/rids" && touch "$ROWS/done"
 }
 db_of() {
@@ -190,9 +205,13 @@ db_of() {
         grep -qF "\"arm\":\"$1\",\"phase\":\"limit\"" "$R" || { arm_limit "$1" "build-r$REP" "$(cat "$STORE/$1/limit")"; note "db-$1" "RESULT ($(cat "$STORE/$1/limit"), in the build)"; }
         return 1
     fi
-    [ -e "$STORE/$1/done" ] || { note "db-$1" "FAILED (run $SIZE-build-r$REP first)"; return 1; }
+    [ -e "$STORE/$1/done" ] || { note "db-$1" "FAILED (run $PREFIX$SIZE-build-r$REP first)"; return 1; }
 }
 
+# the pairs of each set: point, the two arms whose ceilings set the target, and every arm tuned to it
+PAIRS='["int8", "jvector-int8", "diskann-8", ["jvector-float", "jvector-int8", "diskann-8"]],
+           ["binary", "jvector-binary", "diskann-1", ["jvector-binary", "diskann-1"]]'
+[ "$SET" != float ] || PAIRS='["float", "jvector-float", "diskann-32", ["jvector-float", "diskann-32"]]'
 # each pair's target: .97, or, when one side's recall at any effort stays below it, the lower ceiling rounded down to two decimals
 targets() {
     local lines
@@ -200,8 +219,7 @@ targets() {
     lines="$(jq -s -c 'def ceiling($a): (map(select(.phase == "ceiling" and .arm == $a)) | last.recall)
             // (if any(.[]; .phase == "limit" and .arm == $a) then null else error("no ceiling of \($a)") end);
         . as $all
-        | (["int8", "jvector-int8", "diskann-8", ["jvector-float", "jvector-int8", "diskann-8"]],
-           ["binary", "jvector-binary", "diskann-1", ["jvector-binary", "diskann-1"]]) as [$point, $a, $b, $arms]
+        | ('"$PAIRS"') as [$point, $a, $b, $arms]
         | ($all | ceiling($a)) as $x | ($all | ceiling($b)) as $y | ([$x, $y] | map(values) | min) as $low
         | {arm: "all", phase: "target", point: $point, recall: (if $low == null or $low >= 0.97 then 0.97 else (($low * 100 + 1e-9 | floor) / 100) end),
            arms: $arms, ceilings: {($a): $x, ($b): $y}}' "$R")" || return 1
@@ -219,7 +237,7 @@ build_all() {
     done
     [ -e "$truth.done" ] || { kit truth truth truth="$truth" && touch "$truth.done"; } || return 1
     for a in "${order[@]}"; do
-        [ "$a" = jvector-float ] || { db_of "$a" && fresh "$DB" && kit "ceiling-$a" ceiling arm="$a" db="$W/db" rids="$ROWS/rids" truth="$truth"; }
+        [[ " ${QUANT[*]} " != *" $a "* ]] || { db_of "$a" && fresh "$DB" && kit "ceiling-$a" ceiling arm="$a" db="$W/db" rids="$ROWS/rids" truth="$truth"; }
     done
     targets || { note targets "FAILED (a ceiling is missing)"; return 1; }
     for a in "${order[@]}"; do db_of "$a" && fresh "$DB" && kit "tune-$a" tune arm="$a" db="$W/db" rids="$ROWS/rids" truth="$truth"; done
@@ -315,7 +333,7 @@ if [ -z "$why" ]; then
         # every arm of the list has a line of this phase, or a limit it reached
         def lacks(p; $list): (($list | split(" ")) - map(select(.phase == p or .phase == "limit") | .arm)) | length > 0;
         def read(on): any(.[]; .phase == "recall" and .arm != "jvector-float" and .rescore == on and (.stored_vectors_read > 0) != on);
-        if $g == "build" then (if lacks("build"; $arms) then "not 5 builds"
+        if $g == "build" then (if lacks("build"; $arms) then "not every arm built"
             elif lacks("ceiling"; $quant) then "not every ceiling" elif lacks("effort"; $arms) then "not every arm was tuned" else "" end)
         elif $g == "search" then (if lacks("recall"; $arms) then "not every arm scored searches" elif read(false) then "a search with rescoring off read stored vectors" else "" end)
         elif $g == "rescore" then (if lacks("recall"; $quant) then "not every arm scored searches" elif read(false) then "a search with rescoring off read stored vectors"
