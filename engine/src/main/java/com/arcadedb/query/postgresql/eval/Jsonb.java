@@ -110,6 +110,11 @@ public final class Jsonb {
     return text.indexOf('E') >= 0 && (number instanceof Double || number instanceof Float) ? decimal.stripTrailingZeros() : decimal;
   }
 
+  /** What a record holds under a property that its type does not declare, as a value of the type {@code jsonb}. */
+  public static Object ofStored(final Object value) {
+    return wrap(value);
+  }
+
   /** A member or an element as a value of the type {@code jsonb}. */
   static Object wrap(final Object value) {
     final Object json = view(value);

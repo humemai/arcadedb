@@ -23,11 +23,14 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.graph.Edge;
+import com.arcadedb.query.postgresql.eval.Jsonb;
 import com.arcadedb.query.postgresql.eval.PaddedText;
+import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
 import com.arcadedb.schema.TypeModifier;
 
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * A column of a {@link Table}: a name, a PostgreSQL type, a nullability, and the way its value is read from a record, so the
@@ -99,6 +102,8 @@ public final class Column {
   public static final int MICROSECONDS = 6;
   /** for the property that the type does not declare, the kinds of value written under it (fork issue #1096), else 0 */
   private final long        undeclared;
+  /** the subtypes whose records alone have the undeclared property, else {@code null} */
+  private final Set<String> onlyIn;
 
   /** The generation of an identity column that takes no value of a statement. */
   public static final String ALWAYS     = "ALWAYS";
@@ -107,13 +112,15 @@ public final class Column {
 
   Column(final String name, final ColumnType type, final boolean nullable, final Kind kind, final String property,
       final boolean link) {
-    this(name, type, nullable, kind, property, link, false, true, null, null, null, null, null, null, MICROSECONDS, 0L);
+    this(name, type, nullable, kind, property, link, false, true, null, null, null, null, null, null, MICROSECONDS, 0L, null);
   }
 
   private Column(final String name, final ColumnType type, final boolean nullable, final Kind kind, final String property,
       final boolean link, final boolean hidden, final boolean listed, final String defaultText, final String identity,
       final EndKey endKey, final TypeModifier modifier, final EnumTypes enumType,
-          final String generation, final int fractionDigits, final long undeclared) {
+          final String generation, final int fractionDigits, final long undeclared,
+      final Set<String> onlyIn) {
+    this.onlyIn = onlyIn;
     this.fractionDigits = fractionDigits;
     this.undeclared = undeclared;
     this.generation = generation;
@@ -133,9 +140,16 @@ public final class Column {
   }
 
   /** This column of a property that the type does not declare, with the kinds of value written under it, never 0. */
-  Column undeclared(final long kinds) {
+  Column undeclared(final long kinds, final Set<String> subTypesWithIt) {
     return new Column(name, type, nullable, kind, property, link, hidden, listed, defaultText, identity, endKey, modifier, enumType,
-        generation, fractionDigits, kinds);
+        generation, fractionDigits, kinds, subTypesWithIt);
+  }
+
+  /**
+   * The subtypes whose records alone have the property that the type does not declare, {@code null} for every other column.
+   */
+  Set<String> onlyIn() {
+    return onlyIn;
   }
 
   /** The kinds of value of a property that the type does not declare (fork issue #1096), 0 for every other column. */
@@ -154,31 +168,31 @@ public final class Column {
   /** The same column, not nullable: a property that is the primary key of its table. */
   Column notNull() {
     return new Column(name, type, false, kind, property, link, hidden, listed, defaultText, identity, endKey,
-        modifier, enumType, generation, fractionDigits, undeclared);
+        modifier, enumType, generation, fractionDigits, undeclared, onlyIn);
   }
 
   /** The same column, hidden: see {@link #isHidden()} and, for {@code listInCatalog}, {@link #isListed()}. */
   Column hide(final boolean listInCatalog) {
     return new Column(name, type, nullable, kind, property, link, true, listInCatalog, defaultText, identity, endKey,
-        modifier, enumType, generation, fractionDigits, undeclared);
+        modifier, enumType, generation, fractionDigits, undeclared, onlyIn);
   }
 
   /** The same column with the text that {@code column_default} shows for it. */
   Column withDefaultText(final String text) {
     return new Column(name, type, nullable, kind, property, link, hidden, listed, text, identity, endKey,
-        modifier, enumType, generation, fractionDigits, undeclared);
+        modifier, enumType, generation, fractionDigits, undeclared, onlyIn);
   }
 
   /** The same column as an identity column, {@value #ALWAYS} or {@value #BY_DEFAULT} (fork issue #221). */
   Column withIdentity(final String generation) {
     return new Column(name, type, nullable, kind, property, link, hidden, listed, defaultText, generation, endKey,
-        modifier, enumType, this.generation, fractionDigits, undeclared);
+        modifier, enumType, this.generation, fractionDigits, undeclared, onlyIn);
   }
 
   /** The same column with a length, or a precision and a scale (fork issue #226). */
   public Column withModifier(final TypeModifier declared) {
     return new Column(name, type, nullable, kind, property, link, hidden, listed, defaultText, identity, endKey,
-        declared, enumType, generation, fractionDigits, undeclared);
+        declared, enumType, generation, fractionDigits, undeclared, onlyIn);
   }
 
   /**
@@ -189,14 +203,14 @@ public final class Column {
   public Column withEnum(final EnumTypes declared) {
     return new Column(name, ColumnType.ENUM, nullable, kind, property, link, hidden, listed, defaultText, identity, endKey,
         modifier,
-        declared, generation, fractionDigits, undeclared);
+        declared, generation, fractionDigits, undeclared, onlyIn);
   }
 
   /** The same column, computed by the engine from {@code expression} (fork issue #972). */
   Column withGeneration(final String expression) {
     return new Column(name, type, nullable, kind, property, link, hidden, listed, defaultText, identity, endKey,
         modifier, enumType,
-        expression, fractionDigits, undeclared);
+        expression, fractionDigits, undeclared, onlyIn);
   }
 
   /** The expression of a generated column, {@code null} for every other column. */
@@ -228,7 +242,7 @@ public final class Column {
     final int digits = fractionDigits(stored);
     return digits == fractionDigits ? this
         : new Column(name, type, nullable, kind, property, link, hidden, listed, defaultText, identity, endKey, modifier, enumType,
-            generation, digits, undeclared);
+            generation, digits, undeclared, onlyIn);
   }
 
   /**
@@ -259,7 +273,7 @@ public final class Column {
   /** The same end of a link table, which refers to a key and has its type. */
   Column referringTo(final EndKey key, final ColumnType keyType, final int keyDigits) {
     return new Column(name, keyType, nullable, kind, property, link, hidden, listed, defaultText, identity, key,
-        modifier, enumType, generation, keyDigits, undeclared);
+        modifier, enumType, generation, keyDigits, undeclared, onlyIn);
   }
 
   /**
@@ -395,8 +409,11 @@ public final class Column {
       return enumType.valueOf(label);
     if (type == ColumnType.BPCHAR && value instanceof String text)
       return PaddedText.of(text, modifier == null ? 0 : modifier.size());
-    if (type == ColumnType.JSONB && value != null)
-      return EmbeddedValues.read(record.getType().getPolymorphicPropertyIfExists(property), value);
+    if (type == ColumnType.JSONB && value != null) {
+      final Property declared = record.getType().getPolymorphicPropertyIfExists(property);
+      // an undeclared property holds a value of any class, such as a date
+      return undeclared != 0 && declared == null ? Jsonb.ofStored(value) : EmbeddedValues.read(declared, value);
+    }
     return value;
   }
 

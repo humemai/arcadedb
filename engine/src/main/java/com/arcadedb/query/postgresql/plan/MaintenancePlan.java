@@ -18,11 +18,14 @@
  */
 package com.arcadedb.query.postgresql.plan;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.query.postgresql.ast.MaintenanceStatement;
 import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Table;
+import com.arcadedb.query.postgresql.catalog.UndeclaredColumns;
 
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -52,16 +55,25 @@ public final class MaintenancePlan {
         : catalog.table(CreateTablePlan.identifier(name.get(0)), CreateTablePlan.identifier(name.get(1)));
   }
 
-  /** The answer has no column and no row. */
-  public PostgreSQLResultSet execute() {
+  /**
+   * The answer has no column and no row. As in PostgreSQL, a table that the user may not analyze is skipped with a warning, and
+   * its columns are not looked up.
+   */
+  public PostgreSQLResultSet execute(final Database database) {
+    final List<String> plan = new ArrayList<>();
+    plan.add(statement.kind()
+        + (statement.analyze() ? ": the columns of undeclared properties are read again, the engine keeps no planner statistics"
+        : ": nothing to do, the engine keeps no planner statistics and gives back the space of deleted records itself"));
     for (final MaintenanceStatement.Target target : statement.targets()) {
       final Table table = table(target);
+      if (!UndeclaredColumns.mayAnalyze(database, table.documentType())) {
+        plan.add("WARNING: permission denied to " + (statement.analyze() ? "analyze" : "vacuum") + " \""
+            + target.table().name().getLast().value() + "\", skipping it");
+        continue;
+      }
       for (final Name column : target.columns())
         table.column(CreateTablePlan.identifier(column));
     }
-    return new PostgreSQLResultSet(List.of(), new PostgreSQLResultSet.Plan(List.of(statement.kind()
-        + (statement.analyze() ? ": the columns of undeclared properties are read again, the engine keeps no planner statistics"
-        : ": nothing to do, the engine keeps no planner statistics and gives back the space of deleted records itself")))).rowless()
-        .withAffectedRows(0);
+    return new PostgreSQLResultSet(List.of(), new PostgreSQLResultSet.Plan(plan)).rowless().withAffectedRows(0);
   }
 }

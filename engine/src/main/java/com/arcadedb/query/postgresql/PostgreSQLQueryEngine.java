@@ -1444,7 +1444,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
           // a list that could not be saved changed no schema
           catalogSnapshot = null;
         }
-        return new MaintenancePlan(catalog(), maintenance).execute();
+        return new MaintenancePlan(catalog(), maintenance).execute(database);
       }
       // the time of the transaction, which every clock function and default of the statement answers (fork issue #222)
       final Parameters timed = parameters.at(TransactionClock.now(database), files);

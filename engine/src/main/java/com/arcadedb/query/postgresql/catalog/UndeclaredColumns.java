@@ -25,6 +25,9 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.exception.DatabaseIsReadOnlyException;
+import com.arcadedb.exception.NeedRetryException;
+import com.arcadedb.exception.SchemaException;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.log.LogManager;
@@ -32,8 +35,10 @@ import com.arcadedb.query.postgresql.StatementGuard;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalDocumentType;
+import com.arcadedb.schema.Property;
 import com.arcadedb.schema.TimeSeriesType;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.serializer.BinaryTypes;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.IntHashSet;
@@ -43,11 +48,14 @@ import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.function.ObjLongConsumer;
 import java.util.function.Supplier;
 import java.util.logging.Level;
@@ -91,14 +99,26 @@ public final class UndeclaredColumns {
 
   /**
    * Reads the records of the tables again: {@code ANALYZE}. Every type whose columns one of the tables shows or inherits is read,
-   * its supertypes and its subtypes.
+   * its supertypes and its subtypes. A list that the user may not refresh ({@link #mayAnalyze}) stays as it is.
    */
   public static void analyze(final Database database, final List<Table> tables) {
     final Map<String, DocumentType> types = new LinkedHashMap<>();
     for (final Table table : tables)
-      for (final DocumentType type : family(table.documentType()))
-        types.put(type.getName(), type);
+      if (mayAnalyze(database, table.documentType()))
+        for (final DocumentType type : family(table.documentType()))
+          if (mayAnalyze(database, type))
+            types.put(type.getName(), type);
     read((DatabaseInternal) database, new ArrayList<>(types.values()), true);
+  }
+
+  /**
+   * Whether the user may refresh the list of the type, which every user of the database is shown: one who may read its records,
+   * or change the schema.
+   */
+  public static boolean mayAnalyze(final Database database, final DocumentType type) {
+    final SecurityDatabaseUser user = SecurityHelper.currentUser(database);
+    return user == null || user.requestAccessOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA)
+        || SecurityHelper.canReadTable((DatabaseInternal) database, type, false);
   }
 
   /**
@@ -158,17 +178,19 @@ public final class UndeclaredColumns {
       for (final DocumentType type : types) {
         if (!listed(type))
           continue;
+        final boolean committed;
+        final JSONObject list = new JSONObject();
         try {
           guard.check();
-          final boolean committed = !hasPendingChanges(database, type);
+          committed = !hasPendingChanges(database, type);
           final Map<String, Long> columns = new LinkedHashMap<>();
           final JSONObject before = list(type);
           // what a transaction of this thread deleted is not seen here, and a rollback brings it back: ANALYZE then drops no name
           if (again && !committed)
             forEachColumn(before, (name, kinds) -> columns.merge(name, kinds, (a, b) -> a | b));
           final boolean records = readRecords(database, (LocalDocumentType) type, columns);
+          keepViewedId(views, type, before, columns);
 
-          final JSONObject list = new JSONObject();
           if (recordIds.get(type))
             list.put(RECORD_ID, true);
           if (records || !columns.isEmpty()) {
@@ -177,11 +199,6 @@ public final class UndeclaredColumns {
             list.put(COLUMNS, names);
           } else
             empty.add(type);
-          // what an open transaction wrote is kept only when ANALYZE asks for it
-          if (committed || again)
-            save(database, (LocalDocumentType) type, list.length() == 0 ? null : list.toString());
-          else
-            uncommitted.put(type, list);
         } catch (final RuntimeException e) {
           // a statement whose time is over or that is cancelled ends here
           guard.check();
@@ -191,7 +208,13 @@ public final class UndeclaredColumns {
           LogManager.instance().log(UndeclaredColumns.class, Level.WARNING, "The columns of type '%s' cannot be read", e,
               type.getName());
           failed = true;
+          continue;
         }
+        // what an open transaction wrote is kept only when ANALYZE asks for it
+        if (committed || again)
+          save(database, (LocalDocumentType) type, list.length() == 0 ? null : list.toString());
+        else
+          uncommitted.put(type, list);
       }
       return new Read(uncommitted, empty, failed);
     });
@@ -214,6 +237,19 @@ public final class UndeclaredColumns {
         }
     }
     return records;
+  }
+
+  /**
+   * A property {@code id} that a view may read stays a column, of NULL, when no record has it any more: the view does not start to
+   * answer the record id.
+   */
+  private static void keepViewedId(final List<Views> views, final DocumentType type, final JSONObject before,
+      final Map<String, Long> columns) {
+    if (family(type).stream().anyMatch(each -> views.stream().anyMatch(view -> view.depends().contains(each.getName()))))
+      forEachColumn(before, (name, kinds) -> {
+        if (Column.ID.equals(name.toLowerCase(Locale.ROOT)))
+          columns.putIfAbsent(name, kinds);
+      });
   }
 
   /**
@@ -245,11 +281,20 @@ public final class UndeclaredColumns {
       try {
         type.setCustomValue(CUSTOM_KEY, list);
         return;
-      } catch (final RuntimeException e) {
-        LogManager.instance().log(UndeclaredColumns.class, Level.FINE, "The columns of type '%s' are not saved", e,
-            type.getName());
+      } catch (final DatabaseIsReadOnlyException | SecurityException e) {
+        notSaved(type, e);
+      } catch (final SchemaException | NeedRetryException e) {
+        // a refusal, as of a replica or of a schema that has no room, leaves the value: one after the change is a failure
+        if (!Objects.equals(type.getCustomValue(CUSTOM_KEY), saved))
+          throw e;
+        notSaved(type, e);
       }
     type.setUnsavedColumns(saved, list == null ? "{}" : list);
+  }
+
+  private static void notSaved(final DocumentType type, final RuntimeException refusal) {
+    LogManager.instance().log(UndeclaredColumns.class, Level.FINE, "The columns of type '%s' are not saved", refusal,
+        type.getName());
   }
 
   /** What was read of the records of the type, an empty object when nothing was. */
@@ -306,27 +351,62 @@ public final class UndeclaredColumns {
         if (!above.contains(superType))
           above.add(superType);
     final List<DocumentType> family = new ArrayList<>(above.reversed());
+    family.addAll(descendants(type));
+    return family;
+  }
+
+  /** The subtypes of the type, at every depth. */
+  private static List<DocumentType> descendants(final DocumentType type) {
     final List<DocumentType> below = new ArrayList<>(List.of(type));
     for (int i = 0; i < below.size(); i++)
       for (final DocumentType subType : below.get(i).getSubTypes())
         if (!below.contains(subType))
           below.add(subType);
-    family.addAll(below.subList(1, below.size()));
-    return family;
+    return below.subList(1, below.size());
+  }
+
+  /**
+   * An undeclared property of a table.
+   *
+   * @param kinds  the kinds of value under it
+   * @param onlyIn the subtypes whose records alone have it, for a user who may read none of them not to be told of it;
+   *               {@code null} when the type of the table or a supertype has it
+   */
+  record Inferred(long kinds, Set<String> onlyIn) {
   }
 
   /**
    * The undeclared properties of the table of a type, with their kinds: those of its records and of those of its subtypes, which are
    * its rows, and of its supertypes, whose columns it inherits. Those of the supertypes come first.
    */
-  static Map<String, Long> of(final DocumentType type, final Map<String, ?> declared, final Read read) {
-    final Map<String, Long> columns = new LinkedHashMap<>();
-    if (listed(type))
-      for (final DocumentType each : family(type))
-        forEachColumn(read.uncommitted().containsKey(each) ? read.uncommitted().get(each) : list(each), (name, kinds) -> {
-          if (!declared.containsKey(name) && !name.startsWith("@"))
-            columns.merge(name, kinds, (a, b) -> a | b);
-        });
+  static Map<String, Inferred> of(final DocumentType type, final Map<String, ?> declared, final Read read) {
+    if (!listed(type))
+      return Map.of();
+    final List<DocumentType> below = descendants(type);
+    final Map<String, Long> kindsOf = new LinkedHashMap<>();
+    final Map<String, Set<String>> subTypesOf = new HashMap<>();
+    final Set<String> own = new HashSet<>();
+    for (final DocumentType each : family(type))
+      forEachColumn(read.uncommitted().containsKey(each) ? read.uncommitted().get(each) : list(each), (name, kinds) -> {
+        if (!declared.containsKey(name) && !name.startsWith("@")) {
+          kindsOf.merge(name, kinds, (a, b) -> a | b);
+          if (below.contains(each))
+            subTypesOf.computeIfAbsent(name, key -> new HashSet<>()).add(each.getName());
+          else
+            own.add(name);
+        }
+      });
+    final Map<String, Inferred> columns = new LinkedHashMap<>();
+    kindsOf.forEach((name, kinds) -> {
+      long all = kinds;
+      // the rows of a subtype that declares the property hold values of its type, which its list does not say
+      for (final DocumentType subType : below) {
+        final Property property = subType.getPolymorphicPropertyIfExists(name);
+        if (property != null)
+          all |= bit(property.getType().getBinaryType());
+      }
+      columns.put(name, new Inferred(all, own.contains(name) ? null : subTypesOf.get(name)));
+    });
     return columns;
   }
 

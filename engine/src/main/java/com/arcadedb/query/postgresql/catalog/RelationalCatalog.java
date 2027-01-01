@@ -38,6 +38,7 @@ import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityHelper;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -362,9 +363,15 @@ public final class RelationalCatalog {
 
     final List<Table> visible = new ArrayList<>(tables.size());
     for (final Table table : tables)
-      if (readable.contains(table.name()))
-        visible.add(table.withForeignKeys(
-            table.foreignKeys().stream().filter(key -> readable.contains(key.referencedTable())).toList()));
+      if (readable.contains(table.name())) {
+        Table shown = table.withForeignKeys(
+            table.foreignKeys().stream().filter(key -> readable.contains(key.referencedTable())).toList());
+        // a property that only records of subtypes have, none of which the user may read, is not told (fork issue #1096)
+        for (final Column column : table.columns())
+          if (column.onlyIn() != null && Collections.disjoint(column.onlyIn(), readable))
+            shown = shown.withoutColumn(column.name());
+        visible.add(shown);
+      }
     return new RelationalCatalog(databaseName, this.database, visible, views, enums);
   }
 
@@ -560,7 +567,7 @@ public final class RelationalCatalog {
     // the record id is rid, and is shown as id too where that name is free, see the class comment
     final boolean recordIds = !(type instanceof TimeSeriesType);
     // the properties that the type does not declare and its records have are columns too (fork issue #1096)
-    final Map<String, Long> undeclared = recordIds ? UndeclaredColumns.of(type, properties, read) : Map.of();
+    final Map<String, UndeclaredColumns.Inferred> undeclared = recordIds ? UndeclaredColumns.of(type, properties, read) : Map.of();
     // an unquoted id names a property of any letter case, which the record id must not take over, unless a view reads the record id
     final boolean shownAsId = recordIds && definition == null
         && properties.keySet().stream().noneMatch(property -> Column.ID.equals(property.toLowerCase(Locale.ROOT)))
@@ -669,14 +676,15 @@ public final class RelationalCatalog {
     else
       inAddedOrder(columns, type);
     // after the declared ones, in the order of their first appearance
-    for (final Map.Entry<String, Long> entry : undeclared.entrySet()) {
+    for (final Map.Entry<String, UndeclaredColumns.Inferred> entry : undeclared.entrySet()) {
       String shown = entry.getKey();
       // a name that a column shows already, as the alias of a declared property, gives way to it
       while (reserved.contains(shown) || used.contains(shown))
         shown += "_";
       used.add(shown);
-      columns.add(new Column(shown, UndeclaredColumns.typeOf(entry.getValue()), true, Column.Kind.PROPERTY, entry.getKey(),
-          UndeclaredColumns.isLink(entry.getValue())).undeclared(entry.getValue()));
+      final long kinds = entry.getValue().kinds();
+      columns.add(new Column(shown, UndeclaredColumns.typeOf(kinds), true, Column.Kind.PROPERTY, entry.getKey(),
+          UndeclaredColumns.isLink(kinds)).undeclared(kinds, entry.getValue().onlyIn()));
     }
 
     final List<String> superTables = tableNamesOf(type.getSuperTypes(), tableNames);

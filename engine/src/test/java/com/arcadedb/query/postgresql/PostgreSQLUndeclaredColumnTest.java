@@ -20,18 +20,22 @@ package com.arcadedb.query.postgresql;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.security.SecurityDatabaseUser;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -430,5 +434,146 @@ class PostgreSQLUndeclaredColumnTest extends TestHelper {
       first.add(CompletableFuture.supplyAsync(() -> rows("SELECT a, b FROM t, u WHERE a = 1 AND b = 1")));
     for (final CompletableFuture<List<String>> each : first)
       assertThat(each.join()).containsExactly("a=1 b=1");
+  }
+
+  @Test
+  void analyzeRefreshesNoListOfATableTheUserMayNotRead() {
+    cypher("CREATE (:t {a: 1})");
+    assertThat(columns("t")).containsExactly("a");
+    final Object list = saved("t");
+    cypher("CREATE (:t {b: 1})");
+    asUser(Set.of("t"), false, () -> {
+      try (final ResultSet result = database.command("postgresql", "ANALYZE t")) {
+        assertThat(result.getExecutionPlan().orElseThrow().prettyPrint(0, 2)).contains("permission denied to analyze \"t\"");
+      }
+      // nor is the user told what the table has
+      run("ANALYZE t (missing)");
+      run("ANALYZE");
+    });
+    assertThat(saved("t")).isEqualTo(list);
+    asUser(Set.of("t"), true, () -> run("ANALYZE t"));
+    assertThat(columns("t")).containsExactly("a", "b");
+  }
+
+  @Test
+  void aListThatCouldNotBePublishedIsAnError() {
+    cypher("CREATE (:t {a: 1})");
+    final LocalDatabase local = (LocalDatabase) database;
+    final DatabaseInternal previous = local.getWrappedDatabaseInstance();
+    local.setWrappedDatabaseInstance((DatabaseInternal) Proxy.newProxyInstance(DatabaseInternal.class.getClassLoader(),
+        new Class<?>[] { DatabaseInternal.class }, (proxy, method, args) -> {
+          try {
+            final Object result = method.invoke(local, args);
+            if ("recordFileChanges".equals(method.getName()))
+              throw new IllegalStateException("not published");
+            return result;
+          } catch (final InvocationTargetException e) {
+            throw e.getCause();
+          }
+        }));
+    try {
+      assertThatThrownBy(() -> rows("SELECT a FROM t")).hasMessageContaining("not published");
+      cypher("CREATE (:t {b: 1})");
+      assertThatThrownBy(() -> run("ANALYZE t")).hasMessageContaining("not published");
+    } finally {
+      local.setWrappedDatabaseInstance(previous);
+    }
+  }
+
+  @Test
+  void aColumnOfASubtypeIsNotShownToWhoMayNotReadIt() {
+    database.command("sql", "CREATE DOCUMENT TYPE p").close();
+    database.command("sql", "CREATE DOCUMENT TYPE c EXTENDS p").close();
+    sql("INSERT INTO p SET x = 1");
+    sql("INSERT INTO c SET hidden = 1, x = 2");
+    asUser(Set.of("c"), false, () -> assertThat(columns("p")).containsExactly("x"));
+    assertThat(columns("p")).containsExactly("x", "hidden");
+    asUser(Set.of("p"), false, () -> assertThat(columns("c")).containsExactly("x", "hidden"));
+  }
+
+  @Test
+  void aPropertyThatOnlyASubtypeDeclaresCountsForTheTypeOfTheColumn() {
+    database.command("sql", "CREATE DOCUMENT TYPE p").close();
+    database.command("sql", "CREATE DOCUMENT TYPE c EXTENDS p").close();
+    database.command("sql", "CREATE PROPERTY c.x STRING").close();
+    sql("INSERT INTO p SET x = 1");
+    sql("INSERT INTO c SET x = 'one'");
+
+    run("ANALYZE p");
+    assertThat(types("p")).containsExactly("column_name=x data_type=jsonb");
+    assertThat(rows("SELECT x FROM p ORDER BY x::text")).containsExactly("x=one", "x=1");
+    assertThat(types("c")).containsExactly("column_name=x data_type=character varying");
+  }
+
+  @Test
+  void addColumnDoesNotTakeTheNameOfTheColumnOfAnotherProperty() {
+    cypher("CREATE (:t {rid: 'r'})");
+    assertThat(columns("t")).contains("rid_");
+    assertThatThrownBy(() -> run("ALTER TABLE t ADD COLUMN rid_ text")).hasMessageContaining("already exists");
+    run("ALTER TABLE t ADD COLUMN IF NOT EXISTS rid_ text");
+    assertThat(database.getSchema().getType("t").getPropertyNames()).isEmpty();
+  }
+
+  @Test
+  void aColumnOfDatesAndIntegersIsWrittenBackToItself() {
+    cypher("CREATE (:t {v: date('2027-01-01')}), (:t {v: 1})");
+    assertThat(types("t")).containsExactly("column_name=v data_type=jsonb");
+    final List<String> before = rows("SELECT v::text AS v FROM t ORDER BY 1");
+
+    run("UPDATE t SET v = v");
+    assertThat(rows("SELECT v::text AS v FROM t ORDER BY 1")).isEqualTo(before);
+  }
+
+  @Test
+  void aViewOverAPropertyIdThatIsGoneDoesNotAnswerTheRecordId() {
+    cypher("CREATE (:p {id: 7, n: 1})");
+    run("CREATE VIEW v AS SELECT id AS key FROM p");
+    assertThat(rows("SELECT key FROM v")).containsExactly("key=7");
+
+    sql("UPDATE p REMOVE id");
+    run("ANALYZE");
+    assertThat(rows("SELECT key FROM v")).containsExactly("key=null");
+  }
+
+  /** Runs {@code work} as a user who may do everything but read the records of some types, and maybe but change the schema. */
+  private void asUser(final Set<String> unreadable, final boolean changesSchema, final Runnable work) {
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContext(database.getDatabasePath());
+    context.setCurrentUser(new SecurityDatabaseUser() {
+      @Override
+      public String getName() {
+        return "reader";
+      }
+
+      @Override
+      public boolean requestAccessOnDatabase(final DATABASE_ACCESS access) {
+        return changesSchema;
+      }
+
+      @Override
+      public boolean requestAccessOnFile(final int fileId, final ACCESS access) {
+        final DocumentType type = database.getSchema().getInvolvedTypeByBucketId(fileId);
+        return type == null || requestAccessOnType(type.getName(), access);
+      }
+
+      @Override
+      public boolean requestAccessOnType(final String typeName, final ACCESS access) {
+        return access != ACCESS.READ_RECORD || !unreadable.contains(typeName);
+      }
+
+      @Override
+      public long getResultSetLimit() {
+        return -1L;
+      }
+
+      @Override
+      public long getReadTimeout() {
+        return -1L;
+      }
+    });
+    try {
+      work.run();
+    } finally {
+      context.setCurrentUser(null);
+    }
   }
 }
