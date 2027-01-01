@@ -90,7 +90,7 @@ public final class TransactionClock {
     if (type == ColumnType.TIMESTAMPTZ) {
       if (kind != ClockDefault.CURRENT_DATE && kind != ClockDefault.LOCALTIMESTAMP)
         return LocalDateTime.ofInstant(time, ZoneOffset.UTC);
-      final LocalDateTime local = LocalDateTime.ofInstant(time, SessionTimeZone.ofInstants());
+      final LocalDateTime local = LocalDateTime.ofInstant(time, SessionTimeZone.ofClock());
       return SessionTimeZone.instant(kind == ClockDefault.CURRENT_DATE ? local.toLocalDate().atStartOfDay() : local)
           .toLocalDateTime();
     }
