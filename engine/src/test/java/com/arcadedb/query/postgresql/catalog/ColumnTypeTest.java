@@ -146,7 +146,7 @@ class ColumnTypeTest extends TestHelper {
 
     final Table table = RelationalCatalog.of(database).table("everything");
     final Map<String, String> types = RelationalCatalogTest.typesOf(table);
-    assertThat(types).containsEntry("rid", "text").containsEntry("c_bool", "bool").containsEntry("c_short", "int2")
+    assertThat(types).containsEntry("id", "text").containsEntry("rid", "text").containsEntry("c_bool", "bool").containsEntry("c_short", "int2")
         .containsEntry("c_int", "int4").containsEntry("c_long", "int8").containsEntry("c_float", "float4")
         .containsEntry("c_double", "float8").containsEntry("c_decimal", "numeric").containsEntry("c_string", "varchar")
         .containsEntry("c_date", "date").containsEntry("c_datetime", "timestamp").containsEntry("c_binary", "bytea")
@@ -154,6 +154,6 @@ class ColumnTypeTest extends TestHelper {
         .containsEntry("c_list", "text[]").containsEntry("c_list_string", "text[]").containsEntry("c_list_int", "int4[]")
         .containsEntry("c_list_decimal", "numeric[]").containsEntry("c_list_embedded", "jsonb")
         .containsEntry("c_floats", "vector");
-    assertThat(types).hasSize(21);
+    assertThat(types).hasSize(22);
   }
 }

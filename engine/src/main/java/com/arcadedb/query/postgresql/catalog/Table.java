@@ -36,8 +36,9 @@ import java.util.Set;
  * A type of the schema as a table of the relational view. A {@code Table} is an immutable snapshot, built by
  * {@link RelationalCatalog}.
  * <ul>
- * <li>A document or vertex type is a table of the record id {@code rid} and one column per declared property.</li>
- * <li>An edge type is a table of {@code rid}, {@code source_id}, {@code target_id} and one column per declared property, one row
+ * <li>A document or vertex type is a table of the record id ({@code id} or {@code rid}, see {@link RelationalCatalog}) and one
+ * column per declared property.</li>
+ * <li>An edge type is a table of the record id, {@code source_id}, {@code target_id} and one column per declared property, one row
  * per edge record whether or not the type is bidirectional. A lightweight edge has no record, so a table of lightweight edges has
  * no {@code rid}: see {@link EdgeStorage}.</li>
  * <li>The columns are the synthetic ones first, then the properties of the supertypes in the order of the supertypes, then the
@@ -343,9 +344,9 @@ public final class Table {
   }
 
   /**
-   * The column {@code rid}, which holds the record id as text (fork issue #240). {@code null} when the table has none: a
-   * lightweight edge table (no record), and a table whose type has a property {@code rid}, where the name is the user's and the
-   * record id has no name in the view.
+   * The column that holds the record id as text and that the catalog knows it by: {@code id}, or {@code rid}, see
+   * {@link RelationalCatalog} (fork issues #240 and #1097). {@code null} when the table has none: a lightweight edge table (no
+   * record), a time series table, and a table whose type takes the name with a property of its own.
    */
   public Column identityColumn() {
     return identityColumn;
@@ -376,8 +377,12 @@ public final class Table {
 
   /** The columns that an {@code INSERT} without a column list fills, in order: every column but a hidden one. */
   public List<Column> insertColumns() {
-    return identityColumn != null && identityColumn.isHidden() ? columns.stream().filter(column -> !column.isHidden()).toList()
-        : columns;
+    // a record id shown as id is in * and still takes no value (fork issue #1097)
+    if (identityColumn == null)
+      return columns;
+    final boolean asId = !identityColumn.isHidden() && Column.ID.equals(identityColumn.name())
+        && columns.stream().anyMatch(column -> column.kind() != Column.Kind.IDENTITY);
+    return columns.stream().filter(column -> !column.isHidden() && !(asId && column == identityColumn)).toList();
   }
 
   /**
@@ -400,7 +405,8 @@ public final class Table {
     final Column column = findColumn(identifier);
     if (column == null)
       throw new PostgreSQLUndefinedColumnException(identifier.text(), name,
-          columns.stream().filter(each -> each.kind() != Column.Kind.CONTENT).map(Column::name).toList(),
+          columns.stream().filter(each -> each.kind() != Column.Kind.CONTENT
+              && (each.kind() != Column.Kind.IDENTITY || each == identityColumn)).map(Column::name).toList(),
           identityColumn != null && PostgreSQLCatalogException.isId(identifier.text(), identifier.quoted()));
     return column;
   }

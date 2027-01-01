@@ -213,7 +213,7 @@ class CreateTableTest extends TestHelper {
   }
 
   @Test
-  void aTypeThatSqlMadeWithoutAPropertyIdHasTheRecordIdAsRid() {
+  void aTypeThatSqlMadeWithoutAPropertyIdHasTheRecordIdAsId() {
     database.command("sql", "CREATE VERTEX TYPE tag");
     database.command("sql", "CREATE PROPERTY tag.name STRING");
 
@@ -224,11 +224,11 @@ class CreateTableTest extends TestHelper {
     }
     run("INSERT INTO tagged SELECT rid, rid FROM tag");
 
-    assertThat(columns("SELECT * FROM tag")).containsExactly("name");
+    assertThat(columns("SELECT * FROM tag")).containsExactly("id", "name");
     assertThat(lines("SELECT t.name FROM tagged x JOIN tag t ON x.source_id = t.rid")).containsExactly("red");
     assertThat(lines("SELECT column_name FROM information_schema.key_column_usage WHERE constraint_name = 'tag_pkey'"))
-        .containsExactly("rid");
-    assertState("SELECT id FROM tag", "42703");
+        .containsExactly("id");
+    assertThat(lines("SELECT t.name FROM tagged x JOIN tag t ON x.source_id = t.id")).containsExactly("red");
   }
 
   @Test

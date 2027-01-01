@@ -4315,11 +4315,22 @@ public class SelectPlanner {
           columns.set(i);
           if (grouped.get(i) && table.primaryKey().columns().contains(fields.get(i).name()))
             keyColumns++;
+          // the record id under its other name, rid beside id (fork issue #1097), is the primary key as well
+          else if (grouped.get(i) && isRecordIdKey(table, fields.get(i).name()))
+            keyColumns = table.primaryKey().columns().size();
         }
-      if (keyColumns == table.primaryKey().columns().size())
+      if (keyColumns >= table.primaryKey().columns().size())
         determined.or(columns);
     }
     return determined;
+  }
+
+  /** Whether the column is another name of the record id that is the primary key of the table. */
+  private static boolean isRecordIdKey(final Table table, final String column) {
+    final Column identity = table.identityColumn();
+    final Column other = table.findColumn(new Identifier(column, true));
+    return identity != null && other != null && other.kind() == Column.Kind.IDENTITY
+        && table.primaryKey().columns().equals(List.of(identity.name()));
   }
 
   /**

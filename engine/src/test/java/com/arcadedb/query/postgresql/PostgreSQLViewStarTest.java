@@ -34,7 +34,7 @@ class PostgreSQLViewStarTest extends TestHelper {
     final List<String> rows = new ArrayList<>();
     database.transaction(() -> {
       try (final ResultSet result = database.query("postgresql", statement)) {
-        result.stream().forEach(row -> rows.add(row.getPropertyNames().stream().map(name -> name + "=" + row.getProperty(name))
+        result.stream().forEach(row -> rows.add(row.getPropertyNames().stream().map(name -> name + "=" + (name.equals("id") ? "?" : row.getProperty(name)))
             .reduce((one, two) -> one + " " + two).orElse("")));
       }
     });
@@ -67,22 +67,22 @@ class PostgreSQLViewStarTest extends TestHelper {
 
   @Test
   void aStar() {
-    assertKeeps("SELECT * FROM person", "name=Ada");
+    assertKeeps("SELECT * FROM person", "id=? name=Ada");
   }
 
   @Test
   void aQualifiedStarBesideAnotherColumnAfterComments() {
-    assertKeeps("SELECT /* 😀 * */ p /* * */ . *, 1 AS one -- *\nFROM person p", "name=Ada one=1");
+    assertKeeps("SELECT /* 😀 * */ p /* * */ . *, 1 AS one -- *\nFROM person p", "id=? name=Ada one=1");
   }
 
   @Test
   void aStarOfASubqueryAndOfTheQueryAroundIt() {
-    assertKeeps("SELECT * FROM (SELECT * FROM person) x", "name=Ada");
+    assertKeeps("SELECT * FROM (SELECT * FROM person) x", "id=? name=Ada");
   }
 
   @Test
   void aStarInEachArmOfAUnionAndInACommonTableExpression() {
-    assertKeeps("WITH c AS (SELECT * FROM person) SELECT * FROM c UNION SELECT * FROM person", "name=Ada");
+    assertKeeps("WITH c AS (SELECT * FROM person) SELECT * FROM c UNION SELECT * FROM person", "id=? name=Ada");
   }
 
   @Test
@@ -92,7 +92,7 @@ class PostgreSQLViewStarTest extends TestHelper {
     run("postgresql", "CREATE VIEW v AS SELECT * FROM u");
     addAge();
 
-    assertThat(rows("SELECT * FROM v")).containsExactly("name=Ada");
+    assertThat(rows("SELECT * FROM v")).containsExactly("id=? name=Ada");
   }
 
   @Test
@@ -106,7 +106,7 @@ class PostgreSQLViewStarTest extends TestHelper {
 
   @Test
   void aStarWithNothingAroundIt() {
-    assertKeeps("SELECT*FROM person", "name=Ada");
+    assertKeeps("SELECT*FROM person", "id=? name=Ada");
   }
 
   @Test
@@ -121,7 +121,7 @@ class PostgreSQLViewStarTest extends TestHelper {
 
   @Test
   void aCommentThatACarriageReturnEnds() {
-    assertKeeps("SELECT p -- *\r.* FROM person p", "name=Ada");
+    assertKeeps("SELECT p -- *\r.* FROM person p", "id=? name=Ada");
   }
 
   @Test
@@ -151,6 +151,6 @@ class PostgreSQLViewStarTest extends TestHelper {
     run("postgresql", "CREATE VIEW v AS SELECT * FROM person");
 
     assertThat(rows("SELECT view_definition FROM information_schema.views WHERE table_name = 'v'"))
-        .containsExactly("view_definition=SELECT \"person\".\"name\" FROM person;");
+        .containsExactly("view_definition=SELECT \"person\".\"id\", \"person\".\"name\" FROM person;");
   }
 }

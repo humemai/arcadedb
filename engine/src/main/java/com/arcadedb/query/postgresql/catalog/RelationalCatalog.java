@@ -64,12 +64,14 @@ import java.util.Set;
  * for the prototype:
  * <ul>
  * <li><b>The record id is {@code rid}</b> (fork issue #240, which replaces the choice of #38). The record id as text
- * ({@code #12:3}) is the column {@code rid} of every table, however its type was made, and {@code id} is only ever a property
- * that the type declares: a type without one has no column {@code id}. When the type declares a property {@code id}, that property
- * is the column {@code id}, and the primary key of its table when a unique index covers it alone; the record id is then a unique
- * key of the table. Otherwise the record id is the primary key.</li>
+ * ({@code #12:3}) is the column {@code rid} of every table, however its type was made. A table whose type {@code CREATE TABLE}
+ * did not make and that declares no property {@code id} shows it as the column {@code id} too (fork issue #1097), so that its
+ * relationships can be joined as in any PostgreSQL schema: {@code id} is then what {@code *} and the catalog show, the primary
+ * key, and what foreign keys refer to, and {@code rid} is read by name only, as a system column of PostgreSQL is. When the type
+ * declares a property {@code id}, that property is the column {@code id}, and the primary key of its table when a unique index
+ * covers it alone; the record id is then {@code rid}, a unique key of the table. Otherwise the record id is the primary key.</li>
  * <li><b>The collision rule.</b> A property that has the name of a column the view adds wins its name: a type that declares a
- * property {@code rid} keeps it as the column {@code rid}, and its record id has no column. The edges that end in it still hold
+ * property {@code rid} keeps it as the column {@code rid}. The edges that end in it still hold
  * its record ids in {@code source_id} and {@code target_id}, and there is no foreign key to it, because no column holds the value
  * to refer to. The one exception is the endpoint columns of an edge table: a property named {@code source_id} or
  * {@code target_id} is shown as {@code source_id_} or {@code target_id_}.</li>
@@ -78,7 +80,7 @@ import java.util.Set;
  * no record id column: see {@link Table.EdgeStorage}.</li>
  * <li>The foreign keys of an edge table come only from the endpoint tables declared on the edge type ({@link EdgeEndpoints}), never
  * from the data. A {@code LINK} property is a many-to-one foreign key to the table of its target type, under the name of the
- * property. Both refer to the record id column {@code rid} of the other table, since they hold record ids. An end of an edge
+ * property. Both refer to the record id column of the other table, since they hold record ids. An end of an edge
  * table that declares a column of the other table as well (fork issue #213, {@link EndKey}) refers to that column, which has to
  * be a unique key alone, and has its value and type; the engine still stores the link between the records. A declaration of a
  * column that cannot be followed leaves the table refused ({@link Table#broken()}) rather than showing record ids.</li>
@@ -91,8 +93,9 @@ import java.util.Set;
  * constraints under their names, with no primary key when it declared none. Its record id {@code rid} comes last and is hidden
  * from {@code *} and from an {@code INSERT} without a column list ({@link Column#isHidden()}). The catalog lists it, as a unique
  * key, only when a foreign key refers to it ({@link Column#isListed()}). A type without a definition has its record id first in
- * the catalog. It too is left out of {@code *} and of an {@code INSERT} without a column list, unless the table has no other
- * column, so that {@code *} is never empty (fork issue #1077).</li>
+ * the catalog. Shown as {@code id}, it is in {@code *} and left out of an {@code INSERT} without a column list
+ * ({@link Table#insertColumns()}). Shown as {@code rid}, it is left out of both, unless the table has no other column, so that
+ * {@code *} is never empty (fork issue #1077).</li>
  * </ul>
  */
 public final class RelationalCatalog {
@@ -539,13 +542,21 @@ public final class RelationalCatalog {
     final Map<String, Property> properties = declaredProperties(type);
     final List<GeneratedColumn> generatedColumns = GeneratedColumn.of(type);
     final TableDefinition definition = TableDefinition.of(type);
-    // the record id is rid, see the class comment; a declared property wins the name it has
-    final String identity = properties.containsKey(Column.RID) || type instanceof TimeSeriesType ? null : Column.RID;
+    // the record id is rid, and is shown as id too where that name is free, see the class comment
+    final boolean recordIds = !(type instanceof TimeSeriesType);
+    final boolean shownAsId = recordIds && definition == null && !properties.containsKey(Column.ID);
+    final String rid = recordIds && !properties.containsKey(Column.RID) ? Column.RID : null;
+    final String identity = shownAsId ? Column.ID : rid;
     final List<Column> columns = new ArrayList<>();
     final Set<String> reserved = new HashSet<>();
     if (identity != null && storage != Table.EdgeStorage.LIGHTWEIGHT) {
       columns.add(new Column(identity, ColumnType.TEXT, storage == Table.EdgeStorage.MIXED, Column.Kind.IDENTITY, null, false));
       reserved.add(identity);
+      // beside id, rid stays readable by name, as a system column of PostgreSQL does (fork issue #1097)
+      if (shownAsId && rid != null) {
+        columns.add(new Column(rid, ColumnType.TEXT, storage == Table.EdgeStorage.MIXED, Column.Kind.IDENTITY, null, false).hide(false));
+        reserved.add(rid);
+      }
     }
     if (kind == Table.Kind.EDGE) {
       columns.add(new Column(Column.SOURCE_ID, ColumnType.TEXT, false, Column.Kind.SOURCE, null, false));
@@ -804,8 +815,10 @@ public final class RelationalCatalog {
         uniqueKeys.add(new Table.Key(draft.name + "_" + draft.referable + "_key", List.of(draft.referable)));
         uniqueKeys.sort(Comparator.comparing((Table.Key key) -> String.join(",", key.columns())));
       }
-    } else if (draft.definition == null && columns.stream().anyMatch(column -> column.kind() != Column.Kind.IDENTITY)) {
-      // fork issue #1077: left out of * and of an INSERT without a column list; the catalog still lists it
+    } else if (draft.definition == null && Column.RID.equals(draft.referable)
+        && columns.stream().anyMatch(column -> column.kind() != Column.Kind.IDENTITY)) {
+      // fork issue #1077: a rid that is the only name of the record id is left out of * and of an INSERT without a column list; the
+      // catalog still lists it. A record id shown as id is in * (fork issue #1097), and Table#insertColumns leaves it out
       columns = columns.stream().map(column -> column.kind() == Column.Kind.IDENTITY ? column.hide(true) : column).toList();
     }
     return new Table(draft.name, draft.kind, draft.type, columns, draft.primaryKey, uniqueKeys, foreignKeys,

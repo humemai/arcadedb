@@ -27,8 +27,12 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Fork issue #1077: the record id of a table that {@code CREATE TABLE} did not make is not a column of {@code *}. */
+/**
+ * A table that {@code CREATE TABLE} did not make shows its record id as the column {@code id} (fork issue #1097). A type that
+ * declares its own {@code id} has it as {@code rid} only, which is not a column of {@code *} (fork issue #1077).
+ */
 class PostgreSQLRecordIdHiddenTest extends TestHelper {
 
   private List<String> columns(final String statement) {
@@ -42,23 +46,93 @@ class PostgreSQLRecordIdHiddenTest extends TestHelper {
     return names;
   }
 
+  private List<Object> values(final String statement) {
+    final List<Object> values = new ArrayList<>();
+    database.transaction(() -> {
+      try (final ResultSet rows = database.query("postgresql", statement)) {
+        while (rows.hasNext()) {
+          final Result row = rows.next();
+          for (final String name : row.getPropertyNames())
+            values.add(row.getProperty(name));
+        }
+      }
+    });
+    return values;
+  }
+
+  @Test
+  void theRelationshipsOfOpenCypherJoinOnId() {
+    database.transaction(() -> database.command("opencypher", "CREATE (:person)-[:likes]->(:movie)").close());
+
+    assertThat(columns("SELECT * FROM person")).containsExactly("id");
+    assertThat(columns("SELECT * FROM likes")).containsExactly("id", "source_id", "target_id");
+    assertThat(values("SELECT count(*) FROM likes l JOIN person p ON l.source_id = p.id JOIN movie m ON l.target_id = m.id"))
+        .containsExactly(1L);
+    // rid stays readable by name, and holds the same
+    assertThat(values("SELECT count(*) FROM person WHERE rid = id")).containsExactly(1L);
+    assertThatThrownBy(() -> database.command("postgresql", "INSERT INTO person (id) VALUES ('#1:0')"))
+        .hasMessageContaining("\"id\"");
+  }
+
   @Test
   void anInsertWithoutColumnNamesFillsTheDeclaredColumns() {
     database.command("sql", "CREATE VERTEX TYPE person").close();
     database.command("sql", "CREATE PROPERTY person.name STRING").close();
     database.transaction(() -> database.command("postgresql", "INSERT INTO person VALUES ('Ada')").close());
 
-    assertThat(columns("SELECT * FROM person")).containsExactly("name");
-    assertThat(columns("SELECT rid, name FROM person")).containsExactly("rid", "name");
+    assertThat(columns("SELECT * FROM person")).containsExactly("id", "name");
+    assertThat(values("SELECT name FROM person")).containsExactly("Ada");
   }
 
   @Test
-  void anEdgeTypeWithALightweightSubtypeHidesItToo() {
+  void aGroupByRidStillDeterminesTheOtherColumns() {
+    database.command("sql", "CREATE VERTEX TYPE person").close();
+    database.command("sql", "CREATE PROPERTY person.name STRING").close();
+    database.transaction(() -> database.command("sql", "CREATE VERTEX person SET name = 'Ada'").close());
+
+    assertThat(values("SELECT name FROM person p GROUP BY p.rid")).containsExactly("Ada");
+    assertThat(values("SELECT name FROM person p GROUP BY p.id")).containsExactly("Ada");
+  }
+
+  @Test
+  void aTypeThatDeclaresItsOwnIdKeepsRid() {
+    database.command("sql", "CREATE VERTEX TYPE person").close();
+    database.command("sql", "CREATE PROPERTY person.id INTEGER").close();
+    database.command("sql", "CREATE PROPERTY person.name STRING").close();
+    database.transaction(() -> database.command("postgresql", "INSERT INTO person VALUES (7, 'Ada')").close());
+
+    assertThat(columns("SELECT * FROM person")).containsExactly("id", "name");
+    assertThat(columns("SELECT rid, id FROM person")).containsExactly("rid", "id");
+  }
+
+  @Test
+  void aTypeThatDeclaresRidStillShowsTheRecordIdAsId() {
+    database.command("sql", "CREATE VERTEX TYPE person").close();
+    database.command("sql", "CREATE PROPERTY person.rid INTEGER").close();
+    database.transaction(() -> database.command("postgresql", "INSERT INTO person VALUES (7)").close());
+
+    assertThat(columns("SELECT * FROM person")).containsExactly("id", "rid");
+    assertThat(values("SELECT rid FROM person")).containsExactly(7);
+  }
+
+  @Test
+  void anEndThatADeclarationNamesRidIsStillTheRecordId() {
+    database.command("sql", "CREATE VERTEX TYPE v").close();
+    database.command("sql", "CREATE EDGE TYPE e").close();
+    database.command("sql", "ALTER TYPE e CUSTOM source_table = 'v'").close();
+    database.command("sql", "ALTER TYPE e CUSTOM source_column = 'rid'").close();
+    database.transaction(() -> database.command("opencypher", "CREATE (:v)-[:e]->(:v)").close());
+
+    assertThat(values("SELECT count(*) FROM e JOIN v ON e.source_id = v.id")).containsExactly(1L);
+  }
+
+  @Test
+  void anEdgeTypeWithALightweightSubtypeShowsIt() {
     for (final String statement : List.of("CREATE VERTEX TYPE v", "CREATE EDGE TYPE base", "CREATE EDGE TYPE light EXTENDS base LIGHTWEIGHT",
         "CREATE VERTEX v", "CREATE EDGE base FROM (SELECT FROM v) TO (SELECT FROM v)"))
       database.transaction(() -> database.command("sql", statement).close());
 
-    assertThat(columns("SELECT * FROM base")).containsExactly("source_id", "target_id");
+    assertThat(columns("SELECT * FROM base")).containsExactly("id", "source_id", "target_id");
   }
 
   @Test
@@ -69,16 +143,8 @@ class PostgreSQLRecordIdHiddenTest extends TestHelper {
     database.command("postgresql", "CREATE TABLE seen (ref text, name text)").close();
 
     database.transaction(() -> database.command("postgresql",
-        "MERGE INTO seen s USING person p ON s.ref = p.rid WHEN NOT MATCHED THEN INSERT (ref, name) VALUES (rid, p.name)").close());
+        "MERGE INTO seen s USING person p ON s.ref = p.id WHEN NOT MATCHED THEN INSERT (ref, name) VALUES (id, p.name)").close());
 
-    assertThat(columns("SELECT ref, name FROM seen WHERE ref IN (SELECT rid FROM person)")).containsExactly("ref", "name");
-  }
-
-  @Test
-  void aTableWithNoOtherColumnStillShowsTheRecordId() {
-    database.command("sql", "CREATE VERTEX TYPE thing").close();
-    database.transaction(() -> database.command("sql", "CREATE VERTEX thing").close());
-
-    assertThat(columns("SELECT * FROM thing")).containsExactly("rid");
+    assertThat(columns("SELECT ref, name FROM seen WHERE ref IN (SELECT id FROM person)")).containsExactly("ref", "name");
   }
 }

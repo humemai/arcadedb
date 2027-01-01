@@ -4564,8 +4564,8 @@ public class PostgresNetworkExecutor extends Thread {
   }
 
   /**
-   * The columns of a COPY that lists none. {@code SELECT *} of a type made in {@code sql} has its record id, {@code rid}, too,
-   * which no {@code INSERT} can write: it is left out, unless the type declares a property of that name. So is a generated column
+   * The columns of a COPY that lists none. {@code SELECT *} of a type made in {@code sql} has its record id, {@code id} or
+   * {@code rid}, too, which no {@code INSERT} can write: it is left out. So is a generated column
    * (fork issue #972), as in PostgreSQL: it has no data of its own.
    */
   private List<String> copyColumnsOfTable(final PostgreSQLQueryEngine engine, final PostgresCopyStatement copy) {
@@ -4579,8 +4579,8 @@ public class PostgresNetworkExecutor extends Thread {
     for (final com.arcadedb.query.postgresql.catalog.Column column : table.columns())
       if (column.isGenerated())
         left.add(column.name());
-    if (!table.documentType().existsPolymorphicProperty("rid"))
-      left.add("rid");
+    if (table.identityColumn() != null)
+      left.add(table.identityColumn().name());
     final List<String> kept = names.stream().filter(name -> !left.contains(name)).toList();
     if (kept.isEmpty())
       throw new PostgresCopyStatement.CopyException("COPY of a table whose columns are all generated is not supported: use COPY"

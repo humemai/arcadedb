@@ -41,9 +41,10 @@ import java.util.Objects;
 public final class Column {
   public enum Kind {
     /**
-     * The record id as text, {@code #12:3}: the column {@code rid} (fork issue #240). It is never written: INSERT and UPDATE
-     * refuse it with SQLSTATE {@code 428C9} (fork issue #29). A property named {@code id} is the user's data and an ordinary
-     * {@link #PROPERTY} column, which a write sets like any other.
+     * The record id as text, {@code #12:3}: the column {@code rid}, and {@code id} too (fork issues #240 and #1097, see
+     * {@link RelationalCatalog}). It is never written: INSERT and UPDATE refuse it with SQLSTATE {@code 428C9} (fork issue #29).
+     * A property named {@code id} is the user's data and an ordinary {@link #PROPERTY} column, which a write sets like any
+     * other.
      */
     IDENTITY,
     /** {@code source_id}: the record id of the out vertex of an edge, read from the edge record. */

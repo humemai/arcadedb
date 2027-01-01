@@ -77,16 +77,14 @@ class CatalogRulesTest extends TestHelper {
   }
 
   @Test
-  void aTypeWithoutAPropertyIdHasNoColumnIdAndItsRecordIdIsRid() {
+  void aTypeWithoutAPropertyIdHasItsRecordIdAsIdAndRid() {
     schema().createDocumentType("thing").createProperty("name", Type.STRING);
 
     final Table table = table("thing");
-    assertThat(names(table)).containsExactly("rid", "name");
-    assertThat(table.identityColumn().name()).isEqualTo("rid");
-    assertThat(table.findColumn(Identifier.unquoted("id"))).isNull();
-    assertThatThrownBy(() -> table.column("ID")).isInstanceOfSatisfying(PostgreSQLUndefinedColumnException.class, e -> assertThat(
-        e.getHint()).isEqualTo(com.arcadedb.query.postgresql.PostgreSQLCatalogException.NO_ID_HINT));
-    assertThat(table.primaryKey().columns()).containsExactly("rid");
+    assertThat(names(table)).containsExactly("id", "rid", "name");
+    assertThat(table.identityColumn().name()).isEqualTo("id");
+    assertThat(table.column("rid").kind()).isEqualTo(Column.Kind.IDENTITY);
+    assertThat(table.primaryKey().columns()).containsExactly("id");
     assertThat(table.uniqueKeys()).isEmpty();
   }
 
@@ -127,16 +125,16 @@ class CatalogRulesTest extends TestHelper {
   }
 
   @Test
-  void aPropertyRidWinsItsNameAndTheRecordIdHasNoColumn() {
+  void aPropertyRidWinsItsNameAndTheRecordIdIsId() {
     final DocumentType badge = schema().createDocumentType("badge");
     badge.createProperty("rid", Type.STRING);
     badge.createProperty("color", Type.STRING);
 
     final Table table = table("badge");
-    assertThat(names(table)).containsExactly("color", "rid");
-    assertThat(table.identityColumn()).isNull();
+    assertThat(names(table)).containsExactly("id", "color", "rid");
+    assertThat(table.identityColumn().name()).isEqualTo("id");
     assertThat(table.column("rid").kind()).isEqualTo(Column.Kind.PROPERTY);
-    assertThat(table.primaryKey()).isNull();
+    assertThat(table.primaryKey().columns()).containsExactly("id");
   }
 
   @Test
@@ -159,7 +157,7 @@ class CatalogRulesTest extends TestHelper {
     assertThat(table.primaryKey().columns()).containsExactly("id");
     assertThat(table.uniqueKeys()).isEmpty();
     // the edge columns still hold record ids, and nothing declares what they refer to
-    assertThat(names(table("link"))).containsExactly("rid", "source_id", "target_id");
+    assertThat(names(table("link"))).containsExactly("id", "rid", "source_id", "target_id");
     assertThat(table("link").foreignKeys()).isEmpty();
     assertThat(table("link").sourceTable()).isNull();
     assertThat(table("note").foreignKeys()).isEmpty();
@@ -180,8 +178,8 @@ class CatalogRulesTest extends TestHelper {
     post.createProperty("topic", Type.LINK, "tag");
 
     final Table likesTable = table("likes");
-    assertThat(references(likesTable)).containsExactly("likes_source_id_fkey -> person.rid", "likes_target_id_fkey -> tag.rid");
-    assertThat(references(table("post"))).containsExactly("post_author_fkey -> person.rid", "post_topic_fkey -> tag.rid");
+    assertThat(references(likesTable)).containsExactly("likes_source_id_fkey -> person.rid", "likes_target_id_fkey -> tag.id");
+    assertThat(references(table("post"))).containsExactly("post_author_fkey -> person.rid", "post_topic_fkey -> tag.id");
 
     // the values of source_id and target_id are record ids, whatever the endpoint types call their key
     final String[] ids = new String[2];
@@ -227,7 +225,7 @@ class CatalogRulesTest extends TestHelper {
     links.createProperty("source_id_", Type.INTEGER);
 
     final Table table = table("links");
-    assertThat(names(table)).containsExactly("rid", "source_id", "target_id", "source_id__", "source_id_");
+    assertThat(names(table)).containsExactly("id", "rid", "source_id", "target_id", "source_id__", "source_id_");
     assertThat(table.column("source_id__").property()).isEqualTo("source_id");
     assertThat(table.column("source_id_").property()).isEqualTo("source_id_");
     assertThat(table.column("source_id_").type()).isEqualTo(ColumnType.INT4);
@@ -239,7 +237,7 @@ class CatalogRulesTest extends TestHelper {
     links.createProperty("source_id", Type.STRING);
 
     final Table table = table("links");
-    assertThat(names(table)).containsExactly("rid", "source_id", "target_id", "source_id_");
+    assertThat(names(table)).containsExactly("id", "rid", "source_id", "target_id", "source_id_");
     assertThat(table.column("source_id").kind()).isEqualTo(Column.Kind.SOURCE);
     assertThat(table.column("source_id_").property()).isEqualTo("source_id");
   }
@@ -253,13 +251,13 @@ class CatalogRulesTest extends TestHelper {
     });
 
     final Table person = table("person");
-    assertThat(names(person)).containsExactly("rid", "name");
+    assertThat(names(person)).containsExactly("id", "rid", "name");
     assertThat(person.findColumn(Identifier.unquoted("nickname"))).isNull();
     assertThatThrownBy(() -> person.column("nickname"))
         .isInstanceOfSatisfying(PostgreSQLUndefinedColumnException.class, e -> {
           assertThat(e.getSqlState()).isEqualTo("42703");
           // no column is close to the name, and the hint does not say to add one (fork issue #220)
-          assertThat(e.getHint()).isEqualTo("the columns of person are rid, name");
+          assertThat(e.getHint()).isEqualTo("the columns of person are id, name");
         })
         .hasMessageContaining("column \"nickname\" of relation \"person\" does not exist")
         .hasMessageContaining("Hint: ");
@@ -311,7 +309,7 @@ class CatalogRulesTest extends TestHelper {
     assertThat(table.uniqueKeys()).extracting(Table.Key::name).containsExactly("person_name_city_key", "person_pid_key");
     assertThat(table.uniqueKeys().get(0).columns()).containsExactly("name", "city");
     assertThat(table.uniqueKeys().get(1).columns()).containsExactly("pid");
-    assertThat(table.primaryKey().columns()).containsExactly("rid");
+    assertThat(table.primaryKey().columns()).containsExactly("id");
   }
 
   @Test
@@ -320,8 +318,8 @@ class CatalogRulesTest extends TestHelper {
     schema().buildEdgeType().withName("follows").withUnique(true).create();
 
     final Table table = table("follows");
-    assertThat(names(table)).containsExactly("rid", "source_id", "target_id");
-    assertThat(table.primaryKey().columns()).containsExactly("rid");
+    assertThat(names(table)).containsExactly("id", "rid", "source_id", "target_id");
+    assertThat(table.primaryKey().columns()).containsExactly("id");
     assertThat(table.uniqueKeys()).extracting(Table.Key::columns).containsExactly(List.of("source_id", "target_id"));
     assertThat(table.uniqueKeys().get(0).name()).isEqualTo("follows_source_id_target_id_key");
   }
@@ -339,7 +337,7 @@ class CatalogRulesTest extends TestHelper {
     assertThat(foreignKey.name()).isEqualTo("line_product_fkey");
     assertThat(foreignKey.columns()).containsExactly("product");
     assertThat(foreignKey.referencedTable()).isEqualTo("product");
-    assertThat(foreignKey.referencedColumns()).containsExactly("rid");
+    assertThat(foreignKey.referencedColumns()).containsExactly("id");
     assertThat(table.column("loose").type()).isEqualTo(ColumnType.TEXT);
     assertThat(table.column("loose").isLink()).isTrue();
 
@@ -447,9 +445,9 @@ class CatalogRulesTest extends TestHelper {
     assertThat(puppy.subTables()).isEmpty();
 
     // a subtype has the columns of its supertypes first, a supertype only its own
-    assertThat(names(animal)).containsExactly("rid", "name");
-    assertThat(names(dog)).containsExactly("rid", "name", "breed");
-    assertThat(names(puppy)).containsExactly("rid", "name", "breed", "toy");
+    assertThat(names(animal)).containsExactly("id", "rid", "name");
+    assertThat(names(dog)).containsExactly("id", "rid", "name", "breed");
+    assertThat(names(puppy)).containsExactly("id", "rid", "name", "breed", "toy");
 
     // the premise of the rule: a polymorphic read of the type is the table, FROM ONLY is the type's own buckets
     assertThat(database.countType("animal", true)).isEqualTo(3);
@@ -468,7 +466,7 @@ class CatalogRulesTest extends TestHelper {
     schema().createEdgeType("likes");
 
     final Table likes = table("likes");
-    assertThat(names(likes)).containsExactly("rid", "source_id", "target_id");
+    assertThat(names(likes)).containsExactly("id", "rid", "source_id", "target_id");
     assertThat(likes.foreignKeys()).isEmpty();
     assertThat(likes.sourceTable()).isNull();
     assertThat(likes.targetTable()).isNull();
@@ -615,7 +613,8 @@ class CatalogRulesTest extends TestHelper {
     final RelationalCatalog catalog = RelationalCatalog.of(database);
     final Table base = catalog.table("base_e");
     assertThat(base.edgeStorage()).isEqualTo(Table.EdgeStorage.MIXED);
-    assertThat(names(base)).containsExactly("rid", "source_id", "target_id");
+    assertThat(names(base)).containsExactly("id", "rid", "source_id", "target_id");
+    assertThat(base.column("id").nullable()).isTrue();
     assertThat(base.column("rid").nullable()).isTrue();
     assertThat(base.primaryKey()).isNull();
     assertThat(base.edgeScan()).isEqualTo(Table.EdgeScan.VERTEX_WALK);

@@ -979,8 +979,9 @@ public final class AlterTablePlan {
     if (name.startsWith("@") || Column.RID.equals(name))
       throw refused("A column named " + name + " added to a table", column.position(), "Give the column another name");
     final Column existing = table.findColumn(CreateTablePlan.identifier(column.name()));
+    // the record id of a type that CREATE TABLE did not make is the column id, which is there already (fork issue #1097)
     if (added.containsKey(name) || table.documentType().getPolymorphicPropertyIfExists(name) != null
-        || existing != null && existing.kind() != Column.Kind.IDENTITY) {
+        || existing != null && (existing.kind() != Column.Kind.IDENTITY || !existing.isHidden())) {
       if (add.ifNotExists())
         return;
       throw PostgreSQLEvaluationException.duplicateColumn(name, table.name());
