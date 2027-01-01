@@ -101,8 +101,8 @@ import java.util.stream.Stream;
  */
 final class NativeGraphPath {
   /**
-   * The codes take their center and scale once, from the first sample. At 8 bits every row brings its own range besides; at fewer bits
-   * vectors that do not differ give no spread, and most of the graph is then unreachable, without an error. So there is no graph, and
+   * The codes of fewer than 16 bits take their center and scale once, from the first sample (32 and 16 bits keep the row itself, and take
+   * nothing). At 8 bits every row brings its own range besides; at fewer bits vectors that do not differ give no spread, and most of the graph is then unreachable, without an error. So there is no graph, and
    * searches score every row, which costs little at this size, until this many vectors are apart from each other.
    */
   static final int MIN_DISTINCT = 256;
@@ -1046,7 +1046,7 @@ final class NativeGraphPath {
           for (final float[] v : apart)
             once.add(FloatBuffer.wrap(v));
         }
-      final Distribution distribution = index.getMetadata().graphCodeBits == 8 ? null : distribution(once);
+      final Distribution distribution = spherical() ? distribution(once) : null;
       // Confirm on the actual training sample: deduplication can weight clusters differently at different sample sizes.
       if (automatic && (!distribution.farFrom(trained) || !enoughSpread(once, distribution.center())))
         return null;
@@ -1320,7 +1320,12 @@ final class NativeGraphPath {
     final var metadata = index.getMetadata();
     return index.getName() + '|' + metadata.similarityFunction + '|' + metadata.dimensions + '|' + degree() + '|'
         + metadata.maxConnections + '|' + metadata.beamWidth + '|' + metadata.alphaDiversityRelaxation + '|' + metadata.graphCodeBits
-        + (metadata.graphCodeBits == 8 ? "" : "|center1");
+        + (spherical() ? "|center1" : "");
+  }
+
+  /** Whether the codes are spherical ones, whose center is trained once: a shift of the live rows is then looked for. */
+  private boolean spherical() {
+    return index.getMetadata().graphCodeBits < 8;
   }
 
   /**
@@ -1841,7 +1846,7 @@ final class NativeGraphPath {
       final NativeVectorGraph.Saved saved = implementation.load(file, distance(), index.getMetadata().dimensions, tag());
       loaded = saved.graph();
       final ByteBuffer rows = ByteBuffer.wrap(saved.payload());
-      final double[] center = new double[index.getMetadata().graphCodeBits == 8 ? 0 : index.getMetadata().dimensions];
+      final double[] center = new double[spherical() ? index.getMetadata().dimensions : 0];
       final int end = rows.limit() - (center.length == 0 ? 0 : Long.BYTES + center.length * Double.BYTES);
       if (end < 0 || end % SNAPSHOT_ROW_BYTES != 0)
         throw new IllegalStateException("its row table is cut short");

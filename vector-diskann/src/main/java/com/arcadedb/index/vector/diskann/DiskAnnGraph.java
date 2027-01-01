@@ -44,7 +44,7 @@ public final class DiskAnnGraph implements AutoCloseable {
 
   /**
    * {@code degree}: links after pruning; {@code maxDegree}: links a node may collect before it; {@code buildBeam}: L of an insert;
-   * {@code codeBits}: bits per dimension of the codes in memory, 8, 4, 2, or 1.
+   * {@code codeBits}: bits per dimension of the codes in memory: 32 or 16 (the vector itself, as float32 or float16), 8, 4, 2, or 1.
    */
   public record Settings(int degree, int maxDegree, int buildBeam, float alpha, int codeBits) {
     public static final Settings DEFAULT = new Settings(28, 32, 100, 1.2f, 8);

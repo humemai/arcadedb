@@ -621,7 +621,7 @@ fn every_width_searches_deletes_saves_and_loads() {
     let data = rows(2000, 41);
     let queries = rows(50, 43);
     // fewer bits order the candidates worse, so more of them are compared again
-    for (bits, candidates) in [(8, 30), (4, 30), (2, 60), (1, 300)] {
+    for (bits, candidates) in [(32, 30), (16, 30), (8, 30), (4, 30), (2, 60), (1, 300)] {
         for metric in [DG_METRIC_COSINE, DG_METRIC_L2, DG_METRIC_DOT] {
             let g = G::with_bits(&data, metric, bits);
             std::thread::scope(|s| {
@@ -688,20 +688,39 @@ fn dot_products_of_rows_of_any_length() {
         // the codes are made from rows that are not among the longest
         let mut sample = data.clone();
         sample.sort_by_key(|v| v.iter().map(|x| x * x).sum::<f32>().to_bits());
-        let g = G::new(&sample[..4900], DG_METRIC_DOT);
-        for (i, v) in data.iter().enumerate() {
-            assert_eq!(g.insert(i as u64, v), DG_OK);
+        for bits in [32, 16, 8] {
+            dot_products_of(&data, &queries, &sample[..4900], bits, longest);
         }
-        let mut live: HashSet<u64> = (0..data.len() as u64).collect();
-        for again in [false, true] {
-            // short rows are on a path as well as long ones
-            assert_eq!(g.walk(), (live.len() as u64, 0), "1 to {longest}, {again}");
-            let found = recall_of(&g, &data, &live, &queries, 30, DG_METRIC_DOT);
-            assert!(found >= 0.95, "1 to {longest}, {again}: recall {found}");
-            for id in (0..data.len() as u64).step_by(3) {
-                if live.remove(&id) {
-                    assert_eq!(g.delete(id), DG_OK);
-                }
+    }
+}
+
+fn dot_products_of(
+    data: &[Vec<f32>],
+    queries: &[Vec<f32>],
+    sample: &[Vec<f32>],
+    bits: u32,
+    longest: f32,
+) {
+    let g = G::with_bits(sample, DG_METRIC_DOT, bits);
+    for (i, v) in data.iter().enumerate() {
+        assert_eq!(g.insert(i as u64, v), DG_OK);
+    }
+    let mut live: HashSet<u64> = (0..data.len() as u64).collect();
+    for again in [false, true] {
+        // short rows are on a path as well as long ones
+        assert_eq!(
+            g.walk(),
+            (live.len() as u64, 0),
+            "{bits}, 1 to {longest}, {again}"
+        );
+        let found = recall_of(&g, data, &live, queries, 30, DG_METRIC_DOT);
+        assert!(
+            found >= 0.95,
+            "{bits}, 1 to {longest}, {again}: recall {found}"
+        );
+        for id in (0..data.len() as u64).step_by(3) {
+            if live.remove(&id) {
+                assert_eq!(g.delete(id), DG_OK);
             }
         }
     }
@@ -713,7 +732,7 @@ fn deletes_beside_deletes_inserts_and_searches() {
     const THREADS: usize = 4;
     let n = 3000usize;
     let data = rows(3 * n, 41);
-    for bits in [8, 1] {
+    for bits in [32, 16, 8, 1] {
         let g = G::with_bits(&data[..n], DG_METRIC_COSINE, bits);
         (0..n).for_each(|i| assert_eq!(g.insert(i as u64, &data[i]), DG_OK));
         for round in 0..2 {
@@ -746,7 +765,7 @@ fn deletes_beside_deletes_inserts_and_searches() {
         assert!(lost < 10, "{lost} rows are lost at {bits} bits");
         let found = recall(&g, &data, &live, &data[2 * n..2 * n + 200]);
         assert!(
-            found > if bits == 8 { 0.95 } else { 0.6 },
+            found > if bits >= 8 { 0.95 } else { 0.6 },
             "{bits} bits: {found}"
         );
     }
@@ -786,9 +805,9 @@ fn a_delete_waits_for_the_insert_of_its_row() {
 }
 
 #[test]
-fn another_width_than_the_four_is_refused() {
+fn another_width_than_the_six_is_refused() {
     let sample = [1.0f32; DIM];
-    for bits in [0, 3, 16] {
+    for bits in [0, 3, 12, 24, 64] {
         let mut h = std::ptr::null_mut();
         // SAFETY: the sample holds one row
         let code = unsafe {
@@ -806,6 +825,91 @@ fn another_width_than_the_four_is_refused() {
             )
         };
         assert_eq!(code, DG_E_ARG);
+    }
+}
+
+/// recall@10 of a walk alone, nothing compared again, and the distances it reports, against the exact ones.
+#[test]
+fn full_and_half_codes_rank_without_a_second_look() {
+    let data = rows(3000, 41);
+    let queries = rows(50, 43);
+    for metric in [DG_METRIC_COSINE, DG_METRIC_L2] {
+        for (bits, least, close) in [(32, 0.98, 1e-5), (16, 0.98, 2e-3)] {
+            let g = G::with_bits(&data, metric, bits);
+            for (i, v) in data.iter().enumerate() {
+                assert_eq!(g.insert(i as u64, v), DG_OK);
+            }
+            let exact = |a: &[f32], b: &[f32]| -> f64 {
+                if metric == DG_METRIC_COSINE {
+                    cosine(a, b)
+                } else {
+                    let pairs = a.iter().zip(b);
+                    pairs.map(|(x, y)| f64::from(x - y).powi(2)).sum()
+                }
+            };
+            let mut hit = 0;
+            for q in &queries {
+                let mut all: Vec<(f64, u64)> =
+                    (0..3000).map(|i| (exact(q, &data[i]), i as u64)).collect();
+                all.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let (mut ids, mut d, mut n) = ([0u64; 10], [0f32; 10], 0u32);
+                // SAFETY: a live handle, a query of DIM floats, outputs of 10 entries
+                let code = unsafe {
+                    dg_search(
+                        g.0,
+                        q.as_ptr(),
+                        10,
+                        100,
+                        ids.as_mut_ptr(),
+                        d.as_mut_ptr(),
+                        &mut n,
+                    )
+                };
+                assert_eq!((code, n), (DG_OK, 10));
+                for (id, d) in ids.iter().zip(d) {
+                    let e = exact(q, &data[*id as usize]);
+                    assert!(
+                        (f64::from(d) - e).abs() <= close * e.max(0.1),
+                        "{bits}: {d} {e}"
+                    );
+                }
+                hit += all[..10].iter().filter(|x| ids.contains(&x.1)).count();
+            }
+            let found = hit as f64 / 500.0;
+            assert!(
+                found >= least,
+                "{bits} bits, metric {metric}: recall {found}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_row_takes_its_code_its_links_and_nine_bytes() {
+    let data = rows(300, 41);
+    // 48 dimensions; codes lie in steps of 16 bytes; 32 links and their count; 9 bytes of state and id. The start point has a slot too
+    for (bits, code) in [(32, 192), (16, 96), (8, 64), (4, 48), (2, 16), (1, 16)] {
+        for metric in [DG_METRIC_COSINE, DG_METRIC_L2] {
+            let g = G::with_bits(&data, metric, bits);
+            for (i, v) in data.iter().enumerate() {
+                assert_eq!(g.insert(i as u64, v), DG_OK);
+            }
+            let (mut live, mut bytes) = (0, 0);
+            // SAFETY: a live handle and two places
+            assert_eq!(unsafe { dg_stats(g.0, &mut live, &mut bytes) }, DG_OK);
+            if bits >= 8 {
+                assert_eq!(
+                    (live, bytes),
+                    (300, 301 * (code + 33 * 4 + 9)),
+                    "{bits} bits"
+                );
+            } else {
+                assert!(
+                    bytes <= 301 * (code * 3 + 33 * 4 + 9),
+                    "{bits} bits: {bytes}"
+                );
+            }
+        }
     }
 }
 
@@ -964,7 +1068,7 @@ fn moving_data() {
 #[test]
 fn the_nearest_among_some_rows_are_found_without_the_graph() {
     let data = rows(2_000, 11);
-    for bits in [8, 4, 2, 1] {
+    for bits in [32, 16, 8, 4, 2, 1] {
         let g = G::with_bits(&data, DG_METRIC_COSINE, bits);
         for (i, v) in data.iter().enumerate() {
             assert_eq!(g.insert(i as u64, v), DG_OK);

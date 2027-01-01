@@ -48,7 +48,7 @@ public interface NativeVectorGraph extends AutoCloseable {
     /**
      * An empty graph. {@code sample} gives its codes their center and scale and places its start point.
      *
-     * @param codeBits bits per dimension of the codes: 8, 4, 2, or 1
+     * @param codeBits bits per dimension of the codes: 32 or 16 (the vector itself, as float32 or float16), 8, 4, 2, or 1
      * @param rows     how many will be inserted: a {@link NoRoomException} at once when the limit leaves no room for them
      */
     NativeVectorGraph create(Distance distance, int degree, int maxDegree, int buildBeam, float alpha, int codeBits, float[][] sample,

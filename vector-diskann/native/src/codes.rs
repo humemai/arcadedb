@@ -1,5 +1,6 @@
 //! The codes the graph keeps in memory, one [`Coder`] per graph, and the distances on them.
 //!
+//! At 32 and 16 bits there is no quantizer: a code is the row itself, as float32 or float16, compared by `diskann-vector`'s distances.
 //! Every quantizer here is `diskann-quantization`'s: minmax (each row with a range of its own) at 8 bits, and spherical (the crate's RaBitQ
 //! variant) below. This module picks one per width. The spherical ones are trained on the first rows.
 
@@ -13,8 +14,9 @@ use diskann_quantization::spherical::{PreScale, SphericalQuantizer, SupportedMet
 use diskann_quantization::{CompressInto, num::Positive};
 use diskann_utils::ReborrowMut;
 use diskann_utils::views::rowmajor::{self, Matrix};
-use diskann_vector::distance::{self, Metric};
-use diskann_vector::{MathematicalValue, PreprocessedDistanceFunction};
+use diskann_vector::conversion::SliceCast;
+use diskann_vector::distance::{self, Distance, Metric};
+use diskann_vector::{Half, MathematicalValue, PreprocessedDistanceFunction, UnalignedSlice};
 use diskann_wide::{Architecture, arch::Target2};
 use rand::SeedableRng;
 use std::num::NonZeroUsize;
@@ -25,15 +27,21 @@ const SEED: u64 = 0x4172_6361_6465;
 /// Which quantizer, and for the spherical one its width and what the query is turned into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
+    /// no quantizer: the float32 numbers of the row
+    Full,
+    /// no quantizer: the float16 numbers nearest to the row's
+    Half,
     PerRow8,
     Spherical(u32, iface::QueryLayout),
 }
 
-/// The quantizer of each width a graph can be built with, chosen by measurement on 768d and 1536d text embeddings (README.md):
-/// minmax at 8 bits, spherical below. A 1-bit code is compared with a query of 4 bits, which costs no recall after reranking.
+/// What a code of each width a graph can be built with is. 32 and 16 bits keep the row as it is; the quantizers of the others were chosen by
+/// measurement on 768d and 1536d text embeddings (README.md): minmax at 8 bits, spherical below. A 1-bit code is compared with a query of 4 bits, which costs no recall after reranking.
 pub fn kind(width: u32) -> Option<Kind> {
     use iface::QueryLayout::{FourBitTransposed, FullPrecision};
     match width {
+        32 => Some(Kind::Full),
+        16 => Some(Kind::Half),
         8 => Some(Kind::PerRow8),
         4 => Some(Kind::Spherical(4, FullPrecision)),
         2 => Some(Kind::Spherical(2, FullPrecision)),
@@ -273,15 +281,123 @@ fn between(
     Some((squares + sums + low * low * dim as f64).max(0.0))
 }
 
+/// The largest float16. A number further out is kept as this one, not as an infinity, which has no distance to another infinity.
+const LARGEST_HALF: f32 = 65504.0;
+
+/// 32 and 16 bits: a code is the numbers of the row, with nothing taken off them (no center, no scale) and nothing trained, so there is
+/// nothing to save either. Cosine rows come at unit length, and are walked by squared L2 like the 8-bit ones.
+///
+/// For dot products the row is the one of [`Sphere`], and the distance is `1 - dot` of the library's inner product: the query has the length
+/// 1, so the order is the one of the dot products for rows longer than the longest of the sample too.
+struct Plain {
+    /// the numbers in a code
+    len: usize,
+    dot: bool,
+    distance: PlainDistance,
+}
+
+enum PlainDistance {
+    Full(Distance<f32, f32>),
+    Half(Distance<Half, Half>),
+}
+
+impl Plain {
+    fn new(half: bool, dim: usize, dot: bool) -> Self {
+        let len = dim + usize::from(dot);
+        let metric = if dot {
+            Metric::InnerProduct
+        } else {
+            Metric::L2
+        };
+        // the library picks the instructions of the CPU this runs on
+        let distance = if half {
+            PlainDistance::Half(Distance::new(metric, Some(len)))
+        } else {
+            PlainDistance::Full(Distance::new(metric, Some(len)))
+        };
+        Self { len, dot, distance }
+    }
+
+    fn code_bytes(&self) -> usize {
+        self.len
+            * match self.distance {
+                PlainDistance::Full(_) => size_of::<f32>(),
+                PlainDistance::Half(_) => size_of::<Half>(),
+            }
+    }
+
+    fn encode(&self, out: &mut [u8], v: &[f32]) -> ANNResult<()> {
+        if v.len() != self.len || out.len() != self.code_bytes() {
+            return Err(err("wrong length of a code"));
+        }
+        match self.distance {
+            PlainDistance::Full(_) => {
+                for (to, x) in out.as_chunks_mut::<4>().0.iter_mut().zip(v) {
+                    *to = x.to_le_bytes();
+                }
+            }
+            PlainDistance::Half(_) => {
+                let v: Vec<f32> = v
+                    .iter()
+                    .map(|x| x.clamp(-LARGEST_HALF, LARGEST_HALF))
+                    .collect();
+                let mut half = vec![Half::default(); v.len()];
+                diskann_wide::arch::dispatch2(
+                    SliceCast::<Half, f32>::new(),
+                    half.as_mut_slice(),
+                    v.as_slice(),
+                );
+                for (to, x) in out.as_chunks_mut::<2>().0.iter_mut().zip(half) {
+                    *to = x.to_le_bytes();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Squared L2, or `1 - dot`.
+    #[inline]
+    fn between(&self, x: &[u8], y: &[u8]) -> Option<f32> {
+        if x.len() != self.code_bytes() || y.len() != self.code_bytes() {
+            return None;
+        }
+        // SAFETY (both arms): each code holds `len` numbers of that size (checked above), which need not be aligned, and any bytes are a number.
+        // The targets are all little-endian, as the codes are.
+        let d = match &self.distance {
+            PlainDistance::Full(f) => {
+                let [x, y] =
+                    [x, y].map(|c| unsafe { UnalignedSlice::new(c.as_ptr().cast(), self.len) });
+                f.call_unaligned(x, y)
+            }
+            PlainDistance::Half(f) => {
+                let [x, y] =
+                    [x, y].map(|c| unsafe { UnalignedSlice::new(c.as_ptr().cast(), self.len) });
+                f.call_unaligned(x, y)
+            }
+        };
+        if !self.dot {
+            return Some(d);
+        }
+        // the library's inner product is minus the dot product. Rows far longer than the sample's can add up to infinities of both signs
+        let d = 1.0 + d;
+        Some(if d.is_nan() {
+            f32::MAX
+        } else {
+            d.clamp(f32::MIN, f32::MAX)
+        })
+    }
+}
+
 enum Inner {
+    Plain(Plain),
     PerRow(PerRow8),
     Spherical(Poly<dyn iface::Quantizer>, iface::QueryLayout),
 }
 
 /// A search's (or an insert's) vector, ready to be compared with codes.
 pub enum Query {
-    /// coded like a row: the library has no fast distance from floats to 8-bit codes
-    PerRow(Vec<u8>),
+    /// coded like a row: the library has no fast distance from floats to 8-bit codes, and a 16-bit graph compares float16 with float16
+    Code(Vec<u8>),
     /// coded like a row, to order rows by their dot product with it
     Dot(Vec<u8>),
     Spherical(iface::QueryComputer),
@@ -376,7 +492,10 @@ impl Coder {
         let dim = sample.ncols();
         let sphere = (similarity == Metric::InnerProduct).then(|| Sphere::of(sample));
         let mut pre_scale = 1.0;
+        let dot = sphere.is_some();
         let (width, inner) = match kind {
+            Kind::Full => (32, Inner::Plain(Plain::new(false, dim, dot))),
+            Kind::Half => (16, Inner::Plain(Plain::new(true, dim, dot))),
             Kind::PerRow8 => (8, Inner::PerRow(PerRow8::of(sample)?)),
             Kind::Spherical(width, layout) => {
                 let metric = SupportedMetric::try_from(similarity).map_err(|e| e.to_string())?;
@@ -438,12 +557,14 @@ impl Coder {
             (Inner::Spherical(..), Metric::Cosine | Metric::InnerProduct) => {
                 Metric::CosineNormalized
             }
+            (Inner::Plain(_), Metric::InnerProduct) => Metric::CosineNormalized,
             _ => Metric::L2,
         }
     }
 
     pub fn code_bytes(&self) -> usize {
         match &self.inner {
+            Inner::Plain(p) => p.code_bytes(),
             Inner::PerRow(p) => p.code_bytes() + self.sphere.map_or(0, |_| Sphere::BYTES),
             Inner::Spherical(q, _) => q.bytes(),
         }
@@ -454,6 +575,8 @@ impl Coder {
             return Err(ANNError::message("wrong dimension"));
         }
         match (&self.inner, self.sphere) {
+            (Inner::Plain(p), None) => p.encode(out, v),
+            (Inner::Plain(p), Some(s)) => p.encode(out, &s.row(v)),
             (Inner::PerRow(p), None) => p.encode(out, v),
             (Inner::PerRow(p), Some(s)) => {
                 let no_room = || err("no room for a code");
@@ -487,6 +610,13 @@ impl Coder {
             return Err(ANNError::message("wrong dimension"));
         }
         match &self.inner {
+            Inner::Plain(p) => {
+                let mut v = s.query(v, 1.0);
+                v.push(0.0);
+                let mut code = vec![0; p.code_bytes()];
+                p.encode(&mut code, &v)?;
+                Ok(Query::Code(code))
+            }
             Inner::PerRow(p) => {
                 let mut code = vec![0; p.code_bytes()];
                 p.encode(&mut code, &s.query(v, s.longest))?;
@@ -506,10 +636,10 @@ impl Coder {
             return Err(ANNError::message("wrong dimension"));
         }
         match (&self.inner, self.sphere) {
-            (Inner::PerRow(_), _) => {
+            (Inner::Plain(_) | Inner::PerRow(_), _) => {
                 let mut code = vec![0; self.code_bytes()];
                 self.encode(&mut code, v)?;
-                Ok(Query::PerRow(code))
+                Ok(Query::Code(code))
             }
             (Inner::Spherical(..), Some(s)) => self.spherical(&s.row(v)),
             (Inner::Spherical(..), None) => self.spherical(v),
@@ -518,7 +648,9 @@ impl Coder {
 
     fn spherical(&self, v: &[f32]) -> ANNResult<Query> {
         Ok(match &self.inner {
-            Inner::PerRow(_) => return Err(ANNError::message("not a spherical quantizer")),
+            Inner::Plain(_) | Inner::PerRow(_) => {
+                return Err(ANNError::message("not a spherical quantizer"));
+            }
             Inner::Spherical(q, layout) => Query::Spherical(
                 q.fused_query_computer(
                     v,
@@ -537,7 +669,7 @@ impl Coder {
     #[inline]
     pub fn distance(&self, query: &Query, code: &[u8]) -> Option<f32> {
         match (&self.inner, query) {
-            (Inner::PerRow(_), Query::PerRow(q)) => self.between(q, code),
+            (Inner::Plain(_) | Inner::PerRow(_), Query::Code(q)) => self.between(q, code),
             (Inner::PerRow(p), Query::Dot(q)) => {
                 let (code, number) = split(code)?;
                 Some((p.between(q, code)? + number * number.abs()) as f32)
@@ -555,6 +687,7 @@ impl Coder {
     pub fn in_database_scale(&self, length: f64, d: f32) -> f32 {
         let d = f64::from(d);
         let scaled = match &self.inner {
+            Inner::Plain(_) => 1.0,
             Inner::PerRow(p) => p.scale * p.scale,
             Inner::Spherical(..) => f64::from(self.pre_scale).powi(2),
         };
@@ -566,13 +699,13 @@ impl Coder {
                         (2.0 * s.longest * s.longest - d / scaled) * length / (2.0 * s.longest)
                     }
                     // d = 1 - dot / (length * longest)
-                    Inner::Spherical(..) => (1.0 - d) * length * s.longest,
+                    Inner::Plain(_) | Inner::Spherical(..) => (1.0 - d) * length * s.longest,
                 };
                 -(1.0 + dot) / 2.0
             }
             // the squared distance of unit rows is twice 1 - cosine
             (None, Metric::Cosine) => match &self.inner {
-                Inner::PerRow(_) => d / scaled / 2.0,
+                Inner::Plain(_) | Inner::PerRow(_) => d / scaled / 2.0,
                 Inner::Spherical(..) => d,
             },
             (None, _) => d / scaled,
@@ -584,6 +717,7 @@ impl Coder {
     #[inline]
     pub fn between(&self, x: &[u8], y: &[u8]) -> Option<f32> {
         match (&self.inner, self.sphere) {
+            (Inner::Plain(p), _) => p.between(x, y),
             (Inner::PerRow(p), None) => Some(p.between(x, y)? as f32),
             (Inner::PerRow(p), Some(_)) => {
                 let ((x, a), (y, b)) = (split(x)?, split(y)?);
@@ -607,6 +741,7 @@ impl Coder {
             out.extend_from_slice(&s.longest.to_le_bytes());
         }
         match &self.inner {
+            Inner::Plain(_) => {}
             Inner::PerRow(p) => {
                 out.extend_from_slice(&p.scale.to_le_bytes());
                 p.center
@@ -637,7 +772,16 @@ impl Coder {
             (None, saved)
         };
         let mut pre_scale = 1.0;
+        let dot = sphere.is_some();
         let (width, inner) = match kind {
+            Kind::Full | Kind::Half => {
+                if !saved.is_empty() {
+                    return Err(bad());
+                }
+                let half = kind == Kind::Half;
+                let width = if half { 16 } else { 32 };
+                (width, Inner::Plain(Plain::new(half, dim, dot)))
+            }
             Kind::PerRow8 => {
                 let Some((scale, center)) = saved.split_first_chunk::<8>() else {
                     return Err(bad());
@@ -747,11 +891,18 @@ mod tests {
                 Coder::train(kind(width).unwrap(), Metric::InnerProduct, sample).unwrap()
             };
             // with all rows in the sample, and with the short ones only
-            for (width, coder) in [(8, of(&rows, 8)), (8, of(&rows[..3], 8)), (4, of(&rows, 4))] {
+            for (width, coder) in [
+                (32, of(&rows, 32)),
+                (32, of(&rows[..3], 32)),
+                (16, of(&rows[..3], 16)),
+                (8, of(&rows, 8)),
+                (8, of(&rows[..3], 8)),
+                (4, of(&rows, 4)),
+            ] {
                 let longest = coder.sphere.unwrap().longest;
                 let scale = match &coder.inner {
                     Inner::PerRow(p) => p.scale,
-                    Inner::Spherical(..) => 1.0 / longest,
+                    Inner::Plain(_) | Inner::Spherical(..) => 1.0 / longest,
                 };
                 let query = row(77, dim);
                 let asked = coder.query(&query).unwrap();
@@ -769,10 +920,12 @@ mod tests {
                         1.0 - cos
                     };
                     // the turned codes hold the number behind the row too, so a short row is no more exact there
-                    let near = if width == 8 {
-                        0.02 * squared_length(v).sqrt() * longest * scale.powi(2)
-                    } else {
-                        1.0 / (dim as f64).sqrt()
+                    let near = match width {
+                        8 => 0.02 * squared_length(v).sqrt() * longest * scale.powi(2),
+                        // rows up to eight times as long as the sample's
+                        32 => 1e-4,
+                        16 => 1e-2,
+                        _ => 1.0 / (dim as f64).sqrt(),
                     };
                     assert!(
                         (d - exact).abs() <= near,
@@ -805,7 +958,7 @@ mod tests {
 
     #[test]
     fn a_dot_product_of_any_size_has_a_distance() {
-        for width in [8, 4, 1] {
+        for width in [32, 16, 8, 4, 1] {
             for x in [1e-30f32, 1e18, 3e38] {
                 let sample: Vec<f32> = (0..32).map(|d| if d % 5 == 0 { x } else { 0.0 }).collect();
                 let sample = rowmajor::Ref::try_from_data(&sample, 4, 8).unwrap();
@@ -823,6 +976,86 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn trained(rows: &[f32], dim: usize, width: u32, similarity: Metric) -> Coder {
+        let sample = rowmajor::Ref::try_from_data(rows, rows.len() / dim, dim).unwrap();
+        Coder::train(kind(width).unwrap(), similarity, sample).unwrap()
+    }
+
+    fn coded(coder: &Coder, v: &[f32]) -> Vec<u8> {
+        let mut c = vec![0; coder.code_bytes()];
+        coder.encode(&mut c, v).unwrap();
+        c
+    }
+
+    #[test]
+    fn a_32_or_16_bit_code_is_the_row_itself_and_its_distance_the_squared_l2() {
+        // with and without a remainder of any SIMD width
+        for dim in [1, 7, 15, 31, 32, 33, 257, 768, 1536, 3072] {
+            // far from zero: nothing is taken off a row
+            let rows: Vec<Vec<f32>> = (0..6)
+                .map(|r| row(r, dim).iter().map(|x| x + 3.0).collect())
+                .collect();
+            for width in [32, 16] {
+                let coder = trained(&rows.concat(), dim, width, Metric::L2);
+                assert_eq!(coder.code_bytes(), dim * width as usize / 8);
+                assert!(coder.save().unwrap().is_empty());
+                let stored = |v: &[f32]| -> Vec<u8> {
+                    match width {
+                        32 => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+                        _ => v
+                            .iter()
+                            .flat_map(|x| Half::from_f32(*x).to_le_bytes())
+                            .collect(),
+                    }
+                };
+                let decoded = |v: &[f32]| -> Vec<f64> {
+                    v.iter()
+                        .map(|x| match width {
+                            32 => f64::from(*x),
+                            _ => f64::from(Half::from_f32(*x).to_f32()),
+                        })
+                        .collect()
+                };
+                for x in &rows {
+                    assert_eq!(coded(&coder, x), stored(x), "{dim} {width}");
+                    for y in &rows {
+                        let pairs = decoded(x).into_iter().zip(decoded(y));
+                        let exact: f64 = pairs.map(|(a, b)| (a - b).powi(2)).sum();
+                        let (a, b) = (coded(&coder, x), coded(&coder, y));
+                        let d = f64::from(coder.between(&a, &b).unwrap());
+                        let q = coder.query(x).unwrap();
+                        assert_eq!(coder.distance(&q, &b), coder.between(&a, &b));
+                        assert!(
+                            (d - exact).abs() <= 1e-5 * exact,
+                            "{dim} {width}: {d} {exact}"
+                        );
+                        assert_eq!(coder.in_database_scale(1.0, d as f32), d as f32);
+                    }
+                }
+                // no code of another length has a distance
+                assert!(coder.between(&[0; 3], &coded(&coder, &rows[0])).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn numbers_past_float16_are_kept_as_its_largest() {
+        let v = [
+            3e38, -3e38, 65504.0, 65520.0, -1e9, 1e-45, 1.0, 0.0, 70000.0,
+        ];
+        let coder = trained(&v, v.len(), 16, Metric::L2);
+        let code = coded(&coder, &v);
+        let back: Vec<f32> = code
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| Half::from_le_bytes(*b).to_f32())
+            .collect();
+        let m = 65504.0;
+        assert_eq!(back, [m, -m, m, m, -m, 0.0, 1.0, 0.0, m]);
+        assert_eq!(coder.between(&code, &code), Some(0.0));
     }
 
     #[test]

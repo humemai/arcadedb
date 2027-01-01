@@ -1,6 +1,6 @@
 //! DiskANN3 as a graph that ArcadeDB's vector index can sit on, behind a small C interface that Java calls through FFM.
 //!
-//! The graph holds 8-bit codes and links in memory and knows rows by the caller's `u64` id only. The vectors stay with the caller, who reads them
+//! The graph holds codes (the rows themselves at 32 and 16 bits) and links in memory and knows rows by the caller's `u64` id only. The vectors stay with the caller, who reads them
 //! again to rank a search's answer exactly.
 //!
 //! Every export returns a code (`DG_OK` or a negative one) and runs inside `catch_unwind`. After a panic the handle answers `DG_E_INTERNAL` to
@@ -205,7 +205,7 @@ fn create(
     let view = rowmajor::Ref::try_from_data(&unit, rows, dim)
         .map_err(|e| (DG_E_ARG, format!("sample: {e}")))?;
     let Some(kind) = codes::kind(width) else {
-        return arg("a code width is 8, 4, 2, or 1 bits");
+        return arg("a code width is 32, 16, 8, 4, 2, or 1 bits");
     };
     let coder = Coder::train(kind, similarity, view).map_err(internal)?;
     // pseudo-random with a fixed seed, not every n-th row: data with a period would give a sample of one kind
@@ -328,7 +328,8 @@ pub extern "C" fn dg_last_error() -> *const c_char {
 }
 
 /// An empty graph. `sample` is `rows` vectors of `dim` floats that the codes, of `code_bits` bits per
-/// dimension (8, 4, 2, or 1), and the start point are made from.
+/// dimension (32, 16, 8, 4, 2, or 1), and the start point are made from. At 32 and 16 bits a code is the row itself and only the start point
+/// (and, for dot products, the longest row) comes from the sample.
 ///
 /// # Safety
 /// `sample` holds `rows * dim` floats; `out` is a place for one pointer.

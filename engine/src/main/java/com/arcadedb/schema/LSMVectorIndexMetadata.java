@@ -105,7 +105,10 @@ public class LSMVectorIndexMetadata extends IndexMetadata {
   /** The graph the index writes and searches: JVector, or another one found on the classpath (prototype). */
   public static final String      GRAPH_JVECTOR            = "jvector";
   public String                   graphImplementation      = GRAPH_JVECTOR;
-  /** Bits per dimension of the codes a {@code diskann} graph keeps in memory: 8, 4, 2, or 1. JVector ignores it. */
+  /**
+   * Bits per dimension of what a {@code diskann} graph keeps in memory and walks: 32 (the float32 vector itself), 16 (the same as float16), or
+   * codes of 8, 4, 2, or 1 bits. JVector ignores it.
+   */
   public int                      graphCodeBits            = 8;
   /** Whether {@link #graphCodeBits} was given, and so wins over what a quantization stands for. */
   private boolean                 graphCodeBitsConfigured;
@@ -328,8 +331,8 @@ public class LSMVectorIndexMetadata extends IndexMetadata {
   }
 
   public void setGraphCodeBits(final int graphCodeBits) {
-    if (graphCodeBits != 8 && graphCodeBits != 4 && graphCodeBits != 2 && graphCodeBits != 1)
-      throw new IndexException("Invalid graphCodeBits: " + graphCodeBits + ". Supported values: 8, 4, 2, 1");
+    if (graphCodeBits != 32 && graphCodeBits != 16 && graphCodeBits != 8 && graphCodeBits != 4 && graphCodeBits != 2 && graphCodeBits != 1)
+      throw new IndexException("Invalid graphCodeBits: " + graphCodeBits + ". Supported values: 32, 16, 8, 4, 2, 1");
     this.graphCodeBits = graphCodeBits;
     this.graphCodeBitsConfigured = true;
   }

@@ -69,6 +69,7 @@ import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CompletableFuture;
@@ -339,7 +340,7 @@ class DiskAnnIndexTest {
   @Test
   void dotProductsFindTheLargestAlsoOfRowsOfDifferentLengths() {
     for (final boolean unit : new boolean[] { true, false })
-      for (final int bits : new int[] { 8, 4, 2, 1 }) {
+      for (final int bits : new int[] { 32, 16, 8, 4, 2, 1 }) {
         final Random random = new Random(7);
         final float[][] data = vectors(ROWS, 1);
         for (final float[] v : data)
@@ -542,7 +543,7 @@ class DiskAnnIndexTest {
   void theCodeWidthIsASettingOfTheIndex() throws IOException {
     final float[][] data = vectors(ROWS, 1);
     long eightBits = Long.MAX_VALUE;
-    for (final int bits : new int[] { 8, 4, 2, 1 }) {
+    for (final int bits : new int[] { 8, 32, 16, 4, 2, 1 }) {
       final List<RID> rids = new ArrayList<>();
       final Path path = directory.resolve("db" + bits);
       try (final DatabaseFactory factory = new DatabaseFactory(path.toString())) {
@@ -552,6 +553,9 @@ class DiskAnnIndexTest {
           // fewer bits, less memory than 8 (at 32 dimensions the codes of 4, 2, and 1 bits round to the same size)
           if (bits == 8)
             eightBits = stat(db, "nativeGraphBytes");
+          else if (bits > 8)
+            // 32 links and their count, 9 bytes of state and id, and 32 numbers; the start point has a slot too
+            assertThat(stat(db, "nativeGraphBytes")).isEqualTo((ROWS + 1L) * (32 * bits / 8 + 33 * 4 + 9));
           else
             assertThat(stat(db, "nativeGraphBytes")).isLessThan(eightBits);
           final float[] added = one(11);
@@ -572,7 +576,7 @@ class DiskAnnIndexTest {
 
   @Test
   void onlySphericalCodesRetrainWhenTheLiveRowsMoveFar() throws InterruptedException {
-    for (final int bits : new int[] { 4, 2, 1, 8 }) {
+    for (final int bits : new int[] { 4, 2, 1, 8, 16, 32 }) {
       final List<RID> rids = new ArrayList<>();
       final float[][] data = vectors(512, 1);
       try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("shift" + bits).toString())) {
@@ -585,7 +589,7 @@ class DiskAnnIndexTest {
               update(db, rids.get(i), still[i]);
           });
           awaitNoSaveBeside();
-          assertThat(stat(db, "nativeGraphDriftChecks")).isEqualTo(bits == 8 ? 0 : 1);
+          assertThat(stat(db, "nativeGraphDriftChecks")).isEqualTo(bits >= 8 ? 0 : 1);
           assertThat(stat(db, "nativeGraphBuilds")).isEqualTo(1);
         }
         try (final Database db = factory.open()) {
@@ -600,8 +604,8 @@ class DiskAnnIndexTest {
             }
           });
           awaitNoSaveBeside();
-          assertThat(stat(db, "nativeGraphBuilds")).as("%d bits", bits).isEqualTo(bits == 8 ? 0 : 1);
-          assertThat(stat(db, "nativeGraphRetrained")).isEqualTo(bits == 8 ? 0 : 1);
+          assertThat(stat(db, "nativeGraphBuilds")).as("%d bits", bits).isEqualTo(bits >= 8 ? 0 : 1);
+          assertThat(stat(db, "nativeGraphRetrained")).isEqualTo(bits >= 8 ? 0 : 1);
           assertThat(search(db, moved[17])).contains(rids.get(17));
         }
         try (final Database db = factory.open()) {
@@ -745,7 +749,8 @@ class DiskAnnIndexTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = { "COSINE 8", "COSINE 1", "EUCLIDEAN 8", "EUCLIDEAN 2", "DOT_PRODUCT 8", "DOT_PRODUCT 2" })
+  @ValueSource(strings = { "COSINE 32", "COSINE 16", "COSINE 8", "COSINE 1", "EUCLIDEAN 32", "EUCLIDEAN 16", "EUCLIDEAN 8",
+      "EUCLIDEAN 2", "DOT_PRODUCT 32", "DOT_PRODUCT 16", "DOT_PRODUCT 8", "DOT_PRODUCT 2" })
   void withNoRescoringTheCodesRankAndNoStoredVectorIsRead(final String setting) {
     final String similarity = setting.split(" ")[0];
     final int bits = Integer.parseInt(setting.split(" ")[1]);
@@ -778,7 +783,8 @@ class DiskAnnIndexTest {
           if (exact.containsKey(p.getFirst())) {
             compared++;
             assertThat(p.getSecond()).isCloseTo(exact.get(p.getFirst()),
-                within((float) ((bits == 8 ? 0.05 : 0.8) * Math.max(0.3, Math.abs(exact.get(p.getFirst()))))));
+                within((float) ((bits == 32 ? 1e-4 : bits == 16 ? 3e-3 : bits == 8 ? 0.05 : 0.8)
+                    * Math.max(0.3, Math.abs(exact.get(p.getFirst()))))));
           }
         assertThat(compared).isPositive();
 
@@ -934,12 +940,97 @@ class DiskAnnIndexTest {
   }
 
   @Test
-  void aCodeWidthThatIsNotOneOfTheFourIsRefused() {
-    final List<RID> rids = new ArrayList<>();
-    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString())) {
-      assertThatThrownBy(() -> create(factory, vectors(100, 1), rids, NATIVE + ", \"graphCodeBits\": 3"))
-          .hasStackTraceContaining("graphCodeBits");
+  void aCodeWidthThatIsNotOneOfTheSixIsRefused() {
+    for (final int bits : new int[] { 3, 24, 64 }) {
+      final List<RID> rids = new ArrayList<>();
+      try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db" + bits).toString())) {
+        assertThatThrownBy(() -> create(factory, vectors(100, 1), rids, NATIVE + ", \"graphCodeBits\": " + bits))
+            .hasStackTraceContaining("graphCodeBits");
+      }
     }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = { "COSINE 32", "COSINE 16", "EUCLIDEAN 32", "EUCLIDEAN 16" })
+  void aGraphOfTheVectorsThemselvesStaysRightThroughChangesReopenAndRebuild(final String setting) throws IOException {
+    final String similarity = setting.split(" ")[0];
+    final int bits = Integer.parseInt(setting.split(" ")[1]);
+    final boolean cosine = similarity.equals("COSINE");
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    // no rescoring: what is found and its order is the graph's own
+    final String options = NATIVE + ", \"graphCodeBits\": " + bits + ", \"graphRerankFactor\": 0";
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString())) {
+      try (final Database db = create(factory, data, rids, similarity, options)) {
+        checkExact(db, cosine);
+        final float[][] added = vectors(100, 21);
+        db.transaction(() -> {
+          for (final float[] v : added)
+            db.newDocument("Doc").set("vector", v).save();
+          for (int i = 0; i < 300; i++)
+            delete(db, rids.get(i));
+          for (int i = 300; i < 500; i++)
+            update(db, rids.get(i), one(1000 + i));
+        });
+        assertThat(search(db, added[3])).doesNotContain(rids.get(0));
+        checkExact(db, cosine);
+      }
+      try (final Database db = factory.open()) {
+        assertThat(index(db).getMetadata().graphCodeBits).isEqualTo(bits);
+        checkExact(db, cosine);
+        assertThat(stat(db, "nativeGraphLoads")).isEqualTo(1);
+        assertThat(stat(db, "nativeGraphBuilds")).isZero();
+        db.command("sql", "REBUILD INDEX `Doc[vector]`");
+        assertThat(index(db).getMetadata().graphCodeBits).isEqualTo(bits);
+        checkExact(db, cosine);
+        assertThat(reader(db).nativeWalk().live()).isEqualTo(ROWS - 200);
+        assertThat(stat(db, "nativeGraphRetrained")).isZero();
+        assertThat(stat(db, "nativeGraphStoredVectorReads")).isZero();
+        // rescoring for one query reads the stored vectors and gives the exact distances
+        final float[] query = one(77);
+        final List<Pair<RID, Float>> again = index(db).findNeighborsFromVectorApproximate(query, 10, 100, 3);
+        assertThat(stat(db, "nativeGraphStoredVectorReads")).isEqualTo(30);
+        final Map<RID, float[]> stored = stored(db);
+        for (final Pair<RID, Float> p : again)
+          assertThat((double) p.getSecond()).isCloseTo(apart(cosine, query, stored.get(p.getFirst())), within(1e-4));
+      }
+    }
+  }
+
+  /** recall@10 of the graph alone against every row compared, with and without a filter. */
+  private static void checkExact(final Database db, final boolean cosine) {
+    final Map<RID, float[]> stored = stored(db);
+    final Set<RID> members = new HashSet<>();
+    int n = 0;
+    for (final RID rid : stored.keySet())
+      if (n++ % 3 == 0)
+        members.add(rid);
+    for (final Set<RID> filter : Arrays.asList(null, members)) {
+      int hits = 0;
+      for (final float[] query : vectors(40, 2)) {
+        final Set<RID> exact = stored.entrySet().stream().filter(e -> filter == null || filter.contains(e.getKey()))
+            .sorted(Comparator.comparingDouble(e -> apart(cosine, query, e.getValue()))).limit(10).map(Map.Entry::getKey)
+            .collect(Collectors.toSet());
+        final List<Pair<RID, Float>> found = filter == null ? index(db).findNeighborsFromVector(query, 10, 100) :
+            index(db).findNeighborsFromVector(query, 10, 100, filter);
+        assertThat(found).hasSize(10).isSortedAccordingTo(Comparator.comparing(Pair::getSecond));
+        assertThat(found).extracting(Pair::getFirst).doesNotHaveDuplicates().allMatch(stored::containsKey);
+        if (filter != null)
+          assertThat(found).extracting(Pair::getFirst).allMatch(filter::contains);
+        hits += (int) found.stream().filter(p -> exact.contains(p.getFirst())).count();
+      }
+      assertThat(hits / 400.0).as(filter == null ? "all rows" : "filtered").isGreaterThanOrEqualTo(0.97);
+    }
+  }
+
+  /** The distance the database reports. */
+  private static double apart(final boolean cosine, final float[] a, final float[] b) {
+    if (cosine)
+      return cosineDistance(a, b);
+    double sum = 0;
+    for (int i = 0; i < a.length; i++)
+      sum += (double) (a[i] - b[i]) * (a[i] - b[i]);
+    return sum;
   }
 
   @Test
