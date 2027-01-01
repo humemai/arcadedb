@@ -488,7 +488,7 @@ public final class AlterTablePlan {
     });
     // a subtype shows the columns of its supertypes before the added ones of its own, so a column added here would move those, and
     // change what an INSERT without a column list writes. A table of CREATE TABLE keeps the order of its declaration
-    if (!added.isEmpty() && !type.getSubTypes().isEmpty() && (!made || hasAddedColumns(type)))
+    if (!added.isEmpty() && !type.getSubTypes().isEmpty() && (!made || hasAddedColumns(type, new HashSet<>())))
       throw refused("ADD COLUMN on a table with subtypes, which would move the columns of a subtype,", statement.position(),
           "Add the column to the subtypes that need it, or write CREATE PROPERTY in the sql language");
     for (final CreateTablePlan.Spec spec : added.values())
@@ -994,6 +994,12 @@ public final class AlterTablePlan {
     if (name.startsWith("@") || Column.RID.equals(name))
       throw refused("A column named " + name + " added to a table", column.position(), "Give the column another name");
     final Column existing = table.findColumn(CreateTablePlan.identifier(column.name()));
+    // the catalog would show a property "ID" in the place of the record id, which queries read as id
+    final Column recordId = table.findColumn(Identifier.unquoted(Column.ID));
+    if (!Column.ID.equals(name) && Column.ID.equalsIgnoreCase(name) && recordId != null && recordId.kind() == Column.Kind.IDENTITY
+        && !recordId.isHidden())
+      throw refused("A column named " + name + ", which would take the place of the record id,", column.position(),
+          "Give the column another name");
     // the record id of a type that CREATE TABLE did not make is the column id, which is there already (fork issue #1097)
     if (added.containsKey(name) || table.documentType().getPolymorphicPropertyIfExists(name) != null
         || existing != null && (existing.kind() != Column.Kind.IDENTITY || !existing.isHidden())) {
@@ -1146,9 +1152,10 @@ public final class AlterTablePlan {
   }
 
   /** Whether ADD COLUMN gave a column to a subtype of the type, at any depth. */
-  private static boolean hasAddedColumns(final DocumentType type) {
+  private static boolean hasAddedColumns(final DocumentType type, final Set<DocumentType> visited) {
     for (final DocumentType child : type.getSubTypes())
-      if (child.getCustomValue(TableDefinition.ADDED_KEY) != null || hasAddedColumns(child))
+      // a diamond reaches a child through every path
+      if (visited.add(child) && (child.getCustomValue(TableDefinition.ADDED_KEY) != null || hasAddedColumns(child, visited)))
         return true;
     return false;
   }
@@ -1286,7 +1293,9 @@ public final class AlterTablePlan {
     }
 
     final String definitionKey = TableDefinition.keyOf(type);
-    setCustomValue(typeName, definitionKey, changed(table.name(), definition, added, defaults).toJson());
+    // a type without a definition says by the presence of one that it got a column, so a skipped ADD COLUMN writes none
+    if (TableDefinition.of(type) != null || !added.isEmpty())
+      setCustomValue(typeName, definitionKey, changed(table.name(), definition, added, defaults).toJson());
 
     for (final Map.Entry<String, Boolean> each : notNull.entrySet())
       setNotNull(typeName, each.getKey(), each.getValue());
@@ -1874,6 +1883,10 @@ public final class AlterTablePlan {
       if (action instanceof AlterTableStatement.SetNotNull set && !set.notNull())
         released.add(set.column().value());
     final Set<String> taken = constraintNames(type, released);
+    // the record id, and the ends of an edge, have a NOT NULL that no type declares
+    for (final NotNullConstraints.NotNull shown : NotNullConstraints.of(table))
+      if (!released.contains(shown.column()))
+        taken.add(shown.name());
     final List<String> names = new ArrayList<>(keptNotNullNames(type));
     final JSONObject columns = notNullColumns(type);
     given.forEach((name, of) -> {

@@ -130,6 +130,37 @@ class PostgreSQLAddColumnOnOtherTypeTest extends TestHelper {
   }
 
   @Test
+  void aColumnThatWouldTakeThePlaceOfTheRecordIdIsRefused() {
+    movie();
+
+    for (final String statement : List.of("ALTER TABLE movie ADD COLUMN \"ID\" int",
+        "ALTER TABLE movie ADD COLUMN IF NOT EXISTS \"Id\" int"))
+      assertThatThrownBy(() -> run(statement)).isInstanceOf(PostgreSQLFeatureNotSupportedException.class)
+          .hasMessageContaining("record id");
+    assertThat(database.getSchema().getType("movie").getPropertyNames()).isEmpty();
+  }
+
+  @Test
+  void aSkippedColumnWritesNothing() {
+    run("CREATE TABLE parent (k int)");
+    database.command("sql", "CREATE VERTEX TYPE child EXTENDS parent").close();
+    run("ALTER TABLE child ADD COLUMN IF NOT EXISTS k int");
+
+    assertThat(database.getSchema().getType("child").getCustomValue("postgresql_columns")).isNull();
+    run("ALTER TABLE parent ADD COLUMN b int");
+    assertThat(database.getSchema().getType("parent").getPropertyIfExists("b")).isNotNull();
+  }
+
+  @Test
+  void aNotNullCannotTakeTheNameOfTheRecordIdConstraint() {
+    database.command("sql", "CREATE VERTEX TYPE movie").close();
+
+    assertThatThrownBy(() -> run("ALTER TABLE movie ADD COLUMN title text CONSTRAINT movie_id_not_null NOT NULL"))
+        .hasMessageContaining("movie_id_not_null").hasMessageContaining("already exists");
+    assertThat(database.getSchema().getType("movie").getPropertyIfExists("title")).isNull();
+  }
+
+  @Test
   void theOtherChangesAreStillRefused() {
     movie();
     run("ALTER TABLE movie ADD COLUMN year int");
