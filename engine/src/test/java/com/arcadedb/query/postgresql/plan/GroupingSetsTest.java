@@ -74,6 +74,19 @@ class GroupingSetsTest extends TestHelper {
         e -> assertThat(e.getSqlState()).as(sql + ": " + e.getMessage()).isEqualTo(sqlState));
   }
 
+  /** Fork issue #1089: a * is many columns, so a position at or after one is refused and never read as an item of the list. */
+  @Test
+  void aPositionAtOrAfterAStarIsRefused() {
+    run("CREATE TABLE t (a text, b text)");
+    run("INSERT INTO t VALUES ('x', 'p'), ('x', 'q')");
+    for (final String sql : new String[] { "SELECT t.*, a AS copy, count(*) FROM t GROUP BY GROUPING SETS ((2), (a, b))",
+        "SELECT t.*, count(*) FROM t GROUP BY 1, 2", "SELECT *, count(*) FROM t GROUP BY ROLLUP (1)",
+        "SELECT t.*, count(*) FROM t GROUP BY 4" })
+      assertThatThrownBy(() -> run(sql)).as(sql).hasMessageContaining("GROUP BY a position at or after a * item is not supported");
+    assertThat(run("SELECT a AS first, t.*, count(*) FROM t GROUP BY 1, a, b")).containsExactlyInAnyOrder(
+        List.of("x", "x", "p", "1"), List.of("x", "x", "q", "1"));
+  }
+
   @Test
   void groupingOfWhatIsNotGrouped() {
     fails("SELECT grouping(region) FROM sales GROUP BY product", "42803");
