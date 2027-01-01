@@ -24,9 +24,11 @@ import com.arcadedb.schema.DocumentType;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -97,6 +99,9 @@ public final class DeclaredIndexes {
     }
   }
 
+  private static final String DROPPED  = "dropped";
+  private static final String REPLACED = "replaced";
+
   private DeclaredIndexes() {
   }
 
@@ -110,6 +115,9 @@ public final class DeclaredIndexes {
       final JSONObject json = new JSONObject(value.toString());
       for (final String name : json.keySet()) {
         final JSONObject entry = json.getJSONObject(name);
+        // a DROP INDEX of a transaction block is yet to drop it
+        if (isHidden(entry))
+          continue;
         final JSONArray array = entry.getJSONArray("columns");
         final List<String> columns = new ArrayList<>(array.length());
         for (int i = 0; i < array.length(); i++)
@@ -162,10 +170,73 @@ public final class DeclaredIndexes {
     write(type, indexes);
   }
 
-  /** Keeps exactly these names on the type, those of an index that is not there yet too. */
+  /**
+   * Hides the name until the drop of the token is concluded (fork issue #1056). The entry stays where it is, so a take-back writes
+   * nothing, the order of the names stays, and after a restart of the server the name is there again.
+   */
+  public static void hide(final DocumentType type, final String name, final String token) {
+    final JSONObject json = stored(type);
+    json.getJSONObject(name).put(DROPPED, token);
+    type.setCustomValue(CUSTOM_KEY, json.toString());
+  }
+
+  /** Takes off what the drop of the token hid, at its commit. */
+  public static void purge(final DocumentType type, final String token) {
+    final JSONObject json = stored(type);
+    final JSONObject left = new JSONObject();
+    for (final String name : json.keySet()) {
+      final JSONObject entry = purged(json.getJSONObject(name), token);
+      if (entry != null)
+        left.put(name, entry);
+    }
+    type.setCustomValue(CUSTOM_KEY, left.toString());
+  }
+
+  // REPLACED holds a dropped declaration of the same name that the block may still bring back
+  private static JSONObject purged(final JSONObject entry, final String token) {
+    if (token.equals(entry.getString(DROPPED, null)))
+      return null;
+    if (entry.has(REPLACED)) {
+      final JSONObject older = purged(entry.getJSONObject(REPLACED), token);
+      if (older == null)
+        entry.remove(REPLACED);
+      else
+        entry.put(REPLACED, older);
+    }
+    return entry;
+  }
+
+  private static boolean isHidden(final JSONObject entry) {
+    return entry.has(DROPPED) && DroppedIndexes.isPendingName(entry.getString(DROPPED));
+  }
+
+  private static JSONObject stored(final DocumentType type) {
+    final Object value = type.getCustomValue(CUSTOM_KEY);
+    if (value != null)
+      try {
+        return new JSONObject(value.toString());
+      } catch (final RuntimeException e) {
+        // someone changed the value by hand, see of(): it is written anew
+      }
+    return new JSONObject();
+  }
+
+  /**
+   * Keeps exactly these names on the type, those of an index that is not there yet too, and beside them the hidden ones, see
+   * {@link #hide}.
+   */
   public static void write(final DocumentType type, final Map<String, Index> indexes) {
     final JSONObject json = new JSONObject();
+    final JSONObject before = stored(type);
+    final Deque<String> hidden = new ArrayDeque<>();
+    for (final String name : before.keySet())
+      if (!indexes.containsKey(name) && (isHidden(before.getJSONObject(name)) || before.getJSONObject(name).has(REPLACED)))
+        hidden.add(name);
     for (final Map.Entry<String, Index> entry : indexes.entrySet()) {
+      // a hidden name keeps its place
+      if (before.has(entry.getKey()))
+        while (!hidden.isEmpty() && precedes(before, hidden.peek(), entry.getKey()))
+          keepHidden(json, before, hidden.poll());
       final JSONArray columns = new JSONArray();
       for (final String column : entry.getValue().columns())
         columns.put(column);
@@ -184,8 +255,32 @@ public final class DeclaredIndexes {
         object.put("predicate", entry.getValue().predicate());
       if (entry.getValue().method() != null)
         object.put("method", entry.getValue().method());
+      if (before.has(entry.getKey())) {
+        final JSONObject was = before.getJSONObject(entry.getKey());
+        final JSONObject replaced = isHidden(was) ? was : was.has(REPLACED) ? was.getJSONObject(REPLACED) : null;
+        if (replaced != null && isHidden(replaced))
+          object.put(REPLACED, replaced);
+      }
       json.put(entry.getKey(), object);
     }
+    while (!hidden.isEmpty())
+      keepHidden(json, before, hidden.poll());
     type.setCustomValue(CUSTOM_KEY, json.toString());
+  }
+
+  private static boolean precedes(final JSONObject json, final String first, final String second) {
+    for (final String name : json.keySet())
+      if (name.equals(first) || name.equals(second))
+        return name.equals(first);
+    return false;
+  }
+
+  /** A hidden entry stays; a name that was removed gives way to the hidden one it replaced. */
+  private static void keepHidden(final JSONObject json, final JSONObject before, final String name) {
+    final JSONObject was = before.getJSONObject(name);
+    if (isHidden(was))
+      json.put(name, was);
+    else if (isHidden(was.getJSONObject(REPLACED)))
+      json.put(name, was.getJSONObject(REPLACED));
   }
 }

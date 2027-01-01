@@ -40,6 +40,7 @@ import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.ast.SelectItem;
 import com.arcadedb.query.postgresql.ast.SelectStatement;
 import com.arcadedb.query.postgresql.ast.SourcePosition;
+import com.arcadedb.query.postgresql.catalog.DroppedIndexes;
 import com.arcadedb.query.postgresql.catalog.NotValidConstraints;
 import com.arcadedb.query.postgresql.catalog.ClockDefault;
 import com.arcadedb.query.postgresql.catalog.Column;
@@ -817,6 +818,9 @@ public final class AlterTablePlan {
         throw refused("ALTER COLUMN TYPE of a column with a vector or full-text index", statement.position(),
             "Drop the index first, and create it again after the change");
       requireWaitForIndexBuild("ALTER COLUMN TYPE of an indexed column");
+      if (DroppedIndexes.hides((TypeIndex) database.getSchema().getIndexByName(index.name())))
+        throw refused("ALTER COLUMN TYPE of a column of an index that this transaction block dropped", statement.position(),
+            "COMMIT the DROP INDEX first");
       drop(typeName, index);
     }
 
@@ -1626,6 +1630,11 @@ public final class AlterTablePlan {
             + " not declare,", statement.position(),
             "Remove the property first, in the sql language: {sql}UPDATE `" + typeName + "` REMOVE `" + to + "`");
 
+    // the index would be made again, and the commit of the block drops the one that was there
+    if (DroppedIndexes.isPending(type, index -> index.getPropertyNames().contains(from)))
+      throw refused("RENAME COLUMN of a column of an index that this transaction block dropped", statement.position(),
+          "COMMIT the DROP INDEX first");
+
     final TableDefinition definition = TableDefinition.of(type);
     // the checks and keys that name the column are taken off while the rows change, and put back under the new name
     final List<CheckConstraint> checks = checks(type);
@@ -1839,9 +1848,20 @@ public final class AlterTablePlan {
   }
 
   private void drop(final String typeName, final IndexSnapshot index) {
+    takeOverDropped(typeName, (TypeIndex) database.getSchema().getIndexByName(index.name()));
     database.getSchema().dropIndex(index.name());
     indexDropped = true;
     undo.push(() -> index.create(database.getSchema(), typeName));
+  }
+
+  /**
+   * For an index that a {@code DROP INDEX} of the block is yet to drop, ahead of dropping it: the commit leaves it to
+   * this statement. Noted before the other take-backs of it, so that it marks the index again after they have built it.
+   */
+  private void takeOverDropped(final String typeName, final TypeIndex index) {
+    final DroppedIndexes.Mark mark = DroppedIndexes.takeOver(database, index);
+    if (mark != null)
+      undo.push(() -> mark.putBack(database.getSchema().getType(typeName)));
   }
 
   /**
@@ -2411,6 +2431,9 @@ public final class AlterTablePlan {
     final String[] columns = properties.toArray(new String[0]);
     final TypeIndex existing = CreateIndexPlan.treeIndexOf(type, columns);
     if (existing != null) {
+      // a key that takes the place of an index that the block dropped makes its own
+      if (existing.getTypeName().equals(typeName))
+        takeOverDropped(typeName, existing);
       if (existing.isUnique())
         return;
       if (!existing.getTypeName().equals(typeName))

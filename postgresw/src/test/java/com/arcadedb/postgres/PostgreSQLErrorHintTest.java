@@ -168,7 +168,7 @@ class PostgreSQLErrorHintTest extends PostgreSQLSessionAgainstPostgresTestBase {
         try (final Connection own = arcade.connect(simple)) {
           assertThat(answer(own, "CREATE TABLE t" + simple + " (a int)")).doesNotStartWith("error");
           own.setAutoCommit(false);
-          final String create = "CREATE INDEX idx" + simple + " ON t" + simple + " (a)";
+          final String create = "CREATE UNIQUE INDEX idx" + simple + " ON t" + simple + " (a)";
           assertThat(answer(own, create)).doesNotStartWith("error");
           final ServerErrorMessage drop = error(own, "DROP INDEX idx" + simple);
           assertThat(drop).isNotNull();

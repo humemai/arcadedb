@@ -33,8 +33,9 @@ import static org.assertj.core.api.Assertions.assertThat;
  * A schema change of the {@code postgresql} language that further statements of its run follow (fork issue #335), against
  * PostgreSQL 18. PostgreSQL runs the messages before one {@code Sync} as one transaction (a JDBC statement string with several
  * statements, a JDBC batch, a psycopg pipeline), so the failure of a later statement takes a {@code DROP} back. The language
- * sets a dropped table aside until the run ends, so the failure brings it back (fork issue #339); it cannot bring back an index,
- * so it refuses such a {@code DROP INDEX} before it drops anything. What {@code ALTER TABLE} changes is taken back.
+ * sets a dropped table aside until the run ends, so the failure brings it back (fork issue #339), and drops an index that is not
+ * unique only when the run ends (fork issue #1056); it refuses such a {@code DROP INDEX} of a unique one before it drops anything.
+ * What {@code ALTER TABLE} changes is taken back.
  */
 class PostgreSQLDropInRunTest extends PostgreSQLSideBySideTestBase {
 
@@ -137,6 +138,10 @@ class PostgreSQLDropInRunTest extends PostgreSQLSideBySideTestBase {
           assertThat(state(simple, "DROP TABLE whole; " + FAILS)).isEqualTo("42703");
           refused(simple, "DROP INDEX whole_v; " + FAILS, "DROP INDEX");
           unchanged(postgres, arcade, "whole");
+          // an index that is not unique waits for the end of the message, whose failure keeps it (fork issue #1056)
+          both(postgres, arcade, "CREATE INDEX whole_id_v ON whole (id, v)");
+          assertThat(state(simple, "DROP INDEX whole_id_v; " + FAILS)).isEqualTo("42703");
+          both(postgres, arcade, "DROP INDEX whole_id_v");
           both(postgres, simple, "DROP TABLE whole");
         }
 

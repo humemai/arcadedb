@@ -31,6 +31,7 @@ import com.arcadedb.query.postgresql.ast.DropStatement;
 import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.catalog.Comments;
 import com.arcadedb.query.postgresql.catalog.DeclaredIndexes;
+import com.arcadedb.query.postgresql.catalog.DroppedIndexes;
 import com.arcadedb.query.postgresql.catalog.EdgeEndpoints;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Sequences;
@@ -72,14 +73,22 @@ import java.util.Set;
  * index of a primary key or a unique constraint is {@code 2BP01}, as is a unique index that a foreign key needs. An index of the
  * engine that serves another name, or the referring columns of a foreign key, stays; only the name goes.
  * <p>
- * The schema of the engine is not transactional and a rollback could not bring rows back, so the caller refuses both statements in
- * a transaction block, and a statement that would drop something while others follow it in a run (fork issue #335). In a message
- * of several statements, or the messages before one {@code Sync}, a table is set aside instead (fork issue #339): renamed to a
- * hidden name, for the caller to drop when the message succeeds or to give its name back when it fails.
+ * The schema of the engine is not transactional and a rollback could not bring rows back, so in a transaction block, a message of
+ * several statements, or the messages before one {@code Sync}, nothing is dropped at once (fork issues #339 and #1056). A table is
+ * renamed to a hidden name, and an index loses its name and stays as it is; the caller drops them when the transaction commits, or
+ * gives the names back when it does not. A unique index is not dropped there, as it would have to enforce its keys until then.
  */
 public final class DropPlan {
   /** One foreign key between columns that stands in the way of a drop: the type that declares it, and the key. */
   private record Dependency(DocumentType declaring, ForeignKey key) {
+  }
+
+  /** What is left of a drop for the commit, which holds the indexes of the table until it is done. */
+  public record Finish(DocumentType table, Runnable work) implements Runnable {
+    @Override
+    public void run() {
+      work.run();
+    }
   }
 
   /** One name that {@code DROP INDEX} drops: the type of the index, and whether {@code CREATE INDEX} gave the name. */
@@ -97,8 +106,9 @@ public final class DropPlan {
   /**
    * @param followed whether more statements follow in a transaction that a server opened (fork issue #335): a statement that
    *                 would drop something is then refused, after every check, and before anything changes
-   * @param aside    whether {@code DROP TABLE} runs in a message that the server ends (fork issue #339): the tables are then set
-   *                 aside, see {@link #setAside()}, and a table that a key or a link involves is refused
+   * @param aside    whether the statement runs in a transaction that goes on (fork issues #339 and #1056): tables are then set
+   *                 aside, see {@link #setAside()}, and a table that a key or a link involves is refused; indexes are dropped at
+   *                 the commit, see {@link #finish()}
    */
   public DropPlan(final Database database, final RelationalCatalog catalog, final DropStatement statement, final boolean followed,
       final boolean aside) {
@@ -113,6 +123,24 @@ public final class DropPlan {
   private final List<Views> cascadedViews = new ArrayList<>();
   /** The views that the statement dropped, for a transaction block that is rolled back to make them again. */
   private final List<Views> droppedViews = new ArrayList<>();
+
+  /** What takes back a {@code DROP INDEX} that is set aside, and what is left of it for the commit. */
+  private final List<Runnable> takeBack = new ArrayList<>();
+  private final List<Finish>   finish   = new ArrayList<>();
+  private       DocumentType   indexedTable;
+
+  public List<Runnable> takeBack() {
+    return takeBack;
+  }
+
+  public List<Finish> finish() {
+    return finish;
+  }
+
+  /** The table of the indexes that are set aside, {@code null} when there are none or they are of several tables. */
+  public DocumentType indexedTable() {
+    return indexedTable;
+  }
 
   /**
    * The tables that the statement set aside, hidden name to name, in the order it named them; after a failure of the statement the
@@ -449,6 +477,8 @@ public final class DropPlan {
       final Found index = findIndex(name);
       final Table keyed = index == null || index.declared() == null ? tableWithKey(name) : null;
       if (keyed != null) {
+        if (aside)
+          refuseUnique();
         if (dependedOn == null)
           dependedOn = keyIndex(name, keyed.name(), keyed.documentType());
         continue;
@@ -485,7 +515,7 @@ public final class DropPlan {
     final Map<DocumentType, Set<String>> names = new LinkedHashMap<>();
     for (final Found each : found)
       names.computeIfAbsent(each.type(), type -> new LinkedHashSet<>()).add(each.name());
-    final List<String> engine = new ArrayList<>();
+    final Map<String, TypeIndex> engine = new LinkedHashMap<>();
     final List<Dependency> keys = new ArrayList<>();
     for (final Found each : found) {
       final DocumentType type = each.type();
@@ -494,8 +524,10 @@ public final class DropPlan {
         index = type.getAllIndexes(false).stream().filter(one -> one.getName().equals(each.name())).findFirst().orElse(null);
       else
         index = backingIndex(type, each.declared());
+      if (aside && (index != null && index.isUnique() || each.declared() != null && each.declared().unique()))
+        refuseUnique();
       // an index that a supertype passes down stays with it: only the name goes
-      if (index == null || !index.getTypeName().equals(type.getName()) || engine.contains(index.getName()))
+      if (index == null || !index.getTypeName().equals(type.getName()) || engine.containsKey(index.getName()))
         continue;
       final List<String> properties = index.getPropertyNames();
       final TableDefinition definition = TableDefinition.of(type);
@@ -531,8 +563,10 @@ public final class DropPlan {
                 + ". Hint: Use DROP ... CASCADE to drop the dependent objects too.");
           keys.add(dependency);
         }
-      engine.add(index.getName());
+      engine.put(index.getName(), index);
     }
+    if (aside)
+      return setIndexesAside(found, names, engine.values());
     requireNothingFollows();
 
     final Deque<Runnable> undo = new ArrayDeque<>();
@@ -546,7 +580,7 @@ public final class DropPlan {
         DeclaredIndexes.remove(each.getKey(), each.getValue());
         undo.push(() -> each.getKey().setCustomValue(DeclaredIndexes.CUSTOM_KEY, before));
       }
-      for (final String index : engine)
+      for (final String index : engine.keySet())
         database.getSchema().dropIndex(index);
       done = true;
     } finally {
@@ -557,6 +591,84 @@ public final class DropPlan {
         });
     }
     return answer("DROP INDEX " + String.join(", ", found.stream().map(Found::name).toList()));
+  }
+
+  /**
+   * {@code DROP INDEX} in a transaction block (fork issue #1056): the names go now, and the indexes of the engine when the block
+   * commits. A rollback has nothing to build. None of the indexes is unique.
+   */
+  private PostgreSQLResultSet setIndexesAside(final List<Found> found, final Map<DocumentType, Set<String>> names,
+      final Collection<TypeIndex> engine) {
+    // a leader change can reload the schema, which replaces the types that the commit and the rollback look at
+    if (database.getSchema().getEmbedded().isReplicatedNode())
+      throw refused("DROP INDEX in a transaction block on a high availability cluster",
+          "Send the DROP on its own, in autocommit, on the leader");
+
+    boolean done = false;
+    try {
+      final Database committed = database;
+      for (final Map.Entry<DocumentType, Set<String>> each : names.entrySet()) {
+        final DocumentType type = each.getKey();
+        final Map<String, DeclaredIndexes.Index> declared = DeclaredIndexes.of(type);
+        for (final String name : each.getValue()) {
+          // others find the name free, and may not take it before this block has ended
+          PostgreSQLQueryEngine.holdName(database, name);
+          PostgreSQLQueryEngine.holdPendingIndex(database, type, name);
+          if (!declared.containsKey(name))
+            continue;
+          final DroppedIndexes.Mark mark = DroppedIndexes.name(database);
+          takeBack.add(mark);
+          DeclaredIndexes.hide(type, name, mark.token());
+          finish.add(new Finish(type, () -> dropName(committed, type, mark)));
+        }
+      }
+      // the instances that were checked: one that another caller makes under the same name is not dropped
+      for (final TypeIndex index : engine) {
+        final DroppedIndexes.Mark mark = DroppedIndexes.index(database, index);
+        takeBack.add(mark);
+        finish.add(new Finish(index.getDocumentType(), () -> dropPending(committed, mark)));
+      }
+      if (names.size() == 1)
+        indexedTable = names.keySet().iterator().next();
+      done = true;
+    } finally {
+      if (!done)
+        StatementGuard.unstopped(() -> takeBack.reversed().forEach(Runnable::run));
+    }
+    return answer("DROP INDEX " + String.join(", ", found.stream().map(Found::name).toList()));
+  }
+
+  /** After the commit: takes the name off its type, unless the type has gone. */
+  private static void dropName(final Database database, final DocumentType type, final DroppedIndexes.Mark mark) {
+    ((DatabaseInternal) database).executeInWriteLock(() -> {
+      if (database.getSchema().existsType(type.getName()) && database.getSchema().getType(type.getName()) == type)
+        DeclaredIndexes.purge(type, mark.token());
+      mark.run();
+      return null;
+    });
+  }
+
+  /** After the commit: drops the very index that was marked, if it is still there and nothing that was made since needs it. */
+  private static void dropPending(final Database database, final DroppedIndexes.Mark mark) {
+    ((DatabaseInternal) database).executeInWriteLock(() -> {
+      final TypeIndex index = mark.index();
+      if (index != null) {
+        final DocumentType type = index.getDocumentType();
+        // the table may have gone, with its indexes, and another caller may have dropped the index and made one like it
+        if (database.getSchema().existsType(type.getName()) && database.getSchema().getType(type.getName()) == type
+            && type.getMaintainedIndexes(false).stream().anyMatch(each -> each == index) && !isNeeded(type, index))
+          database.getSchema().dropIndex(index.getName());
+      }
+      mark.run();
+      return null;
+    });
+  }
+
+  private static boolean isNeeded(final DocumentType type, final TypeIndex index) {
+    final List<String> properties = index.getPropertyNames();
+    return DeclaredIndexes.of(type).values().stream()
+        .anyMatch(declared -> declared.engine() && !declared.partial() && declared.columns().equals(properties))
+        || declaredKeys(type).stream().anyMatch(key -> Set.copyOf(key.columns()).equals(Set.copyOf(properties)));
   }
 
   private static TypeIndex backingIndex(final DocumentType type, final DeclaredIndexes.Index declared) {
@@ -577,7 +689,7 @@ public final class DropPlan {
     }
     for (final Table table : catalog.tables())
       for (final TypeIndex index : table.documentType().getAllIndexes(false))
-        if (index.getName().equals(name))
+        if (index.getName().equals(name) && !DroppedIndexes.hides(index))
           return new Found(table.documentType(), name, null);
     return null;
   }
@@ -614,6 +726,13 @@ public final class DropPlan {
   }
 
   // ------------------------------------------------------------------------------------------------ the schema
+
+  /** In a transaction that goes on, with the messages and hints that any {@code DROP INDEX} had there (fork issue #1056). */
+  private void refuseUnique() {
+    requireNothingFollows();
+    throw new PostgreSQLFeatureNotSupportedException("DROP INDEX of a unique index inside a transaction block is not supported by"
+        + " the postgresql language (" + statement.position() + ")");
+  }
 
   /** What a statement dropped is gone at once, so none is dropped while a later statement can still fail the transaction. */
   private void requireNothingFollows() {
