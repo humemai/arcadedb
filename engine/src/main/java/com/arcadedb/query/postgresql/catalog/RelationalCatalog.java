@@ -25,6 +25,7 @@ import com.arcadedb.query.postgresql.PostgreSQLError;
 import com.arcadedb.query.postgresql.PostgreSQLUndefinedSchemaException;
 import com.arcadedb.query.postgresql.PostgreSQLUndefinedTableException;
 import com.arcadedb.query.postgresql.plan.CheckClause;
+import com.arcadedb.query.postgresql.plan.NotNullConstraints;
 import com.arcadedb.schema.GeneratedColumn;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
@@ -178,10 +179,13 @@ public final class RelationalCatalog {
     // an edge table refers to
     final Set<String> referenced = new HashSet<>();
     final Set<String> referencedByKey = new HashSet<>();
+    // the tables that only an inferred foreign key refers to list their record id too, and no statement binds it otherwise
+    final Set<String> inferred = new HashSet<>();
     final Map<String, List<End>> ends = new HashMap<>();
     for (final Draft draft : drafts.values()) {
       if (draft.kind == Table.Kind.EDGE) {
-        final List<End> pair = List.of(end(draft, Column.Kind.SOURCE, drafts, read), end(draft, Column.Kind.TARGET, drafts, read));
+        final List<End> pair = List.of(end(draft, Column.Kind.SOURCE, drafts, schema, read),
+            end(draft, Column.Kind.TARGET, drafts, schema, read));
         ends.put(draft.name, pair);
         for (final End end : pair)
           if (end.key() != null)
@@ -189,7 +193,7 @@ public final class RelationalCatalog {
           else if (end.table() != null)
             referenced.add(end.table());
           else if (end.connected() != null)
-            referenced.add(end.connected().table());
+            inferred.add(end.connected().table());
       }
       for (final String linkedType : draft.linkTargets.values()) {
         final DocumentType target = schema.getTypeOrNull(linkedType);
@@ -200,7 +204,7 @@ public final class RelationalCatalog {
 
     final List<Table> tables = new ArrayList<>(drafts.size());
     for (final Draft draft : drafts.values())
-      tables.add(table(draft, schema, drafts, referenced.contains(draft.name), ends.get(draft.name),
+      tables.add(table(draft, schema, drafts, referenced.contains(draft.name), inferred.contains(draft.name), ends.get(draft.name),
           referencedByKey.stream().anyMatch(draft.type::instanceOf)));
     final RelationalCatalog catalog = new RelationalCatalog(database.getName(), database, tables, Views.all(database), enums);
     catalog.emptyTypes = read.stands() ? read.empty() : null;
@@ -254,7 +258,7 @@ public final class RelationalCatalog {
   }
 
   /** The declaration of one end of an edge table, see {@link EdgeEndpoints}. */
-  private static End end(final Draft draft, final Column.Kind kind, final Map<String, Draft> drafts,
+  private static End end(final Draft draft, final Column.Kind kind, final Map<String, Draft> drafts, final Schema schema,
       final UndeclaredColumns.Read read) {
     final EdgeType type = (EdgeType) draft.type;
     final boolean source = kind == Column.Kind.SOURCE;
@@ -265,7 +269,7 @@ public final class RelationalCatalog {
       // lightweight edges have no records to read the ends of
       final UndeclaredColumns.Connected connected =
           declared == null && draft.definition == null && draft.storage == Table.EdgeStorage.REGULAR ?
-              UndeclaredColumns.endOf(type, source, read) : null;
+              UndeclaredColumns.endOf(schema, type, source, read) : null;
       final Draft table = connected == null ? null : drafts.get(connected.table());
       return new End(declaredVertexTable(declared, drafts), null, null, null,
           table != null && table.kind == Table.Kind.VERTEX && table.referable != null ? connected : null);
@@ -831,19 +835,14 @@ public final class RelationalCatalog {
     final String table = end.table() != null ? end.table() : connected == null ? null : connected.table();
     if (table == null)
       return;
-    final String name = foreignKeyName(draft, column);
-    // a declared foreign key keeps its name
-    if (end.table() == null && withSuperTypes(draft.type).stream()
-        .anyMatch(type -> declaredKeys(type).stream().anyMatch(key -> key.name().equals(name))))
-      return;
-    foreignKeys.add(new Table.ForeignKey(name, List.of(column), table,
+    foreignKeys.add(new Table.ForeignKey(foreignKeyName(draft, column), List.of(column), table,
         List.of(end.column() == null ? drafts.get(table).referable : end.column().name()),
         end.table() == null ? Table.ForeignKey.Origin.EDGE_INFERRED : origin, null, end.key(),
         end.table() == null ? connected.onlyIn() : null));
   }
 
   private static Table table(final Draft draft, final Schema schema, final Map<String, Draft> drafts, final boolean referenced,
-      final List<End> ends, final boolean referencedByKey) {
+      final boolean inferred, final List<End> ends, final boolean referencedByKey) {
     final List<Table.ForeignKey> foreignKeys = new ArrayList<>();
     String sourceTable = null;
     String targetTable = null;
@@ -900,8 +899,8 @@ public final class RelationalCatalog {
     List<Table.Key> uniqueKeys = draft.uniqueKeys;
     if (draft.definition != null && draft.referable != null) {
       columns = columns.stream()
-          .map(column -> column.kind() == Column.Kind.IDENTITY ? column.hide(referenced) : column).toList();
-      if (referenced) {
+          .map(column -> column.kind() == Column.Kind.IDENTITY ? column.hide(referenced || inferred) : column).toList();
+      if (referenced || inferred) {
         uniqueKeys = new ArrayList<>(uniqueKeys);
         uniqueKeys.add(new Table.Key(draft.name + "_" + draft.referable + "_key", List.of(draft.referable)));
         uniqueKeys.sort(Comparator.comparing((Table.Key key) -> String.join(",", key.columns())));
@@ -913,8 +912,44 @@ public final class RelationalCatalog {
       // catalog still lists it. A record id shown as id is in * (fork issue #1097), and Table#insertColumns leaves it out
       columns = columns.stream().map(column -> column.kind() == Column.Kind.IDENTITY ? column.hide(true) : column).toList();
     }
-    return new Table(draft.name, draft.kind, draft.type, columns, draft.primaryKey, uniqueKeys, foreignKeys,
-        draft.superTables, draft.subTables, draft.storage, sourceTable, targetTable, walkFrom, declaration, referencedByKey);
+    return withFreeNames(new Table(draft.name, draft.kind, draft.type, columns, draft.primaryKey, uniqueKeys, foreignKeys,
+        draft.superTables, draft.subTables, draft.storage, sourceTable, targetTable, walkFrom, declaration, referencedByKey,
+        inferred && !referenced && draft.definition != null));
+  }
+
+  /**
+   * An inferred foreign key gives way to every other constraint of the table that has its name, and takes the next free one with a
+   * number, as PostgreSQL names a constraint.
+   */
+  private static Table withFreeNames(final Table table) {
+    if (table.foreignKeys().stream().noneMatch(key -> key.origin() == Table.ForeignKey.Origin.EDGE_INFERRED))
+      return table;
+    final Set<String> taken = new HashSet<>();
+    if (table.primaryKey() != null)
+      taken.add(table.primaryKey().name());
+    table.uniqueKeys().forEach(key -> taken.add(key.name()));
+    for (final Table.ForeignKey key : table.foreignKeys())
+      if (key.origin() != Table.ForeignKey.Origin.EDGE_INFERRED)
+        taken.add(key.name());
+    // a declared key that the view cannot follow is not listed and keeps its name
+    for (final DocumentType type : withSuperTypes(table.documentType()))
+      declaredKeys(type).forEach(key -> taken.add(key.name()));
+    CheckClause.declaredOn(table.documentType()).forEach(check -> taken.add(check.name()));
+    NotNullConstraints.of(table).forEach(notNull -> taken.add(notNull.name()));
+
+    final List<Table.ForeignKey> keys = new ArrayList<>(table.foreignKeys().size());
+    for (final Table.ForeignKey key : table.foreignKeys()) {
+      if (key.origin() != Table.ForeignKey.Origin.EDGE_INFERRED) {
+        keys.add(key);
+        continue;
+      }
+      String name = key.name();
+      for (int number = 1; !taken.add(name); number++)
+        name = key.name() + number;
+      keys.add(new Table.ForeignKey(name, key.columns(), key.referencedTable(), key.referencedColumns(), key.origin(),
+          key.declared(), key.end(), key.onlyIn()));
+    }
+    return table.withForeignKeys(keys);
   }
 
   /** The name of the foreign key of an end of an edge table: the declared one, else the one PostgreSQL would give it. */

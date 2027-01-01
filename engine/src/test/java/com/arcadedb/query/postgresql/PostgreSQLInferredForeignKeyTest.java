@@ -221,6 +221,74 @@ class PostgreSQLInferredForeignKeyTest extends TestHelper {
         "likes.target_id -> movie.id", "loves.source_id -> person.id", "loves.target_id -> movie.id"));
   }
 
+  @Test
+  void anInferredKeyDoesNotChangeWhatAnUnqualifiedRidReads() {
+    run("CREATE TABLE person (name text)");
+    sql("CREATE VERTEX TYPE thing");
+    sql("CREATE VERTEX TYPE movie");
+    sql("CREATE EDGE TYPE likes");
+    run("INSERT INTO person (name) VALUES ('Ada')");
+    sql("INSERT INTO thing");
+    final String statement = "SELECT (SELECT rid FROM person) AS r, rid AS own FROM thing";
+    final List<String> before = ridsOf(statement);
+
+    sql("CREATE EDGE likes FROM (SELECT FROM person) TO (INSERT INTO movie)");
+
+    assertThat(keys()).contains("likes.source_id -> person.rid");
+    assertThat(ridsOf(statement)).isEqualTo(before);
+    assertThat(before.get(0)).isEqualTo(before.get(1));
+  }
+
+  private List<String> ridsOf(final String statement) {
+    try (final ResultSet result = database.query("postgresql", statement)) {
+      final Result row = result.next();
+      return List.of(String.valueOf(row.<Object>getProperty("r")), String.valueOf(row.<Object>getProperty("own")));
+    }
+  }
+
+  @Test
+  void theSavedEndsNameNoTypeAndFollowARename() {
+    sql("CREATE VERTEX TYPE person");
+    sql("CREATE VERTEX TYPE movie");
+    sql("CREATE EDGE TYPE likes");
+    sql("CREATE EDGE likes FROM (INSERT INTO person) TO (INSERT INTO movie)");
+    assertThat(keys()).hasSize(2);
+
+    try (final ResultSet result = database.query("sql", "SELECT custom FROM schema:types WHERE name = 'likes'")) {
+      assertThat(result.next().toJSON().toString()).contains("from").doesNotContain("person", "movie");
+    }
+
+    sql("ALTER TYPE movie NAME film");
+    sql("CREATE VERTEX TYPE movie");
+    assertThat(keys()).containsExactly("likes.source_id -> person.id", "likes.target_id -> film.id");
+  }
+
+  @Test
+  void anInferredKeyTakesNoNameThatAnotherConstraintOfTheTableHas() {
+    sql("CREATE VERTEX TYPE person");
+    sql("CREATE EDGE TYPE likes");
+    sql("CREATE PROPERTY likes.stars INTEGER");
+    sql("CREATE PROPERTY likes.since INTEGER");
+    // named NOT NULL constraints, as the language keeps their names: no statement of it names one on a type that sql made
+    sql("ALTER PROPERTY likes.stars NOTNULL true");
+    sql("ALTER PROPERTY likes.since NOTNULL true");
+    database.getSchema().getType("likes").setCustomValue("postgresql_not_null_columns",
+        "{\"likes_source_id_fkey\":\"stars\",\"likes_target_id_fkey\":\"since\"}");
+    sql("CREATE EDGE likes FROM (INSERT INTO person) TO (INSERT INTO person) SET stars = 1, since = 2027");
+
+    final List<String> rows = new ArrayList<>();
+    try (final ResultSet result = database.query("postgresql",
+        "SELECT constraint_name, constraint_type FROM information_schema.table_constraints"
+            + " WHERE table_name = 'likes' ORDER BY 1")) {
+      while (result.hasNext()) {
+        final Result row = result.next();
+        rows.add(row.getProperty("constraint_name") + " " + row.getProperty("constraint_type"));
+      }
+    }
+    assertThat(rows).contains("likes_source_id_fkey CHECK", "likes_source_id_fkey1 FOREIGN KEY", "likes_target_id_fkey CHECK",
+        "likes_target_id_fkey1 FOREIGN KEY").doesNotContain("likes_source_id_fkey FOREIGN KEY", "likes_target_id_fkey FOREIGN KEY");
+  }
+
   private void asUser(final Set<String> unreadable, final Runnable work) {
     final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContext(((DatabaseInternal) database)
         .getDatabasePath());

@@ -40,6 +40,7 @@ import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.Property;
+import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.TimeSeriesType;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityHelper;
@@ -74,8 +75,9 @@ import java.util.logging.Level;
  * <p>
  * The value is JSON: {@code columns}, each name with the kinds of value under it, one bit {@code 1L << binary type} each, and
  * {@code recordId}, true when a view reads the table and {@code id} has to stay the record id. An edge type has {@code from} and
- * {@code to} too, read from the same records (fork issue #1098): the names of the vertex types its edges start and end at, with
- * an empty name for one that is no type of this database.
+ * {@code to} too, read from the same records (fork issue #1098): the ids of the buckets of the vertices its edges start and end
+ * at, {@code -1} for a vertex of a linked database. Ids and no names: {@code sql} shows the custom values of a type to whoever
+ * reads it, and a renamed type keeps its buckets.
  */
 public final class UndeclaredColumns {
   private static final String CUSTOM_KEY = "postgresql_undeclared";
@@ -194,14 +196,14 @@ public final class UndeclaredColumns {
           guard.check();
           committed = !hasPendingChanges(database, type);
           final Map<String, Long> columns = new LinkedHashMap<>();
-          final Set<String> from = new LinkedHashSet<>();
-          final Set<String> to = new LinkedHashSet<>();
+          final Set<Integer> from = new LinkedHashSet<>();
+          final Set<Integer> to = new LinkedHashSet<>();
           final JSONObject before = list(type);
           // what a transaction of this thread deleted is not seen here, and a rollback brings it back: ANALYZE then drops no name
           if (again && !committed) {
             forEachColumn(before, (name, kinds) -> columns.merge(name, kinds, (a, b) -> a | b));
-            addNames(before, FROM, from);
-            addNames(before, TO, to);
+            addBuckets(before, FROM, from);
+            addBuckets(before, TO, to);
           }
           final boolean records = readRecords(database, (LocalDocumentType) type, columns, from, to);
           keepViewedId(views, type, before, columns);
@@ -244,7 +246,7 @@ public final class UndeclaredColumns {
    * has a record.
    */
   private static boolean readRecords(final DatabaseInternal database, final LocalDocumentType type,
-      final Map<String, Long> columns, final Set<String> from, final Set<String> to) {
+      final Map<String, Long> columns, final Set<Integer> from, final Set<Integer> to) {
     final StatementGuard guard = StatementGuard.current();
     boolean records = false;
     for (final Iterator<Record> iterator = database.iterateType(type.getName(), false); iterator.hasNext(); ) {
@@ -252,8 +254,8 @@ public final class UndeclaredColumns {
       final Document record = iterator.next().asDocument(true);
       records = true;
       if (record instanceof Edge edge) {
-        from.add(typeNameAt(database, edge.getOut()));
-        to.add(typeNameAt(database, edge.getIn()));
+        from.add(bucketAt(edge.getOut()));
+        to.add(bucketAt(edge.getIn()));
       }
       for (final Map.Entry<String, Object> property : record.toMap(false).entrySet())
         if (type.getPolymorphicPropertyIfExists(property.getKey()) == null) {
@@ -265,17 +267,16 @@ public final class UndeclaredColumns {
     return records;
   }
 
-  /** The name of the type of the record at an end, empty for a record of a linked database. */
-  private static String typeNameAt(final DatabaseInternal database, final RID end) {
-    final DocumentType type = TableSource.isLocal(end) ? database.getSchema().getTypeByBucketId(end.getBucketId()) : null;
-    return type == null ? "" : type.getName();
+  /** The id of the bucket of the record at an end, {@code -1} for a record of a linked database. */
+  private static int bucketAt(final RID end) {
+    return TableSource.isLocal(end) ? end.getBucketId() : -1;
   }
 
-  private static void addNames(final JSONObject list, final String end, final Set<String> names) {
+  private static void addBuckets(final JSONObject list, final String end, final Set<Integer> buckets) {
     final JSONArray saved = list.getJSONArray(end, null);
     if (saved != null)
       for (int i = 0; i < saved.length(); i++)
-        names.add(saved.getString(i));
+        buckets.add(saved.getInt(i));
   }
 
   /**
@@ -291,7 +292,7 @@ public final class UndeclaredColumns {
    * The type that every edge in the table of an edge type starts at ({@code source}) or ends at: the edges of the type and of its
    * subtypes, which are its rows. {@code null} when they are of several types, of a linked database, unknown, or there are none.
    */
-  static Connected endOf(final DocumentType type, final boolean source, final Read read) {
+  static Connected endOf(final Schema schema, final DocumentType type, final boolean source, final Read read) {
     final List<DocumentType> rows = new ArrayList<>(List.of(type));
     rows.addAll(descendants(type));
     final Set<String> names = new HashSet<>();
@@ -300,11 +301,15 @@ public final class UndeclaredColumns {
       // a table of CREATE TABLE below this one has no list
       if (!listed(each))
         return null;
-      final Set<String> own = new HashSet<>();
-      addNames(read.uncommitted().containsKey(each) ? read.uncommitted().get(each) : list(each), source ? FROM : TO, own);
-      if (!own.isEmpty())
+      final Set<Integer> buckets = new HashSet<>();
+      addBuckets(read.uncommitted().containsKey(each) ? read.uncommitted().get(each) : list(each), source ? FROM : TO, buckets);
+      if (!buckets.isEmpty())
         holders.add(each.getName());
-      names.addAll(own);
+      for (final int bucket : buckets) {
+        // empty for a bucket of no type of this database, which leaves the end without a table
+        final DocumentType at = bucket < 0 ? null : schema.getTypeByBucketId(bucket);
+        names.add(at == null ? "" : at.getName());
+      }
     }
     if (names.size() != 1)
       return null;
