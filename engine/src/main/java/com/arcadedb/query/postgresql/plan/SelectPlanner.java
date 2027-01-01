@@ -4080,11 +4080,13 @@ public class SelectPlanner {
       final Expression expression) {
     if (expression instanceof Expression.IntegerLiteral position) {
       final int index = position.value().bitLength() > 31 ? 0 : position.value().intValue();
+      // a position counts output columns, and a * is as many as it stands for: one at or after a * is not guessed
+      for (int i = 0; i < select.items().size() && i < index; i++)
+        if (select.items().get(i) instanceof SelectItem.Star)
+          throw new PostgreSQLFeatureNotSupportedException("GROUP BY a position at or after a * item is not supported");
       if (index < 1 || index > select.items().size())
         throw PostgreSQLReferenceException.invalidReference("GROUP BY position " + position.value() + " is not in select list");
-      if (!(select.items().get(index - 1) instanceof SelectItem.Projection projection))
-        throw new PostgreSQLFeatureNotSupportedException("GROUP BY the position of a * item is not supported");
-      return projection.expression();
+      return ((SelectItem.Projection) select.items().get(index - 1)).expression();
     }
     if (expression instanceof Expression.ColumnRef reference && reference.qualifier().isEmpty() && !input.showsHere(reference.column()))
       return outputNamed(select, same, reference);
