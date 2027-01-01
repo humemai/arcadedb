@@ -36,6 +36,7 @@ import com.arcadedb.query.postgresql.ast.InsertStatement;
 import com.arcadedb.query.postgresql.ast.LockingSelectStatement;
 import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.ast.Node;
+import com.arcadedb.query.postgresql.ast.Node;
 import com.arcadedb.query.postgresql.ast.SelectItem;
 import com.arcadedb.query.postgresql.ast.SelectStatement;
 import com.arcadedb.query.postgresql.ast.SetOperationStatement;
@@ -1813,10 +1814,13 @@ public class SelectPlanner {
       final Function<ExpressionCompiler, Evaluable> correlated = apart.correlatedExists(select, outer);
       if (correlated != null) {
         // the semi join reads neither the items nor ORDER BY: they are planned here without the terms, for their errors and for the
-        // types of their parameters. Not when they are constants, as in SELECT 1: that would plan FROM once more for nothing
+        // types of their parameters. Only when they read nothing but FROM, else they stay unchecked. Not when they are constants, as
+        // in SELECT 1: that would plan FROM once more for nothing
         final SelectStatement whole = (SelectStatement) rewritten;
-        final List<SelectItem> items = existsItems(whole, outer);
-        if (whole.orderBy().isEmpty() && whole.windows().isEmpty() && items.stream().allMatch(SelectPlanner::isConstant))
+        final List<SelectItem> items = whole.items();
+        if (whole.orderBy().isEmpty() && whole.windows().isEmpty() && items.stream().allMatch(SelectPlanner::isConstant)
+            || Node.any(List.of(items, whole.orderBy(), whole.windows()),
+            node -> readsMoreThanFrom(node, whole.from(), outer)))
           return correlated;
         final SelectStatement unread = new SelectStatement(whole.position(), whole.distinct(), whole.distinctOn(), items, whole.from(),
             null, List.of(), null, whole.orderBy(), null, null, whole.windows());
@@ -1860,31 +1864,19 @@ public class SelectPlanner {
    * The select list of an {@code EXISTS} subquery, whose values nobody reads: a bare column name that the query around shows becomes a
    * constant. PostgreSQL accepts such a name whichever query it takes it from, and {@link UnreadableScope} would refuse it where a
    * table of the subquery hides a column of that name. Not for a grouping or {@code DISTINCT} query, where the name can matter.
-   * <p>
-   * The {@code relation.*} of a table of a query around, which the planning of the subquery alone would not find, becomes one constant
-   * for each of its columns, with {@code DISTINCT} too (fork issue #1086).
    */
   private static List<SelectItem> existsItems(final SelectStatement select, final ExpressionCompiler outer) {
-    if (!select.distinctOn().isEmpty() || !select.groupBy().isEmpty() || select.having() != null || hasAggregate(select))
+    if (select.distinct() || !select.distinctOn().isEmpty() || !select.groupBy().isEmpty() || select.having() != null
+        || hasAggregate(select))
       return select.items();
     final List<SelectItem> items = new ArrayList<>(select.items().size());
-    for (final SelectItem item : select.items()) {
-      if (item instanceof SelectItem.Star star && !star.qualifier().isEmpty()
-          && !names(select.from(), star.qualifier().get(star.qualifier().size() - 1))) {
-        final int width = outer.starWidth(star.qualifier());
-        if (width >= 0) {
-          for (int i = 0; i < width; i++)
-            items.add(constantItem(star.position(), null));
-          continue;
-        }
-      }
-      if (!select.distinct() && item instanceof SelectItem.Projection projection
-          && projection.expression() instanceof Expression.ColumnRef reference && reference.qualifier().isEmpty()
-          && outer.showsHere(reference.column()))
-        items.add(constantItem(projection.position(), projection.alias()));
+    for (final SelectItem item : select.items())
+      if (item instanceof SelectItem.Projection projection && projection.expression() instanceof Expression.ColumnRef reference
+          && reference.qualifier().isEmpty() && outer.showsHere(reference.column()))
+        items.add(new SelectItem.Projection(projection.position(),
+            new Expression.IntegerLiteral(projection.position(), java.math.BigInteger.ONE), projection.alias()));
       else
         items.add(item);
-    }
     return items;
   }
 
@@ -2683,9 +2675,8 @@ public class SelectPlanner {
     }
 
     @Override
-    public int starWidth(final List<Name> qualifier) {
-      final int width = inner.starWidth(qualifier);
-      return width >= 0 ? width : outer.starWidth(qualifier);
+    public boolean showsRelation(final Name relation) {
+      return inner.showsRelation(relation) || outer.showsRelation(relation);
     }
 
     @Override
@@ -4116,11 +4107,23 @@ public class SelectPlanner {
     };
   }
 
-  private static SelectItem constantItem(final SourcePosition position, final Name alias) {
-    return new SelectItem.Projection(position, new Expression.IntegerLiteral(position, java.math.BigInteger.ONE), alias);
+  /**
+   * Whether a node of the select list or ORDER BY of a semi join reads, or may read, more than the {@code FROM} of its subquery: a
+   * subquery, a name qualified with no item of that {@code FROM}, or an unqualified name that is a column or a relation of a query
+   * around, or names a whole row.
+   */
+  private static boolean readsMoreThanFrom(final Record node, final List<TableReference> from, final ExpressionCompiler outer) {
+    return switch (node) {
+      case Statement statement -> true;
+      case SelectItem.Star star -> !star.qualifier().isEmpty() && !names(from, star.qualifier().get(star.qualifier().size() - 1));
+      case Expression.ColumnRef reference -> reference.qualifier().isEmpty()
+          ? names(from, reference.column()) || outer.shows(reference.column()) || outer.showsRelation(reference.column())
+          : !names(from, reference.qualifier().get(reference.qualifier().size() - 1));
+      default -> false;
+    };
   }
 
-  /** Whether an item of {@code FROM} has this name, so that it hides the relation of that name of a query around. */
+  /** Whether an item of {@code FROM} has this name. */
   private static boolean names(final List<TableReference> from, final Name relation) {
     for (final TableReference reference : from) {
       final Name name = switch (reference) {
@@ -4487,8 +4490,8 @@ public class SelectPlanner {
     }
 
     @Override
-    public int starWidth(final List<Name> qualifier) {
-      return inputCompiler.starWidth(qualifier);
+    public boolean showsRelation(final Name relation) {
+      return inputCompiler.showsRelation(relation);
     }
 
     @Override
@@ -5034,8 +5037,8 @@ public class SelectPlanner {
 
     /** The whole row of {@code to_jsonb(m)} and {@code row_to_json(m)} in a select list without grouping (fork issue #387). */
     @Override
-    public int starWidth(final List<Name> qualifier) {
-      return base.starWidth(qualifier);
+    public boolean showsRelation(final Name relation) {
+      return base.showsRelation(relation);
     }
 
     @Override

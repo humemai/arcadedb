@@ -137,8 +137,8 @@ final class OuterBindings implements ExpressionCompiler.Scope {
   }
 
   @Override
-  public int starWidth(final List<Name> qualifier) {
-    return outer.starWidth(qualifier);
+  public boolean showsRelation(final Name relation) {
+    return outer.showsRelation(relation);
   }
 
   @Override

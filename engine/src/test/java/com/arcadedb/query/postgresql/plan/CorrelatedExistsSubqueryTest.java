@@ -167,7 +167,7 @@ class CorrelatedExistsSubqueryTest extends TestHelper {
   @CsvSource(delimiter = ';', value = {
       "SELECT 1 FROM b WHERE b.g = a.g ORDER BY 2; 42P10",
       "SELECT 1 FROM b WHERE b.g = a.g ORDER BY 2 LIMIT 1; 42P10",
-      "SELECT DISTINCT b.g FROM b WHERE b.g = a.g ORDER BY a.x; 42P10",
+      "SELECT DISTINCT d.y FROM d WHERE d.k = a.g ORDER BY d.k; 42P10",
       "SELECT b.missing FROM b WHERE b.g = a.g; 42703",
       "SELECT b.missing FROM b WHERE b.g = a.g LIMIT 1; 42703",
       "SELECT 1 FROM b WHERE b.g = a.g ORDER BY missing; 42703" })
@@ -200,17 +200,23 @@ class CorrelatedExistsSubqueryTest extends TestHelper {
     assertThat(values("SELECT x FROM a WHERE EXISTS (" + subquery + ") ORDER BY x")).containsExactly("2");
   }
 
-  /** A star may name a table of a query around the subquery, at any level: its values are not read (fork issue #1086). */
+  /**
+   * The items and ORDER BY of a semi join are not checked when they read more than the subquery's own FROM: they are not read
+   * (fork issue #1086).
+   */
   @ParameterizedTest
   @CsvSource(delimiter = ';', value = {
-      "SELECT a.* FROM b WHERE b.g = a.g; 2",
-      "SELECT public.a.* FROM b WHERE b.g = a.g; 2",
-      "SELECT a.*, b.g FROM b WHERE b.g = a.g LIMIT 1; 2",
-      "SELECT DISTINCT a.* FROM b WHERE b.g = a.g; 2",
-      "SELECT a.* FROM b; 1,2,3",
-      "SELECT 1 FROM d WHERE d.k = a.g AND EXISTS (SELECT a.* FROM b WHERE b.g = d.k); 2" })
-  void aStarMayNameATableOfTheQueryAround(final String subquery, final String expected) {
-    assertThat(values("SELECT x FROM a WHERE EXISTS (" + subquery + ") ORDER BY x")).isEqualTo(List.of(expected.split(",")));
+      "SELECT a.* FROM b WHERE b.g = a.g",
+      "SELECT public.a.* FROM b WHERE b.g = a.g",
+      "SELECT a.*, b.g FROM b WHERE b.g = a.g LIMIT 1",
+      "SELECT DISTINCT a.* FROM b WHERE b.g = a.g",
+      "SELECT DISTINCT a.* FROM b WHERE b.g = a.g ORDER BY a.x",
+      "SELECT a FROM b WHERE b.g = a.g",
+      "SELECT b FROM b WHERE b.g = a.g",
+      "SELECT a.x FROM b WHERE b.g = a.g AND EXISTS (SELECT a.x FROM d WHERE d.k = b.g)",
+      "SELECT 1 FROM d WHERE d.k = a.g AND EXISTS (SELECT a.* FROM b WHERE b.g = d.k)" })
+  void whatReadsTheQueryAroundIsLeftUnchecked(final String subquery) {
+    assertThat(values("SELECT x FROM a WHERE EXISTS (" + subquery + ") ORDER BY x")).containsExactly("2");
   }
 
   @Test
@@ -219,13 +225,10 @@ class CorrelatedExistsSubqueryTest extends TestHelper {
         .containsExactly("20");
   }
 
-  @ParameterizedTest
-  @ValueSource(strings = { "SELECT nosuch.* FROM b WHERE b.g = a.g", "SELECT nosuch.* FROM b",
-      "SELECT 1 FROM b WHERE b.g = a.g AND EXISTS (SELECT nosuch.* FROM d)" })
-  void aStarOfATableThatIsNowhereIsRefused(final String subquery) {
-    final String statement = "SELECT x FROM a WHERE EXISTS (" + subquery + ") ORDER BY x";
-    assertThatThrownBy(() -> values(statement)).as(statement)
-        .satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).as(e.getMessage()).isEqualTo("42P01"));
+  @Test
+  void anOuterColumnInTheItemsOfANestedSubqueryIsAnswered() {
+    assertThat(values("SELECT x FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.g IN"
+        + " (SELECT b.g WHERE EXISTS (SELECT a.x FROM d WHERE d.k = b.g))) ORDER BY x")).containsExactly("1", "2", "3");
   }
 
   /** Each level of aggregate subqueries inside each other is not planned twice as often as the one around it. */

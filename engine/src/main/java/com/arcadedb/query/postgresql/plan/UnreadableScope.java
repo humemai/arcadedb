@@ -60,9 +60,8 @@ final class UnreadableScope implements ExpressionCompiler.Scope {
   }
 
   @Override
-  public int starWidth(final List<Name> qualifier) {
-    final int width = around.starWidth(qualifier);
-    return width >= 0 || beyond == null ? width : beyond.starWidth(qualifier);
+  public boolean showsRelation(final Name relation) {
+    return around.showsRelation(relation) || beyond != null && beyond.showsRelation(relation);
   }
 
   @Override

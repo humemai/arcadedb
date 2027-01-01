@@ -367,13 +367,8 @@ public final class RelationScope implements ExpressionCompiler.Scope {
   }
 
   @Override
-  public int starWidth(final List<Name> qualifier) {
-    final Name relation = qualifier.get(qualifier.size() - 1);
-    if (!hasRelation(relation))
-      return outer == null ? -1 : outer.starWidth(qualifier);
-    if (qualifier.size() == 2)
-      requireSchema(qualifier.get(0));
-    return (int) fields.stream().filter(field -> !field.hidden() && sameRelation(relation, field.relation())).count();
+  public boolean showsRelation(final Name relation) {
+    return hasRelation(relation) || outer != null && outer.showsRelation(relation);
   }
 
   @Override

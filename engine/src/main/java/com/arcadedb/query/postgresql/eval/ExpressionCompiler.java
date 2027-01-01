@@ -121,11 +121,11 @@ public final class ExpressionCompiler {
     }
 
     /**
-     * How many columns {@code relation.*} has for a relation of this query, or of one around it, whether or not its columns can be
-     * read here (fork issue #1086); {@code -1} when there is no such relation.
+     * Whether this query, or one around it, has a relation of this name, whether or not its columns can be read here (fork issue
+     * #1086).
      */
-    default int starWidth(final List<Name> qualifier) {
-      return -1;
+    default boolean showsRelation(final Name relation) {
+      return false;
     }
 
     /**
@@ -224,9 +224,9 @@ public final class ExpressionCompiler {
     return scope.shows(column);
   }
 
-  /** {@link Scope#starWidth} of the scope of this compiler. */
-  public int starWidth(final List<Name> qualifier) {
-    return scope.starWidth(qualifier);
+  /** {@link Scope#showsRelation} of the scope of this compiler. */
+  public boolean showsRelation(final Name relation) {
+    return scope.showsRelation(relation);
   }
 
   /** {@link Scope#columnIdentity} of the scope of this compiler. */
