@@ -9081,8 +9081,12 @@ public class TransactionContext implements Transaction {
 
     try {
       DocumentIndexer indexer = null;
+      List<Record> assigned = null;
       for (final Record rec : updatedRecords.values())
         if (rec instanceof MutableDocument document && document.isAssignedAfterSave()) {
+          if (assigned == null)
+            assigned = new ArrayList<>(1);
+          assigned.add(rec);
           // what was assigned after the save of the body of a trigger is not the body's: checked against the user who commits
           if (updatesOfTriggerBodies != null)
             updatesOfTriggerBodies.remove(rec.getIdentity());
@@ -9104,6 +9108,10 @@ public class TransactionContext implements Transaction {
           }
           indexer.updateDocumentAssignedAfterSave(this, document);
         }
+      // fork issue #1137: the relationships follow what is written. Not within the loop: a relationship writes vertices
+      if (assigned != null)
+        for (final Record rec : assigned)
+          ForeignKeyRelationships.rowWritten(database, rec);
     } catch (final ArcadeDBException e) {
       // a UNIQUE key another record holds (DuplicatedKeyException), a retryable conflict, a refusal of the index
       rollback();

@@ -344,6 +344,33 @@ class ForeignKeyRelationshipTest extends TestHelper {
   }
 
   @Test
+  void aConstraintAddedInATransactionThatRollsBack() {
+    pg("CREATE TABLE person (id int PRIMARY KEY, name text)");
+    pg("CREATE TABLE orders (id int PRIMARY KEY, person_id int)");
+    pg("INSERT INTO person VALUES (1, 'Ada')");
+    pg("INSERT INTO orders VALUES (10, 1)");
+    database.begin();
+    database.command("postgresql", "ALTER TABLE orders ADD CONSTRAINT fk FOREIGN KEY (person_id) REFERENCES person").close();
+    database.rollback();
+    // the constraint and its relationships stay or go together
+    final boolean declared = database.getSchema().getType("orders").getCustomValue("arcadedb_foreignKeys") != null;
+    assertThat(declared ? links() : List.of()).hasSize(declared ? 1 : 0);
+    assertThat(database.getSchema().existsType("person_id")).isEqualTo(declared);
+  }
+
+  /** An assignment after the save is written by the commit: the relationship follows it. */
+  @Test
+  void anAssignmentAfterTheSave() {
+    tables("");
+    database.transaction(() -> {
+      final var row = database.query("sql", "SELECT FROM orders WHERE id = 10").next().getVertex().get().modify();
+      row.set("id", 10).save();
+      row.set("person_id", 2);
+    });
+    assertThat(links()).containsExactly("10>Bob");
+  }
+
+  @Test
   void theSettingIsReadAtTheDeclaration() {
     ((DatabaseInternal) database).getConfiguration().setValue(GlobalConfiguration.POSTGRESQL_FOREIGN_KEY_RELATIONSHIPS, false);
     tables("");
