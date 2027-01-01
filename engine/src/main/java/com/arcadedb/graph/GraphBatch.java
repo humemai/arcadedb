@@ -18,6 +18,7 @@
  */
 package com.arcadedb.graph;
 
+import com.arcadedb.database.ForeignKeyRelationships;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Binary;
 import com.arcadedb.database.Database;
@@ -899,8 +900,11 @@ public class GraphBatch implements AutoCloseable {
       throw new IllegalArgumentException("Unknown endpoint hints " + endpointHints);
 
     // Cached edge type bucket ID lookup
-    final int typeBucketId = edgeTypeFirstBucketCache.computeIfAbsent(edgeTypeName,
-        name -> edgeType(name).getFirstBucketId());
+    final int typeBucketId = edgeTypeFirstBucketCache.computeIfAbsent(edgeTypeName, name -> {
+      final EdgeType type = edgeType(name);
+      ForeignKeyRelationships.checkDirectWrite(type);
+      return type.getFirstBucketId();
+    });
 
     final boolean typeIsLightweight = lightweightTypeCache.computeIfAbsent(edgeTypeName,
         name -> edgeType(name).isLightweight());

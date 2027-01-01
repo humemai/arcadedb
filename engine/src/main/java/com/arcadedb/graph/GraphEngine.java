@@ -18,6 +18,7 @@
  */
 package com.arcadedb.graph;
 
+import com.arcadedb.database.ForeignKeyRelationships;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Binary;
 import com.arcadedb.database.Database;
@@ -721,6 +722,9 @@ public class GraphEngine {
   }
 
   public void connectOutgoingEdge(final VertexInternal fromVertex, final Identifiable toVertex, final Edge edge) {
+    // fork issue #1137: the relationships of a foreign key are created by writing the column. Every create passes here, but for a bulk
+    // load, which asks itself
+    ForeignKeyRelationships.checkDirectWrite(edge.getType());
     // A lightweight edge allocates no record, so LocalBucket.createRecord - where CREATE_RECORD is enforced for every
     // other record - never runs for it (issue #9619). This append is the one point every lightweight create passes
     // through (Vertex.newEdge, the deprecated newLightEdge, SQL CREATE EDGE via ConnectEdgeStep, openCypher, Gremlin,

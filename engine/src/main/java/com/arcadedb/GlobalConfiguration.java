@@ -3849,6 +3849,11 @@ public enum GlobalConfiguration {
       transaction block, a message of several statements, a database with a trigger, and a follower of a replicated database \
       are not run again. 0 turns it off. Default is 50""", Integer.class, 50),
 
+  POSTGRESQL_FOREIGN_KEY_RELATIONSHIPS("arcadedb.postgresql.foreignKeyRelationships", SCOPE.DATABASE, """
+      Whether a foreign key of one column that the postgresql query language declares also exists as a relationship, an edge of the \
+      type named after the column, which openCypher can follow. Read when the constraint is declared, so a change of it leaves the \
+      constraints that are there as they are. Default is true""", Boolean.class, true),
+
   // BOLT (Neo4j)
   BOLT_PORT("arcadedb.bolt.port", SCOPE.SERVER,
       "TCP/IP port number used for incoming connections for BOLT plugin. Default is 7687", Integer.class, 7687),

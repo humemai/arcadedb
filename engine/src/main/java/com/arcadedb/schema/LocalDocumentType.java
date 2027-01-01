@@ -20,6 +20,7 @@ package com.arcadedb.schema;
 
 import com.arcadedb.query.postgresql.plan.CheckExpression;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.ForeignKeyRelationships;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.ExistingRecordsCheck;
@@ -4885,8 +4886,30 @@ public class LocalDocumentType implements DocumentType {
       custom = Collections.unmodifiableMap(copy);
       return previous;
     };
-    return recordFileChanges(() -> ForeignKey.CUSTOM_KEY.equals(key) ? schema.changingForeignKeys(change) : change.get(),
+    final Object declared = custom.get(ForeignKey.CUSTOM_KEY);
+    final Object replaced = recordFileChanges(
+        () -> ForeignKey.CUSTOM_KEY.equals(key) ? schema.changingForeignKeys(change) : change.get(),
         () -> SchemaValueSize.ofEntry(key, value) - SchemaValueSize.ofEntry(key, custom.get(key)));
+    if (ForeignKey.CUSTOM_KEY.equals(key))
+      followDeclarations(declared);
+    return replaced;
+  }
+
+  /**
+   * Brings the relationships of the foreign keys in step with a declaration that has changed from {@code declared} (fork issue
+   * #1137). A failure puts the declaration back, which takes back the edge types it made.
+   */
+  private void followDeclarations(final Object declared) {
+    try {
+      ForeignKeyRelationships.declarationsChanged((DatabaseInternal) schema.getDatabase(), name, declared, custom.get(ForeignKey.CUSTOM_KEY));
+    } catch (final RuntimeException | Error e) {
+      try {
+        restoreCustomValues(Collections.singletonMap(ForeignKey.CUSTOM_KEY, declared));
+      } catch (final RuntimeException failed) {
+        e.addSuppressed(failed);
+      }
+      throw e;
+    }
   }
 
   private record UnsavedValue(Object over, String value) {
@@ -4954,8 +4977,11 @@ public class LocalDocumentType implements DocumentType {
       custom = AbstractProperty.withCustomValues(custom, values);
       return null;
     };
+    final Object declared = custom.get(ForeignKey.CUSTOM_KEY);
     recordFileChanges(() -> values.containsKey(ForeignKey.CUSTOM_KEY) ? schema.changingForeignKeys(change) : change.get(),
         () -> growthOfCustomValues(values));
+    if (values.containsKey(ForeignKey.CUSTOM_KEY))
+      followDeclarations(declared);
   }
 
   @Override

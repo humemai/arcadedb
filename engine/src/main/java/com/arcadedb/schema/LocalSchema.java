@@ -21,6 +21,7 @@ package com.arcadedb.schema;
 import com.arcadedb.Constants;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.ForeignKeyRelationships;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
@@ -5472,7 +5473,12 @@ public class LocalSchema implements Schema {
     // A CHEAP EARLY-OUT ONLY: THE DECISION THAT COUNTS IS THE ONE REPEATED INSIDE THE CALLBACK, UNDER THE WRITE LOCK
     // (#9978). A view or an aggregate registered on this type after this check and before the lock below is taken would
     // otherwise be left naming a type the drop then removes - the shape #7672 fixed on dropProperty
-    checkTypeHasNoDependants(typeName);
+    final String dependant = checkTypeHasNoDependants(typeName);
+    // fork issue #1137: the rows of a dropped table lose their relationships first, while they can still be read
+    getForeignKeys().checkDroppable(dependant);
+    final DocumentType dropping = getType(typeName);
+    ForeignKeyRelationships.checkDroppable(this, dropping);
+    ForeignKeyRelationships.beforeDrop(database, dropping);
 
     recordFileChanges(() -> {
       // UNDER THE WRITE LOCK EVERY VIEW AND AGGREGATE REGISTRATION TAKES TOO, SO NOTHING CAN COME TO DEPEND ON THE TYPE

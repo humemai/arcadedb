@@ -68,6 +68,8 @@ public final class ForeignKeys {
   private final Map<Rule, Long>         addedAt = new HashMap<>();
   private       long                    lastAddedAt;
   private final List<Resolved>          keys   = new ArrayList<>();
+  /** the keys of {@link #keys} that have a relationship */
+  private final List<Resolved>          relationships = new ArrayList<>();
   private final List<Broken>            broken = new ArrayList<>();
   private final Map<String, List<Role>> roles  = new HashMap<>();
 
@@ -148,6 +150,8 @@ public final class ForeignKeys {
     }
     final Resolved resolved = new Resolved(type.getName(), key, referringIndex, referencedIndex);
     keys.add(resolved);
+    if (key.relationship())
+      relationships.add(resolved);
     roles.computeIfAbsent(referringIndex.getName(), name -> new ArrayList<>(2)).add(new Role(resolved, false));
     roles.computeIfAbsent(referencedIndex.getName(), name -> new ArrayList<>(2)).add(new Role(resolved, true));
   }
@@ -178,6 +182,19 @@ public final class ForeignKeys {
   /** Whether the schema declares no key at all, which is all a write of such a database asks. */
   public boolean isEmpty() {
     return keys.isEmpty() && broken.isEmpty();
+  }
+
+  public boolean hasRelationships() {
+    return !relationships.isEmpty();
+  }
+
+  /** The keys with a relationship that the rows of a type have, empty for most types. */
+  public List<Resolved> relationshipsOf(final DocumentType type) {
+    final List<Resolved> found = new ArrayList<>(1);
+    for (final Resolved each : relationships)
+      if (type.instanceOf(each.type()))
+        found.add(each);
+    return found;
   }
 
   /** The keys that a type index holds, empty for most. */
