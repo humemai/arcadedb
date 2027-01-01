@@ -132,7 +132,7 @@ class JoinRowsPerKeyTest extends TestHelper {
   @Test
   void aKeyThatMayChangeKeepsTheLookup() {
     final String sql = "SELECT count(*) FROM supplier s JOIN line l ON l.supp = s.sid "
-        + "AND l.mode = s.sid + current_setting('extra_float_digits')::int * 0";
+        + "AND l.mode = s.sid + (SELECT max(0))";
     assertThat(plan(sql)).contains("INDEX NESTED LOOP");
   }
 
