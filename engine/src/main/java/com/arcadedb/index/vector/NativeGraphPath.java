@@ -1910,8 +1910,8 @@ final class NativeGraphPath {
       final int k = Math.min(requestedK, Math.max(locations.size(), 0) + LSMVectorIndex.pendingCount(overlay));
       final VectorFloat<?> vector = vts.createFloatVector(query);
       final int factor = rerank < 0 ? overfetch() : rerank;
-      final Ranking ranking = new Ranking(vector, locations, allowList, overlay, guard, factor == 0);
       final int best = (int) Math.min(Integer.MAX_VALUE, (long) k * Math.max(1, factor));
+      final Ranking ranking = new Ranking(vector, locations, allowList, overlay, guard, factor == 0, Math.max(1, best));
       final int beam = beam(efSearch);
       final boolean byGraph = graph != null && !index.isUnscorable(query);
       // read before the graph is asked: a row leaves the queue only once the graph has it
@@ -1958,7 +1958,7 @@ final class NativeGraphPath {
         else
           ranking.addAll();
       final List<Pair<RID, Float>> results = ranking.results;
-      results.sort(Comparator.comparing(Pair::getSecond));
+      results.sort(NEAREST_FIRST);
       if (results.size() > k)
         results.subList(k, results.size()).clear();
       // the rows the calling transaction wrote and has not committed
@@ -2069,9 +2069,13 @@ final class NativeGraphPath {
     }
   }
 
+  private static final Comparator<Pair<RID, Float>> NEAREST_FIRST = Comparator.comparing(Pair::getSecond);
+
   /** The candidates of one search, each scored once: on its stored vector, or with no rescoring by the distance of its code. */
   private final class Ranking {
     final  List<Pair<RID, Float>>   results = new ArrayList<>();
+    /** The nearest rows that are kept; {@link #results} holds less than twice as many, also when every row is scored. */
+    private final int                      kept;
     final  boolean                  filtered;
     /** No rescoring: what the graph answers keeps the distances of its codes. */
     final  boolean                  byCodes;
@@ -2090,7 +2094,8 @@ final class NativeGraphPath {
     private NativeVectorGraph              asked;
 
     Ranking(final VectorFloat<?> query, final VectorLocationIndex locations, final Set<RID> allowList,
-        final TransactionVectorOverlay overlay, final WorkGuard guard, final boolean byCodes) {
+        final TransactionVectorOverlay overlay, final WorkGuard guard, final boolean byCodes, final int kept) {
+      this.kept = kept;
       this.byCodes = byCodes;
       this.query = query;
       this.locations = locations;
@@ -2117,7 +2122,7 @@ final class NativeGraphPath {
     void add(final int id, final float codeDistance) {
       final RID rid = wanted(id);
       if (rid != null)
-        results.add(index.scoredNeighbor(rid, id, locations, codeDistance));
+        keep(index.scoredNeighbor(rid, id, locations, codeDistance));
     }
 
     void add(final int id) {
@@ -2130,7 +2135,16 @@ final class NativeGraphPath {
         return;
       final var similarity = index.getMetadata().similarityFunction;
       final float distance = FlatVectorCache.distance(similarity, query, vts.createFloatVector(stored));
-      results.add(index.scoredNeighbor(rid, id, locations, distance));
+      keep(index.scoredNeighbor(rid, id, locations, distance));
+    }
+
+    private void keep(final Pair<RID, Float> row) {
+      results.add(row);
+      // the sort is stable, so what is behind the first `kept` now would be behind them in the answer too
+      if (results.size() >= 2L * kept) {
+        results.sort(NEAREST_FIRST);
+        results.subList(kept, results.size()).clear();
+      }
     }
   }
 

@@ -52,6 +52,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.lang.management.ManagementFactory;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.AbstractSet;
@@ -79,6 +80,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 import java.util.stream.Stream;
+import javax.management.JMException;
+import javax.management.ObjectName;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -2635,6 +2638,55 @@ class DiskAnnIndexTest {
         assertThat(stat(db, "nativeGraphLoads")).isEqualTo(1);
         assertThat(stat(db, "nativeGraphBuilds")).isZero();
       }
+    }
+  }
+
+  @Test
+  void aScanWithoutAGraphKeepsOnlyTheRowsItCanReturn() throws Exception {
+    final int rows = 24_000;
+    final float[][] data = vectors(rows, 1);
+    final List<RID> rids = new ArrayList<>();
+    GlobalConfiguration.VECTOR_INDEX_NATIVE_MAX_RAM.setValue(1);
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
+        final Database db = create(factory, data, rids, NATIVE)) {
+      final List<RID> expected = search(db, data[3]);
+      assertThat(expected).hasSize(10).contains(rids.get(3));
+      assertThat(stat(db, "nativeGraphBuilds")).isZero();
+      // a filter that lets every row pass is asked once for each row the scan meets: at the last one, count what is held
+      final String row = LSMVectorIndex.class.getName() + "$ScoredNeighbor";
+      final long before = liveInstances(row);
+      final long[] held = new long[1];
+      final AtomicInteger asked = new AtomicInteger();
+      final Set<RID> all = new HashSet<>(rids) {
+        @Override
+        public boolean contains(final Object o) {
+          if (asked.incrementAndGet() == rows)
+            held[0] = liveInstances(row) - before;
+          return super.contains(o);
+        }
+      };
+      assertThat(index(db).findNeighborsFromVector(data[3], 10, all).stream().map(Pair::getFirst).toList()).isEqualTo(expected);
+      assertThat(asked.get()).isEqualTo(rows);
+      // the rows are held as ScoredNeighbor: at least the ten best, and not one for each row
+      assertThat(held[0]).isBetween(10L, 1_000L);
+    } finally {
+      GlobalConfiguration.VECTOR_INDEX_NATIVE_MAX_RAM.reset();
+    }
+  }
+
+  private static long liveInstances(final String type) {
+    try {
+      final String histogram = (String) ManagementFactory.getPlatformMBeanServer().invoke(
+          new ObjectName("com.sun.management:type=DiagnosticCommand"), "gcClassHistogram", new Object[] { new String[0] },
+          new String[] { String[].class.getName() });
+      for (final String line : histogram.split("\n")) {
+        final String[] columns = line.trim().split("\\s+");
+        if (columns.length >= 4 && columns[3].equals(type))
+          return Long.parseLong(columns[1]);
+      }
+      return 0;
+    } catch (final JMException e) {
+      throw new IllegalStateException(e);
     }
   }
 
