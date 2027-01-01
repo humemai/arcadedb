@@ -191,22 +191,40 @@ class DatetimePrecisionTest extends TestHelper {
   }
 
   @Test
-  void anUpdateDoesNotCascadeIntoFewerDigits() {
-    run("CREATE TABLE made (at_ timestamp(3) PRIMARY KEY)");
-    Answers.assertRefused(database, "CREATE TABLE child (at_ timestamp(0) REFERENCES made (at_) ON UPDATE CASCADE)", "0A000",
-        "ON UPDATE CASCADE into a column that keeps fewer digits");
-    run("CREATE TABLE child (at_ timestamp(0) REFERENCES made (at_) ON DELETE CASCADE)");
+  void aForeignKeyHasThePrecisionOfItsKey() {
+    run("CREATE TABLE millis (at_ timestamp(3) PRIMARY KEY)");
+    run("CREATE TABLE micros (at_ timestamp PRIMARY KEY)");
+    // fewer digits, more digits, and a bare timestamp, which is one of microseconds
+    assertPrecisionRefused("CREATE TABLE child (at_ timestamp(0) REFERENCES millis (at_))", "at_ timestamp(3)");
+    assertPrecisionRefused("CREATE TABLE child (at_ timestamp REFERENCES millis (at_) ON DELETE CASCADE)", "at_ timestamp(3)");
+    assertPrecisionRefused("CREATE TABLE child (up timestamp(3) REFERENCES micros (at_) ON UPDATE CASCADE)", "up timestamp");
+    run("CREATE TABLE made (at_ timestamptz(3) PRIMARY KEY)");
+    assertPrecisionRefused("CREATE TABLE child (at_ timestamptz(0) REFERENCES made (at_))", "at_ timestamptz(3)");
+    assertPrecisionRefused("CREATE TABLE own (at_ timestamp(3) PRIMARY KEY, up timestamp(0) REFERENCES own (at_))",
+        "up timestamp(3)");
     run("CREATE TABLE later (at_ timestamp(0))");
-    Answers.assertRefused(database, "ALTER TABLE later ADD FOREIGN KEY (at_) REFERENCES made (at_) ON UPDATE CASCADE", "0A000",
-        "ON UPDATE CASCADE into a column that keeps fewer digits");
-    Answers.assertRefused(database, "CREATE TABLE own (at_ timestamp(3) PRIMARY KEY, up timestamp(0) REFERENCES own (at_)"
-        + " ON UPDATE CASCADE)", "0A000", "ON UPDATE CASCADE into a column that keeps fewer digits");
-    // a column of more digits keeps all of the new key
-    run("CREATE TABLE finer (at_ timestamp REFERENCES made (at_) ON UPDATE CASCADE)");
-    run("INSERT INTO made VALUES ('2026-03-04 05:06:07.123')");
-    run("INSERT INTO finer VALUES ('2026-03-04 05:06:07.123')");
-    run("UPDATE made SET at_ = '2026-03-04 05:06:08.6'");
-    assertThat(Answers.rows(database, "SELECT at_::text AS v FROM finer")).isEqualTo(List.of("2026-03-04 05:06:08.6"));
+    assertPrecisionRefused("ALTER TABLE later ADD FOREIGN KEY (at_) REFERENCES millis (at_) ON DELETE CASCADE",
+        "at_ timestamp(3)");
+    assertPrecisionRefused("ALTER TABLE later ADD COLUMN other timestamp REFERENCES millis (at_)", "other timestamp(3)");
+
+    run("CREATE TABLE same (at_ timestamp(3) REFERENCES millis (at_) ON UPDATE CASCADE)");
+    run("INSERT INTO millis VALUES ('2026-03-04 05:06:07.123')");
+    run("INSERT INTO same VALUES ('2026-03-04 05:06:07.123')");
+    run("UPDATE millis SET at_ = '2026-03-04 05:06:08.6'");
+    assertThat(Answers.rows(database, "SELECT at_::text AS v FROM same")).isEqualTo(List.of("2026-03-04 05:06:08.6"));
+  }
+
+  @Test
+  void aLiteralOfMoreThanSixDigitsIsRoundedToMicrosecondsFirst() {
+    run("INSERT INTO t (id, millis) VALUES (1, '2026-03-04 05:06:07.9999996')");
+    assertRow(1, "|2026-03-04 05:06:08|");
+  }
+
+  private void assertPrecisionRefused(final String statement, final String hint) {
+    assertThatThrownBy(() -> run(statement)).isInstanceOfSatisfying(PostgreSQLFeatureNotSupportedException.class, e -> {
+      assertThat(e.getMessage()).contains("another precision than its key");
+      assertThat(e.getHint()).contains(hint);
+    });
   }
 
   @Test

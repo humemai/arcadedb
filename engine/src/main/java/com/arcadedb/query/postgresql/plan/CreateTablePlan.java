@@ -152,6 +152,8 @@ public final class CreateTablePlan {
   private static final Set<ColumnType> FLOATS   = Set.of(ColumnType.FLOAT4, ColumnType.FLOAT8);
   private static final Set<ColumnType> NUMBERS  = Set.of(ColumnType.NUMERIC, ColumnType.FLOAT4, ColumnType.FLOAT8);
   private static final Set<ColumnType> TIMES    = Set.of(ColumnType.DATE, ColumnType.TIMESTAMP, ColumnType.TIMESTAMPTZ);
+  /** The types that have digits of a second. */
+  private static final Set<ColumnType> DATETIMES = Set.of(ColumnType.TIMESTAMP, ColumnType.TIMESTAMPTZ);
 
   /**
    * The type of a column, in the engine and in the view; {@code dimensions} is 0 unless the column is a {@code vector(n)}, and
@@ -460,12 +462,14 @@ public final class CreateTablePlan {
       // a unique key over an enum column is allowed, a foreign key over one is not (fork issue #492)
       if (!KEY_TYPES.contains(referring) || referring == ColumnType.ENUM)
         throw unsupported("A key over a column of type " + referring, reference.position());
-      // the cascade would cut the new key, and the row could then refer to another one (fork issue #1107)
-      if (onUpdate == com.arcadedb.schema.ForeignKey.Action.CASCADE && TIMES.contains(referring)
-          && Column.fractionDigits(columns.get(key.columns().get(i)).mapped.engine()) < digits.get(i))
-        throw new PostgreSQLFeatureNotSupportedException("ON UPDATE CASCADE into a column that keeps fewer digits of a second than"
-            + " its key is not supported by the postgresql language (" + reference.position() + ")",
-            "Give the column " + key.columns().get(i) + " the precision of its key, or leave ON UPDATE CASCADE out");
+      // a value that one side cuts is another value on the other, so a referential action could reach the wrong row (fork issue
+      // #1107). A date has no digits of a second to compare
+      final int kept = Column.fractionDigits(columns.get(key.columns().get(i)).mapped.engine());
+      if (DATETIMES.contains(referring) && DATETIMES.contains(types.get(i)) && kept != digits.get(i))
+        throw new PostgreSQLFeatureNotSupportedException("A foreign key from a column of another precision than its key is not"
+            + " supported by the postgresql language (" + reference.position() + ")",
+            "Declare the column " + key.columns().get(i) + " " + (referring == ColumnType.TIMESTAMPTZ ? "timestamptz" : "timestamp")
+                + (digits.get(i) == Column.MICROSECONDS ? "" : "(" + digits.get(i) + ")") + ", the precision of its key");
     }
     return new com.arcadedb.schema.ForeignKey(name, key.columns(), target, properties, onDelete, onUpdate, reference.deferral());
   }
