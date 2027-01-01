@@ -393,8 +393,8 @@ class ExistsSpillTest extends TestHelper {
   /** A key or a term of the outer query that cannot be read again keeps the expression form, which writes no file. */
   @Test
   void anOuterValueThatMayChangeWritesNoFile() {
-    for (final String subquery : new String[] { "SELECT 1 FROM i WHERE i.k = o.k + length(current_schema()) * 0",
-        "SELECT 1 FROM i WHERE i.k = o.k AND i.v <> o.v + length(current_schema()) * 0",
+    for (final String subquery : new String[] { "SELECT 1 FROM i WHERE i.k = o.k + (random() * 0)::int",
+        "SELECT 1 FROM i WHERE i.k = o.k AND i.v <> o.v + (random() * 0)::int",
         "SELECT 1 FROM i WHERE i.k = o.k + (SELECT 0)" }) {
       final String sql = "SELECT id FROM o WHERE EXISTS (" + subquery + ")";
       assertThat(run(sql, LARGE).rows).as(sql).isNotEmpty();

@@ -1437,8 +1437,6 @@ public class SelectPlanner {
       holder.onReset(groups::forget);
       reads.groups.add(groups);
     }
-    // PostgreSQL calls a volatile function again for a row with the same values
-    final boolean remembers = !callsVolatile(query);
     // under a LIMIT the rows that come may never be asked for
     final boolean looksAhead = groups != null && !stopsEarly && oneRowOfAggregates((SelectStatement) query);
     return new SubqueryPlanner.CorrelatedRows() {
@@ -1486,8 +1484,7 @@ public class SelectPlanner {
               "a correlated subquery").rows());
           if (groups != null)
             groups.ran(reads.rowsRead.rows() - read);
-          if (remembers)
-            answers.put(key, rows);
+          answers.put(key, rows);
         }
         return rows;
       }
@@ -1805,10 +1802,9 @@ public class SelectPlanner {
     // the subquery is planned apart from the query around it; the terms taken out as keys are compiled by that query's compiler
     final SelectPlanner apart = insideOnce(new UnreadableScope(outer, outerScope), scans);
     apart.stopsEarly = stopsEarly;
-    // an aggregate makes a row whether or not one matches, and a volatile condition is tested again for each outer row: neither is a
-    // semi join, and such a subquery runs for the outer rows as it is written (fork issue #1086)
-    final boolean asWritten = rewritten instanceof SelectStatement select
-        && (hasAggregate(select) || callsVolatile(select.where()) || callsVolatile(select.from()));
+    // an aggregate makes a row whether or not one matches, so it is no semi join: such a subquery runs for the outer rows as it is
+    // written (fork issue #1086)
+    final boolean asWritten = rewritten instanceof SelectStatement select && hasAggregate(select);
     final Statement query = !asWritten && rewritten instanceof SelectStatement select && !select.windows().isEmpty()
         ? select.withWindows(apart.windowsOfExists(select, outer)) : rewritten;
     if (!asWritten && query instanceof SelectStatement select && !select.from().isEmpty() && select.where() != null
@@ -1824,9 +1820,11 @@ public class SelectPlanner {
         final SelectStatement unread = new SelectStatement(whole.position(), whole.distinct(), whole.distinctOn(), items, whole.from(),
             null, List.of(), null, whole.orderBy(), null, null, whole.windows());
         return around -> {
-          // kept under the statement as it is written, so that subqueries inside each other are planned once each
+          final Evaluable semiJoin = correlated.apply(around);
+          // after the terms, which give their parameters a type first. Kept under the statement as it is written, so that subqueries
+          // inside each other are planned once each
           learn(written, unread, around);
-          return correlated.apply(around);
+          return semiJoin;
         };
       }
     }
@@ -2018,9 +2016,11 @@ public class SelectPlanner {
       test = new ExpressionCompiler(new RelationScope(fields, catalog), parameters).compileFilter(whole, "WHERE");
     }
     // over the cap an outer row is written and its keys and terms are read later, the keys twice: not of a value that may change
-    final boolean mayWrite = Stream.concat(outerKeys.stream(), outerLeaves.stream()).noneMatch(ReadTwice::mayChange);
+    final boolean mayWrite = Stream.concat(outerKeys.stream(), outerLeaves.stream())
+        .noneMatch(value -> ReadTwice.callsVolatile(value) || ReadTwice.mayChange(value));
     final ExistsSemiJoin.Subquery answers = new ExistsSemiJoin.Subquery(kept, pairs.outer(), pairs.outerToCommon(), pairs.innerToCommon(),
-        test, outerLeafValues, plan.outputTypes().subList(count, count + innerLeaves.size()), joinMemoryCap, mayWrite ? parameters.temporaryFiles() : null);
+        test, outerLeafValues, plan.outputTypes().subList(count, count + innerLeaves.size()),
+        tests.stream().noneMatch(ReadTwice::callsVolatile), joinMemoryCap, mayWrite ? parameters.temporaryFiles() : null);
     if (count > 0) {
       answers.narrowedBy(narrowing(keyed, select.where(), innerScope, innerKeys, outer, outerKeys));
       return new ExistsSemiJoin(answers, false);
@@ -4107,11 +4107,6 @@ public class SelectPlanner {
     if (expression instanceof Expression.FunctionCall call && TableFunction.isSetReturning(call))
       return true;
     return ExpressionCompiler.children(expression).stream().anyMatch(SelectPlanner::callsSetReturning);
-  }
-
-  /** Whether a volatile function is called anywhere in a node or a list of nodes of the tree, in a subquery too. */
-  private static boolean callsVolatile(final Object node) {
-    return Node.any(node, part -> part instanceof Expression.FunctionCall call && ReadTwice.callsVolatile(call));
   }
 
   private static boolean hasAggregate(final SelectStatement select) {

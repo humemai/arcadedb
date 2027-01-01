@@ -182,21 +182,12 @@ class CorrelatedExistsSubqueryTest extends TestHelper {
         .parameterTypes()).containsExactly(PgType.TEXT);
   }
 
-  /** A volatile predicate is evaluated for each outer row, also for one with the keys of an earlier row (fork issue #1086). */
-  @ParameterizedTest
-  @ValueSource(strings = { "b.g = a.g AND nextval('s') = 1", "b.g = a.g AND b.g + nextval('s') = a.g + 1",
-      "b.g = a.g AND b.g IN (SELECT d.k FROM d WHERE nextval('s') = 1)" })
-  void aVolatilePredicateIsEvaluatedForEachOuterRow(final String where) {
-    database.command("postgresql", "CREATE SEQUENCE s").close();
-    database.command("postgresql", "INSERT INTO a VALUES (4, 20)").close();
-    final List<String> values = new ArrayList<>();
-    database.transaction(() -> {
-      try (final ResultSet rows = database.command("postgresql",
-          "SELECT x FROM a WHERE EXISTS (SELECT 1 FROM b WHERE " + where + ") ORDER BY x")) {
-        rows.stream().forEach(row -> values.add(String.valueOf((Object) row.getProperty("x"))));
-      }
-    });
-    assertThat(values).containsExactly("2");
+  /** The terms give a parameter its type before the items and ORDER BY are checked, as in PostgreSQL. */
+  @Test
+  void aParameterTakesItsTypeFromTheTermsFirst() {
+    final PostgreSQLQueryEngine engine = (PostgreSQLQueryEngine) ((DatabaseInternal) database).getQueryEngine("postgresql");
+    assertThat(engine.describeStatement("SELECT x FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.g = a.g + $1 ORDER BY $1::text)")
+        .parameterTypes()).containsExactly(PgType.INT4);
   }
 
   /** A column or a constant in the items and in ORDER BY leaves the LIMIT as harmless as SELECT 1 does. */

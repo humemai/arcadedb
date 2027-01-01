@@ -93,12 +93,13 @@ final class ExistsSemiJoin implements SemiJoin {
     private boolean                                  narrowed;
 
     /**
-     * @param test  calls no volatile function, so it gives the same answer for equal values
-     * @param files where the step may write, {@code null} for nowhere
+     * @param repeatable whether {@code test} gives the same answer for equal values: it calls no volatile function
+     * @param files      where the step may write, {@code null} for nowhere
      */
     Subquery(final MaterializedSource.Materialization rows, final Evaluable[] outerKeys,
         final List<Function<Object, Object>> outerToCommon, final List<Function<Object, Object>> innerToCommon, final Evaluable test,
-        final Evaluable[] outerLeaves, final List<PgType> leafTypes, final long capBytes, final TemporaryFiles files) {
+        final Evaluable[] outerLeaves, final List<PgType> leafTypes, final boolean repeatable, final long capBytes,
+        final TemporaryFiles files) {
       this.rows = rows;
       this.size = RowSize.of(rows.plan().outputTypes());
       this.outerKeys = outerKeys;
@@ -107,7 +108,7 @@ final class ExistsSemiJoin implements SemiJoin {
       this.test = test;
       this.outerLeaves = outerLeaves;
       this.leaves = leafTypes.size();
-      this.exact = leafTypes.stream().allMatch(Subquery::equalsIsExact);
+      this.exact = repeatable && leafTypes.stream().allMatch(Subquery::equalsIsExact);
       this.capBytes = capBytes;
       this.files = files;
       rows.onReset(this::forget);

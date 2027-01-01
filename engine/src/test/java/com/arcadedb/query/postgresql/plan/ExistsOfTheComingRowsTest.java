@@ -121,7 +121,7 @@ class ExistsOfTheComingRowsTest extends TestHelper {
         // not a table
         "SELECT 1 FROM (SELECT k FROM item) i WHERE i.k = p.id",
         // a second run of it could give other rows
-        "SELECT 1 FROM item i WHERE i.k = p.id AND i.n >= (SELECT min(n) FROM part)" })
+        "SELECT 1 FROM item i WHERE i.k = p.id AND random() >= 0", "SELECT 1 FROM item i WHERE i.k = p.id AND i.n >= (SELECT min(n) FROM part)" })
       same("SELECT id, n FROM part p", "EXISTS (" + subquery + ")", false);
   }
 
