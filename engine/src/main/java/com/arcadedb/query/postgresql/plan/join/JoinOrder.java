@@ -46,7 +46,7 @@ import java.util.stream.IntStream;
  * <li>a tie goes to the input written first, so a plan is the same for the same statement.</li>
  * </ol>
  * There are no stored statistics: the rows are the type counts of the schema API, with the share that the conditions of the input keep
- * from a sample of a large table and else guessed, and what is unique comes from the declared keys.
+ * from a sample of a large table and else guessed, and what is unique comes from the declared keys and unique indexes.
  */
 final class JoinOrder {
   /**
