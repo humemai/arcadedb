@@ -39,6 +39,7 @@ import com.arcadedb.query.postgresql.catalog.TablesSetAside;
 import com.arcadedb.query.postgresql.catalog.Identifier;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Table;
+import com.arcadedb.query.postgresql.catalog.UndeclaredColumns;
 import com.arcadedb.query.postgresql.catalog.Views;
 import com.arcadedb.query.postgresql.catalog.TableDefinition;
 import com.arcadedb.query.postgresql.eval.PgType;
@@ -293,6 +294,7 @@ public final class CreateIndexPlan {
       final Column column = table.findColumn(identifier(element.column()));
       if (column == null)
         throw new PostgreSQLEvaluationException("42703", "column \"" + element.column().value() + "\" does not exist");
+      UndeclaredColumns.requireDeclared(table, column);
       if (names.contains(column.name()))
         throw unsupported("An index that names a column twice", element.position());
       if (element.collation() != null && column.type() != ColumnType.TEXT && column.type() != ColumnType.VARCHAR

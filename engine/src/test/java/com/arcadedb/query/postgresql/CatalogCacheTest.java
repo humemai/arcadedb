@@ -65,7 +65,11 @@ class CatalogCacheTest extends TestHelper {
     rows("SELECT count(*) AS n FROM c1");
     assertThat(engine().catalog()).isSameAs(first);
     database.transaction(() -> database.newVertex("c1").set("a", 1L).save());
-    assertThat(engine().catalog()).isSameAs(first);
+    // a type that had no record is read once more, and its list is saved in the schema (fork issue #1096)
+    engine().catalog();
+    final var listed = engine().catalog();
+    database.transaction(() -> database.newVertex("c1").set("a", 2L).save());
+    assertThat(engine().catalog()).isSameAs(listed);
   }
 
   @Test

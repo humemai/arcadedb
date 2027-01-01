@@ -267,6 +267,8 @@ class LookupByUuidAndTimeTest extends TestHelper {
         database.command("sql", "INSERT INTO k SET v = " + Long.MAX_VALUE / 1_000).close();
         database.command("sql", "INSERT INTO k SET v = " + Long.MIN_VALUE / 1_000).close();
       });
+    // the records are read once, for their undeclared properties (fork issue #1096)
+    run("SELECT 1 FROM k LIMIT 0");
     long before = recordsRead();
     assertThat(rows("SELECT v FROM k WHERE v >= '2026-01-01' AND v < '2026-01-02'")).hasSize(1_440);
     assertThat(recordsRead() - before).isEqualTo(2_002);

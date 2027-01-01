@@ -38,6 +38,7 @@ import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityHelper;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -127,6 +128,11 @@ public final class RelationalCatalog {
   /** Told of each build of {@link #typeNames()}, for the tests. */
   public static volatile Runnable    TEST_TYPE_NAMES_BUILD;
   private boolean                    asMade;
+  /**
+   * The types without a record that the catalog was built over, whose records were not listed (fork issue #1096); {@code null} for
+   * a catalog that is not to be kept.
+   */
+  private List<DocumentType>         emptyTypes = List.of();
 
   private RelationalCatalog(final String databaseName, final Database database, final List<Table> tables, final List<Views> views,
       final Map<String, EnumTypes> enums) {
@@ -163,9 +169,10 @@ public final class RelationalCatalog {
     final Map<String, EnumTypes> enums = new HashMap<>();
     for (final EnumTypes enumType : EnumTypes.all(database))
       enums.put(enumType.name(), enumType);
+    final UndeclaredColumns.Read read = UndeclaredColumns.readUnlisted(database, types);
     final Map<String, Draft> drafts = new LinkedHashMap<>();
     for (final DocumentType type : types)
-      drafts.put(type.getName(), draft(type, tableNames, enums));
+      drafts.put(type.getName(), draft(database, type, tableNames, enums, read));
 
     // the tables whose record id a foreign key refers to: they list it, see the class comment. And the tables whose key an end of
     // an edge table refers to
@@ -193,7 +200,14 @@ public final class RelationalCatalog {
     for (final Draft draft : drafts.values())
       tables.add(table(draft, schema, drafts, referenced.contains(draft.name), ends.get(draft.name),
           referencedByKey.stream().anyMatch(draft.type::instanceOf)));
-    return new RelationalCatalog(database.getName(), database, tables, Views.all(database), enums);
+    final RelationalCatalog catalog = new RelationalCatalog(database.getName(), database, tables, Views.all(database), enums);
+    catalog.emptyTypes = read.stands() ? read.empty() : null;
+    return catalog;
+  }
+
+  /** Whether the catalog, which the engine keeps, still shows every column: a type without a record has none now too. */
+  public boolean isCurrent() {
+    return emptyTypes != null && UndeclaredColumns.stillEmpty(database, emptyTypes);
   }
 
   /**
@@ -349,9 +363,15 @@ public final class RelationalCatalog {
 
     final List<Table> visible = new ArrayList<>(tables.size());
     for (final Table table : tables)
-      if (readable.contains(table.name()))
-        visible.add(table.withForeignKeys(
-            table.foreignKeys().stream().filter(key -> readable.contains(key.referencedTable())).toList()));
+      if (readable.contains(table.name())) {
+        Table shown = table.withForeignKeys(
+            table.foreignKeys().stream().filter(key -> readable.contains(key.referencedTable())).toList());
+        // a property that only records of subtypes have, none of which the user may read, is not told (fork issue #1096)
+        for (final Column column : table.columns())
+          if (column.onlyIn() != null && Collections.disjoint(column.onlyIn(), readable))
+            shown = shown.withoutColumn(column.name());
+        visible.add(shown);
+      }
     return new RelationalCatalog(databaseName, this.database, visible, views, enums);
   }
 
@@ -534,7 +554,8 @@ public final class RelationalCatalog {
     }
   }
 
-  private static Draft draft(final DocumentType type, final Set<String> tableNames, final Map<String, EnumTypes> enums) {
+  private static Draft draft(final Database database, final DocumentType type, final Set<String> tableNames,
+      final Map<String, EnumTypes> enums, final UndeclaredColumns.Read read) {
     final String name = type.getName();
     final Table.Kind kind = type instanceof EdgeType ? Table.Kind.EDGE : type instanceof VertexType ? Table.Kind.VERTEX : Table.Kind.DOCUMENT;
     final EdgeType edgeType = type instanceof EdgeType edge ? edge : null;
@@ -545,9 +566,13 @@ public final class RelationalCatalog {
     final TableDefinition definition = TableDefinition.of(type);
     // the record id is rid, and is shown as id too where that name is free, see the class comment
     final boolean recordIds = !(type instanceof TimeSeriesType);
-    // an unquoted id names a property of any letter case, which the record id must not take over
+    // the properties that the type does not declare and its records have are columns too (fork issue #1096)
+    final Map<String, UndeclaredColumns.Inferred> undeclared = recordIds ? UndeclaredColumns.of(type, properties, read) : Map.of();
+    // an unquoted id names a property of any letter case, which the record id must not take over, unless a view reads the record id
     final boolean shownAsId = recordIds && definition == null
-        && properties.keySet().stream().noneMatch(property -> Column.ID.equals(property.toLowerCase(Locale.ROOT)));
+        && properties.keySet().stream().noneMatch(property -> Column.ID.equals(property.toLowerCase(Locale.ROOT)))
+        && (UndeclaredColumns.keepsRecordId(database, type, read)
+        || undeclared.keySet().stream().noneMatch(property -> Column.ID.equals(property.toLowerCase(Locale.ROOT))));
     final String rid = recordIds && !properties.containsKey(Column.RID) ? Column.RID : null;
     final String identity = shownAsId ? Column.ID : rid;
     final List<Column> columns = new ArrayList<>();
@@ -650,6 +675,17 @@ public final class RelationalCatalog {
       inDeclaredOrder(columns, definition.columns());
     else
       inAddedOrder(columns, type);
+    // after the declared ones, in the order of their first appearance
+    for (final Map.Entry<String, UndeclaredColumns.Inferred> entry : undeclared.entrySet()) {
+      String shown = entry.getKey();
+      // a name that a column shows already, as the alias of a declared property, gives way to it
+      while (reserved.contains(shown) || used.contains(shown))
+        shown += "_";
+      used.add(shown);
+      final long kinds = entry.getValue().kinds();
+      columns.add(new Column(shown, UndeclaredColumns.typeOf(kinds), true, Column.Kind.PROPERTY, entry.getKey(),
+          UndeclaredColumns.isLink(kinds)).undeclared(kinds, entry.getValue().onlyIn()));
+    }
 
     final List<String> superTables = tableNamesOf(type.getSuperTypes(), tableNames);
     final List<String> subTables = tableNamesOf(type.getSubTypes(), tableNames);

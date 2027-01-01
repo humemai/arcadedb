@@ -27,9 +27,10 @@ import java.util.Objects;
  *
  * @param position where the statement starts
  * @param kind     which of the two statements
+ * @param analyze  whether it is an {@code ANALYZE}, or a {@code VACUUM} with that option
  * @param targets  the tables written, empty for every table
  */
-public record MaintenanceStatement(SourcePosition position, Kind kind, List<Target> targets) implements Statement {
+public record MaintenanceStatement(SourcePosition position, Kind kind, boolean analyze, List<Target> targets) implements Statement {
 
   /** The two statements. */
   public enum Kind {

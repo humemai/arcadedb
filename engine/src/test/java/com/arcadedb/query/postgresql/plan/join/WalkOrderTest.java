@@ -335,6 +335,8 @@ class WalkOrderTest extends TestHelper {
           + "JOIN people v ON v.num = g % 5 JOIN cities c ON c.num = g % 50");
     });
     final String list = "v.num IN (" + numbers(200) + ")";
+    // the records are read once, for their undeclared properties (fork issue #1096)
+    rows("SELECT 1 FROM people LIMIT 0");
     for (final String from : orders("people v", "knows e"))
       for (final String keys : new String[] { list + " AND v.num = 3", "v.num = 3 AND " + list })
         assertReads("SELECT count(*) FROM " + from + " WHERE e.source_id = v.rid AND " + keys, "1200", 1_300);

@@ -1204,7 +1204,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     return context != null && context.getTransactionDepth() > 0 ? context.getTransactionAt(0) : null;
   }
 
-  private boolean isSchemaChangeAllowedHere() {
+  public boolean isSchemaChangeAllowedHere() {
     final DatabaseAsyncExecutorImpl executor = async;
     return !isLockedByCurrentThread() && (executor == null || !executor.isCurrentThreadOneOfMyWorkers());
   }

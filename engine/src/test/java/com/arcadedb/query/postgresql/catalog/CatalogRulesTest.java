@@ -243,7 +243,7 @@ class CatalogRulesTest extends TestHelper {
   }
 
   @Test
-  void undeclaredPropertiesAreNotColumnsAndAnUnknownColumnIs42703WithAHint() {
+  void undeclaredPropertiesAreColumnsAndAnUnknownColumnIs42703WithAHint() {
     schema().createDocumentType("person").createProperty("name", Type.STRING);
     database.transaction(() -> {
       database.newDocument("person").set("name", "Ada").set("nickname", "A").save();
@@ -251,15 +251,14 @@ class CatalogRulesTest extends TestHelper {
     });
 
     final Table person = table("person");
-    assertThat(names(person)).containsExactly("id", "rid", "name");
-    assertThat(person.findColumn(Identifier.unquoted("nickname"))).isNull();
-    assertThatThrownBy(() -> person.column("nickname"))
+    assertThat(names(person)).containsExactly("id", "rid", "name", "nickname");
+    assertThatThrownBy(() -> person.column("missing"))
         .isInstanceOfSatisfying(PostgreSQLUndefinedColumnException.class, e -> {
           assertThat(e.getSqlState()).isEqualTo("42703");
           // no column is close to the name, and the hint does not say to add one (fork issue #220)
-          assertThat(e.getHint()).isEqualTo("the columns of person are id, name");
+          assertThat(e.getHint()).isEqualTo("the columns of person are id, name, nickname");
         })
-        .hasMessageContaining("column \"nickname\" of relation \"person\" does not exist")
+        .hasMessageContaining("column \"missing\" of relation \"person\" does not exist")
         .hasMessageContaining("Hint: ");
   }
 

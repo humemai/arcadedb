@@ -1010,7 +1010,9 @@ public final class AlterTablePlan {
           "Give the column another name");
     // the record id of a type that CREATE TABLE did not make is the column id, which is there already (fork issue #1097)
     if (added.containsKey(name) || table.documentType().getPolymorphicPropertyIfExists(name) != null
-        || existing != null && (existing.kind() != Column.Kind.IDENTITY || !existing.isHidden())) {
+        // a column of an undeclared property is declared here, once no record holds a value of it (checkExistingRows)
+        || existing != null && (add.ifNotExists() || existing.undeclaredKinds() == 0 || !existing.property().equals(name))
+        && (existing.kind() != Column.Kind.IDENTITY || !existing.isHidden())) {
       if (add.ifNotExists())
         return;
       throw PostgreSQLEvaluationException.duplicateColumn(name, table.name());

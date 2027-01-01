@@ -350,14 +350,14 @@ final class AstBuilder {
       throw new PostgreSQLFeatureNotSupportedException("BUFFER_USAGE_LIMIT cannot be specified for VACUUM FULL");
     if (onlyDatabaseStats && !targets.isEmpty())
       throw new PostgreSQLFeatureNotSupportedException("ONLY_DATABASE_STATS cannot be specified with a list of tables");
-    return new MaintenanceStatement(position(context.getStart()), MaintenanceStatement.Kind.VACUUM, targets);
+    return new MaintenanceStatement(position(context.getStart()), MaintenanceStatement.Kind.VACUUM, analyze, targets);
   }
 
   private MaintenanceStatement analyzeStatement(final AnalyzeStmtContext context) {
     for (final UtilityOptionContext option : context.options)
       if ("buffer_usage_limit".equals(utilityOption(option, ANALYZE_OPTIONS, "ANALYZE")))
         checkBufferUsageLimit(option);
-    return new MaintenanceStatement(position(context.getStart()), MaintenanceStatement.Kind.ANALYZE,
+    return new MaintenanceStatement(position(context.getStart()), MaintenanceStatement.Kind.ANALYZE, true,
         maintenanceTargets(context.targets));
   }
 
