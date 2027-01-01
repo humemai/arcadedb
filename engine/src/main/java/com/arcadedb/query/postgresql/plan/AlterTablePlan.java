@@ -71,6 +71,7 @@ import com.arcadedb.schema.ForeignKey;
 import com.arcadedb.schema.GeneratedColumn;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.TimeSeriesType;
 import com.arcadedb.schema.Type;
 import com.arcadedb.schema.TypeModifier;
 import com.arcadedb.security.SecurityDatabaseUser;
@@ -204,7 +205,9 @@ public final class AlterTablePlan {
 
   private PostgreSQLResultSet change(final Table table) {
     PostgreSQLQueryEngine.requireSettledIndexes(database, table.documentType());
-    if (TableDefinition.of(table.documentType()) == null)
+    // a type that CREATE TABLE did not make takes new columns (fork issue #1099) and no other change
+    if (TableDefinition.of(table.documentType()) == null && (table.documentType() instanceof TimeSeriesType
+        || !statement.actions().stream().allMatch(AlterTableStatement.AddColumn.class::isInstance)))
       throw madeAnotherWay(table);
     this.table = table.documentType();
 
@@ -312,7 +315,9 @@ public final class AlterTablePlan {
       return;
     final Table table = reshaped ? current(typeName) : found;
     final DocumentType type = table.documentType();
-    final TableDefinition definition = TableDefinition.of(type);
+    final boolean made = TableDefinition.of(type) != null;
+    final TableDefinition declared = TableDefinition.declared(type);
+    final TableDefinition definition = declared != null ? declared : TableDefinition.empty();
 
     // every other action is read, and what the rows say about it checked, before it changes anything
     final Map<String, CreateTablePlan.Spec> added = new LinkedHashMap<>();
@@ -462,6 +467,11 @@ public final class AlterTablePlan {
           own.notNull = set.notNull();
       }
       }
+
+    if (!made && !constraints.isEmpty())
+      throw refused("A " + constraints.getFirst().kind().name().replace('_', ' ') + " constraint of a column added to a table that"
+          + " CREATE TABLE did not make", constraints.getFirst().position(),
+          "Add the column without it, and then, for a key, run CREATE UNIQUE INDEX");
 
     // as in PostgreSQL, a primary key of the same statement makes its columns NOT NULL first
     final Set<String> keyed = constraints.stream().filter(each -> each.kind() == CreateTableStatement.Kind.PRIMARY_KEY)
@@ -1262,7 +1272,8 @@ public final class AlterTablePlan {
         replacedCounters.add(counter);
     }
 
-    setCustomValue(typeName, TableDefinition.CUSTOM_KEY, changed(table.name(), definition, added, defaults).toJson());
+    final String definitionKey = TableDefinition.keyOf(type);
+    setCustomValue(typeName, definitionKey, changed(table.name(), definition, added, defaults).toJson());
 
     for (final Map.Entry<String, Boolean> each : notNull.entrySet())
       setNotNull(typeName, each.getKey(), each.getValue());
@@ -1278,8 +1289,8 @@ public final class AlterTablePlan {
         if (counters.containsKey(spec.name))
           replacedCounters.add(counters.get(spec.name));
       }
-      setCustomValue(typeName, TableDefinition.CUSTOM_KEY,
-          changed(table.name(), TableDefinition.of(now.get()), Map.of(), later).toJson());
+      setCustomValue(typeName, definitionKey,
+          changed(table.name(), TableDefinition.declared(now.get()), Map.of(), later).toJson());
     }
     created.forEach((spec, property) -> {
       if (spec.notNull) {

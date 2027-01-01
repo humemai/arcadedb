@@ -68,9 +68,41 @@ public record TableDefinition(List<String> columns, Set<String> textColumns, Tab
     this(columns, textColumns, primaryKey, uniqueKeys, defaults, foreignKeys, Set.of(), Map.of(), Set.of(), Set.of());
   }
 
+  /**
+   * The custom value of a type that {@code CREATE TABLE} did not make and that got columns with {@code ADD COLUMN} (fork issue
+   * #1099): what the schema of the engine does not record of those columns, in the form of a definition that lists only them. It
+   * does not make the type a table of {@code CREATE TABLE}.
+   */
+  public static final String ADDED_KEY = "postgresql_columns";
+
   /** The definition of the type, {@code null} when it has none or the value cannot be read. */
   public static TableDefinition of(final DocumentType type) {
-    final Object value = type.getCustomValue(CUSTOM_KEY);
+    return read(type, CUSTOM_KEY);
+  }
+
+  /** What was declared of the added columns of a type without a definition, see {@link #ADDED_KEY}; {@code null} for none. */
+  static TableDefinition ofAdded(final DocumentType type) {
+    return read(type, ADDED_KEY);
+  }
+
+  /** What the language declared of columns of the type: its definition, else that of its added columns; {@code null} for none. */
+  public static TableDefinition declared(final DocumentType type) {
+    final TableDefinition definition = of(type);
+    return definition != null ? definition : ofAdded(type);
+  }
+
+  /** The custom value that holds what {@link #declared} reads, and takes what is declared from now on. */
+  public static String keyOf(final DocumentType type) {
+    return type.getCustomValue(CUSTOM_KEY) != null ? CUSTOM_KEY : ADDED_KEY;
+  }
+
+  /** A definition that declares nothing, which the first added column of a type without a definition starts from. */
+  public static TableDefinition empty() {
+    return new TableDefinition(List.of(), Set.of(), null, List.of(), Map.of(), Map.of());
+  }
+
+  private static TableDefinition read(final DocumentType type, final String key) {
+    final Object value = type.getCustomValue(key);
     if (value == null)
       return null;
     try {
@@ -89,7 +121,7 @@ public record TableDefinition(List<String> columns, Set<String> textColumns, Tab
     } catch (final RuntimeException e) {
       // someone changed the value by hand: the type is still a table, by the rules of a type without a definition
       LogManager.instance().log(TableDefinition.class, Level.WARNING,
-          "The custom value %s of the type %s cannot be read and is ignored", e, CUSTOM_KEY, type.getName());
+          "The custom value %s of the type %s cannot be read and is ignored", e, key, type.getName());
       return null;
     }
   }
@@ -108,7 +140,7 @@ public record TableDefinition(List<String> columns, Set<String> textColumns, Tab
    * for an inherited column is a super type. {@code null} when that type has none.
    */
   public static TableDefinition ofColumn(final DocumentType type, final String property) {
-    return of(declaringType(type, property));
+    return declared(declaringType(type, property));
   }
 
   /** The text kept in the custom value of the type. */

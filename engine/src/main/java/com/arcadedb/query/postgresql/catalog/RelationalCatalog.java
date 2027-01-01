@@ -570,8 +570,10 @@ public final class RelationalCatalog {
     final Map<String, String> linkTargets = new HashMap<>();
     // read once for each table that declares a column
     final Map<DocumentType, TableDefinition> definitions = new HashMap<>();
-    if (definition != null)
-      definitions.put(type, definition);
+    // what was declared of the columns of this type: by CREATE TABLE, or by ADD COLUMN on a type that it did not make
+    final TableDefinition own = definition != null ? definition : TableDefinition.declared(type);
+    if (own != null)
+      definitions.put(type, own);
     for (final Property property : properties.values()) {
       String shown = property.getName();
       if (reserved.contains(shown)) {
@@ -585,7 +587,7 @@ public final class RelationalCatalog {
 
       // what only the definition holds, such as text, is in the one of the table that declares the column
       final TableDefinition declared = definitions.computeIfAbsent(TableDefinition.declaringType(type, property.getName()),
-          TableDefinition::of);
+          TableDefinition::declared);
       final boolean link = property.getType() == Type.LINK;
       ColumnType columnType = ColumnType.of(property.getType(), property.getOfType());
       // the timestamp of a time series type is stored as milliseconds in a LONG property and shown as a timestamp (fork issue #36)
@@ -628,7 +630,7 @@ public final class RelationalCatalog {
         if (property.hasDefaultFillingInAValue() && (counted || text == null || !text.startsWith(SEQUENCE_CALL)))
           column = column.withDefaultText(text);
         // as PostgreSQL, a table does not inherit that a column is an identity column
-        final String generation = definition == null ? null : definition.identity().get(property.getName());
+        final String generation = own == null ? null : own.identity().get(property.getName());
         if (generation != null && counted)
           column = column.withIdentity(generation);
       }
@@ -641,6 +643,8 @@ public final class RelationalCatalog {
     }
     if (definition != null)
       inDeclaredOrder(columns, definition.columns());
+    else
+      inAddedOrder(columns, type);
 
     final List<String> superTables = tableNamesOf(type.getSuperTypes(), tableNames);
     final List<String> subTables = tableNamesOf(type.getSubTypes(), tableNames);
@@ -707,6 +711,24 @@ public final class RelationalCatalog {
       positions.put(name, positions.size());
     columns.sort(Comparator.comparingInt((Column column) -> column.kind() == Column.Kind.IDENTITY ? Integer.MAX_VALUE
         : positions.getOrDefault(column.name(), declared.size())));
+  }
+
+  /**
+   * Puts the columns that {@code ADD COLUMN} added to a type that {@code CREATE TABLE} did not make, or to its super types, after
+   * the others, in the order they were added, as PostgreSQL does.
+   */
+  private static void inAddedOrder(final List<Column> columns, final DocumentType type) {
+    final Map<String, Integer> positions = new HashMap<>();
+    final List<DocumentType> types = withSuperTypes(type);
+    for (int i = types.size() - 1; i >= 0; i--) {
+      final TableDefinition added = TableDefinition.ofAdded(types.get(i));
+      if (added != null)
+        for (final String name : added.columns())
+          positions.put(name, positions.size());
+    }
+    if (!positions.isEmpty())
+      columns.sort(Comparator.comparingInt(
+          (Column column) -> column.kind() == Column.Kind.PROPERTY ? positions.getOrDefault(column.property(), -1) : -1));
   }
 
   private static List<DocumentType> withSuperTypes(final DocumentType type) {

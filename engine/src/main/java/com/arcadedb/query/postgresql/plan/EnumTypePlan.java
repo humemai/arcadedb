@@ -232,14 +232,14 @@ public final class EnumTypePlan {
   /** The default as {@code information_schema} and {@code pg_get_expr} show it, which the table definition keeps as written. */
   private void renameInDefaultText(final EnumTypes.Use use, final String from, final String to) {
     final DocumentType table = database.getSchema().getType(use.table());
-    final TableDefinition definition = TableDefinition.of(table);
+    final TableDefinition definition = TableDefinition.declared(table);
     final String column = use.property().getName();
     final String text = definition == null ? null : definition.defaults().get(column);
     if (text == null)
       return;
     final Map<String, String> defaults = new LinkedHashMap<>(definition.defaults());
     defaults.put(column, text.replace("'" + from.replace("'", "''") + "'", "'" + to.replace("'", "''") + "'"));
-    table.setCustomValue(TableDefinition.CUSTOM_KEY, new TableDefinition(definition.columns(), definition.textColumns(),
+    table.setCustomValue(TableDefinition.keyOf(table), new TableDefinition(definition.columns(), definition.textColumns(),
         definition.primaryKey(), definition.uniqueKeys(), defaults, definition.foreignKeys(), definition.timestamptzColumns(),
         definition.identity(), definition.uuidColumns(), definition.jsonColumns()).toJson());
   }
