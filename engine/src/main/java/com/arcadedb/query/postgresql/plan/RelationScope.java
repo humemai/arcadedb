@@ -367,6 +367,11 @@ public final class RelationScope implements ExpressionCompiler.Scope {
   }
 
   @Override
+  public boolean showsRelation(final Name relation) {
+    return hasRelation(relation) || outer != null && outer.showsRelation(relation);
+  }
+
+  @Override
   public List<Name> rowColumns(final Name relation) {
     if (!hasRelation(relation))
       return outer == null ? null : outer.rowColumns(relation);

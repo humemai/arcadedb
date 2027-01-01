@@ -36,6 +36,7 @@ import com.arcadedb.query.postgresql.ast.InsertStatement;
 import com.arcadedb.query.postgresql.ast.LockingSelectStatement;
 import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.ast.Node;
+import com.arcadedb.query.postgresql.ast.Node;
 import com.arcadedb.query.postgresql.ast.SelectItem;
 import com.arcadedb.query.postgresql.ast.SelectStatement;
 import com.arcadedb.query.postgresql.ast.SetOperationStatement;
@@ -415,7 +416,7 @@ public class SelectPlanner {
    * for each row of them. {@code null} when it reads none.
    */
   private RelationSource planLateral(final TableReference.Subquery reference, final ExpressionCompiler before) {
-    final SubqueryPlanner.CorrelatedRows rows = planCorrelated(reference.query(), before, false);
+    final SubqueryPlanner.CorrelatedRows rows = planCorrelated(reference.query(), reference.query(), before, false);
     if (rows == null)
       return null;
     final String relation = derivedName(reference);
@@ -1376,7 +1377,7 @@ public class SelectPlanner {
 
       @Override
       public CorrelatedRows correlated(final Statement query, final ExpressionCompiler outer) {
-        return planCorrelated(query, outer, true);
+        return planCorrelated(query, query, outer, true);
       }
     };
   }
@@ -1388,26 +1389,27 @@ public class SelectPlanner {
    * indexed column is an index lookup. The answers kept are bounded in number; a subquery that reads many different rows of the
    * outer query costs one plan and one run for each, until {@link CorrelatedGroups} takes over (fork issue #717).
    *
+   * @param key      what {@link #learn} keeps the answer of the first planning under
    * @param grouping whether the rows are those of a value of an expression, which {@link CorrelatedGroups} may compute for all
    *                 keys at once: not for a {@code LATERAL} subquery or an {@code EXISTS}
    */
-  private SubqueryPlanner.CorrelatedRows planCorrelated(final Statement query, final ExpressionCompiler outer,
+  private SubqueryPlanner.CorrelatedRows planCorrelated(final Statement key, final Statement query, final ExpressionCompiler outer,
       final boolean grouping) {
     // to learn it once more at each level of subqueries inside each other would double the work with each level
-    final Planned<Learned> known = reads.learned.get(query);
+    final Planned<Learned> known = reads.learned.get(key);
     if (known != null && known.what().outer().isEmpty())
       return null;
     // planned again while the statement runs: with the WITH queries that are visible here, not those that are defined after it
     final SelectPlanner later = new SelectPlanner(database, catalog, parameters, joinMemoryCap, Map.copyOf(ctes), outerScope, reads);
     later.groupScans = scans;
     later.stopsEarly = stopsEarly;
-    return later.correlatedRows(query, outer, grouping);
+    return later.correlatedRows(key, query, outer, grouping);
   }
 
-  private SubqueryPlanner.CorrelatedRows correlatedRows(final Statement query, final ExpressionCompiler outer,
+  private SubqueryPlanner.CorrelatedRows correlatedRows(final Statement key, final Statement query, final ExpressionCompiler outer,
       final boolean grouping) {
     final int roundReads = reads.roundReads;
-    final Learned learned = learn(query, outer);
+    final Learned learned = learn(key, query, outer);
     final OuterBindings discovery = learned.outer();
     final QueryPlan probe = learned.probe();
     if (discovery.isEmpty())
@@ -1491,9 +1493,12 @@ public class SelectPlanner {
     };
   }
 
-  /** What a subquery reads of the query around it, which {@code outer} compiles for: planned the first time, and looked up again later. */
-  private Learned learn(final Statement query, final ExpressionCompiler outer) {
-    final Planned<Learned> known = reads.learned.get(query);
+  /**
+   * What a subquery reads of the query around it, which {@code outer} compiles for: planned the first time, and looked up again later
+   * under {@code key}, which is the query itself unless the caller makes a new one each time.
+   */
+  private Learned learn(final Statement key, final Statement query, final ExpressionCompiler outer) {
+    final Planned<Learned> known = reads.learned.get(key);
     final OuterBindings again = known == null ? null : known.what().outer().over(outer);
     // an uncorrelated subquery is planned once more to be run, and its reads of a round are counted there
     if (again != null && (again.isEmpty() || useAgain(known)))
@@ -1503,8 +1508,8 @@ public class SelectPlanner {
     final Learned learned = new Learned(discovery, inside(discovery).planQuery(query, false));
     if (!discovery.isEmpty())
       refuseAggregatesOfTheOuterQuery(query, discovery);
-    if (reads.learned.put(query, planned(learned, mark)) == null)
-      reads.learnedInOrder.add(query);
+    if (reads.learned.put(key, planned(learned, mark)) == null)
+      reads.learnedInOrder.add(key);
     return learned;
   }
 
@@ -1799,23 +1804,44 @@ public class SelectPlanner {
     // the subquery is planned apart from the query around it; the terms taken out as keys are compiled by that query's compiler
     final SelectPlanner apart = insideOnce(new UnreadableScope(outer, outerScope), scans);
     apart.stopsEarly = stopsEarly;
-    final Statement query = rewritten instanceof SelectStatement select && !select.windows().isEmpty()
+    // an aggregate makes a row whether or not one matches, so it is no semi join: such a subquery runs for the outer rows as it is
+    // written (fork issue #1086)
+    final boolean asWritten = rewritten instanceof SelectStatement select && hasAggregate(select);
+    final Statement query = !asWritten && rewritten instanceof SelectStatement select && !select.windows().isEmpty()
         ? select.withWindows(apart.windowsOfExists(select, outer)) : rewritten;
-    if (query instanceof SelectStatement select && !select.from().isEmpty() && select.where() != null
+    if (!asWritten && query instanceof SelectStatement select && !select.from().isEmpty() && select.where() != null
         && !readsInFrom(select.from())) {
       final Function<ExpressionCompiler, Evaluable> correlated = apart.correlatedExists(select, outer);
-      if (correlated != null)
-        return correlated;
+      if (correlated != null) {
+        // the semi join reads neither the items nor ORDER BY: they are planned here without the terms, for their errors and for the
+        // types of their parameters. Only when they read nothing but FROM, else they stay unchecked. Not when they are constants, as
+        // in SELECT 1: that would plan FROM once more for nothing
+        final SelectStatement whole = (SelectStatement) rewritten;
+        final List<SelectItem> items = whole.items();
+        if (whole.orderBy().isEmpty() && whole.windows().isEmpty() && items.stream().allMatch(SelectPlanner::isConstant)
+            || Node.any(List.of(items, whole.orderBy(), whole.windows()),
+            node -> readsMoreThanFrom(node, whole.from(), outer)))
+          return correlated;
+        final SelectStatement unread = new SelectStatement(whole.position(), whole.distinct(), whole.distinctOn(), items, whole.from(),
+            null, List.of(), null, whole.orderBy(), null, null, whole.windows());
+        return around -> {
+          final Evaluable semiJoin = correlated.apply(around);
+          // after the terms, which give their parameters a type first. Kept under the statement as it is written, so that subqueries
+          // inside each other are planned once each
+          learn(written, unread, around);
+          return semiJoin;
+        };
+      }
     }
     final Statement asked = query instanceof SelectStatement select && select.limit() == null && select.offset() == null
         ? new SelectStatement(select.position(), select.distinct(), select.distinctOn(), existsItems(select, outer), select.from(),
         select.where(), select.groupBy(), select.having(), select.orderBy(),
         new Expression.IntegerLiteral(select.position(), java.math.BigInteger.ONE), null, select.windows())
         : query;
-    // a function or a LATERAL subquery that reads the query around, as in EXISTS (SELECT 1 FROM unnest(t.tags) u ...)
-    final boolean readsInFrom = query instanceof SelectStatement select && readsInFrom(select.from());
+    // also for a function or a LATERAL subquery that reads the query around, as in EXISTS (SELECT 1 FROM unnest(t.tags) u ...)
+    final boolean correlates = asWritten || query instanceof SelectStatement select && readsInFrom(select.from());
     return around -> {
-      final SubqueryPlanner.CorrelatedRows rows = readsInFrom ? planCorrelated(asked, around, false) : null;
+      final SubqueryPlanner.CorrelatedRows rows = correlates ? planCorrelated(written, asked, around, false) : null;
       if (rows != null)
         return new Evaluable.Node(PgType.BOOL, row -> !rows.rows(row).isEmpty());
       final Subquery subquery = apart.planSubquery(asked);
@@ -1910,9 +1936,6 @@ public class SelectPlanner {
       throw new PostgreSQLFeatureNotSupportedException("A correlated EXISTS with GROUP BY, HAVING, LIMIT or OFFSET is not supported");
     if (!select.distinctOn().isEmpty())
       throw new PostgreSQLFeatureNotSupportedException("A correlated EXISTS with DISTINCT ON is not supported");
-    // one anywhere, in ORDER BY or a window that no call uses too, makes one row of the subquery whether or not a row matches
-    if (hasAggregate(select))
-      throw new PostgreSQLFeatureNotSupportedException("A correlated EXISTS with an aggregate is not supported");
     // the items are left out below, and a function that returns no row in them would leave the subquery without a row
     if (select.items().stream()
         .anyMatch(item -> item instanceof SelectItem.Projection projection && callsSetReturning(projection.expression())))
@@ -2625,7 +2648,7 @@ public class SelectPlanner {
 
     private Side ofSubquery(final Statement subquery) {
       final SideScope scope = new SideScope(inner, outer);
-      learn(subquery, new ExpressionCompiler(scope, parameters));
+      learn(subquery, subquery, new ExpressionCompiler(scope, parameters));
       return scope.side;
     }
   }
@@ -2649,6 +2672,11 @@ public class SelectPlanner {
     @Override
     public boolean shows(final Name column) {
       return inner.shows(column) || outer.shows(column);
+    }
+
+    @Override
+    public boolean showsRelation(final Name relation) {
+      return inner.showsRelation(relation) || outer.showsRelation(relation);
     }
 
     @Override
@@ -4079,6 +4107,45 @@ public class SelectPlanner {
     };
   }
 
+  /**
+   * Whether a node of the select list or ORDER BY of a semi join reads, or may read, more than the {@code FROM} of its subquery: a
+   * subquery, a name qualified with no item of that {@code FROM}, or an unqualified name that is a column or a relation of a query
+   * around, or names a whole row.
+   */
+  private static boolean readsMoreThanFrom(final Record node, final List<TableReference> from, final ExpressionCompiler outer) {
+    return switch (node) {
+      case Statement statement -> true;
+      case SelectItem.Star star -> !star.qualifier().isEmpty() && !names(from, star.qualifier().get(star.qualifier().size() - 1));
+      case Expression.ColumnRef reference -> reference.qualifier().isEmpty()
+          ? names(from, reference.column()) || outer.shows(reference.column()) || outer.showsRelation(reference.column())
+          : !names(from, reference.qualifier().get(reference.qualifier().size() - 1));
+      default -> false;
+    };
+  }
+
+  /** Whether an item of {@code FROM} has this name. */
+  private static boolean names(final List<TableReference> from, final Name relation) {
+    for (final TableReference reference : from) {
+      final Name name = switch (reference) {
+        case TableReference.Table table -> table.alias() != null ? table.alias() : table.name().get(table.name().size() - 1);
+        case TableReference.Subquery subquery -> subquery.alias();
+        case TableReference.Function function -> function.alias() != null ? function.alias() : function.call().name().get(
+            function.call().name().size() - 1);
+        case TableReference.Join join -> null;
+      };
+      if (name != null && name.value().equalsIgnoreCase(relation.value())
+          || reference instanceof TableReference.Join join && names(List.of(join.left(), join.right()), relation))
+        return true;
+    }
+    return false;
+  }
+
+  /** Whether an item of a select list is a constant that is written there. */
+  private static boolean isConstant(final SelectItem item) {
+    return item instanceof SelectItem.Projection projection && isPlain(projection.expression())
+        && !(projection.expression() instanceof Expression.ColumnRef) && !(projection.expression() instanceof Expression.ParameterRef);
+  }
+
   private static boolean callsSetReturning(final Expression expression) {
     if (expression instanceof Expression.FunctionCall call && TableFunction.isSetReturning(call))
       return true;
@@ -4420,6 +4487,11 @@ public class SelectPlanner {
     @Override
     public boolean showsHere(final Name column) {
       return inputCompiler.showsHere(column);
+    }
+
+    @Override
+    public boolean showsRelation(final Name relation) {
+      return inputCompiler.showsRelation(relation);
     }
 
     @Override
@@ -4964,6 +5036,11 @@ public class SelectPlanner {
     }
 
     /** The whole row of {@code to_jsonb(m)} and {@code row_to_json(m)} in a select list without grouping (fork issue #387). */
+    @Override
+    public boolean showsRelation(final Name relation) {
+      return base.showsRelation(relation);
+    }
+
     @Override
     public List<Name> rowColumns(final Name relation) {
       return base.rowColumns(relation);

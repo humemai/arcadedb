@@ -137,6 +137,11 @@ final class OuterBindings implements ExpressionCompiler.Scope {
   }
 
   @Override
+  public boolean showsRelation(final Name relation) {
+    return outer.showsRelation(relation);
+  }
+
+  @Override
   public Object columnIdentity(final Expression.ColumnRef reference) {
     return outer.columnIdentity(reference);
   }

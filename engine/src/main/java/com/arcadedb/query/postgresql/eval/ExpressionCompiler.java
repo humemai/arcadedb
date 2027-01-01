@@ -121,6 +121,14 @@ public final class ExpressionCompiler {
     }
 
     /**
+     * Whether this query, or one around it, has a relation of this name, whether or not its columns can be read here (fork issue
+     * #1086).
+     */
+    default boolean showsRelation(final Name relation) {
+      return false;
+    }
+
+    /**
      * Whether this query, or one around it, has a column of this unqualified name that the catalog lists: a column that the catalog
      * does not list, a hidden record id, gives way to such a column inside a subquery (fork issue #157).
      */
@@ -214,6 +222,11 @@ public final class ExpressionCompiler {
   /** {@link Scope#shows} of the scope of this compiler. */
   public boolean shows(final Name column) {
     return scope.shows(column);
+  }
+
+  /** {@link Scope#showsRelation} of the scope of this compiler. */
+  public boolean showsRelation(final Name relation) {
+    return scope.showsRelation(relation);
   }
 
   /** {@link Scope#columnIdentity} of the scope of this compiler. */

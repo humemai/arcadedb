@@ -19,7 +19,13 @@
 package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.query.postgresql.PostgreSQLErrors;
+import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
+import com.arcadedb.query.postgresql.eval.Parameters;
+import com.arcadedb.query.postgresql.eval.PgType;
+import com.arcadedb.query.postgresql.parser.StatementParser;
+import com.arcadedb.query.postgresql.plan.join.BuildMemory;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
@@ -133,8 +139,6 @@ class CorrelatedExistsSubqueryTest extends TestHelper {
   /** What would make another answer than the rows that the equalities find is refused, with a LIMIT that is left out too. */
   @ParameterizedTest
   @ValueSource(strings = {
-      "SELECT 1 FROM b WHERE b.g = a.g ORDER BY count(*) LIMIT 1",
-      "SELECT 1 FROM b WHERE b.g = a.g ORDER BY count(*)",
       "SELECT 1 + generate_series(1, 0) FROM b WHERE b.g = a.g LIMIT 1",
       "SELECT 1 FROM b WHERE b.g = a.g ORDER BY generate_series(1, 0) LIMIT 1",
       "SELECT regexp_matches('x', 'y') FROM b WHERE b.g = a.g LIMIT 1",
@@ -145,11 +149,98 @@ class CorrelatedExistsSubqueryTest extends TestHelper {
         e -> assertThat(PostgreSQLErrors.sqlState(e)).as(e.getMessage()).isIn("0A000", "22003"));
   }
 
+  /** An aggregate makes one row whether or not a row matches, in a window that reads both queries too (fork issue #1086). */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "SELECT 1 FROM b WHERE b.g = a.g ORDER BY count(*)",
+      "SELECT 1 FROM b WHERE b.g = a.g ORDER BY count(*) LIMIT 1",
+      "SELECT count(*) FROM b WHERE b.g = a.g",
+      "SELECT 1 FROM b WHERE b.g = a.g WINDOW w AS (ORDER BY count(b.g + a.g))",
+      "SELECT 1 FROM b WHERE b.g = a.g WINDOW w AS (ORDER BY count(b.g + a.g)) LIMIT 1" })
+  void anAggregateMakesARowForEveryOuterRow(final String subquery) {
+    assertThat(values("SELECT x FROM a WHERE EXISTS (" + subquery + ") ORDER BY x")).containsExactly("1", "2", "3");
+    assertThat(values("SELECT x FROM a WHERE NOT EXISTS (" + subquery + ") ORDER BY x")).isEmpty();
+  }
+
+  /** The items and ORDER BY are not read, and have the errors that they have elsewhere (fork issue #1086). */
+  @ParameterizedTest
+  @CsvSource(delimiter = ';', value = {
+      "SELECT 1 FROM b WHERE b.g = a.g ORDER BY 2; 42P10",
+      "SELECT 1 FROM b WHERE b.g = a.g ORDER BY 2 LIMIT 1; 42P10",
+      "SELECT DISTINCT d.y FROM d WHERE d.k = a.g ORDER BY d.k; 42P10",
+      "SELECT b.missing FROM b WHERE b.g = a.g; 42703",
+      "SELECT b.missing FROM b WHERE b.g = a.g LIMIT 1; 42703",
+      "SELECT 1 FROM b WHERE b.g = a.g ORDER BY missing; 42703" })
+  void whatIsNotReadIsChecked(final String subquery, final String state) {
+    final String statement = "SELECT x FROM a WHERE EXISTS (" + subquery + ") ORDER BY x";
+    assertThatThrownBy(() -> values(statement)).as(statement)
+        .satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).as(e.getMessage()).isEqualTo(state));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = { "", " LIMIT 1", " ORDER BY 1" })
+  void aParameterThatOnlyTheItemsReadIsText(final String tail) {
+    final PostgreSQLQueryEngine engine = (PostgreSQLQueryEngine) ((DatabaseInternal) database).getQueryEngine("postgresql");
+    assertThat(engine.describeStatement("SELECT x FROM a WHERE EXISTS (SELECT $1 FROM b WHERE b.g = a.g" + tail + ")")
+        .parameterTypes()).containsExactly(PgType.TEXT);
+  }
+
+  /** The terms give a parameter its type before the items and ORDER BY are checked, as in PostgreSQL. */
+  @Test
+  void aParameterTakesItsTypeFromTheTermsFirst() {
+    final PostgreSQLQueryEngine engine = (PostgreSQLQueryEngine) ((DatabaseInternal) database).getQueryEngine("postgresql");
+    assertThat(engine.describeStatement("SELECT x FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.g = a.g + $1 ORDER BY $1::text)")
+        .parameterTypes()).containsExactly(PgType.INT4);
+  }
+
   /** A column or a constant in the items and in ORDER BY leaves the LIMIT as harmless as SELECT 1 does. */
   @ParameterizedTest
   @ValueSource(strings = { "SELECT * FROM b WHERE b.g = a.g LIMIT 1", "SELECT b.g, 'x', NULL, true FROM b WHERE b.g = a.g ORDER BY 1 LIMIT 1" })
   void plainItemsAreAnsweredWithALimit(final String subquery) {
     assertThat(values("SELECT x FROM a WHERE EXISTS (" + subquery + ") ORDER BY x")).containsExactly("2");
+  }
+
+  /**
+   * The items and ORDER BY of a semi join are not checked when they read more than the subquery's own FROM: they are not read
+   * (fork issue #1086).
+   */
+  @ParameterizedTest
+  @CsvSource(delimiter = ';', value = {
+      "SELECT a.* FROM b WHERE b.g = a.g",
+      "SELECT public.a.* FROM b WHERE b.g = a.g",
+      "SELECT a.*, b.g FROM b WHERE b.g = a.g LIMIT 1",
+      "SELECT DISTINCT a.* FROM b WHERE b.g = a.g",
+      "SELECT DISTINCT a.* FROM b WHERE b.g = a.g ORDER BY a.x",
+      "SELECT a FROM b WHERE b.g = a.g",
+      "SELECT b FROM b WHERE b.g = a.g",
+      "SELECT a.x FROM b WHERE b.g = a.g AND EXISTS (SELECT a.x FROM d WHERE d.k = b.g)",
+      "SELECT 1 FROM d WHERE d.k = a.g AND EXISTS (SELECT a.* FROM b WHERE b.g = d.k)" })
+  void whatReadsTheQueryAroundIsLeftUnchecked(final String subquery) {
+    assertThat(values("SELECT x FROM a WHERE EXISTS (" + subquery + ") ORDER BY x")).containsExactly("2");
+  }
+
+  @Test
+  void aStarMayNameATableOfAGroupingQueryAround() {
+    assertThat(values("SELECT a.g AS x FROM a GROUP BY a.g HAVING EXISTS (SELECT a.* FROM b WHERE b.g = a.g)"))
+        .containsExactly("20");
+  }
+
+  @Test
+  void anOuterColumnInTheItemsOfANestedSubqueryIsAnswered() {
+    assertThat(values("SELECT x FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.g IN"
+        + " (SELECT b.g WHERE EXISTS (SELECT a.x FROM d WHERE d.k = b.g))) ORDER BY x")).containsExactly("1", "2", "3");
+  }
+
+  /** Each level of aggregate subqueries inside each other is not planned twice as often as the one around it. */
+  @Test
+  void nestedAggregateSubqueriesArePlannedABoundedNumberOfTimes() {
+    String sql = "SELECT count(*) AS x FROM b";
+    for (int level = 0; level < 12; level++)
+      sql = "SELECT count(*) AS x FROM b WHERE EXISTS (" + sql + ")";
+    final SelectPlanner planner = new SelectPlanner((DatabaseInternal) database, Parameters.NONE, BuildMemory.FLOOR_CAP_BYTES);
+    planner.planQuery(StatementParser.parse(sql));
+    assertThat(planner.queriesPlanned()).isLessThan(200);
+    assertThat(values(sql)).containsExactly("1");
   }
 
   private List<String> values(final String statement) {

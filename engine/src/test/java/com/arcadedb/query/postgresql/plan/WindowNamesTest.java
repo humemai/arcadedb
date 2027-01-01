@@ -102,8 +102,8 @@ class WindowNamesTest extends TestHelper {
         + " WINDOW w AS (ORDER BY count(*))) AS s FROM many) q")) {
       assertThat(rows.next().<Long>getProperty("n")).isEqualTo(3000L);
     }
-    // an EXISTS with an aggregate is refused, and not answered as if it had none
-    assertRefused("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM v WHERE v.x = t.id WINDOW w AS (ORDER BY count(*)))", "0A000");
+    // an EXISTS with an aggregate has a row for every outer row, and is not answered as if it had none
+    assertRows("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM v WHERE v.x = t.id WINDOW w AS (ORDER BY count(*)))", 2);
   }
 
   @Test

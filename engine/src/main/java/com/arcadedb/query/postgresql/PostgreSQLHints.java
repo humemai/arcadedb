@@ -73,8 +73,6 @@ public final class PostgreSQLHints {
     rule("A Unicode escape", "Write the characters themselves");
     rule("A subquery is not supported in this clause", "Run the subquery first and send its values as parameters, or join its table");
     rule("A correlated subquery", "Join the table instead, or run the inner query first and send its values as parameters");
-    rule("A correlated EXISTS with an aggregate",
-        "Compute the aggregate in a WITH query that groups by the compared column, and join it");
     rule("A correlated EXISTS with GROUP BY", "Leave GROUP BY, HAVING, LIMIT and OFFSET out of the EXISTS");
     rule("of the query around an EXISTS", "Join the table instead of reading its column from inside the EXISTS");
     rule("An aggregate over columns of the outer query", "Compute the aggregate in the outer query and compare with its result");
