@@ -75,6 +75,7 @@ import com.arcadedb.database.MutableDocument;
 import com.arcadedb.engine.PageManager;
 import com.arcadedb.engine.timeseries.TimeSeriesEngine;
 import com.arcadedb.engine.timeseries.TimeSeriesGateway;
+import com.arcadedb.engine.timeseries.TimeSeriesNaN;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.DateUtils;
 import com.arcadedb.utility.IntHashSet;
@@ -2339,10 +2340,22 @@ public final class TableSource implements RelationSource {
         ++samplesRead;
         final MutableDocument sample = database.newDocument(type.getName());
         for (int i = 0; i < names.size() && i < row.length; i++)
-          sample.set(names.get(i), row[i]);
+          sample.set(names.get(i), valueOf(row[i]));
         return sample;
       }
     };
+  }
+
+  /**
+   * A value of a sample, {@code null} where it has none (fork issue #1070): the engine holds no null for a floating point number, for
+   * which {@code NaN} is the absent marker, nor for text, for which the empty text is what a sample without the value holds.
+   */
+  private static Object valueOf(final Object stored) {
+    if (stored instanceof Double number && TimeSeriesNaN.isAbsent(number)
+        || stored instanceof Float single && TimeSeriesNaN.isAbsent(single)
+        || stored instanceof String text && text.isEmpty())
+      return null;
+    return stored;
   }
 
   /** The type of the table and, unless the read is {@code ONLY}, all its subtypes: the edge types a walk asks for. */

@@ -99,9 +99,9 @@ class TimeSeriesPushdownTest extends TestHelper {
 
   @Test
   void theRowsOfEveryLayerAreThere() {
-    // the sample at second 28 has no tag: a compacted one reads as the empty text, which is why that text is not pushed
+    // the sample at second 28 has no tag, which reads as NULL (fork issue #1070)
     assertThat(rows("SELECT ts, host FROM m WHERE ts >= '1970-01-01 00:00:28' AND ts < '1970-01-01 00:00:32' ORDER BY ts"))
-        .containsExactly("1970-01-01T00:00:28|", "1970-01-01T00:00:29|h2", "1970-01-01T00:00:30|h0",
+        .containsExactly("1970-01-01T00:00:28|null", "1970-01-01T00:00:29|h2", "1970-01-01T00:00:30|h0",
             "1970-01-01T00:00:31|h1");
     assertThat(rows("SELECT n FROM m WHERE host = 'h1' AND n BETWEEN -6 AND 7 ORDER BY ts")).containsExactly("-5", "1", "4", "7");
   }
@@ -133,7 +133,7 @@ class TimeSeriesPushdownTest extends TestHelper {
 
   @Test
   void aTagThatIsShownAsUuidIsNotPushed() {
-    // a series of its own: a missing tag reads as the empty string, which is no uuid
+    // a series of its own: the samples of the other one have tags that are no uuid
     database.command("sql", "CREATE TIMESERIES TYPE u TIMESTAMP ts TAGS (host STRING) FIELDS (n LONG) SHARDS 1").close();
     // another language writes the upper case, which the column shows in lower case
     database.transaction(() -> database.command("sql",
@@ -159,7 +159,7 @@ class TimeSeriesPushdownTest extends TestHelper {
     assertThat(samplesRead("SELECT * FROM m WHERE n BETWEEN 0 AND 4")).isEqualTo(5);
     assertThat(samplesRead("SELECT * FROM m WHERE i = 3")).isLessThanOrEqualTo(6);
     assertThat(samplesRead("SELECT * FROM m WHERE temp < 3")).isLessThan(20);
-    // only a range with an upper end leaves the NaN of a DOUBLE out, which is greater than any number here
+    // a lower bound of a DOUBLE alone is not passed on
     assertThat(samplesRead("SELECT * FROM m WHERE temp > 25")).isEqualTo(ROWS);
     assertThat(samplesRead("SELECT * FROM m WHERE temp > 25 AND temp < 27")).isLessThan(10);
   }
