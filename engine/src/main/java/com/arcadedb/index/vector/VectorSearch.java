@@ -622,7 +622,8 @@ final class VectorSearch {
    */
   List<Pair<RID, Float>> rerankedBinarySearch(final float[] queryVector, final int k, final int efSearch,
       final int rerankOversample, final Set<RID> allowedRIDs, final WorkGuard guard) {
-    if (rerankOversample == 0)
+    // no rows wanted: that search answers (or refuses) without loading a graph, which a beam would have the walk below do
+    if (rerankOversample == 0 || k <= 0)
       return searchNeighbors(queryVector, k, efSearch, allowedRIDs, guard);
     // BINARY keeps one bit per dimension, which cannot tell apart two vectors that share their bits (a record queried
     // by its own vector ties with every other record of the same signs). The graph answers with the oversampled

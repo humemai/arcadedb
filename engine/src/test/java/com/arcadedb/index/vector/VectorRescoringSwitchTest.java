@@ -56,6 +56,31 @@ class VectorRescoringSwitchTest {
     }
   }
 
+  /** Asking for no rows loads no graph, also with rescoring and a search beam. */
+  @ParameterizedTest
+  @ValueSource(strings = { "BINARY", "INT8" })
+  void noRowsWantedLoadsNoGraph(final String quantization) {
+    final Random random = new Random(1);
+    final float[] query = vector(random);
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString())) {
+      try (final Database db = factory.create()) {
+        final var type = db.getSchema().buildDocumentType().withName("Doc").withTotalBuckets(1).create();
+        type.createProperty("vector", Type.ARRAY_OF_FLOATS);
+        db.transaction(() -> {
+          for (int i = 0; i < 2000; i++)
+            db.newDocument("Doc").set("vector", vector(random)).save();
+        });
+        db.command("sql", "CREATE INDEX ON Doc (vector) LSM_VECTOR METADATA {\"dimensions\": 32, \"similarity\": \"COSINE\", "
+            + "\"quantization\": \"" + quantization + "\"}");
+      }
+      try (final Database db = factory.open()) {
+        final LSMVectorIndex index = (LSMVectorIndex) ((TypeIndex) db.getSchema().getIndexByName("Doc[vector]")).getIndexesOnBuckets()[0];
+        assertThat(index.findNeighborsFromVectorApproximate(query, 0, 100, 2)).isEmpty();
+        assertThat(index.isWarm()).isFalse();
+      }
+    }
+  }
+
   private static float[] vector(final Random random) {
     final float[] v = new float[32];
     for (int i = 0; i < v.length; i++)
