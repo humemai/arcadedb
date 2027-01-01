@@ -370,6 +370,14 @@ public final class Table {
     return null;
   }
 
+  /**
+   * Whether a name reads the column before one of the same name that is not, and before a column of a query around: every column
+   * that the catalog lists, and the {@code rid} beside {@code id}, which only the catalog and {@code *} leave out.
+   */
+  public boolean bindsAsListed(final Column column) {
+    return column.isListed() || column.kind() == Column.Kind.IDENTITY && column != identityColumn;
+  }
+
   /** The columns that the catalog views show ({@link Column#isListed()}). */
   public List<Column> listedColumns() {
     return columns.stream().allMatch(Column::isListed) ? columns : columns.stream().filter(Column::isListed).toList();

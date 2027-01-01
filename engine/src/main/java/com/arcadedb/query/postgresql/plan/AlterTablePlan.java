@@ -491,8 +491,10 @@ public final class AlterTablePlan {
     if (!added.isEmpty() && !type.getSubTypes().isEmpty() && (!made || hasAddedColumns(type, new HashSet<>())))
       throw refused("ADD COLUMN on a table with subtypes, which would move the columns of a subtype,", statement.position(),
           "Add the column to the subtypes that need it, or write CREATE PROPERTY in the sql language");
-    for (final CreateTablePlan.Spec spec : added.values())
+    for (final CreateTablePlan.Spec spec : added.values()) {
       checkChildColumns(type, spec, new HashSet<>());
+      requireRecordIdsBelowKept(typeName, spec.name, spec.position);
+    }
     compileGenerated(table, type, added);
     checkRows(table, type, added, required);
     // as PostgreSQL does: the keys first, so that a foreign key of the statement can refer to one of them
@@ -995,9 +997,7 @@ public final class AlterTablePlan {
       throw refused("A column named " + name + " added to a table", column.position(), "Give the column another name");
     final Column existing = table.findColumn(CreateTablePlan.identifier(column.name()));
     // the catalog would show a property "ID" in the place of the record id, which queries read as id
-    final Column recordId = table.findColumn(Identifier.unquoted(Column.ID));
-    if (!Column.ID.equals(name) && Column.ID.equalsIgnoreCase(name) && recordId != null && recordId.kind() == Column.Kind.IDENTITY
-        && !recordId.isHidden())
+    if (!Column.ID.equals(name) && Column.ID.equalsIgnoreCase(name) && showsRecordIdAsId(table))
       throw refused("A column named " + name + ", which would take the place of the record id,", column.position(),
           "Give the column another name");
     // the record id of a type that CREATE TABLE did not make is the column id, which is there already (fork issue #1097)
@@ -1148,6 +1148,24 @@ public final class AlterTablePlan {
           throw new PostgreSQLEvaluationException("42804",
               "child table \"" + child.getName() + "\" has different type for column \"" + spec.name + "\"");
       checkChildColumns(child, spec, visited);
+    }
+  }
+
+  private static boolean showsRecordIdAsId(final Table table) {
+    final Column recordId = table.identityColumn();
+    return recordId != null && Column.ID.equals(recordId.name()) && !recordId.isHidden();
+  }
+
+  /** Refuses a column {@code id}, in any letter case, that a subtype would show in the place of its record id. */
+  private void requireRecordIdsBelowKept(final String typeName, final String name, final SourcePosition position) {
+    if (!Column.ID.equalsIgnoreCase(name))
+      return;
+    final RelationalCatalog catalog = RelationalCatalog.of(database);
+    for (final String below : withTypesBelow(typeName)) {
+      final Table table = below.equals(typeName) ? null : catalog.findTable(Identifier.quoted(below));
+      if (table != null && showsRecordIdAsId(table))
+        throw refused("A column named " + name + ", which would take the place of the record id of the table " + table.name() + ",",
+            position, "Give the column another name");
     }
   }
 
@@ -1879,10 +1897,21 @@ public final class AlterTablePlan {
     final DocumentType type = database.getSchema().getType(typeName);
     // a column whose NOT NULL the statement drops gives its default name back, whichever action comes first
     final Set<String> released = new HashSet<>();
+    final Set<String> dropped = new HashSet<>();
     for (final AlterTableStatement.Action action : statement.actions())
       if (action instanceof AlterTableStatement.SetNotNull set && !set.notNull())
         released.add(set.column().value());
+      else if (action instanceof AlterTableStatement.DropConstraint drop)
+        dropped.add(drop.name().value());
     final Set<String> taken = constraintNames(type, released);
+    // the keys that the catalog shows, such as the one of the record id, which no type declares
+    final Set<String> keys = new HashSet<>();
+    if (table.primaryKey() != null)
+      keys.add(table.primaryKey().name());
+    table.uniqueKeys().forEach(key -> keys.add(key.name()));
+    table.foreignKeys().forEach(key -> keys.add(key.name()));
+    keys.removeAll(dropped);
+    taken.addAll(keys);
     // the record id, and the ends of an edge, have a NOT NULL that no type declares
     for (final NotNullConstraints.NotNull shown : NotNullConstraints.of(table))
       if (!released.contains(shown.column()))

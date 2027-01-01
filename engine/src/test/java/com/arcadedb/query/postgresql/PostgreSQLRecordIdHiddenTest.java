@@ -160,6 +160,26 @@ class PostgreSQLRecordIdHiddenTest extends TestHelper {
   }
 
   @Test
+  void ridBesideIdStillBindsAsAColumnOfItsTable() {
+    database.command("sql", "CREATE VERTEX TYPE person").close();
+    database.transaction(() -> database.command("sql", "CREATE VERTEX person").close());
+    database.command("postgresql", "CREATE TABLE refs (rid text)").close();
+    database.transaction(() -> database.command("postgresql", "INSERT INTO refs VALUES ('#999:9')").close());
+
+    // the local rid wins over the column of the query around
+    assertThat(values("SELECT count(*) FROM refs r WHERE EXISTS (SELECT 1 FROM person p WHERE rid = r.rid)")).containsExactly(0L);
+    assertThat(values("SELECT (SELECT rid <> '#999:9' FROM person) FROM refs")).containsExactly(true);
+    assertThat(values("SELECT count(*) FROM person JOIN refs USING (rid)")).containsExactly(0L);
+    assertThat(values("SELECT count(*) FROM person a JOIN person b USING (rid)")).containsExactly(1L);
+    for (final String statement : List.of("SELECT rid FROM person, refs", "SELECT rid FROM refs, person",
+        "SELECT rid FROM person a, person b"))
+      assertThatThrownBy(() -> values(statement)).as(statement).hasMessageContaining("ambiguous");
+    // and stays out of * and of the catalog
+    assertThat(columns("SELECT * FROM person")).containsExactly("id");
+    assertThat(values("SELECT column_name FROM information_schema.columns WHERE table_name = 'person'")).containsExactly("id");
+  }
+
+  @Test
   void aMergeSourceStillGivesItsRecordIdByABareName() {
     database.command("sql", "CREATE VERTEX TYPE person").close();
     database.command("sql", "CREATE PROPERTY person.name STRING").close();

@@ -59,6 +59,45 @@ class PostgreSQLAddColumnOnOtherTypeTest extends TestHelper {
   }
 
   @Test
+  void aColumnIdOfASupertypeDoesNotReplaceTheRecordIdOfASubtype() {
+    run("CREATE TABLE parent (name text)");
+    database.command("sql", "CREATE VERTEX TYPE child EXTENDS parent").close();
+
+    for (final String statement : List.of("ALTER TABLE parent ADD COLUMN id int", "ALTER TABLE parent ADD COLUMN \"Id\" int",
+        "ALTER TABLE parent ADD COLUMN IF NOT EXISTS id int"))
+      assertThatThrownBy(() -> run(statement)).as(statement).hasMessageContaining("record id");
+    assertThat(database.getSchema().getType("child").getPolymorphicPropertyNames()).containsExactly("name");
+    run("ALTER TABLE parent ADD COLUMN year int");
+  }
+
+  @Test
+  void anIdThatTheStatementDoesNotNameIsNotLookedUp() {
+    movie();
+    database.command("sql", "CREATE PROPERTY movie.`ID` INTEGER").close();
+    database.command("sql", "CREATE PROPERTY movie.`Id` INTEGER").close();
+
+    run("ALTER TABLE movie ADD COLUMN note text");
+
+    assertThat(database.getSchema().getType("movie").existsProperty("note")).isTrue();
+  }
+
+  @Test
+  void aNotNullCannotTakeTheNameOfAKeyThatTheCatalogShows() {
+    movie();
+    database.command("sql", "CREATE PROPERTY movie.code STRING").close();
+    database.command("sql", "CREATE INDEX ON movie (code) UNIQUE").close();
+    database.command("sql", "CREATE PROPERTY movie.sequel LINK OF movie").close();
+    final List<String> keys = rows("SELECT constraint_name FROM information_schema.table_constraints"
+        + " WHERE table_name = 'movie' AND constraint_type <> 'CHECK'").stream().map(row -> row.substring(row.indexOf('=') + 1)).toList();
+    assertThat(keys).contains("movie_pkey", "movie_sequel_fkey");
+
+    for (final String key : keys)
+      assertThatThrownBy(() -> run("ALTER TABLE movie ADD COLUMN title text CONSTRAINT " + key + " NOT NULL")).as(key)
+          .hasMessageContaining("already exists");
+    assertThat(database.getSchema().getType("movie").existsProperty("title")).isFalse();
+  }
+
+  @Test
   void aColumnIsAddedWithItsTypeAndItsDefault() {
     movie();
     run("ALTER TABLE movie ADD COLUMN year int");

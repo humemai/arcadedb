@@ -52,7 +52,7 @@ public interface RelationSource {
    * @param typeName the name of the type as the client sees it ({@code int4}, {@code _text})
    * @param hidden   whether the column is readable by its name only: {@code *} leaves it out (the record id of a table made by
    *                 {@code CREATE TABLE})
-   * @param listed   whether the catalog views show the column, that is, whether the table has it in PostgreSQL's terms: an
+   * @param listed   whether the table has the column in PostgreSQL's terms, see {@code Table#bindsAsListed}: an
    *                 unqualified name stands for a listed column before one that is not listed, among the columns of one
    *                 {@code FROM} clause (fork issue #163) and of a query around a subquery (fork issue #157)
    * @param recordIds whose record ids the column holds, for the hint of a comparison with a number (fork issue #241) and of an
