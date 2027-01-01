@@ -399,7 +399,7 @@ class ForeignKeyRelationshipTest extends TestHelper {
     database.command("postgresql", "ALTER TABLE orders DROP CONSTRAINT orders_person_id_fkey").close();
     database.commit();
     assertThat(links()).isEmpty();
-    assertThat(database.countType("person_id", false)).isZero();
+    assertThat(database.getSchema().existsType("person_id")).isFalse();
   }
 
   @Test

@@ -5473,12 +5473,9 @@ public class LocalSchema implements Schema {
     // A CHEAP EARLY-OUT ONLY: THE DECISION THAT COUNTS IS THE ONE REPEATED INSIDE THE CALLBACK, UNDER THE WRITE LOCK
     // (#9978). A view or an aggregate registered on this type after this check and before the lock below is taken would
     // otherwise be left naming a type the drop then removes - the shape #7672 fixed on dropProperty
-    final String dependant = checkTypeHasNoDependants(typeName);
-    // fork issue #1137: the rows of a dropped table lose their relationships first, while they can still be read
-    getForeignKeys().checkDroppable(dependant);
-    final DocumentType dropping = getType(typeName);
-    ForeignKeyRelationships.checkDroppable(this, dropping);
-    ForeignKeyRelationships.beforeDrop(database, dropping);
+    checkTypeHasNoDependants(typeName);
+    ForeignKeyRelationships.checkDroppable(this, getType(typeName));
+    final List<String> relationships = new ArrayList<>();
 
     recordFileChanges(() -> {
       // UNDER THE WRITE LOCK EVERY VIEW AND AGGREGATE REGISTRATION TAKES TOO, SO NOTHING CAN COME TO DEPEND ON THE TYPE
@@ -5515,6 +5512,9 @@ public class LocalSchema implements Schema {
         final List<IndexInternal> subIndexesOfTheDrop = new ArrayList<>();
         collectFilesOfTheDrop(type, filesOfTheDrop, indexFilesOfTheDrop, subIndexesOfTheDrop);
         executeDroppingFiles("drop the type '" + type.getName() + "'", filesOfTheDrop, indexFilesOfTheDrop, subIndexesOfTheDrop, () -> {
+          // fork issue #1137: the rows of a dropped table lose their relationships, while they can still be read and once nothing
+          // refuses the drop
+          relationships.addAll(ForeignKeyRelationships.beforeDrop(database, type));
           dropTypeInternal(type, typeName, canonicalTypeName);
           return null;
         });
@@ -5533,6 +5533,7 @@ public class LocalSchema implements Schema {
       MaterializedViewRefresher.refreshViewsAfterTypeDrop(this, viewsLosingRows, canonicalTypeName);
       return null;
     }, () -> -sizeOfType(typeName));
+    relationships.forEach(column -> ForeignKeyRelationships.dropUnused(database, column));
   }
 
   /**

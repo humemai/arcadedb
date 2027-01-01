@@ -19,6 +19,7 @@
 package com.arcadedb.database;
 
 import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
@@ -29,8 +30,10 @@ import com.arcadedb.schema.ForeignKey;
 import com.arcadedb.schema.ForeignKeys;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -39,6 +42,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 
 /**
  * The relationships of the foreign keys of one column (fork issue #1137). A key with {@link ForeignKey#relationship()} also exists as
@@ -84,9 +88,61 @@ public final class ForeignKeyRelationships {
   /** Called after a row was created or updated, in the transaction of the write. */
   static void rowWritten(final DatabaseInternal database, final Record record) {
     final ForeignKeys keys = database.getSchema().getEmbedded().getForeignKeys();
-    if (keys.hasRelationships() && record instanceof Vertex vertex && !keys.relationshipsOf(vertex.getType()).isEmpty())
-      maintain(database, () -> sync(database, record.getIdentity(), Set.of()));
-    relink(database);
+    try {
+      if (keys.hasRelationships() && record instanceof Vertex vertex && !keys.relationshipsOf(vertex.getType()).isEmpty()) {
+        final SecurityDatabaseUser writer = currentUser(database);
+        maintain(database, () -> sync(database, record.getIdentity(), Set.of(), writer));
+      }
+      relink(database);
+    } catch (final RuntimeException | Error e) {
+      refuseCommit(database, e);
+      throw e;
+    }
+  }
+
+  /**
+   * A row written without its relationships is not committed: a statement with a savepoint is taken back to it, else the transaction
+   * can only be rolled back.
+   */
+  private static void refuseCommit(final DatabaseInternal database, final Throwable cause) {
+    final TransactionContext tx = database.getTransactionIfExists();
+    if (tx == null || !tx.isActive())
+      return;
+    final StatementSavepoint statement = tx.getActiveStatement();
+    if (statement == null)
+      tx.setRollbackOnly("the relationships of a foreign key could not follow a row: " + cause.getMessage());
+    else if (statement.hasChanges())
+      statement.nestedStatementFailed(cause);
+  }
+
+  private static SecurityDatabaseUser currentUser(final DatabaseInternal database) {
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContext(database.getDatabasePath());
+    return context == null ? null : context.getCurrentUser();
+  }
+
+  /**
+   * Whether a relationship is there says whether the referenced table holds a value, so the writer of the value has to be allowed to
+   * read that table, as for the check of the key. Asked before the lookup, and for the writer, not for the engine.
+   */
+  private static void requireRead(final DatabaseInternal database, final SecurityDatabaseUser writer,
+      final ForeignKeys.Resolved key) {
+    if (writer == null)
+      return;
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContext(database.getDatabasePath());
+    context.setCurrentUser(writer);
+    try {
+      final String table = key.key().referencedType();
+      SecurityHelper.requireReadOfTable(database, database.getSchema().getType(table), true, table);
+    } finally {
+      context.setCurrentUser(null);
+    }
+  }
+
+  /** Runs the delete of a relationship that goes with its vertex, which the grants of the vertex allow. */
+  static boolean asEngine(final DatabaseInternal database, final BooleanSupplier delete) {
+    final boolean[] deleted = new boolean[1];
+    maintain(database, () -> deleted[0] = delete.getAsBoolean());
+    return deleted[0];
   }
 
   /** Brings in step the rows that hold a key value which a referenced row took or lost. */
@@ -108,7 +164,7 @@ public final class ForeignKeyRelationships {
         final List<RID> holders = find(database, key.referencedIndex(), value);
         for (final RID rid : find(database, key.referringIndex(), value))
           if (!holders.isEmpty() || isLinkedToOtherKey(database, rid, key, value))
-            sync(database, rid, Set.of());
+            sync(database, rid, Set.of(), null);
       }
     });
   }
@@ -142,15 +198,18 @@ public final class ForeignKeyRelationships {
       syncAll(database, typeName, changed);
       for (final String column : changed)
         if (!now.contains(column))
-          dropUnused(database, column, null);
+          dropUnused(database, column);
     });
   }
 
-  /** Called before a type is dropped: its rows lose their relationships, which are entries of the referenced vertices too. */
-  public static void beforeDrop(final DatabaseInternal database, final DocumentType type) {
+  /**
+   * Called when nothing can refuse the drop of a type any more: its rows lose their relationships, which are entries of the
+   * referenced vertices too. Returns the columns whose edge types can be unused once the type is gone.
+   */
+  public static List<String> beforeDrop(final DatabaseInternal database, final DocumentType type) {
     final List<String> columns = columns(type.getCustomValue(ForeignKey.CUSTOM_KEY));
     if (columns.isEmpty())
-      return;
+      return columns;
     maintain(database, () -> {
       database.transaction(() -> {
         for (final Iterator<Record> rows = database.iterateType(type.getName(), false); rows.hasNext(); )
@@ -158,31 +217,49 @@ public final class ForeignKeyRelationships {
             for (final String column : columns)
               if (database.getSchema().existsType(column))
                 for (final Edge edge : list(vertex.getEdges(Vertex.DIRECTION.OUT, column)))
-                  edge.delete();
+                  delete(database, edge);
       }, true);
-      for (final String column : columns)
-        dropUnused(database, column, type.getName());
     });
+    return columns;
   }
 
   private static void syncAll(final DatabaseInternal database, final String typeName, final Set<String> columns) {
     database.transaction(() -> {
       for (final Iterator<Record> rows = database.iterateType(typeName, true); rows.hasNext(); )
-        sync(database, rows.next().getIdentity(), columns);
+        sync(database, rows.next().getIdentity(), columns, null);
     }, true);
   }
 
   /**
-   * Drops the edge type of a column that no key uses. Behind a savepoint it stays, empty and hidden, for the next key of the column: a
-   * rollback to the savepoint brings the constraint back, and it cannot take back a dropped file.
+   * Drops the edge type of a column that no key uses. Within a transaction, at its end: a rollback to a savepoint brings the
+   * constraint back, and cannot take back a dropped file.
    */
-  private static void dropUnused(final DatabaseInternal database, final String column, final String dropping) {
+  public static void dropUnused(final DatabaseInternal database, final String column) {
     final TransactionContext tx = database.getTransactionIfExists();
-    if (tx != null && tx.isActive() && tx.hasSavepoints())
-      return;
+    if (tx != null && tx.isActive())
+      tx.dropRelationshipTypeAtEnd(column);
+    else
+      drop(database, column);
+  }
+
+  /** Drops the edge types that a transaction left to its end, unless a key uses them again. */
+  static void drop(final DatabaseInternal database, final Collection<String> columns) {
+    if (columns != null)
+      for (final String column : columns)
+        drop(database, column);
+  }
+
+  private static void drop(final DatabaseInternal database, final String column) {
     final Schema schema = database.getSchema();
-    if (schema.existsType(column) && isManaged(schema.getType(column)) && !isUsed(schema, column, dropping))
-      schema.dropType(column);
+    if (schema.existsType(column) && isManaged(schema.getType(column)) && !isUsed(schema, column, null))
+      maintain(database, () -> schema.dropType(column));
+  }
+
+  /** Refuses the rename of an edge type that a foreign key still maintains, which is found by the name of its column. */
+  public static void checkRenamable(final Schema schema, final DocumentType type) {
+    if (isManaged(type) && isUsed(schema, type.getName(), null))
+      throw new SchemaException("Cannot rename the type '" + type.getName() + "': it holds the relationships of the foreign key column '"
+          + type.getName() + "'. Rename the column instead");
   }
 
   private static boolean isUsed(final Schema schema, final String column, final String dropping) {
@@ -215,18 +292,20 @@ public final class ForeignKeyRelationships {
    * Makes the relationships of one row what its columns say. {@code columns} names edge types to look at beside those of the keys
    * the row has now, whose keys are gone. A column whose key cannot be checked is left as it is.
    */
-  private static void sync(final DatabaseInternal database, final RID rid, final Set<String> columns) {
+  private static void sync(final DatabaseInternal database, final RID rid, final Set<String> columns,
+      final SecurityDatabaseUser writer) {
     final Vertex row = load(database, rid);
     if (row == null || !SYNCING.get().add(rid))
       return;
     try {
-      sync(database, row, columns);
+      sync(database, row, columns, writer);
     } finally {
       SYNCING.get().remove(rid);
     }
   }
 
-  private static void sync(final DatabaseInternal database, final Vertex row, final Set<String> columns) {
+  private static void sync(final DatabaseInternal database, final Vertex row, final Set<String> columns,
+      final SecurityDatabaseUser writer) {
     final RID rid = row.getIdentity();
     final Schema schema = database.getSchema();
     final Map<String, List<ForeignKeys.Resolved>> keys = new LinkedHashMap<>();
@@ -248,16 +327,23 @@ public final class ForeignKeyRelationships {
           continue;
         // a relationship that is right already is kept without looking the key up
         if (!keep(database, extra, key, value)) {
+          requireRead(database, writer, key);
           final Vertex target = lookup(database, key, value);
           if (target != null)
             missing.add(target);
         }
       }
       for (final Edge edge : extra)
-        edge.delete();
+        delete(database, edge);
       for (final Vertex target : missing)
         load(database, rid).newEdge(column, target);
     }
+  }
+
+  /** A relationship that a listener keeps would say what its column does not: the write of the column is refused. */
+  private static void delete(final DatabaseInternal database, final Edge edge) {
+    if (!database.deleteRecordReportingVeto(edge))
+      throw RecordVetoedException.ofDelete(edge.getIdentity());
   }
 
   /** Takes out of {@code edges} the one that leads to the row which holds the key value. */

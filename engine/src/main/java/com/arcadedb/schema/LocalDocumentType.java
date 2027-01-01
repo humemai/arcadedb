@@ -1143,6 +1143,7 @@ public class LocalDocumentType implements DocumentType {
     LinkedCommit.checkNotPendingType(schema.getDatabase(), newName);
     // fork issue #228: a foreign key refers to a type by its name
     schema.getForeignKeys().checkRenamable(name);
+    ForeignKeyRelationships.checkRenamable(schema, this);
 
     // BEFORE A FILE MOVES: THE FILES ARE RENAMED FIRST AND THE FRAME THAT REFUSES A READ-ONLY DATABASE IS OPENED AFTER THEM, WHICH WOULD
     // HAVE MOVED THEM UNDER THE NEW NAME AND BACK IN A DIRECTORY THE HANDLE DOES NOT OWN (issue #14360)

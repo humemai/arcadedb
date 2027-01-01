@@ -529,6 +529,7 @@ public class TransactionContext implements Transaction {
   private       Set<Long>                            indexesReconciled;
   // fork issue #1017: the sequences of the foreign keys this transaction added itself, whose tables it can have written before
   private       Set<Long>                            foreignKeysAdded;
+  private       Set<String>                          relationshipTypesToDrop;
   // #10588: for each bucket this transaction has written to, the index registration sequence when it first wrote there. An index
   // bound after that write owes the write an entry; one bound before it does not. lastNotedBucket spares the lookup for a run of
   // writes into one bucket, the common case; it is reset wherever the map is (begin() and reset(), which a rollback reaches)
@@ -2514,6 +2515,19 @@ public class TransactionContext implements Transaction {
     if (afterCommitCallbacks == null)
       afterCommitCallbacks = new ArrayList<>();
     afterCommitCallbacks.add(callback);
+  }
+
+  /** Leaves the drop of an unused relationship type to the end of the transaction (fork issue #1137). */
+  void dropRelationshipTypeAtEnd(final String name) {
+    if (relationshipTypesToDrop == null)
+      relationshipTypesToDrop = new LinkedHashSet<>(1);
+    relationshipTypesToDrop.add(name);
+  }
+
+  Set<String> takeRelationshipTypesToDrop() {
+    final Set<String> taken = relationshipTypesToDrop;
+    relationshipTypesToDrop = null;
+    return taken;
   }
 
   /**
@@ -7332,6 +7346,7 @@ public class TransactionContext implements Transaction {
     endMergedEdges();
     indexesReconciled = null;
     foreignKeysAdded = null;
+    relationshipTypesToDrop = null;
     closeDerived();
     fileStamps = null;
     bucketFirstWriteSequences = null;

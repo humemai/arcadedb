@@ -1089,6 +1089,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
   @Override
   public void commit() {
+    // fork issue #1137: before the read lock of the commit, which a drop of a type cannot be made under
+    if (getTransactionIfExists() instanceof TransactionContext tx && tx.isActive())
+      ForeignKeyRelationships.drop((DatabaseInternal) wrappedDatabaseInstance, tx.takeRelationshipTypesToDrop());
     endTransactionAndItsSchemaChanges(getTransactionIfExists(), false, this::commitInReadLock);
   }
 
@@ -1212,7 +1215,10 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   @Override
   public void rollback() {
     stats.txRollbacks.incrementAndGet();
+    final Set<String> unused = getTransactionIfExists() instanceof TransactionContext tx ? tx.takeRelationshipTypesToDrop() : null;
     rollbackTransactionAndItsSchemaChanges(getTransactionIfExists(), this::rollbackUncounted);
+    // a type that the transaction made for a constraint that failed: nothing uses it (fork issue #1137)
+    ForeignKeyRelationships.drop((DatabaseInternal) wrappedDatabaseInstance, unused);
   }
 
   /**
@@ -2075,9 +2081,12 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         resumeEdgeAppendAfterListeners(edgeAppendAfter);
       }
 
-      // fork issue #1137: the relationships of the foreign keys follow the row
-      if (record instanceof MutableDocument)
+      // fork issue #1137: the relationships of the foreign keys follow the row, and a row is not committed without them
+      if (record instanceof MutableDocument) {
+        success = false;
         ForeignKeyRelationships.rowWritten((DatabaseInternal) wrappedDatabaseInstance, record);
+        success = true;
+      }
 
     } finally {
       if (implicitTransaction) {
@@ -3017,7 +3026,12 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
       try {
         if (record instanceof Edge edge) {
-          if (!graphEngine.deleteEdge(edge, skipEdgeEndpoint, skipEdgeDirection))
+          // a relationship of a foreign key goes with its vertex whatever the grants on its type say (fork issue #1137)
+          final boolean deleted = relationship ?
+              ForeignKeyRelationships.asEngine((DatabaseInternal) wrappedDatabaseInstance,
+                  () -> graphEngine.deleteEdge(edge, skipEdgeEndpoint, skipEdgeDirection)) :
+              graphEngine.deleteEdge(edge, skipEdgeEndpoint, skipEdgeDirection);
+          if (!deleted)
             // THE EDGE RECORD WAS NOT THERE TO REMOVE (issue #13190): A HANDLE LOADED BY AN EARLIER TRANSACTION, OF AN EDGE A TRANSACTION
             // THAT COMMITTED SINCE DELETED. The same not-found a vertex or a document answers, and the one this transaction's own second
             // delete answers above (issue #12253), raised before the delete is counted or reported to the listeners. Normally refused
