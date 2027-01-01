@@ -132,6 +132,21 @@ class JoinSubqueryPushdownTest extends TestHelper {
     assertThat(rows("SELECT a0.x FROM a a0 JOIN b b0 ON a0.g = b0.g AND EXISTS (" + query + ") ORDER BY 1", "x")).containsExactly("2", "3");
   }
 
+  /**
+   * A correlated {@code EXISTS} in each other whose items are columns, which are planned for their errors, or an aggregate, which runs
+   * as it is written (fork issue #1086).
+   */
+  @ParameterizedTest
+  @Timeout(60)
+  @ValueSource(strings = { "a#.x", "a#.x, b#.g", "count(*)" })
+  void correlatedExistsWithItemsInsideEachOtherArePlannedOnce(final String items) {
+    String query = "SELECT 1";
+    for (int i = 40; i > 0; i--)
+      query = "SELECT " + items.replace("#", String.valueOf(i)) + " FROM a a" + i + " JOIN b b" + i + " ON a" + i + ".g = b" + i
+          + ".g AND EXISTS (" + query + ") WHERE a" + i + ".x = a" + (i - 1) + ".x";
+    assertThat(rows("SELECT a0.x FROM a a0 JOIN b b0 ON a0.g = b0.g AND EXISTS (" + query + ") ORDER BY 1", "x")).contains("2", "3");
+  }
+
   /** The outer side of an equality in an {@code EXISTS} has the subquery, which reads the row around it. */
   @Test
   @Timeout(60)

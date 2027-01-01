@@ -1407,7 +1407,7 @@ public class SelectPlanner {
   private SubqueryPlanner.CorrelatedRows correlatedRows(final Statement query, final ExpressionCompiler outer,
       final boolean grouping) {
     final int roundReads = reads.roundReads;
-    final Learned learned = learn(query, outer);
+    final Learned learned = learn(query, query, outer);
     final OuterBindings discovery = learned.outer();
     final QueryPlan probe = learned.probe();
     if (discovery.isEmpty())
@@ -1437,6 +1437,8 @@ public class SelectPlanner {
       holder.onReset(groups::forget);
       reads.groups.add(groups);
     }
+    // PostgreSQL calls a volatile function again for a row with the same values
+    final boolean remembers = !callsVolatile(query);
     // under a LIMIT the rows that come may never be asked for
     final boolean looksAhead = groups != null && !stopsEarly && oneRowOfAggregates((SelectStatement) query);
     return new SubqueryPlanner.CorrelatedRows() {
@@ -1484,16 +1486,20 @@ public class SelectPlanner {
               "a correlated subquery").rows());
           if (groups != null)
             groups.ran(reads.rowsRead.rows() - read);
-          answers.put(key, rows);
+          if (remembers)
+            answers.put(key, rows);
         }
         return rows;
       }
     };
   }
 
-  /** What a subquery reads of the query around it, which {@code outer} compiles for: planned the first time, and looked up again later. */
-  private Learned learn(final Statement query, final ExpressionCompiler outer) {
-    final Planned<Learned> known = reads.learned.get(query);
+  /**
+   * What a subquery reads of the query around it, which {@code outer} compiles for: planned the first time, and looked up again later
+   * under {@code key}, which is the query itself unless the caller makes a new one each time.
+   */
+  private Learned learn(final Statement key, final Statement query, final ExpressionCompiler outer) {
+    final Planned<Learned> known = reads.learned.get(key);
     final OuterBindings again = known == null ? null : known.what().outer().over(outer);
     // an uncorrelated subquery is planned once more to be run, and its reads of a round are counted there
     if (again != null && (again.isEmpty() || useAgain(known)))
@@ -1503,8 +1509,8 @@ public class SelectPlanner {
     final Learned learned = new Learned(discovery, inside(discovery).planQuery(query, false));
     if (!discovery.isEmpty())
       refuseAggregatesOfTheOuterQuery(query, discovery);
-    if (reads.learned.put(query, planned(learned, mark)) == null)
-      reads.learnedInOrder.add(query);
+    if (reads.learned.put(key, planned(learned, mark)) == null)
+      reads.learnedInOrder.add(key);
     return learned;
   }
 
@@ -1799,23 +1805,40 @@ public class SelectPlanner {
     // the subquery is planned apart from the query around it; the terms taken out as keys are compiled by that query's compiler
     final SelectPlanner apart = insideOnce(new UnreadableScope(outer, outerScope), scans);
     apart.stopsEarly = stopsEarly;
-    final Statement query = rewritten instanceof SelectStatement select && !select.windows().isEmpty()
+    // an aggregate makes a row whether or not one matches, and a volatile condition is tested again for each outer row: neither is a
+    // semi join, and such a subquery runs for the outer rows as it is written (fork issue #1086)
+    final boolean asWritten = rewritten instanceof SelectStatement select
+        && (hasAggregate(select) || callsVolatile(select.where()) || callsVolatile(select.from()));
+    final Statement query = !asWritten && rewritten instanceof SelectStatement select && !select.windows().isEmpty()
         ? select.withWindows(apart.windowsOfExists(select, outer)) : rewritten;
-    if (query instanceof SelectStatement select && !select.from().isEmpty() && select.where() != null
+    if (!asWritten && query instanceof SelectStatement select && !select.from().isEmpty() && select.where() != null
         && !readsInFrom(select.from())) {
       final Function<ExpressionCompiler, Evaluable> correlated = apart.correlatedExists(select, outer);
-      if (correlated != null)
-        return correlated;
+      if (correlated != null) {
+        // the semi join reads neither the items nor ORDER BY: they are planned here without the terms, for their errors and for the
+        // types of their parameters. Not when they are constants, as in SELECT 1: that would plan FROM once more for nothing
+        final SelectStatement whole = (SelectStatement) rewritten;
+        final List<SelectItem> items = existsItems(whole, outer);
+        if (whole.orderBy().isEmpty() && whole.windows().isEmpty() && items.stream().allMatch(SelectPlanner::isConstant))
+          return correlated;
+        final SelectStatement unread = new SelectStatement(whole.position(), whole.distinct(), whole.distinctOn(), items, whole.from(),
+            null, List.of(), null, whole.orderBy(), null, null, whole.windows());
+        return around -> {
+          // kept under the statement as it is written, so that subqueries inside each other are planned once each
+          learn(written, unread, around);
+          return correlated.apply(around);
+        };
+      }
     }
     final Statement asked = query instanceof SelectStatement select && select.limit() == null && select.offset() == null
         ? new SelectStatement(select.position(), select.distinct(), select.distinctOn(), existsItems(select, outer), select.from(),
         select.where(), select.groupBy(), select.having(), select.orderBy(),
         new Expression.IntegerLiteral(select.position(), java.math.BigInteger.ONE), null, select.windows())
         : query;
-    // a function or a LATERAL subquery that reads the query around, as in EXISTS (SELECT 1 FROM unnest(t.tags) u ...)
-    final boolean readsInFrom = query instanceof SelectStatement select && readsInFrom(select.from());
+    // also for a function or a LATERAL subquery that reads the query around, as in EXISTS (SELECT 1 FROM unnest(t.tags) u ...)
+    final boolean correlates = asWritten || query instanceof SelectStatement select && readsInFrom(select.from());
     return around -> {
-      final SubqueryPlanner.CorrelatedRows rows = readsInFrom ? planCorrelated(asked, around, false) : null;
+      final SubqueryPlanner.CorrelatedRows rows = correlates ? planCorrelated(asked, around, false) : null;
       if (rows != null)
         return new Evaluable.Node(PgType.BOOL, row -> !rows.rows(row).isEmpty());
       final Subquery subquery = apart.planSubquery(asked);
@@ -1910,9 +1933,6 @@ public class SelectPlanner {
       throw new PostgreSQLFeatureNotSupportedException("A correlated EXISTS with GROUP BY, HAVING, LIMIT or OFFSET is not supported");
     if (!select.distinctOn().isEmpty())
       throw new PostgreSQLFeatureNotSupportedException("A correlated EXISTS with DISTINCT ON is not supported");
-    // one anywhere, in ORDER BY or a window that no call uses too, makes one row of the subquery whether or not a row matches
-    if (hasAggregate(select))
-      throw new PostgreSQLFeatureNotSupportedException("A correlated EXISTS with an aggregate is not supported");
     // the items are left out below, and a function that returns no row in them would leave the subquery without a row
     if (select.items().stream()
         .anyMatch(item -> item instanceof SelectItem.Projection projection && callsSetReturning(projection.expression())))
@@ -1998,11 +2018,9 @@ public class SelectPlanner {
       test = new ExpressionCompiler(new RelationScope(fields, catalog), parameters).compileFilter(whole, "WHERE");
     }
     // over the cap an outer row is written and its keys and terms are read later, the keys twice: not of a value that may change
-    final boolean mayWrite = Stream.concat(outerKeys.stream(), outerLeaves.stream())
-        .noneMatch(value -> ReadTwice.callsVolatile(value) || ReadTwice.mayChange(value));
+    final boolean mayWrite = Stream.concat(outerKeys.stream(), outerLeaves.stream()).noneMatch(ReadTwice::mayChange);
     final ExistsSemiJoin.Subquery answers = new ExistsSemiJoin.Subquery(kept, pairs.outer(), pairs.outerToCommon(), pairs.innerToCommon(),
-        test, outerLeafValues, plan.outputTypes().subList(count, count + innerLeaves.size()),
-        tests.stream().noneMatch(ReadTwice::callsVolatile), joinMemoryCap, mayWrite ? parameters.temporaryFiles() : null);
+        test, outerLeafValues, plan.outputTypes().subList(count, count + innerLeaves.size()), joinMemoryCap, mayWrite ? parameters.temporaryFiles() : null);
     if (count > 0) {
       answers.narrowedBy(narrowing(keyed, select.where(), innerScope, innerKeys, outer, outerKeys));
       return new ExistsSemiJoin(answers, false);
@@ -2625,7 +2643,7 @@ public class SelectPlanner {
 
     private Side ofSubquery(final Statement subquery) {
       final SideScope scope = new SideScope(inner, outer);
-      learn(subquery, new ExpressionCompiler(scope, parameters));
+      learn(subquery, subquery, new ExpressionCompiler(scope, parameters));
       return scope.side;
     }
   }
@@ -4079,10 +4097,21 @@ public class SelectPlanner {
     };
   }
 
+  /** Whether an item of a select list is a constant that is written there. */
+  private static boolean isConstant(final SelectItem item) {
+    return item instanceof SelectItem.Projection projection && isPlain(projection.expression())
+        && !(projection.expression() instanceof Expression.ColumnRef) && !(projection.expression() instanceof Expression.ParameterRef);
+  }
+
   private static boolean callsSetReturning(final Expression expression) {
     if (expression instanceof Expression.FunctionCall call && TableFunction.isSetReturning(call))
       return true;
     return ExpressionCompiler.children(expression).stream().anyMatch(SelectPlanner::callsSetReturning);
+  }
+
+  /** Whether a volatile function is called anywhere in a node or a list of nodes of the tree, in a subquery too. */
+  private static boolean callsVolatile(final Object node) {
+    return Node.any(node, part -> part instanceof Expression.FunctionCall call && ReadTwice.callsVolatile(call));
   }
 
   private static boolean hasAggregate(final SelectStatement select) {

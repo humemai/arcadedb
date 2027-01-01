@@ -19,7 +19,10 @@
 package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.query.postgresql.PostgreSQLErrors;
+import com.arcadedb.query.postgresql.PostgreSQLQueryEngine;
+import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
@@ -133,8 +136,6 @@ class CorrelatedExistsSubqueryTest extends TestHelper {
   /** What would make another answer than the rows that the equalities find is refused, with a LIMIT that is left out too. */
   @ParameterizedTest
   @ValueSource(strings = {
-      "SELECT 1 FROM b WHERE b.g = a.g ORDER BY count(*) LIMIT 1",
-      "SELECT 1 FROM b WHERE b.g = a.g ORDER BY count(*)",
       "SELECT 1 + generate_series(1, 0) FROM b WHERE b.g = a.g LIMIT 1",
       "SELECT 1 FROM b WHERE b.g = a.g ORDER BY generate_series(1, 0) LIMIT 1",
       "SELECT regexp_matches('x', 'y') FROM b WHERE b.g = a.g LIMIT 1",
@@ -143,6 +144,59 @@ class CorrelatedExistsSubqueryTest extends TestHelper {
     final String statement = "SELECT x FROM a WHERE EXISTS (" + subquery + ") ORDER BY x";
     assertThatThrownBy(() -> values(statement)).as(statement).satisfies(
         e -> assertThat(PostgreSQLErrors.sqlState(e)).as(e.getMessage()).isIn("0A000", "22003"));
+  }
+
+  /** An aggregate makes one row whether or not a row matches, in a window that reads both queries too (fork issue #1086). */
+  @ParameterizedTest
+  @ValueSource(strings = {
+      "SELECT 1 FROM b WHERE b.g = a.g ORDER BY count(*)",
+      "SELECT 1 FROM b WHERE b.g = a.g ORDER BY count(*) LIMIT 1",
+      "SELECT count(*) FROM b WHERE b.g = a.g",
+      "SELECT 1 FROM b WHERE b.g = a.g WINDOW w AS (ORDER BY count(b.g + a.g))",
+      "SELECT 1 FROM b WHERE b.g = a.g WINDOW w AS (ORDER BY count(b.g + a.g)) LIMIT 1" })
+  void anAggregateMakesARowForEveryOuterRow(final String subquery) {
+    assertThat(values("SELECT x FROM a WHERE EXISTS (" + subquery + ") ORDER BY x")).containsExactly("1", "2", "3");
+    assertThat(values("SELECT x FROM a WHERE NOT EXISTS (" + subquery + ") ORDER BY x")).isEmpty();
+  }
+
+  /** The items and ORDER BY are not read, and have the errors that they have elsewhere (fork issue #1086). */
+  @ParameterizedTest
+  @CsvSource(delimiter = ';', value = {
+      "SELECT 1 FROM b WHERE b.g = a.g ORDER BY 2; 42P10",
+      "SELECT 1 FROM b WHERE b.g = a.g ORDER BY 2 LIMIT 1; 42P10",
+      "SELECT DISTINCT b.g FROM b WHERE b.g = a.g ORDER BY a.x; 42P10",
+      "SELECT b.missing FROM b WHERE b.g = a.g; 42703",
+      "SELECT b.missing FROM b WHERE b.g = a.g LIMIT 1; 42703",
+      "SELECT 1 FROM b WHERE b.g = a.g ORDER BY missing; 42703" })
+  void whatIsNotReadIsChecked(final String subquery, final String state) {
+    final String statement = "SELECT x FROM a WHERE EXISTS (" + subquery + ") ORDER BY x";
+    assertThatThrownBy(() -> values(statement)).as(statement)
+        .satisfies(e -> assertThat(PostgreSQLErrors.sqlState(e)).as(e.getMessage()).isEqualTo(state));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = { "", " LIMIT 1", " ORDER BY 1" })
+  void aParameterThatOnlyTheItemsReadIsText(final String tail) {
+    final PostgreSQLQueryEngine engine = (PostgreSQLQueryEngine) ((DatabaseInternal) database).getQueryEngine("postgresql");
+    assertThat(engine.describeStatement("SELECT x FROM a WHERE EXISTS (SELECT $1 FROM b WHERE b.g = a.g" + tail + ")")
+        .parameterTypes()).containsExactly(PgType.TEXT);
+  }
+
+  /** A volatile predicate is evaluated for each outer row, also for one with the keys of an earlier row (fork issue #1086). */
+  @ParameterizedTest
+  @ValueSource(strings = { "b.g = a.g AND nextval('s') = 1", "b.g = a.g AND b.g + nextval('s') = a.g + 1",
+      "b.g = a.g AND b.g IN (SELECT d.k FROM d WHERE nextval('s') = 1)" })
+  void aVolatilePredicateIsEvaluatedForEachOuterRow(final String where) {
+    database.command("postgresql", "CREATE SEQUENCE s").close();
+    database.command("postgresql", "INSERT INTO a VALUES (4, 20)").close();
+    final List<String> values = new ArrayList<>();
+    database.transaction(() -> {
+      try (final ResultSet rows = database.command("postgresql",
+          "SELECT x FROM a WHERE EXISTS (SELECT 1 FROM b WHERE " + where + ") ORDER BY x")) {
+        rows.stream().forEach(row -> values.add(String.valueOf((Object) row.getProperty("x"))));
+      }
+    });
+    assertThat(values).containsExactly("2");
   }
 
   /** A column or a constant in the items and in ORDER BY leaves the LIMIT as harmless as SELECT 1 does. */

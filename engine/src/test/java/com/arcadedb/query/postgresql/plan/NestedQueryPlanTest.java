@@ -116,7 +116,6 @@ class NestedQueryPlanTest extends TestHelper {
   void aCorrelationThatIsNotAnEqualityIsRefused() {
     for (final String sql : new String[] {
         "SELECT name FROM person p WHERE EXISTS (SELECT 1 FROM orders o WHERE o.pid = p.pid AND abs(o.oid - p.age) > 3)",
-        "SELECT name FROM person p WHERE EXISTS (SELECT count(*) FROM orders o WHERE o.pid = p.pid)",
         "SELECT name FROM person p WHERE EXISTS (SELECT 1 FROM orders o WHERE o.pid = p.pid OFFSET 1)" })
       assertThatThrownBy(() -> planned(sql, BuildMemory.FLOOR_CAP_BYTES)).as(sql)
           .isInstanceOfSatisfying(com.arcadedb.query.postgresql.PostgreSQLFeatureNotSupportedException.class,
