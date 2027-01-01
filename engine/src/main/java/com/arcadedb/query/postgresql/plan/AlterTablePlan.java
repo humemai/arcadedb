@@ -41,6 +41,7 @@ import com.arcadedb.query.postgresql.ast.SelectItem;
 import com.arcadedb.query.postgresql.ast.SelectStatement;
 import com.arcadedb.query.postgresql.ast.SourcePosition;
 import com.arcadedb.query.postgresql.catalog.NotValidConstraints;
+import com.arcadedb.query.postgresql.catalog.ClockDefault;
 import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.ColumnType;
 import com.arcadedb.query.postgresql.catalog.Comments;
@@ -62,6 +63,7 @@ import com.arcadedb.query.postgresql.eval.Format;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.eval.RegClass;
+import com.arcadedb.query.postgresql.eval.TransactionClock;
 import com.arcadedb.query.postgresql.parser.StatementParser;
 import com.arcadedb.schema.CheckConstraint;
 import com.arcadedb.schema.CheckConstraints;
@@ -2785,6 +2787,10 @@ public final class AlterTablePlan {
             if (values.get(i) == null)
               // PostgreSQL fills the rows of a table in the order it reads them, each with the next value
               changed.set(spec.name, Sequences.next(database, counters.get(spec.name)));
+            else if (spec.clock)
+              // what a write gives a new row: the clock of the session, not the UTC of the instant (fork issue #1114)
+              changed.set(spec.name, Assignments.cut(TransactionClock.defaultValue(parameters.time(),
+                  ClockDefault.of(spec.defaultText), spec.mapped.type()), CreateTablePlan.declared(spec.name, spec).fractionDigits()));
             else
               changed.set(spec.name, stored(table, spec, values.get(i).eval(new Object[0]), values.get(i).type()));
           }
