@@ -350,7 +350,7 @@ public final class KitE {
         // nothing to do when CREATE INDEX has built the graph
         final long buildsInCreate = diskann() ? stat(index, "nativeGraphBuilds") : sizes.rebuilds();
         if (diskann())
-          index.buildVectorGraphNow();
+          index.buildVectorGraphIfPending(null);
         else
           index.buildVectorGraphIfPending(null);
         final boolean saved = diskann() ? stat(index, "nativeGraphSaves") > 0 && hasFile(path, ".diskann") :

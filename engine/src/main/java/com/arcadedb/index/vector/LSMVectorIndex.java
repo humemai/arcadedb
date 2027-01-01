@@ -2519,10 +2519,28 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
    */
   public boolean buildVectorGraphIfPending(final GraphBuildCallback graphCallback) {
     checkIsValid();
+    final NativeGraphPath other = nativeGraph;
+    if (other != null) {
+      // a native graph takes every write in itself: nothing is pending once there is one
+      final boolean missing = !other.isBuilt();
+      other.ensureBuilt(WorkGuard.forCommandDeadline(null));
+      return missing && other.isBuilt();
+    }
     if (mutationsSinceSerialize.get() == 0)
       return false;
     buildVectorGraphNow(graphCallback);
     return true;
+  }
+
+  /**
+   * The build that ends a {@code CREATE INDEX} statement. The build of the index has made a native graph already, so this one does
+   * not make it again.
+   */
+  public void buildVectorGraphAfterCreate() {
+    if (nativeGraph != null)
+      buildVectorGraphIfPending(null);
+    else
+      buildVectorGraphNow();
   }
 
   /**
@@ -2539,6 +2557,11 @@ public class LSMVectorIndex implements Index, IndexInternal, PageApplyListener {
       throw new NeedRetryException("Vector index '" + indexName + "' is not available for rebuild");
 
     try {
+      final NativeGraphPath other = nativeGraph;
+      if (other != null) {
+        other.rebuild(WorkGuard.forCommandDeadline(null));
+        return;
+      }
       // Force rebuild from on-disk pages, bypassing mutation thresholds and lazy-load behavior. The build does not need
       // LOADING (it never reads the state), and LOADING means "no graph in memory yet" to ensureGraphAvailable(): set
       // with a graph resident, it sent every search to wait on graphBuildLock for the whole rebuild instead of

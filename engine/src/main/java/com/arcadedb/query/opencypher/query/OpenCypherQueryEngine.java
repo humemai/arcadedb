@@ -2343,7 +2343,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
     if (ddl.getIndexKind() == CypherDDLStatement.IndexKind.VECTOR && builder.isBuilt() && !builder.isBuiltInCallerTransaction())
       for (final Index bucketIndex : created.getIndexesOnBuckets())
         if (bucketIndex instanceof LSMVectorIndex vectorIndex)
-          vectorIndex.buildVectorGraphNow();
+          vectorIndex.buildVectorGraphAfterCreate();
 
     // The declaration made for the index is the index's: SHOW CONSTRAINTS does not list it, DROP INDEX takes it back (#13725)
     if (!declaredHere.isEmpty())

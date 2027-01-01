@@ -501,7 +501,7 @@ public class CreateIndexStatement extends DDLStatement {
       if (buildGraphNow && vectorBuilder.isBuilt() && !vectorBuilder.isBuiltInCallerTransaction())
         for (final Index idx : typeIndex.getIndexesOnBuckets())
           if (idx instanceof LSMVectorIndex)
-            ((LSMVectorIndex) idx).buildVectorGraphNow();
+            ((LSMVectorIndex) idx).buildVectorGraphAfterCreate();
 
     } else if (indexType == Schema.INDEX_TYPE.FULL_TEXT && metadata != null) {
       // Handle full-text index metadata

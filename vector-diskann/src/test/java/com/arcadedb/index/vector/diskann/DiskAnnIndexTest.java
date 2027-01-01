@@ -2594,6 +2594,23 @@ class DiskAnnIndexTest {
   }
 
   @Test
+  void anExplicitBuildOfALoadedGraphBuildsItAnew() {
+    final float[][] data = vectors(ROWS, 1);
+    final List<RID> rids = new ArrayList<>();
+    try (final DatabaseFactory factory = new DatabaseFactory(directory.resolve("db").toString());
+        final Database db = create(factory, data, rids, NATIVE)) {
+      // CREATE INDEX builds once
+      assertThat(stat(db, "nativeGraphBuilds")).isEqualTo(1);
+      // nothing is pending: the graph covers every row
+      assertThat(index(db).buildVectorGraphIfPending(null)).isFalse();
+      assertThat(stat(db, "nativeGraphBuilds")).isEqualTo(1);
+      index(db).buildVectorGraphNow();
+      assertThat(stat(db, "nativeGraphBuilds")).isEqualTo(2);
+      assertThat(search(db, data[7])).contains(rids.get(7));
+    }
+  }
+
+  @Test
   void aBuildStopsAtTheQuerysTimeout() {
     // enough rows that a build takes far longer than the timeout
     final float[][] data = vectors(20_000, 1);

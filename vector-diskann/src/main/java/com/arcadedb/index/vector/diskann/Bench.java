@@ -140,7 +140,7 @@ public final class Bench {
         db.command("sql", "CREATE INDEX ON Doc (vector) LSM_VECTOR METADATA {\"dimensions\": " + base.dimensions + ", \"similarity\": \"COSINE\""
             + (nativeWanted() ? ", \"graphImplementation\": \"" + args.get("graph") + "\"" : "") + "}");
         requireGraph(index(db));
-        index(db).buildVectorGraphNow();
+        index(db).buildVectorGraphAfterCreate();
         memory.record(emit("load", "index").put("n", n).put("seconds", seconds(start)).put("unreachable", unreachable(index(db))));
       }
       if (!args.containsKey("truth"))
