@@ -71,6 +71,13 @@ class PostgreSQLJoinTableNoticeTest extends TestHelper {
   }
 
   @Test
+  void aTakenEndNameIsNotRecommendedAsItIs() {
+    assertThat(run("CREATE TABLE j (a int NOT NULL REFERENCES person, b int NOT NULL REFERENCES city, source_id text,"
+        + " PRIMARY KEY (a, b))")).singleElement().asString()
+        .contains("give the other column source_id another name, then name a source_id and b target_id");
+  }
+
+  @Test
   void otherTablesSayNothing() {
     // no key over the two, a nullable column, a key with a third column, and one foreign key
     assertThat(run("CREATE TABLE a (a int NOT NULL REFERENCES person, b int NOT NULL REFERENCES city)")).isEmpty();

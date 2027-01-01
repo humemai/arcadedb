@@ -62,7 +62,6 @@ import com.arcadedb.query.postgresql.eval.Evaluable;
 import com.arcadedb.query.postgresql.eval.ExpressionCompiler;
 import com.arcadedb.query.postgresql.eval.Parameters;
 import com.arcadedb.query.postgresql.eval.Format;
-import com.arcadedb.query.postgresql.eval.Jsonb;
 import com.arcadedb.query.postgresql.eval.PgType;
 import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.query.postgresql.eval.RegClass;
@@ -715,9 +714,7 @@ public final class AlterTablePlan {
         throw new PostgreSQLEvaluationException("42611",
             "cannot specify USING when altering type of generated column. Detail: Column \"" + column.name()
                 + "\" is a generated column.");
-      if (!ViewDependencies.readingColumn(database, now, table.name(), column.name()).isEmpty())
-        throw new PostgreSQLEvaluationException("0A000", "cannot alter type of a column used by a view or rule. Hint: Drop the view"
-            + " first, change the type, and make the view again");
+      refuseUsedByView(now, table, column);
       if (CreateTablePlan.serialType(change.type()) != null)
         throw new PostgreSQLEvaluationException("42704",
             "type \"" + change.type().name().get(change.type().name().size() - 1) + "\" does not exist");
@@ -1197,6 +1194,12 @@ public final class AlterTablePlan {
       final Set<String> required) {
     if (added.isEmpty() && required.isEmpty())
       return;
+    // a column that openCypher or sql made may get another type here, which a view that reads it does not survive
+    for (final CreateTablePlan.Spec spec : added.values()) {
+      final Column shown = table.findColumn(Identifier.quoted(spec.name));
+      if (shown != null && (shown.type() != spec.mapped.type() || !Objects.equals(shown.modifier(), declared(spec).modifier())))
+        refuseUsedByView(RelationalCatalog.of(database), table, shown);
+    }
     database.transaction(() -> {
       for (final Iterator<Record> records = StatementGuard.over(database.iterateType(type.getName(), true)); records.hasNext(); ) {
         final Document record = records.next().asDocument(true);
@@ -1210,7 +1213,7 @@ public final class AlterTablePlan {
                   + ", where a record already holds a property of that name,", spec.position,
                   "Remove the property first, in the sql language: {sql}UPDATE `" + type.getName() + "` REMOVE `" + spec.name
                       + "`");
-            takenOver(spec, held);
+            takenOver(table, spec, held);
             takenOver.add(spec.name);
           } else if (spec.notNull && spec.literal == null && spec.counted == null && spec.generated == null)
             throw containsNull(table, spec.name);
@@ -1373,6 +1376,12 @@ public final class AlterTablePlan {
       then.setMandatory(wasMandatory);
       then.setNotNull(wasNotNull);
     });
+  }
+
+  private void refuseUsedByView(final RelationalCatalog now, final Table table, final Column column) {
+    if (!ViewDependencies.readingColumn(database, now, table.name(), column.name()).isEmpty())
+      throw new PostgreSQLEvaluationException("0A000", "cannot alter type of a column used by a view or rule. Hint: Drop the view"
+          + " first, change the type, and make the view again");
   }
 
   private Table current(final String typeName) {
@@ -2817,9 +2826,10 @@ public final class AlterTablePlan {
           MutableDocument changed = null;
           for (final CreateTablePlan.Spec spec : kept) {
             final Object held = record.get(spec.name);
-            if (held == null)
+            // a stored JSON null stays as it is: a write of it could leave SQL NULL
+            if (held == null || held == JSONObject.NULL)
               continue;
-            final Object value = asHeld(table, declared(spec), takenOver(spec, held));
+            final Object value = asHeld(table, declared(spec), takenOver(table, spec, held));
             if (!Objects.deepEquals(value, held)) {
               if (changed == null)
                 changed = record.modify();
@@ -2862,49 +2872,30 @@ public final class AlterTablePlan {
   }
 
   /**
-   * The value of a column that ADD COLUMN gives a table, for what a record holds under its name already (fork issue #1135): the
-   * value of the same type, or the one that the input function of the type reads from its text. So a value that the type cannot
-   * hold as it is, such as 1.7 for an integer, fails as the cast of that text does ({@code 22P02}, {@code 22003}).
+   * The value of a column that ADD COLUMN gives a table, for what a record holds under its name already (fork issue #1135):
+   * {@link TakenOverValues} says which it takes over, and any other is refused.
    */
-  private Object takenOver(final CreateTablePlan.Spec spec, final Object held) {
+  private Object takenOver(final Table table, final CreateTablePlan.Spec spec, final Object held) {
     final Column column = declared(spec);
-    final ColumnType to = column.type();
-    // a time that a record holds is converted in UTC, as records hold times, and not in the zone of the session
-    final Object source = TakenOverValues.inUtc(held, to);
-    // an instant, which a record of a declared type would hold as a time without a zone
-    final ColumnType from = source instanceof OffsetDateTime ? ColumnType.TIMESTAMPTZ : UndeclaredColumns.typeOfValue(source);
-    if (from == null)
-      throw refused("ADD COLUMN " + spec.name + ", where a record holds a link, a duration, a geometry, or a time with a zone"
-          + " under that name,", spec.position, "Add a column of another name, and keep the property for sql and openCypher");
-    // a timestamp has no cast to time that keeps its date
-    if (to == ColumnType.TIME && from == ColumnType.TIMESTAMP)
-      throw notKept(to, held);
-    final Object value = converted(column, source, from);
-    // the input functions and casts round and drop parts without a word: such a value is refused, never written
-    if (!TakenOverValues.keeps(held, value, to))
-      throw notKept(to, held);
-    return value;
-  }
-
-  private static PostgreSQLEvaluationException notKept(final ColumnType to, final Object held) {
-    return new PostgreSQLEvaluationException(TakenOverValues.isDateTime(to.isArray() ? to.elementType() : to) ? "22007" : "22P02",
-        "invalid input syntax for type " + PgType.of(to).displayName() + ": \"" + held + "\". Hint: A record holds this value"
-            + " and the type would not keep all of it: change the value first, or add a column of another type");
-  }
-
-  private static Object converted(final Column column, final Object held, final ColumnType from) {
-    final ColumnType to = column.type();
-    final PgType type = PgType.of(from);
-    // every value is a JSON value, a string among them
-    if (to == ColumnType.JSONB)
-      return Assignments.convert(Jsonb.ofStored(held), PgType.JSONB, column);
-    // an array or a vector from a list, and a string from its text
-    if (held instanceof String || to.isArray() || to == ColumnType.VECTOR)
-      return Assignments.convert(held, PgType.UNKNOWN, column);
-    final Object value = Casts.fromColumn(from == ColumnType.JSONB ? Jsonb.ofStored(held) : held, from, type);
-    if (from == to)
-      return Assignments.convert(value, type, column);
-    return Assignments.convert(String.valueOf(Casts.cast(value, type, PgType.TEXT, null)), PgType.UNKNOWN, column);
+    final Object value = TakenOverValues.of(held, column);
+    if (value != TakenOverValues.REFUSED)
+      return value;
+    final String relation = Format.quoteIdent(table.name());
+    final String name = Format.quoteIdent(spec.name);
+    final String type = PgType.of(column.type()).displayName();
+    final ColumnType kind = UndeclaredColumns.typeOfValue(held);
+    final String hint;
+    if (kind == null)
+      hint = "Give the column another name";
+    else if (TableDefinition.of(table.documentType()) == null)
+      // such a table takes no ALTER COLUMN TYPE (fork issue #1099), and shows the property as a column already
+      hint = "Add a column of another name, and copy the values: UPDATE " + relation + " SET new_column = " + name + "::" + type;
+    else
+      hint = "Add the column with the type of the values, ALTER TABLE " + relation + " ADD COLUMN " + name + " "
+          + PgType.of(kind).displayName() + ", then convert it: ALTER TABLE " + relation + " ALTER COLUMN " + name + " TYPE " + type
+          + " USING " + name + "::" + type;
+    throw new PostgreSQLEvaluationException("42804", "column \"" + spec.name + "\" of type " + type + " cannot take over the value \""
+        + held + "\" that a record holds as it is. Hint: " + hint);
   }
 
   private static Column declared(final CreateTablePlan.Spec spec) {

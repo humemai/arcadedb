@@ -389,9 +389,14 @@ public final class CreateTablePlan {
     final List<String> joined = linkTable ? List.of() : joinColumns(table, columns, primary, unique, checked);
     if (!joined.isEmpty()) {
       final String refusal = linkRefusal(table, columns, joined, foreignKeys, written, indexes);
+      // the names of the ends may be on other columns already, which a column list cannot have twice
+      final String taken = columns.keySet().stream()
+          .filter(name -> !joined.contains(name) && (name.equals("source_id") || name.equals("target_id")))
+          .collect(Collectors.joining(" and "));
+      final String first = taken.isEmpty() ? "" : "give the other column " + taken + " another name, then ";
       return answer("CREATE TABLE " + table).withNotices(List.of("table \"" + table + "\" is an ordinary table, not a link table,"
           + " so openCypher does not see it as a relationship" + (refusal == null
-          ? ": name " + joined.get(0) + " source_id and " + joined.get(1) + " target_id to make it a link table"
+          ? ": " + first + "name " + joined.get(0) + " source_id and " + joined.get(1) + " target_id to make it a link table"
           : ". Naming " + joined.get(0) + " source_id and " + joined.get(1) + " target_id is not enough to make it a link table: "
               + refusal)));
     }
