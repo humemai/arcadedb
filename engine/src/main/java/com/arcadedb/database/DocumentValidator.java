@@ -1197,11 +1197,10 @@ public class DocumentValidator {
 
     Object fieldValue = document.get(p.getName());
 
-    // The record's own array, changed in place: rounded before the indexes are given the value
-    if (p.getEncoding() != null && fieldValue instanceof float[] && !isExactInFloat16(fieldValue)) {
-      document.set(p.getName(), fieldValue);
-      fieldValue = document.get(p.getName());
-    }
+    // The record's own array, changed in place: rounded before the indexes are given the value. In place, so that the caller who holds the
+    // array still holds the record's; all values are rounded first, so that one that does not fit leaves it as it was
+    if (p.getEncoding() != null && fieldValue instanceof final float[] floats && !isExactInFloat16(floats))
+      System.arraycopy(Type.roundToFloat16(floats, p), 0, floats, 0, floats.length);
 
     if (fieldValue != null) {
       final Pattern regexp = regexpPatternOrRefuse(document, p);

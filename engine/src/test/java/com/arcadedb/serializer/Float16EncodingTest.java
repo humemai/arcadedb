@@ -102,6 +102,36 @@ class Float16EncodingTest extends TestHelper {
     assertThat(vector(rid[0])).containsExactly(rounded(1.1f, 2.2f));
   }
 
+  /** A caller may keep the array it got from the record, and change it again after a save. */
+  @Test
+  void anArrayKeptByTheCallerStaysTheRecordsAfterASave() {
+    createType("Doc", true);
+    final RID[] rid = new RID[1];
+    database.transaction(() -> rid[0] = database.newDocument("Doc").set("v", new float[] { 1f, 2f }).save().getIdentity());
+    database.transaction(() -> {
+      final MutableDocument doc = rid[0].asDocument().modify();
+      final float[] v = (float[]) doc.get("v");
+      v[0] = 1.1f;
+      doc.save();
+      assertThat((float[]) doc.get("v")).isSameAs(v).containsExactly(rounded(1.1f, 2f));
+      v[1] = 2.2f;
+      doc.save();
+    });
+    assertThat(vector(rid[0])).containsExactly(rounded(1.1f, 2.2f));
+
+    // one value that cannot be held leaves the whole array as it was
+    database.transaction(() -> {
+      final MutableDocument doc = rid[0].asDocument().modify();
+      final float[] v = (float[]) doc.get("v");
+      v[0] = 3.3f;
+      v[1] = 1.0e30f;
+      assertThatThrownBy(doc::save).hasMessageContaining("FLOAT16");
+      assertThat(v).containsExactly(3.3f, 1.0e30f);
+      database.rollback();
+      database.begin();
+    });
+  }
+
   @Test
   void anElementWrittenInPlaceIsRounded() {
     createType("Doc", true);

@@ -1138,9 +1138,13 @@ final class NativeGraphPath {
         next.close();
         return false;
       }
-      // a search asks for them after it has seen which graph there is
-      if (caught != null)
-        this.unread.addAll(caught.waiting());
+      // A search asks for them after it has seen which graph there is: those the new one lacks are noted before it can be seen, and those
+      // the old one lacks stay noted until it is gone
+      final Set<Integer> waiting = caught == null ? Set.of() : caught.waiting();
+      final Set<Integer> lacked = new HashSet<>(waiting);
+      lacked.addAll(unread);
+      // a read that failed may work the next time: tried again like that of a replicated row, and dropped there if it has no vector
+      this.unread.addAll(lacked);
       old = graph;
       graph = next;
       noRoomRows = Long.MAX_VALUE;
@@ -1154,9 +1158,7 @@ final class NativeGraphPath {
       checkedChanges = changes.get() - (caught == null ? 0L : (long) caught.inserted() + caught.deleted());
       absent.clear();
       absent.addAll(unread);
-      this.unread.retainAll(caught == null ? Set.of() : caught.waiting());
-      // a read that failed may work the next time: tried again like that of a replicated row, and dropped there if it has no vector
-      this.unread.addAll(unread);
+      this.unread.retainAll(lacked);
       noRoomUntil = 0;
       if (caught != null && !caught.waiting().isEmpty()) {
         absent.addAll(caught.waiting());
