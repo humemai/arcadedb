@@ -67,8 +67,12 @@ class OrmStatementTest extends TestHelper {
       assertThat(row.<LocalDateTime>getProperty("a")).isEqualTo(LocalDateTime.parse("2026-01-02T03:04:05.123456"));
       assertThat(row.<LocalDateTime>getProperty("e")).isEqualTo(LocalDateTime.parse("2026-01-02T03:04:05.654321"));
     }
-    assertThatThrownBy(() -> database.command("postgresql", "CREATE TABLE ts3 (a timestamp(3))"))
-        .hasMessageContaining("A precision under 6 on a column of type timestamp");
+    // milliseconds and seconds are kept by a property of their own (fork issue #1107), the other precisions by none
+    for (final String type : List.of("timestamp(1)", "timestamp(2)", "timestamp(4)", "timestamp(5)", "timestamptz(5)",
+        "timestamp(3)[]"))
+      Answers.assertRefused(database, "CREATE TABLE ts3 (a " + type + ")", "0A000", "A precision under 6");
+    Answers.assertRefused(database, "ALTER TABLE ts ADD COLUMN f timestamp(2)", "0A000", "A precision under 6");
+    Answers.assertRefused(database, "ALTER TABLE ts ALTER COLUMN a TYPE timestamp(4)", "0A000", "A precision under 6");
     Answers.assertRefused(database, "CREATE TABLE ts4 (a timestamptz(3)[])", "0A000", "timestamptz[] is not supported");
   }
 

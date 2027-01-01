@@ -327,7 +327,7 @@ public final class RelationalCatalog {
       if ((type == ColumnType.TEXT || type == ColumnType.VARCHAR) && draft.definition != null)
         type = draft.definition.textColumns().contains(column.name()) ? ColumnType.TEXT : ColumnType.VARCHAR;
       // an end that has the type of its key has its length or precision too (fork issue #226)
-      draft.columns.set(i, column.referringTo(end.key(), type)
+      draft.columns.set(i, column.referringTo(end.key(), type, end.column().fractionDigits())
           .withModifier(type == end.column().type() ? end.column().modifier() : null));
     }
   }
@@ -625,6 +625,8 @@ public final class RelationalCatalog {
         column = column.withEnum(enums.get(property.getCustomValue(Column.ENUM_KEY).toString()));
       if (modifier != null)
         column = column.withModifier(modifier);
+      if (columnType == ColumnType.TIMESTAMP || columnType == ColumnType.TIMESTAMPTZ)
+        column = column.storedAs(property.getType());
       if (declared != null) {
         // a default that a later statement dropped is not shown. The definition is asked, because reading the default of a
         // serial or identity column takes its next value (fork issue #221)

@@ -258,7 +258,15 @@ class LookupByUuidAndTimeTest extends TestHelper {
     for (final String sql : List.of("CREATE VERTEX TYPE k", "CREATE PROPERTY k.v " + property, "CREATE INDEX ON k (v) NOTUNIQUE"))
       database.command("sql", sql).close();
     run("INSERT INTO k (v) SELECT TIMESTAMP '2026-01-01' + g * INTERVAL '1 minute' FROM generate_series(0, 1999) g");
-    run("INSERT INTO k (v) VALUES ('infinity'), ('-infinity')");
+    // a property that keeps less than microseconds takes no infinity from this language (fork issue #1107): sql writes the far
+    // values, as the milliseconds of the two infinities
+    if ("DATETIME_MICROS".equals(property))
+      run("INSERT INTO k (v) VALUES ('infinity'), ('-infinity')");
+    else
+      database.transaction(() -> {
+        database.command("sql", "INSERT INTO k SET v = " + Long.MAX_VALUE / 1_000).close();
+        database.command("sql", "INSERT INTO k SET v = " + Long.MIN_VALUE / 1_000).close();
+      });
     long before = recordsRead();
     assertThat(rows("SELECT v FROM k WHERE v >= '2026-01-01' AND v < '2026-01-02'")).hasSize(1_440);
     assertThat(recordsRead() - before).isEqualTo(2_002);
