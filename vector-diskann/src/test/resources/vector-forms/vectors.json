@@ -77,11 +77,18 @@
     {"name":"negative","numbers":[-1.0],"type":"uint8"},
     {"name":"not a bit","numbers":[2.0,2.0,2.0,2.0,2.0,2.0,2.0,2.0],"type":"bit"},
     {"name":"not a multiple of 8","numbers":[1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0],"type":"bit"},
-    {"name":"no numbers","numbers":[],"type":"sq8"},
     {"name":"not finite as float32","numbers":[1e+39],"type":"sq8"},
     {"name":"odd count","numbers":[1.0,1.0,1.0],"type":"sq4"},
     {"name":"25 numbers","numbers":[1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0],"type":"sq2"},
-    {"name":"26 numbers","numbers":[1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0],"type":"sq2"}
+    {"name":"26 numbers","numbers":[1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0],"type":"sq2"},
+    {"name":"no numbers","numbers":[],"type":"float32"},
+    {"name":"no numbers","numbers":[],"type":"float16"},
+    {"name":"no numbers","numbers":[],"type":"int8"},
+    {"name":"no numbers","numbers":[],"type":"uint8"},
+    {"name":"no numbers","numbers":[],"type":"bit"},
+    {"name":"no numbers","numbers":[],"type":"sq8"},
+    {"name":"no numbers","numbers":[],"type":"sq4"},
+    {"name":"no numbers","numbers":[],"type":"sq2"}
   ],
   "no_vectors": [
     {"blob":"","name":"empty"},
@@ -100,5 +107,14 @@
     {"blob":"7b00000000000040400011","name":"no code 0"},
     {"blob":"1b0000803f0000803f0011","name":"one number, a code that is not 0"},
     {"blob":"01ff0000803f0100803f0e","name":"not the code that is written for its number"}
+  ],
+  "binary_quantize": [
+    {"blob":"8a000b","name":"above zero, zero, and below","numbers":[1.5,0.0,-0.0,-2.0,0.25,-0.25,3.0,-3.0]},
+    {"blob":"25000b","name":"rounded to float32 first","numbers":[1e-46,-1e-46,1e-45,-1e-45,1e-46,1.0,-1.0,1e+38]},
+    {"blob":"ff000a","name":"two bytes","numbers":[1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,-1.0,-1.0,-1.0,-1.0,-1.0,-1.0,-1.0,-1.0]},
+    {"blob":null,"name":"not finite as float32","numbers":[1e+39,1.0,1.0,1.0,1.0,1.0,1.0,1.0]},
+    {"blob":null,"name":"not finite as float32, below zero","numbers":[-1e+39,1.0,1.0,1.0,1.0,1.0,1.0,1.0]},
+    {"blob":null,"name":"not a multiple of 8","numbers":[1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0]},
+    {"blob":null,"name":"no numbers","numbers":[]}
   ]
 }

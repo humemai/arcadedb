@@ -88,17 +88,26 @@ class VectorFormsTest {
     }
   }
 
-  /** pgvector's binary_quantize, which the golden file does not cover. */
+  /** pgvector's binary_quantize. */
   @Test
-  void quantizesToBits() {
-    assertThat(HEX.formatHex(VectorForms.binaryQuantize(new double[] { 1, 2, 3, 4, -1, -2, -3, -4 }))).isEqualTo("f0000b");
-    assertThat(HEX.formatHex(VectorForms.binaryQuantize(new double[] { 0, -0.0, 1e-45, 1e-46, -1e-45, 0.5, -0.5, 2 }))).isEqualTo(
-        "25000b");
-    assertThatThrownBy(() -> VectorForms.binaryQuantize(new double[] { 1, 1, 1, 1, 1, 1, 1, Double.NaN })).isInstanceOf(
-        IllegalArgumentException.class);
-    assertThatThrownBy(() -> VectorForms.binaryQuantize(new double[] { 1, 1, 1, 1, 1, 1, 1, 1e39 })).isInstanceOf(
-        IllegalArgumentException.class);
-    assertThatThrownBy(() -> VectorForms.binaryQuantize(new double[] { 1 })).isInstanceOf(IllegalArgumentException.class);
+  void quantizesEveryBinaryQuantizeCase() throws IOException {
+    final JSONArray cases = golden().getJSONArray("binary_quantize");
+    assertThat(cases.length()).isGreaterThan(0);
+    for (int i = 0; i < cases.length(); i++) {
+      final JSONObject entry = cases.getJSONObject(i);
+      final double[] numbers = doubles(entry.getJSONArray("numbers"));
+      if (entry.isNull("blob"))
+        assertThatThrownBy(() -> VectorForms.binaryQuantize(numbers)).as(entry.toString())
+            .isInstanceOf(IllegalArgumentException.class);
+      else
+        assertThat(HEX.formatHex(VectorForms.binaryQuantize(numbers))).as(entry.toString()).isEqualTo(entry.getString("blob"));
+    }
+  }
+
+  /** A list added to the golden file fails here until a test runs it. */
+  @Test
+  void knowsEveryGoldenList() throws IOException {
+    assertThat(golden().keySet()).containsExactlyInAnyOrder("cases", "refused", "no_vectors", "binary_quantize");
   }
 
   private static JSONObject golden() throws IOException {

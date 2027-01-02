@@ -21,7 +21,7 @@ import java.util.Arrays;
 
 /**
  * The stored vector formats of HumemDB (Apache License 2.0), byte for byte, as its
- * <a href="https://github.com/humemai/humemdb/blob/main/docs/vector-formats.md">specification</a> has them at commit f2acc1a9.
+ * <a href="https://github.com/humemai/humemdb/blob/main/docs/vector-formats.md">specification</a> has them at commit 25dd2c50.
  * A pure codec: nothing in the engine calls it.
  * <p>
  * The arithmetic is part of the format. Where a value is a {@code float} or a {@code double} here, it has to stay one, and no operation
