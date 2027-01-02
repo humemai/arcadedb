@@ -88,6 +88,8 @@ class SchemaPresentationReadableWalkCensusTest {
           "the edge types whose rule keeps the row that a cascade would delete: a check of the write, which no reader asks for"),
       Map.entry("query/postgresql/plan/JoinTableToNodes#obstacle",
           "whether a foreign key refers to the link table already, before DDL turns it into a vertex type: it describes no type"),
+      Map.entry("query/postgresql/plan/JoinTableToNodes#rows",
+          "the tables of nodes that a lightweight edge of the link table could start at, before DDL turns it: it describes no type"),
       Map.entry("query/postgresql/plan/WritePlanner#requireKeysStay",
           "the foreign keys that refer to the link table an UPDATE writes: a check of the write, which describes no type"),
       Map.entry("database/ForeignKeyRelationships#isUsed",
