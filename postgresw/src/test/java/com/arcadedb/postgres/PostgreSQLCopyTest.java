@@ -88,7 +88,7 @@ class PostgreSQLCopyTest extends PostgreSQLSideBySideTestBase {
       + "CREATE TABLE item (id serial PRIMARY KEY, name text NOT NULL, qty int DEFAULT 7 CHECK (qty > 0), code text UNIQUE, "
       + "ref_id int REFERENCES ref, made date); "
       + "CREATE TABLE g (id int GENERATED ALWAYS AS IDENTITY, name text); "
-      + "CREATE TABLE knows (source_id int NOT NULL REFERENCES ref, target_id int NOT NULL REFERENCES ref, since int)";
+      + "CREATE TABLE knows (source_id int NOT NULL REFERENCES ref, target_id int NOT NULL REFERENCES ref, since int, PRIMARY KEY (source_id, target_id))";
 
   /** A COPY FROM STDIN and its data; each runs on a new pair of tables. */
   private record Load(String copy, String data) {

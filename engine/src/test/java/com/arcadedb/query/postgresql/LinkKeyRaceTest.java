@@ -46,9 +46,9 @@ class LinkKeyRaceTest extends TestHelper {
   @Override
   protected void beginTest() {
     for (final String statement : List.of("CREATE TABLE person (id bigint PRIMARY KEY, name text)",
-        "CREATE TABLE knows (source_id bigint NOT NULL REFERENCES person (id), target_id bigint NOT NULL REFERENCES person)",
+        "CREATE TABLE knows (source_id bigint NOT NULL REFERENCES person (id), target_id bigint NOT NULL REFERENCES person, PRIMARY KEY (source_id, target_id))",
         "CREATE TABLE follows (source_id bigint NOT NULL REFERENCES person (id) ON UPDATE CASCADE, "
-            + "target_id bigint NOT NULL REFERENCES person ON UPDATE CASCADE)"))
+            + "target_id bigint NOT NULL REFERENCES person ON UPDATE CASCADE, PRIMARY KEY (source_id, target_id))"))
       database.command("postgresql", statement);
     database.command("sql", "CREATE EDGE TYPE saw UNIDIRECTIONAL CUSTOM source_table = 'person', source_column = 'id', "
         + "target_table = 'person', target_column = 'id'");

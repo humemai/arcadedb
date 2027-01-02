@@ -18,6 +18,8 @@
  */
 package com.arcadedb.query.postgresql;
 
+import com.arcadedb.index.Index;
+import com.arcadedb.query.postgresql.catalog.EdgeEndpoints;
 import com.arcadedb.database.ProtocolContext;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
@@ -2600,9 +2602,12 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       return false;
     final Set<String> key = new HashSet<>();
     // the endpoints of an index of a link table are its columns source_id and target_id (fork issue #429)
-    for (final String property : schema.getIndexByName(duplicate.getIndexName()).getPropertyNames())
-      key.add(Property.OUT_PROPERTY.equals(property) ? Column.SOURCE_ID
-          : Property.IN_PROPERTY.equals(property) ? Column.TARGET_ID : property.toLowerCase(Locale.ROOT));
+    final Index index = schema.getIndexByName(duplicate.getIndexName());
+    final DocumentType indexed = schema.getType(index.getTypeName());
+    for (final String property : index.getPropertyNames()) {
+      final String end = EdgeEndpoints.endColumnOf(indexed, property);
+      key.add((end != null ? end : property).toLowerCase(Locale.ROOT));
+    }
     if (clause.constraint() != null)
       // ON CONSTRAINT answers for the unique index that PostgreSQL shows under that name (fork issue #246)
       return clause.constraint().value().equals(ConstraintNames.of(database, duplicate.getIndexName()));

@@ -67,7 +67,7 @@ class RefusalStatementsTest extends TestHelper {
         "CREATE TABLE bt (id int PRIMARY KEY, b bytea)", //
         "CREATE TABLE idt (id int GENERATED ALWAYS AS IDENTITY, x int)", //
         "CREATE TABLE person (id bigint PRIMARY KEY, code text UNIQUE)", //
-        "CREATE TABLE knows (source_id bigint NOT NULL REFERENCES person (id), target_id bigint NOT NULL REFERENCES person (id))", //
+        "CREATE TABLE knows (source_id bigint NOT NULL REFERENCES person (id), target_id bigint NOT NULL REFERENCES person (id), PRIMARY KEY (source_id, target_id))", //
         "CREATE TABLE p2 (id int PRIMARY KEY, code text UNIQUE)", //
         "CREATE UNIQUE INDEX p2_code_idx ON p2 (code)", //
         "CREATE TABLE c2 (code text REFERENCES p2 (code))", //
@@ -169,10 +169,6 @@ class RefusalStatementsTest extends TestHelper {
             "SELECT localtime"), //
         Arguments.of("CREATE INDEX ON ar USING gin (tags)", "A gin index over a column of type", "Index a jsonb column",
             "CREATE INDEX ON js USING gin (j)"), //
-        Arguments.of(
-            "CREATE TABLE l (source_id bigint NOT NULL REFERENCES person (id), target_id bigint NOT NULL REFERENCES person (id), CHECK (source_id > 0))",
-            "A CHECK that reads an end of a link table", "Check a column of the table",
-            "CREATE TABLE l (n int, source_id bigint NOT NULL REFERENCES person (id), target_id bigint NOT NULL REFERENCES person (id), CHECK (n > 0))"), //
         Arguments.of("CREATE TABLE k (id int, CONSTRAINT k_pkey CHECK (id > 0), PRIMARY KEY (id))", "A CHECK with the name k_pkey",
             "Give the CHECK a name that no key", "CREATE TABLE k (id int, CONSTRAINT k_positive CHECK (id > 0), PRIMARY KEY (id))"), //
         // the refusals of the evaluator (fork issue #264)

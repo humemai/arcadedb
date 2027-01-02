@@ -165,7 +165,7 @@ class PostgreSQLLanguageInteropTest extends TestHelper {
     write(POSTGRESQL, "CREATE TABLE person (id integer PRIMARY KEY, name text)");
     write(POSTGRESQL, "CREATE TABLE knows (source_id text NOT NULL REFERENCES person (rid) ON DELETE CASCADE, "
         + "target_id text NOT NULL REFERENCES person (rid) ON DELETE CASCADE, since integer CHECK (since > 1900), "
-        + "UNIQUE (source_id, target_id))");
+        + "PRIMARY KEY (source_id, target_id))");
     write(POSTGRESQL, "INSERT INTO person (id, name) VALUES (1, 'a'), (2, 'b'), (3, 'c')");
   }
 

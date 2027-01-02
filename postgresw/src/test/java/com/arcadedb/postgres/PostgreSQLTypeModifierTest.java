@@ -42,7 +42,7 @@ class PostgreSQLTypeModifierTest extends PostgreSQLSideBySideTestBase {
       "CREATE TABLE k (code varchar(4) PRIMARY KEY, amount numeric(8,2) UNIQUE)",
       "CREATE TABLE c (id int PRIMARY KEY, code varchar(8) REFERENCES k (code), amount numeric(8,2) REFERENCES k (amount))",
       "CREATE TABLE u (name varchar(5) PRIMARY KEY)",
-      "CREATE TABLE follows (source_id varchar(5) NOT NULL REFERENCES u (name), target_id varchar(5) NOT NULL REFERENCES u (name))");
+      "CREATE TABLE follows (source_id varchar(5) NOT NULL REFERENCES u (name), target_id varchar(5) NOT NULL REFERENCES u (name), PRIMARY KEY (source_id, target_id))");
 
   @Test
   void lengthAndPrecisionAnswerAsOnPostgreSql() throws Exception {
@@ -113,7 +113,7 @@ class PostgreSQLTypeModifierTest extends PostgreSQLSideBySideTestBase {
         refused(arcade, "CREATE TABLE e (a numeric(3,1) DEFAULT 1234)", "A DEFAULT that does not fit its column");
         refused(arcade, "CREATE TABLE e (a varchar(5)[])", "A type modifier on a column of type varchar[]");
         refused(arcade, "CREATE TABLE e (source_id varchar(9) NOT NULL REFERENCES u (name), target_id varchar(5) NOT NULL"
-            + " REFERENCES u (name))", "An end of another length or precision than its key");
+            + " REFERENCES u (name), PRIMARY KEY (source_id, target_id))", "An end of another length or precision than its key");
         sameValues(postgres, arcade, "SELECT count(*) FROM information_schema.tables WHERE table_name = 'e'");
 
         // the sql language keeps the same limits, and rounds the same way

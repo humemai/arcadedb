@@ -249,7 +249,7 @@ class PostgreSQLCharacterTest extends PostgreSQLSessionAgainstPostgresTestBase {
       try (final Connection own = arcade.connect(true)) {
         assertThat(answer(own, "CREATE TABLE per (id int PRIMARY KEY)")).isEqualTo("count 0");
         assertThat(answer(own, "CREATE TABLE kno (source_id text NOT NULL REFERENCES per (rid) ON DELETE CASCADE, "
-            + "target_id text NOT NULL REFERENCES per (rid) ON DELETE CASCADE)")).isEqualTo("count 0");
+            + "target_id text NOT NULL REFERENCES per (rid) ON DELETE CASCADE, PRIMARY KEY (source_id, target_id))")).isEqualTo("count 0");
         answer(own, "INSERT INTO per VALUES (1), (2)");
         assertThat(answer(own, "INSERT INTO kno SELECT a.rid, b.rid FROM per a, per b WHERE a.id = 1 AND b.id = 2")).isEqualTo("count 1");
         assertThat(answer(own, "CREATE TABLE starts (c char(20))")).isEqualTo("count 0");

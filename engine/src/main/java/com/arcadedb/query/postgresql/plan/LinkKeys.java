@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.plan;
 
+import com.arcadedb.query.postgresql.catalog.EdgeEndpoints;
 import com.arcadedb.database.CommitCheck;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
@@ -94,7 +95,8 @@ final class LinkKeys {
       for (final Table.ForeignKey foreignKey : links.foreignKeys())
         if (foreignKey.origin() == origin)
           return foreignKey.name();
-      return links.name() + "_" + (end == Column.Kind.SOURCE ? Column.SOURCE_ID : Column.TARGET_ID) + "_fkey";
+      return links.name() + "_" + (end == Column.Kind.SOURCE ? EdgeEndpoints.sourceColumn(links.documentType())
+          : EdgeEndpoints.targetColumn(links.documentType())) + "_fkey";
     }
   }
 

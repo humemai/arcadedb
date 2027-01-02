@@ -40,7 +40,7 @@ class PostgreSQLLinkKeyRaceTest extends PostgreSQLSideBySideTestBase {
 
   private static final String PERSON = "CREATE TABLE person (id int PRIMARY KEY)";
   private static final String KNOWS  =
-      "CREATE TABLE knows (source_id int NOT NULL REFERENCES person (id), target_id int NOT NULL REFERENCES person)";
+      "CREATE TABLE knows (source_id int NOT NULL REFERENCES person (id), target_id int NOT NULL REFERENCES person, PRIMARY KEY (source_id, target_id))";
 
   /**
    * PostgreSQL makes the second session wait and refuses its statement with 23503. The language lets both statements run and

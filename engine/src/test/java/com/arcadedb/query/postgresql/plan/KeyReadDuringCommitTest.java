@@ -112,7 +112,7 @@ class KeyReadDuringCommitTest extends TestHelper {
 
   @Test
   void anEdgeInsertDuringTheReplacementOfTheRowItNamesJoinsTheNewOne() throws Exception {
-    run("CREATE TABLE likes (source_id text NOT NULL REFERENCES tally (name), target_id text NOT NULL REFERENCES tally (name))");
+    run("CREATE TABLE likes (source_id text NOT NULL REFERENCES tally (name), target_id text NOT NULL REFERENCES tally (name), PRIMARY KEY (source_id, target_id))");
     run("INSERT INTO tally (name, n) VALUES ('a', 10)");
     duringTheCommitOf(REPLACE, "INSERT INTO likes (source_id, target_id) VALUES ('a', 'a')");
     try (final ResultSet rows = database.query("sql", "SELECT out.n AS source, in.n AS target FROM likes")) {

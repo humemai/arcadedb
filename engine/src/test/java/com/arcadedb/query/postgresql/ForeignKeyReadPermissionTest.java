@@ -71,9 +71,9 @@ class ForeignKeyReadPermissionTest {
     run("INSERT INTO secretperson VALUES (1)");
     run("CREATE TABLE child (n int, v varchar(7) REFERENCES secret (code))");
     run("INSERT INTO child VALUES (1, NULL)");
-    run("CREATE TABLE knows (source_id int NOT NULL REFERENCES person (id), target_id int NOT NULL REFERENCES secretperson (id))");
+    run("CREATE TABLE knows (source_id int NOT NULL REFERENCES person (id), target_id int NOT NULL REFERENCES secretperson (id), PRIMARY KEY (source_id, target_id))");
     run("CREATE TABLE likes (source_id text NOT NULL REFERENCES person (rid) ON DELETE CASCADE,"
-        + " target_id text NOT NULL REFERENCES secretperson (rid) ON DELETE CASCADE)");
+        + " target_id text NOT NULL REFERENCES secretperson (rid) ON DELETE CASCADE, PRIMARY KEY (source_id, target_id))");
     run("CREATE TABLE own (v varchar(7))");
     run("CREATE TABLE secretcase (\"Code\" int UNIQUE, \"CODE\" int UNIQUE)");
     database.getSchema().createDocumentType("linked").createProperty("ref", Type.LINK, "secret");
@@ -107,11 +107,11 @@ class ForeignKeyReadPermissionTest {
       softly.assertThat(answer("postgresql", statement)).as(statement)
           .isEqualTo("SecurityException: permission denied for table secret");
     for (final String statement : List.of(
-        "CREATE TABLE probe (source_id int NOT NULL REFERENCES person (id), target_id int NOT NULL REFERENCES secretperson (id))",
+        "CREATE TABLE probe (source_id int NOT NULL REFERENCES person (id), target_id int NOT NULL REFERENCES secretperson (id), PRIMARY KEY (source_id, target_id))",
         "CREATE TABLE probe (source_id int NOT NULL REFERENCES person (id),"
-            + " target_id int NOT NULL REFERENCES secretperson (nothing))",
+            + " target_id int NOT NULL REFERENCES secretperson (nothing), PRIMARY KEY (source_id, target_id))",
         "CREATE TABLE probe (source_id int NOT NULL REFERENCES person (id),"
-            + " target_id text NOT NULL REFERENCES secretperson (rid) ON DELETE CASCADE)"))
+            + " target_id text NOT NULL REFERENCES secretperson (rid) ON DELETE CASCADE, PRIMARY KEY (source_id, target_id))"))
       softly.assertThat(answer("postgresql", statement)).as(statement)
           .isEqualTo("SecurityException: permission denied for table secretperson");
     // with a nullable end the columns are looked at to tell which kind of table this is

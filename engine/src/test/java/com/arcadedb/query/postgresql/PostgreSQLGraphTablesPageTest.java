@@ -49,13 +49,13 @@ class PostgreSQLGraphTablesPageTest extends TestHelper {
             notices.addAll(((PostgreSQLResultSet) answer).notices());
           }
         });
-    assertThat(notices).containsExactly(block(page, "text").strip());
+    assertThat(notices).isEmpty();
 
     final List<String> rows = new ArrayList<>();
     try (final ResultSet answer = database.query("opencypher", block(page, "cypher"))) {
       while (answer.hasNext()) {
         final Result row = answer.next();
-        rows.add("| " + row.getProperty("a.name") + " | " + row.getProperty("type(r)") + " | " + row.getProperty("b.name") + " |");
+        rows.add("| " + row.getProperty("p.name") + " | " + row.getProperty("type(r)") + " | " + row.getProperty("c.name") + " |");
       }
     }
     assertThat(rows).hasSize(1);

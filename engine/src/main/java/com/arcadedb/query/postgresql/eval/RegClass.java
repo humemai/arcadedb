@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.eval;
 
+import com.arcadedb.query.postgresql.catalog.EdgeEndpoints;
 import com.arcadedb.database.Database;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.postgresql.PostgreSQLUndefinedSchemaException;
@@ -312,8 +313,8 @@ public final class RegClass {
   /** The index behind a key, {@code null} for a key over the record id, which has none. */
   private static TypeIndex indexOf(final Table table, final Table.Key key) {
     // in the order of the key, which is that of the index; the ends of an edge are indexed as what they are stored as
-    final String[] properties = key.columns().stream().map(name -> Column.SOURCE_ID.equals(name) ? "@out"
-        : Column.TARGET_ID.equals(name) ? "@in"
+    final String[] properties = key.columns().stream().map(name -> EdgeEndpoints.endPropertyOf(table.documentType(), name) != null
+        ? EdgeEndpoints.endPropertyOf(table.documentType(), name)
         : table.listedColumns().stream().filter(column -> column.name().equals(name)).map(Column::property).findFirst().orElse(null))
         .filter(Objects::nonNull).toArray(String[]::new);
     return properties.length == key.columns().size() ? table.documentType().getPolymorphicIndexByProperties(properties) : null;

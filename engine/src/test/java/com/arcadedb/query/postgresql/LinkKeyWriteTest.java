@@ -22,6 +22,7 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
+import com.arcadedb.schema.VertexType;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -45,9 +46,9 @@ class LinkKeyWriteTest extends TestHelper {
     for (final String statement : List.of(
         "CREATE TABLE person (id bigint PRIMARY KEY, name text NOT NULL)",
         "CREATE TABLE company (code text UNIQUE, name text)",
-        "CREATE TABLE knows (source_id bigint NOT NULL REFERENCES person (id), target_id bigint NOT NULL REFERENCES person, since int)",
+        "CREATE TABLE knows (source_id bigint NOT NULL REFERENCES person (id), target_id bigint NOT NULL REFERENCES person, since int, PRIMARY KEY (source_id, target_id))",
         "CREATE TABLE works_at (source_id bigint NOT NULL REFERENCES person (id) ON DELETE CASCADE, "
-            + "target_id varchar NOT NULL REFERENCES company (code) ON DELETE CASCADE, since int)"))
+            + "target_id varchar NOT NULL REFERENCES company (code) ON DELETE CASCADE, since int, PRIMARY KEY (source_id, target_id))"))
       database.command("postgresql", statement);
     write("INSERT INTO person (id, name) VALUES (1, 'Ada'), (2, 'Bo'), (3, 'Cy'), (4, 'Di')");
     write("INSERT INTO company VALUES ('acme', 'Acme'), ('birch', 'Birch')");
@@ -106,7 +107,8 @@ class LinkKeyWriteTest extends TestHelper {
 
   private String refusedTable(final String end) {
     return refusal(() -> database.command("postgresql",
-        "CREATE TABLE bad (source_id " + end + ", target_id bigint NOT NULL REFERENCES person (id))"));
+        "CREATE TABLE bad (source_id " + end
+            + ", target_id bigint NOT NULL REFERENCES person (id), PRIMARY KEY (source_id, target_id))"));
   }
 
   @Test
@@ -170,15 +172,15 @@ class LinkKeyWriteTest extends TestHelper {
   /** Gap of the phase 6 agent tasks: {@code UPDATE} of an end of a link table moves the link, as PostgreSQL changes the row. */
   @Test
   void anUpdateMovesTheEndsOfALinkAndKeepsItsOtherColumns() {
-    assertThat(write("UPDATE knows SET source_id = 2 WHERE source_id = 1 RETURNING source_id, target_id, since"))
-        .containsExactlyInAnyOrder(row(2L, 2L, 2020), row(2L, 3L, 2021));
+    assertThat(write("UPDATE knows SET source_id = 4 WHERE source_id = 1 RETURNING source_id, target_id, since"))
+        .containsExactlyInAnyOrder(row(4L, 2L, 2020), row(4L, 3L, 2021));
     assertThat(rows("SELECT source_id, target_id, since FROM knows ORDER BY source_id, target_id, since"))
-        .containsExactly(row(2L, 2L, 2020), row(2L, 3L, 2021), row(2L, 3L, 2022));
+        .containsExactly(row(2L, 3L, 2022), row(4L, 2L, 2020), row(4L, 3L, 2021));
     // an end and another column in one statement, and an end set to the value it has
     write("UPDATE knows SET target_id = 4, since = since + 1 WHERE since = 2022");
     write("UPDATE knows SET target_id = 2 WHERE since = 2020");
     assertThat(rows("SELECT source_id, target_id, since FROM knows ORDER BY since"))
-        .containsExactly(row(2L, 2L, 2020), row(2L, 3L, 2021), row(2L, 4L, 2023));
+        .containsExactly(row(4L, 2L, 2020), row(4L, 3L, 2021), row(2L, 4L, 2023));
     assertThat(refusedWrite("UPDATE knows SET target_id = 99 WHERE since = 2020")).startsWith("23503");
     assertThat(refusedWrite("UPDATE knows SET target_id = NULL WHERE since = 2020")).startsWith("23502");
     assertThat(refusedWrite("UPDATE knows SET source_id = DEFAULT WHERE since = 2020")).startsWith("23502");
@@ -202,7 +204,7 @@ class LinkKeyWriteTest extends TestHelper {
   @Test
   void aLinkThatACascadeDeletesDoesNotStopTheDelete() {
     database.command("postgresql", "CREATE TABLE follows (source_id bigint NOT NULL REFERENCES person (id) ON DELETE CASCADE, "
-        + "target_id bigint NOT NULL REFERENCES person (id))");
+        + "target_id bigint NOT NULL REFERENCES person (id), PRIMARY KEY (source_id, target_id))");
     write("INSERT INTO person (id, name) VALUES (5, 'Ed'), (6, 'Fay')");
     write("INSERT INTO follows VALUES (5, 6)");
     assertThat(refusedWrite("DELETE FROM person WHERE id = 6")).startsWith("23503").contains("follows_target_id_fkey");
@@ -230,49 +232,36 @@ class LinkKeyWriteTest extends TestHelper {
   void aUniqueIndexIsEnoughToReferTo() {
     database.command("postgresql", "CREATE UNIQUE INDEX ON company (name)");
     database.command("postgresql", "CREATE TABLE owns (source_id bigint NOT NULL REFERENCES person (id), "
-        + "target_id text NOT NULL REFERENCES company (name))");
+        + "target_id text NOT NULL REFERENCES company (name), PRIMARY KEY (source_id, target_id))");
     write("INSERT INTO owns VALUES (1, 'Acme')");
     assertThat(rows("SELECT target_id FROM owns")).containsExactly(row("Acme"));
     assertThat(rows("SELECT unique_constraint_name FROM information_schema.referential_constraints "
         + "WHERE constraint_name = 'owns_target_id_fkey'")).containsExactly(row((Object) null));
   }
 
+  /** What PostgreSQL refuses is refused; what it accepts and an edge cannot hold makes an ordinary table (fork issue #1138). */
   @Test
-  void whatCannotBeKeptIsRefusedWhenTheTableIsMade() {
+  void whatAnEdgeCannotHoldMakesAnOrdinaryTable() {
     assertThat(refusedTable("text NOT NULL REFERENCES person (name)")).startsWith("42830");
     assertThat(refusedTable("bigint NOT NULL REFERENCES person (nosuch)")).startsWith("42703");
     assertThat(refusedTable("bigint NOT NULL REFERENCES nobody (id)")).startsWith("42P01");
     assertThat(refusedTable("bigint NOT NULL REFERENCES company")).startsWith("42704");
     assertThat(refusedTable("text NOT NULL REFERENCES person (id)")).startsWith("42804");
-    assertThat(refusedTable("int NOT NULL REFERENCES person (id)")).startsWith("0A000").contains("source_id bigint");
-    assertThat(refusedTable("bigint NOT NULL REFERENCES person (id, name)")).startsWith("42830");
-    assertThat(refusal(() -> database.command("postgresql", "CREATE TABLE bad (source_id bigint NOT NULL REFERENCES person (id), "
-        + "other text, target_id bigint NOT NULL REFERENCES person (id), "
-        + "FOREIGN KEY (source_id, other) REFERENCES person (id, name))"))).startsWith("0A000").contains("one column");
-    assertThat(refusedTable("bigint NOT NULL REFERENCES person (id) ON DELETE SET NULL")).startsWith("0A000")
-        .contains("ON DELETE CASCADE");
-    assertThat(refusedTable("bigint NOT NULL REFERENCES person (id) ON UPDATE RESTRICT")).startsWith("0A000")
-        .contains("ON UPDATE CASCADE");
-    assertThat(refusedTable("bigint NOT NULL REFERENCES person (id) ON UPDATE SET NULL")).startsWith("0A000");
     assertThat(refusedTable("text NOT NULL REFERENCES person (rid)")).startsWith("0A000").contains("ON DELETE CASCADE");
-    assertThat(refusedTable("text NOT NULL REFERENCES company (id) ON DELETE CASCADE")).startsWith("42703").contains("rid");
     assertThat(database.getSchema().existsType("bad")).isFalse();
-  }
-
-  @Test
-  void theColumnThatARefusalSaysToWriteRuns() {
-    final String refused = refusedTable("int NOT NULL REFERENCES person (id) ON DELETE RESTRICT ON UPDATE CASCADE");
-    assertThat(refused).startsWith("0A000")
-        .contains("Write source_id bigint NOT NULL REFERENCES person (id) ON DELETE RESTRICT ON UPDATE CASCADE");
-    final String column = refused.substring(refused.indexOf("Write source_id ") + "Write ".length());
-    database.command("postgresql", "CREATE TABLE good (" + column + ", target_id bigint NOT NULL REFERENCES person (id))");
-    assertThat(database.getSchema().existsType("good")).isTrue();
+    for (final String end : List.of("int NOT NULL REFERENCES person (id)",
+        "bigint NOT NULL REFERENCES person (id) ON DELETE SET NULL", "bigint NOT NULL REFERENCES person (id) ON UPDATE RESTRICT")) {
+      database.command("postgresql", "CREATE TABLE plain (source_id " + end
+          + ", target_id bigint NOT NULL REFERENCES person (id), PRIMARY KEY (source_id, target_id))");
+      assertThat(database.getSchema().getType("plain")).as(end).isInstanceOf(VertexType.class);
+      database.command("postgresql", "DROP TABLE plain");
+    }
   }
 
   @Test
   void restrictRefusesAsNoActionDoesAndACascadeOfUpdatesShowsTheNewKey() {
     database.command("postgresql", "CREATE TABLE likes (source_id bigint NOT NULL REFERENCES person (id) ON DELETE RESTRICT "
-        + "ON UPDATE CASCADE, target_id bigint NOT NULL REFERENCES person (id) ON UPDATE CASCADE)");
+        + "ON UPDATE CASCADE, target_id bigint NOT NULL REFERENCES person (id) ON UPDATE CASCADE, PRIMARY KEY (source_id, target_id))");
     write("INSERT INTO person (id, name) VALUES (7, 'Gus'), (8, 'Hal')");
     write("INSERT INTO likes VALUES (7, 8)");
     assertThat(rows("SELECT constraint_name, update_rule, delete_rule FROM information_schema.referential_constraints "
@@ -364,7 +353,7 @@ class LinkKeyWriteTest extends TestHelper {
   @Test
   void anUpsertFindsTheLinkByItsKey() {
     database.command("postgresql", "CREATE TABLE ranked (source_id bigint NOT NULL REFERENCES person (id), "
-        + "target_id bigint NOT NULL REFERENCES person (id), rank int NOT NULL, UNIQUE (source_id, rank))");
+        + "target_id bigint NOT NULL REFERENCES person (id), rank int NOT NULL, UNIQUE (source_id, rank), PRIMARY KEY (source_id, target_id))");
     write("INSERT INTO ranked VALUES (1, 2, 1)");
     assertThat(write("INSERT INTO ranked VALUES (1, 3, 1), (2, 3, 1) ON CONFLICT (source_id, rank) DO NOTHING "
         + "RETURNING source_id, target_id, rank")).containsExactly(row(2L, 3L, 1));
@@ -372,7 +361,7 @@ class LinkKeyWriteTest extends TestHelper {
         + "RETURNING source_id, target_id, rank")).containsExactly(row(1L, 2L, 11));
     assertThat(refusedWrite("INSERT INTO ranked VALUES (1, 3, 11) ON CONFLICT (source_id, rank) "
         + "DO UPDATE SET target_id = EXCLUDED.target_id")).startsWith("0A000").contains("target_id");
-    assertThat(refusedWrite("INSERT INTO ranked VALUES (1, 3, 11) ON CONFLICT (source_id, target_id) DO NOTHING"))
+    assertThat(refusedWrite("INSERT INTO ranked VALUES (1, 3, 11) ON CONFLICT (target_id, rank) DO NOTHING"))
         .startsWith("42P10");
     assertThat(rows("SELECT source_id, target_id, rank FROM ranked ORDER BY source_id")).containsExactly(row(1L, 2L, 11),
         row(2L, 3L, 1));
@@ -385,7 +374,7 @@ class LinkKeyWriteTest extends TestHelper {
         + "source_id BIGINT NOT NULL REFERENCES person(id), target_id BIGINT NOT NULL REFERENCES person(id), "
         + "relation_type TEXT NOT NULL, UNIQUE (source_id, target_id, relation_type))");
     database.command("postgresql", "CREATE TABLE ranked (source_id bigint NOT NULL REFERENCES person (id), "
-        + "target_id bigint NOT NULL REFERENCES person (id), rank int NOT NULL, PRIMARY KEY (rank, source_id))");
+        + "target_id bigint NOT NULL REFERENCES person (id), rank int NOT NULL, PRIMARY KEY (rank, source_id), UNIQUE (source_id, target_id))");
     write("INSERT INTO relations (source_id, target_id, relation_type) VALUES (1, 2, 'knows'), (1, 2, 'likes'), (2, 1, 'knows')");
     write("INSERT INTO ranked VALUES (1, 2, 1), (2, 1, 1)");
 
@@ -401,7 +390,8 @@ class LinkKeyWriteTest extends TestHelper {
 
     assertThat(rows("SELECT table_name, constraint_name, constraint_type FROM information_schema.table_constraints "
         + "WHERE table_name IN ('relations', 'ranked') AND constraint_type IN ('PRIMARY KEY', 'UNIQUE') ORDER BY 1, 2"))
-        .containsExactly(row("ranked", "ranked_pkey", "PRIMARY KEY"), row("relations", "relations_pkey", "PRIMARY KEY"),
+        .containsExactly(row("ranked", "ranked_pkey", "PRIMARY KEY"),
+            row("ranked", "ranked_source_id_target_id_key", "UNIQUE"), row("relations", "relations_pkey", "PRIMARY KEY"),
             row("relations", "relations_source_id_target_id_relation_type_key", "UNIQUE"));
     assertThat(rows("SELECT column_name FROM information_schema.key_column_usage "
         + "WHERE constraint_name = 'relations_source_id_target_id_relation_type_key' ORDER BY ordinal_position"))
@@ -411,7 +401,7 @@ class LinkKeyWriteTest extends TestHelper {
 
     // a key over one end that refers to the record id
     database.command("postgresql", "CREATE TABLE one_each (source_id text NOT NULL UNIQUE REFERENCES person (rid) ON DELETE CASCADE, "
-        + "target_id text NOT NULL REFERENCES person (rid) ON DELETE CASCADE)");
+        + "target_id text NOT NULL REFERENCES person (rid) ON DELETE CASCADE, PRIMARY KEY (source_id, target_id))");
     write("INSERT INTO one_each SELECT p.rid, q.rid FROM person p, person q WHERE p.id = 1 AND q.id = 2");
     assertThat(refusedWrite("INSERT INTO one_each SELECT p.rid, q.rid FROM person p, person q WHERE p.id = 1 AND q.id = 3"))
         .startsWith("23505");

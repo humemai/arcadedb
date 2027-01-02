@@ -68,7 +68,7 @@ class PostgreSQLCreateTableTest extends PostgresWireProtocolTestBase {
   private static final String KNOWS = "CREATE TABLE knows (source_id text NOT NULL REFERENCES person (rid) ON DELETE CASCADE,"
       + " target_id text NOT NULL REFERENCES person (rid) ON DELETE CASCADE, since int, PRIMARY KEY (source_id, target_id))";
   private static final String TAGGED = "CREATE TABLE tagged (source_id text NOT NULL REFERENCES tag (rid) ON DELETE CASCADE,"
-      + " target_id text NOT NULL REFERENCES tag (rid) ON DELETE CASCADE)";
+      + " target_id text NOT NULL REFERENCES tag (rid) ON DELETE CASCADE, PRIMARY KEY (source_id, target_id))";
 
   private static final List<String> INDEXES = List.of(
       "CREATE UNIQUE INDEX t1_a ON t1 (a)",
@@ -105,7 +105,7 @@ class PostgreSQLCreateTableTest extends PostgresWireProtocolTestBase {
       "CREATE TABLE e (a vector(0))",
       "CREATE TABLE nowhere.e (a int)",
       "CREATE TABLE e (source_id text NOT NULL REFERENCES nobody (rid) ON DELETE CASCADE,"
-          + " target_id text NOT NULL REFERENCES nobody (rid) ON DELETE CASCADE)",
+          + " target_id text NOT NULL REFERENCES nobody (rid) ON DELETE CASCADE, PRIMARY KEY (source_id, target_id))",
       "CREATE TABLE e (a int CONSTRAINT t1 UNIQUE)",
       "CREATE TABLE e (a int, b int, CONSTRAINT x UNIQUE (a), CONSTRAINT x UNIQUE (b))",
       "INSERT INTO t1 VALUES (NULL, 'x')",

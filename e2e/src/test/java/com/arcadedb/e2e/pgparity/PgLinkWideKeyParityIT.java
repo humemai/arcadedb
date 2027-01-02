@@ -46,9 +46,9 @@ class PgLinkWideKeyParityIT {
           + "     weight DOUBLE PRECISION DEFAULT 1,     created_at TIMESTAMPTZ DEFAULT now(),"
           + "     UNIQUE (source_id, target_id, relation_type) )",
       "CREATE TABLE tagged (source_id bigint NOT NULL REFERENCES entities (id), target_id bigint NOT NULL REFERENCES entities (id), "
-          + "tag text NOT NULL, PRIMARY KEY (tag, target_id, source_id))",
+          + "tag text NOT NULL, PRIMARY KEY (tag, target_id, source_id), UNIQUE (source_id, target_id))",
       "CREATE TABLE ranked (source_id bigint NOT NULL REFERENCES entities (id) ON DELETE CASCADE, "
-          + "target_id bigint NOT NULL REFERENCES entities (id) ON DELETE CASCADE, rank int NOT NULL, UNIQUE (source_id, rank))");
+          + "target_id bigint NOT NULL REFERENCES entities (id) ON DELETE CASCADE, rank int NOT NULL, UNIQUE (source_id, rank), PRIMARY KEY (source_id, target_id))");
 
   private static final List<String> ROWS = List.of(
       "INSERT INTO entities (name) VALUES ('Alice'), ('Bob'), ('Acme')",

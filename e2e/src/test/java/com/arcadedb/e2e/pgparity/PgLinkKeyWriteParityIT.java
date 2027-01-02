@@ -41,13 +41,13 @@ class PgLinkKeyWriteParityIT {
   private static final List<String> TABLES = List.of(
       "CREATE TABLE person (id bigint PRIMARY KEY, name text NOT NULL)",
       "CREATE TABLE company (code text UNIQUE, name text)",
-      "CREATE TABLE knows (source_id bigint NOT NULL REFERENCES person (id), target_id bigint NOT NULL REFERENCES person, since int)",
+      "CREATE TABLE knows (source_id bigint NOT NULL REFERENCES person (id), target_id bigint NOT NULL REFERENCES person, since int, PRIMARY KEY (source_id, target_id))",
       "CREATE TABLE works_at (source_id bigint NOT NULL REFERENCES person (id) ON DELETE CASCADE, "
-          + "target_id varchar NOT NULL REFERENCES company (code) ON DELETE CASCADE, since int)",
+          + "target_id varchar NOT NULL REFERENCES company (code) ON DELETE CASCADE, since int, PRIMARY KEY (source_id, target_id))",
       "CREATE TABLE follows (source_id bigint NOT NULL REFERENCES person (id) ON DELETE CASCADE, "
-          + "target_id bigint NOT NULL REFERENCES person (id))",
+          + "target_id bigint NOT NULL REFERENCES person (id), PRIMARY KEY (source_id, target_id))",
       "CREATE TABLE likes (source_id bigint NOT NULL REFERENCES person (id) ON DELETE RESTRICT ON UPDATE CASCADE, "
-          + "target_id bigint NOT NULL REFERENCES person (id) ON UPDATE CASCADE)");
+          + "target_id bigint NOT NULL REFERENCES person (id) ON UPDATE CASCADE, PRIMARY KEY (source_id, target_id))");
 
   private static final List<String> ROWS = List.of(
       "INSERT INTO person (id, name) VALUES (1, 'Ada'), (2, 'Bo'), (3, 'Cy'), (4, 'Di'), (5, 'Ed'), (6, 'Fay'), (7, 'Gus'), "

@@ -103,7 +103,7 @@ class PostgreSQLDropTest extends PostgreSQLSideBySideTestBase {
     try (final GenericContainer<?> container = startPostgres()) {
       try (final Connection postgres = postgres(container, ""); final Connection arcade = arcade("")) {
         for (final String setup : List.of("CREATE TABLE person (id int PRIMARY KEY, name text)",
-            "CREATE TABLE knows (source_id int NOT NULL REFERENCES person (id), target_id int NOT NULL REFERENCES person (id))",
+            "CREATE TABLE knows (source_id int NOT NULL REFERENCES person (id), target_id int NOT NULL REFERENCES person (id), PRIMARY KEY (source_id, target_id))",
             "CREATE TABLE dept (id int PRIMARY KEY)", "CREATE TABLE emp (id serial PRIMARY KEY, dept int REFERENCES dept)",
             "CREATE TABLE audit (id int PRIMARY KEY, dept int REFERENCES dept ON DELETE CASCADE)",
             "CREATE TABLE tree (id int PRIMARY KEY, up int REFERENCES tree)", "CREATE TABLE other (id int PRIMARY KEY)",
@@ -178,7 +178,7 @@ class PostgreSQLDropTest extends PostgreSQLSideBySideTestBase {
         sameValues(postgres, arcade, "SELECT * FROM emp");
         // a link table and its vertex table in one statement, whatever the order
         both(postgres, arcade,
-            "CREATE TABLE likes (source_id int NOT NULL REFERENCES person (id), target_id int NOT NULL REFERENCES person (id))");
+            "CREATE TABLE likes (source_id int NOT NULL REFERENCES person (id), target_id int NOT NULL REFERENCES person (id), PRIMARY KEY (source_id, target_id))");
         both(postgres, arcade, "INSERT INTO likes VALUES (1, 2)");
         both(postgres, arcade, "DROP TABLE person, likes");
         sameValues(postgres, arcade, "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'"

@@ -2505,7 +2505,7 @@ public final class AlterTablePlan {
     final String typeName = type.getName();
     final Function<String, Column> declared = CheckExpression.declared(type, type);
     final CheckExpression compiled = CheckExpression.compile(table.name(), constraint.value(), column -> {
-      if (type instanceof EdgeType && (Column.SOURCE_ID.equals(column) || Column.TARGET_ID.equals(column)))
+      if (EdgeEndpoints.endPropertyOf(type, column) != null)
         throw refused("A CHECK that reads an end of a link table", constraint.position(), "Check a column of the table");
       return declared.apply(column);
     }, database.getSchema());
@@ -2558,6 +2558,7 @@ public final class AlterTablePlan {
     });
     keys.createForeignKeys(type, List.of(key));
     notices.addAll(keys.notices);
+    CreateTablePlan.noteJoinTableThatStays(table.name(), type, notices);
     markValidity(typeName, key.name(), unchecked.contains(constraint));
     if (!unchecked.contains(constraint))
       checkReferences(table.name(), typeName, key);

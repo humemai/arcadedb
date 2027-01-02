@@ -641,10 +641,12 @@ public final class RelationalCatalog {
       }
     }
     if (kind == Table.Kind.EDGE) {
-      columns.add(new Column(Column.SOURCE_ID, ColumnType.TEXT, false, Column.Kind.SOURCE, null, false));
-      columns.add(new Column(Column.TARGET_ID, ColumnType.TEXT, false, Column.Kind.TARGET, null, false));
-      reserved.add(Column.SOURCE_ID);
-      reserved.add(Column.TARGET_ID);
+      final String source = EdgeEndpoints.sourceColumn(type);
+      final String target = EdgeEndpoints.targetColumn(type);
+      columns.add(new Column(source, ColumnType.TEXT, false, Column.Kind.SOURCE, null, false));
+      columns.add(new Column(target, ColumnType.TEXT, false, Column.Kind.TARGET, null, false));
+      reserved.add(source);
+      reserved.add(target);
     }
 
     final Set<String> used = new HashSet<>(reserved);
@@ -788,7 +790,8 @@ public final class RelationalCatalog {
     } else if (storage == Table.EdgeStorage.LIGHTWEIGHT && edgeType.isUnique() && subTables.isEmpty())
       // the identity of a lightweight edge is (type, out, in), and UNIQUE says there is one per pair. With subtypes, the same
       // pair can be in two of the types, so the table of the supertype cannot promise it
-      primaryKey = new Table.Key(name + "_pkey", List.of(Column.SOURCE_ID, Column.TARGET_ID));
+      primaryKey = new Table.Key(name + "_pkey",
+          List.of(EdgeEndpoints.sourceColumn(type), EdgeEndpoints.targetColumn(type)));
     else
       primaryKey = null;
 
@@ -886,8 +889,8 @@ public final class RelationalCatalog {
       final End target = ends.get(1);
       sourceTable = source.table();
       targetTable = target.table();
-      addForeignKey(foreignKeys, draft, drafts, source, Column.SOURCE_ID, Table.ForeignKey.Origin.EDGE_SOURCE);
-      addForeignKey(foreignKeys, draft, drafts, target, Column.TARGET_ID, Table.ForeignKey.Origin.EDGE_TARGET);
+      addForeignKey(foreignKeys, draft, drafts, source, EdgeEndpoints.sourceColumn(draft.type), Table.ForeignKey.Origin.EDGE_SOURCE);
+      addForeignKey(foreignKeys, draft, drafts, target, EdgeEndpoints.targetColumn(draft.type), Table.ForeignKey.Origin.EDGE_TARGET);
       referToKey(draft, Column.Kind.SOURCE, source);
       referToKey(draft, Column.Kind.TARGET, target);
       declaration = new Table.Ends(source.key(), target.key(), source.broken() != null ? source.broken() : target.broken());
@@ -1076,9 +1079,8 @@ public final class RelationalCatalog {
         final List<String> columns = new ArrayList<>();
         for (final String property : index.getPropertyNames()) {
           // an index over an endpoint and other properties is a key over source_id or target_id (fork issue #228)
-          final String shown = type instanceof EdgeType && Property.OUT_PROPERTY.equals(property) ? Column.SOURCE_ID
-              : type instanceof EdgeType && Property.IN_PROPERTY.equals(property) ? Column.TARGET_ID
-              : shownByProperty.get(property);
+          final String end = EdgeEndpoints.endColumnOf(type, property);
+          final String shown = end != null ? end : shownByProperty.get(property);
           if (shown == null) {
             columns.clear();
             break;
@@ -1092,7 +1094,7 @@ public final class RelationalCatalog {
       }
     }
     if (uniqueEndpoints)
-      keys.add(List.of(Column.SOURCE_ID, Column.TARGET_ID));
+      keys.add(List.of(EdgeEndpoints.sourceColumn(type), EdgeEndpoints.targetColumn(type)));
 
     final List<List<String>> sorted = new ArrayList<>(keys);
     sorted.sort(Comparator.comparing((List<String> columns) -> String.join(",", columns)));

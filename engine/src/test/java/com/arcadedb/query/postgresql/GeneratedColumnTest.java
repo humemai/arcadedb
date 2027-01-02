@@ -230,9 +230,10 @@ class GeneratedColumnTest extends TestHelper {
         "CREATE TABLE c (id int PRIMARY KEY, k int REFERENCES p (k))", "INSERT INTO p (a) VALUES (1)",
         "INSERT INTO c VALUES (1, 1)");
     assertThat(refused("UPDATE p SET a = 2")).startsWith("23503 ");
-    assertThat(refused("CREATE TABLE l (source_id int NOT NULL REFERENCES p (k) ON DELETE CASCADE,"
-        + " target_id int NOT NULL REFERENCES p (a) ON DELETE CASCADE)"))
-        .startsWith("0A000 A link table that refers to a generated column");
+    // an edge cannot watch a generated key, so this join table is an ordinary table
+    run("CREATE TABLE l (source_id int NOT NULL REFERENCES p (k) ON DELETE CASCADE,"
+        + " target_id int NOT NULL REFERENCES p (a) ON DELETE CASCADE, PRIMARY KEY (source_id, target_id))");
+    assertThat(database.getSchema().getType("l")).isInstanceOf(com.arcadedb.schema.VertexType.class);
   }
 
   @Test

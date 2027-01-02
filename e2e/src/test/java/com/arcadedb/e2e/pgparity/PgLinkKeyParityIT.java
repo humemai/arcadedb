@@ -40,9 +40,9 @@ class PgLinkKeyParityIT {
       CREATE TABLE person (id bigint PRIMARY KEY, name text NOT NULL);
       CREATE TABLE company (code varchar UNIQUE, name text);
       CREATE TABLE knows (source_id bigint NOT NULL REFERENCES person (id) ON DELETE CASCADE,
-        target_id bigint NOT NULL REFERENCES person (id) ON DELETE CASCADE, since int);
+        target_id bigint NOT NULL REFERENCES person (id) ON DELETE CASCADE, since int, PRIMARY KEY (source_id, target_id));
       CREATE TABLE works_at (source_id bigint NOT NULL REFERENCES person (id) ON DELETE CASCADE,
-        target_id varchar NOT NULL REFERENCES company (code) ON DELETE CASCADE, since int);
+        target_id varchar NOT NULL REFERENCES company (code) ON DELETE CASCADE, since int, PRIMARY KEY (source_id, target_id));
       INSERT INTO person VALUES (1, 'Ada'), (2, 'Bo'), (3, 'Cy'), (4, 'Di');
       INSERT INTO company VALUES ('acme', 'Acme'), ('birch', 'Birch');
       INSERT INTO knows VALUES (1, 2, 2020), (1, 3, 2021), (2, 3, 2022), (3, 1, 2023);

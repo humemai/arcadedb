@@ -123,7 +123,7 @@ class DropIndexInTransactionTest extends TestHelper {
     run("CREATE INDEX on_key ON t (id)");
     run("CREATE TABLE child (id int PRIMARY KEY, u int REFERENCES t (u))");
     run("CREATE TABLE l (source_id int NOT NULL REFERENCES t (id) ON DELETE CASCADE,"
-        + " target_id int NOT NULL REFERENCES t (id) ON DELETE CASCADE, UNIQUE (source_id, target_id))");
+        + " target_id int NOT NULL REFERENCES t (id) ON DELETE CASCADE, PRIMARY KEY (source_id, target_id))");
     run("CREATE INDEX l_ends ON l (source_id, target_id)");
     final List<String> listed = indexNames();
     for (final String drop : List.of("t_u", "t_pkey", "part_i", "on_key", "t_a, t_u", "t_u CASCADE", "\"l[@out,@in]\"")) {

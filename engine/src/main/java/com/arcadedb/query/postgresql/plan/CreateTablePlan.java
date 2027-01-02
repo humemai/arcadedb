@@ -57,6 +57,7 @@ import com.arcadedb.schema.CheckConstraint;
 import com.arcadedb.schema.GeneratedColumn;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalSchema;
+import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
@@ -144,8 +145,6 @@ public final class CreateTablePlan {
 
   /** The most dimensions pgvector allows a {@code vector}. */
   private static final int MAX_DIMENSIONS = 16000;
-
-  private static final List<String> ENDS = List.of(Column.SOURCE_ID, Column.TARGET_ID);
 
   /** The types an identity column can have, each with the largest value it holds. */
   static final Map<ColumnType, Long> COUNTED_TYPES = Map.of(ColumnType.INT2, (long) Short.MAX_VALUE, ColumnType.INT4,
@@ -316,38 +315,35 @@ public final class CreateTablePlan {
         spec.notNull = true;
       }
 
-    // foreign keys over source_id and over target_id declare a link table; every other one is a key the engine checks
-    final boolean bothEnds = ENDS.stream()
-        .allMatch(end -> foreignKeys.stream().anyMatch(key -> key.columns().equals(List.of(end))));
-    // a relationship cannot miss an end: with a nullable one the table is an ordinary table with its two foreign keys (fork issue
-    // #1100). An end that refers to a record id is no ordinary foreign key, so that form stays a link table, and is refused
-    final List<String> nullableEnds = !bothEnds ? List.of() : ENDS.stream().filter(end -> !columns.get(end).notNull).toList();
-    final boolean linkTable = bothEnds && (nullableEnds.isEmpty() || refersToRecordId(foreignKeys));
-    final List<ForeignKey> endKeys = linkTable ?
-        foreignKeys.stream().filter(key -> key.columns().size() == 1 && ENDS.contains(key.columns().get(0))).toList() :
-        List.of();
-    if (linkTable)
-      for (final ForeignKey key : foreignKeys)
-        if (key.columns().size() > 1 && key.columns().stream().anyMatch(ENDS::contains))
-          throw unsupported("A foreign key over several columns, where an end of a link table refers to one column,",
-              key.reference().position());
-    final Map<String, ForeignKey> ends = ends(endKeys);
+    // a join table is a link table, a relationship in openCypher, whatever its columns are called (fork issue #1138)
+    final List<String> joined = joinColumns(columns, primary, distinctKeys(keys, primary), foreignKeys);
+    final String refusal = joined.isEmpty() ? null : linkRefusal(table, columns, joined, foreignKeys, written, indexes);
+    // an end that refers to a record id is no ordinary foreign key, so that form stays a link table, and is refused
+    final boolean linkTable = !joined.isEmpty() && (refusal == null || refersToRecordId(joined, foreignKeys));
+    final List<String> ends = linkTable ? joined : List.of();
+    final List<ForeignKey> endKeys = foreignKeys.stream()
+        .filter(key -> key.columns().size() == 1 && ends.contains(key.columns().get(0))).toList();
+    final Map<String, ForeignKey> endForeignKeys = new LinkedHashMap<>();
+    // the source first
+    for (final String end : ends)
+      for (final ForeignKey key : endKeys)
+        if (key.columns().get(0).equals(end))
+          endForeignKeys.put(end, key);
     final Map<String, End> endTables = new LinkedHashMap<>();
-    for (final String end : ENDS)
-      if (ends.containsKey(end))
-        endTables.put(end, referencedEnd(table, columns.get(end), ends.get(end), indexes));
+    for (final String end : ends)
+      endTables.put(end, referencedEnd(table, columns.get(end), endForeignKeys.get(end), indexes));
 
     final List<Key> unique = distinctKeys(keys, primary);
     boolean uniqueEnds = false;
     for (final Key key : unique) {
-      // (source_id, target_id) alone is a unique edge type; a key that holds an end and other columns is an index over the
-      // endpoints and those properties (fork issue #228)
-      if (!ends.isEmpty() && key.columns().equals(ENDS)) {
+      // the two ends alone are a unique edge type; a key that holds an end and other columns is an index over the endpoints
+      // and those properties (fork issue #228)
+      if (linkTable && key.columns().equals(ends)) {
         uniqueEnds = true;
         continue;
       }
       for (final String column : key.columns())
-        if (!ends.containsKey(column) && !KEY_TYPES.contains(columns.get(column).mapped.type()))
+        if (!ends.contains(column) && !KEY_TYPES.contains(columns.get(column).mapped.type()))
           throw unsupported("A key over a column of type " + columns.get(column).mapped.type(), key.position());
     }
 
@@ -366,7 +362,7 @@ public final class CreateTablePlan {
     final List<CheckConstraint> checks = checks(table, columns, endTables.keySet(), written, keyNames);
     final Map<String, String> notNull = AlterTablePlan.notNullNames(table, statement.columns());
     refuseSharedNames(table, notNull.keySet(), unique, foreignKeys, checks);
-    final TableDefinition definition = definition(table, columns, unique, ends, keyNames);
+    final TableDefinition definition = definition(table, columns, unique, endForeignKeys, keyNames);
     for (final CheckConstraint check : checks)
       if (definition.primaryKey() != null && definition.primaryKey().name().equals(check.name())
           || definition.uniqueKeys().stream().anyMatch(key -> key.name().equals(check.name())))
@@ -387,53 +383,43 @@ public final class CreateTablePlan {
       type.setCustomValue(AlterTablePlan.NOT_NULL_NAMES_KEY, new JSONArray(List.copyOf(notNull.keySet())).toString());
       type.setCustomValue(AlterTablePlan.NOT_NULL_COLUMNS_KEY, new JSONObject(notNull).toString());
     }
-    if (bothEnds && !linkTable)
-      notices.add("table \"" + table + "\" is an ordinary table, not a link table, because " + String.join(" and ", nullableEnds)
-          + (nullableEnds.size() == 1 ? " is" : " are") + " nullable: declare source_id and target_id NOT NULL to make it a link table");
-    final List<String> joined = linkTable ? List.of() : joinColumns(table, columns, primary, unique, checked);
-    if (!joined.isEmpty()) {
-      final String refusal = linkRefusal(table, columns, joined, foreignKeys, written, indexes);
-      // the names of the ends may be on other columns already, which a column list cannot have twice
-      final String taken = columns.keySet().stream()
-          .filter(name -> !joined.contains(name) && (name.equals("source_id") || name.equals("target_id")))
-          .collect(Collectors.joining(" and "));
-      final String first = taken.isEmpty() ? "" : "give the other column " + taken + " another name, then ";
-      notices.add("table \"" + table + "\" is an ordinary table, not a link table, so openCypher does not see it as a relationship"
-          + (refusal == null
-          ? ": " + first + "name " + joined.get(0) + " source_id and " + joined.get(1) + " target_id to make it a link table"
-          : ". Naming " + joined.get(0) + " source_id and " + joined.get(1) + " target_id is not enough to make it a link table: "
-              + refusal));
-    }
+    if (!joined.isEmpty() && !linkTable)
+      notices.add("table \"" + table + "\" is an ordinary table, not a link table, so openCypher does not see it as a relationship: "
+          + refusal);
     return answer("CREATE TABLE " + table).withNotices(notices);
   }
 
   /**
-   * The two columns of a join table, in the order declared, else none (fork issue #1136): the table has two foreign keys, each of
-   * one {@code NOT NULL} column, to tables whose rows are vertices, and the two columns together are its primary key or a unique
-   * key. Such a table would be a relationship in openCypher if its columns were named {@code source_id} and {@code target_id}.
+   * The two columns of a join table, the source first, else none (fork issue #1138): the table has two foreign keys, each of one
+   * column, and the two columns together are its primary key, or are {@code UNIQUE} together beside a primary key of its own. The
+   * source is the first column of that key or constraint.
    */
-  private List<String> joinColumns(final String table, final Map<String, Spec> columns, final Key primary, final List<Key> unique,
-      final List<com.arcadedb.schema.ForeignKey> foreignKeys) {
-    if (foreignKeys.size() != 2 || foreignKeys.stream().anyMatch(key -> key.columns().size() != 1))
+  private static List<String> joinColumns(final Map<String, Spec> columns, final Key primary, final List<Key> unique,
+      final List<ForeignKey> foreignKeys) {
+    if (primary == null || foreignKeys.size() != 2 || foreignKeys.stream().anyMatch(key -> key.columns().size() != 1))
       return List.of();
     final Set<String> ends = foreignKeys.stream().map(key -> key.columns().get(0)).collect(Collectors.toSet());
-    if (ends.size() != 2 || ends.stream().anyMatch(end -> !columns.get(end).notNull)
-        || Stream.concat(Stream.ofNullable(primary), unique.stream()).noneMatch(key -> Set.copyOf(key.columns()).equals(ends)))
+    if (ends.size() != 2 || !columns.keySet().containsAll(ends))
       return List.of();
-    // a link table refers to a table of vertices only, and one that refers to itself is no join table
-    if (foreignKeys.stream().anyMatch(key -> key.referencedType().equals(table)
-        || !(database.getSchema().getType(key.referencedType()) instanceof VertexType)))
-      return List.of();
-    return columns.keySet().stream().filter(ends::contains).toList();
+    if (sameColumns(primary.columns(), List.copyOf(ends)))
+      return primary.columns();
+    return unique.stream().map(Key::columns).filter(key -> sameColumns(key, List.copyOf(ends))).findFirst().orElse(List.of());
   }
 
-  /**
-   * Why a join table whose two columns were named {@code source_id} and {@code target_id} would still be no link table, by the
-   * rules of the ends of one, or {@code null} when it would be one.
-   */
+  /** Why a join table is no link table, by the rules of the ends of one, or {@code null} when it is one. */
   private String linkRefusal(final String table, final Map<String, Spec> columns, final List<String> joined,
       final List<ForeignKey> foreignKeys, final List<CreateTableStatement.Constraint> written,
       final PostgreSQLQueryEngine.IndexGuard indexes) {
+    final List<String> nullable = joined.stream().filter(end -> !columns.get(end).notNull).toList();
+    if (!nullable.isEmpty())
+      return String.join(" and ", nullable) + (nullable.size() == 1 ? " is" : " are") + " nullable, so declare "
+          + (nullable.size() == 1 ? "it" : "them") + " NOT NULL";
+    // the record id takes these names where no property has them
+    if (joined.stream().anyMatch(end -> Column.ID.equalsIgnoreCase(end) || Column.RID.equals(end)))
+      return "a column of an end of a link table cannot be named id or rid";
+    if (foreignKeys.stream().anyMatch(key -> key.reference().table().getLast().value().equals(table)))
+      return "a foreign key refers to the table itself";
+    // what PostgreSQL refuses too is an error of the statement, and is not caught here
     try {
       for (final ForeignKey key : foreignKeys)
         referencedEnd(table, columns.get(key.columns().getFirst()), key, indexes);
@@ -441,7 +427,7 @@ public final class CreateTablePlan {
       generated(table, columns, ends);
       checks(table, columns, ends, written, new LinkedHashSet<>());
       return null;
-    } catch (final PostgreSQLEvaluationException | PostgreSQLFeatureNotSupportedException e) {
+    } catch (final PostgreSQLFeatureNotSupportedException e) {
       return e.getMessage();
     }
   }
@@ -504,6 +490,11 @@ public final class CreateTablePlan {
           reference.columns().stream().map(CreateTablePlan::identifier).toList();
       for (final Identifier each : named) {
         final Column column = referenced.column(each);
+        // the ends of a link table are no properties, which a foreign key needs (fork issue #1138)
+        if (column.kind() == Column.Kind.SOURCE || column.kind() == Column.Kind.TARGET)
+          throw new PostgreSQLFeatureNotSupportedException("A foreign key to a key column of the link table " + target
+              + " is not supported by the postgresql language (" + reference.position() + ")",
+              "Declare " + target + " with UNIQUE over its two key columns and no PRIMARY KEY, which makes it an ordinary table");
         if (column.kind() != Column.Kind.PROPERTY)
           // the record id: only the two ends of a link table refer to it
           throw refusedReference(reference.position());
@@ -622,6 +613,24 @@ public final class CreateTablePlan {
   }
 
   /**
+   * Only {@code CREATE TABLE} makes a link table (fork issue #1138): the rows of a table that is there are nodes, and stay nodes
+   * when {@code ALTER TABLE} gives it the keys of a join table, which this says.
+   */
+  static void noteJoinTableThatStays(final String table, final DocumentType type, final List<String> notices) {
+    final Object declared = type.getCustomValue(com.arcadedb.schema.ForeignKey.CUSTOM_KEY);
+    if (!(type instanceof VertexType) || declared == null)
+      return;
+    final List<com.arcadedb.schema.ForeignKey> keys = com.arcadedb.schema.ForeignKey.fromJson(declared.toString());
+    if (keys.size() != 2 || keys.stream().anyMatch(key -> key.columns().size() != 1 || key.referencedType().equals(type.getName())))
+      return;
+    final List<String> ends = keys.stream().map(key -> key.columns().getFirst()).distinct().toList();
+    if (ends.size() == 2 && type.getAllIndexes(false).stream()
+        .anyMatch(index -> index.isUnique() && sameColumns(index.getPropertyNames(), ends)))
+      notices.add("table \"" + table + "\" stays an ordinary table, so openCypher does not see it as a relationship: declare its"
+          + " primary key, unique key and both foreign keys in CREATE TABLE to make it one");
+  }
+
+  /**
    * The key with the relationship it gets (fork issue #1137): one of the edge type named after its column, from the referring row to
    * the referenced one, for a key of one column between two vertex types, unless the setting is off. What it does not get and why is
    * added to {@code notices}.
@@ -632,6 +641,9 @@ public final class CreateTablePlan {
         .getValueAsBoolean(GlobalConfiguration.POSTGRESQL_FOREIGN_KEY_RELATIONSHIPS))
       return key;
     final Schema schema = database.getSchema();
+    if (referring instanceof VertexType && schema.getType(key.referencedType()) instanceof EdgeType)
+      notices.add("openCypher gets no relationship for foreign key \"" + key.name() + "\" because " + key.referencedType()
+          + " is a relationship itself");
     if (!(referring instanceof VertexType) || !(schema.getType(key.referencedType()) instanceof VertexType))
       return key;
     if (key.columns().size() > 1) {
@@ -952,15 +964,6 @@ public final class CreateTablePlan {
 
   // ------------------------------------------------------------------------------------------------ the ends of an edge
 
-  /** The two foreign keys of a link table, by the column: each end has one. */
-  private static Map<String, ForeignKey> ends(final List<ForeignKey> endKeys) {
-    final Map<String, ForeignKey> ends = new LinkedHashMap<>();
-    for (final ForeignKey key : endKeys)
-      if (ends.put(key.columns().get(0), key) != null)
-        throw refusedReference(key.reference().position());
-    return ends;
-  }
-
   /**
    * What the foreign key of an end refers to (fork issue #213), checked in PostgreSQL's order and with its SQLSTATEs: the table
    * ({@code 42P01}), the columns ({@code 42703}, {@code 42704} when none is written and there is no primary key, {@code 42830}
@@ -1044,9 +1047,9 @@ public final class CreateTablePlan {
   }
 
   /** Whether an end refers to the record id of its table. */
-  private boolean refersToRecordId(final List<ForeignKey> foreignKeys) {
+  private boolean refersToRecordId(final List<String> ends, final List<ForeignKey> foreignKeys) {
     for (final ForeignKey key : foreignKeys) {
-      if (key.columns().size() != 1 || !ENDS.contains(key.columns().getFirst()))
+      if (key.columns().size() != 1 || !ends.contains(key.columns().getFirst()))
         continue;
       final CreateTableStatement.Reference reference = key.reference();
       final Table referenced = catalog.findTable(identifier(reference.table().getLast()));
@@ -1159,8 +1162,8 @@ public final class CreateTablePlan {
   }
 
   private static PostgreSQLFeatureNotSupportedException refusedReference(final SourcePosition position) {
-    return unsupported("A foreign key other than the two ends of an edge table (source_id and target_id, each NOT NULL and"
-        + " referring to a unique column of a table, or text NOT NULL REFERENCES a table (rid) ON DELETE CASCADE)", position);
+    return unsupported("A foreign key to a record id (rid) that is no end of a link table (one of the two keys of a join table,"
+        + " text NOT NULL REFERENCES a table (rid) ON DELETE CASCADE)", position);
   }
 
   // ------------------------------------------------------------------------------------------------ types
@@ -1657,6 +1660,8 @@ public final class CreateTablePlan {
       final List<com.arcadedb.schema.ForeignKey> checked, final List<CheckConstraint> checks) {
     final Schema schema = database.getSchema();
     final boolean edge = !endTables.isEmpty();
+    // in the order of source and target
+    final List<String> ends = List.copyOf(endTables.keySet());
     final DocumentType type = edge ? schema.buildEdgeType().withName(table).withUnique(uniqueEnds).create()
         : schema.buildVertexType().withName(table).create();
     boolean made = false;
@@ -1676,12 +1681,13 @@ public final class CreateTablePlan {
       for (final Key key : keys)
         if (key.columns().stream().noneMatch(endTables::containsKey))
           CreateIndexPlan.treeIndex(database, type.getName(), true, key.columns().toArray(new String[0]));
-        else if (!key.columns().equals(ENDS))
-          CreateIndexPlan.treeIndex(database, type.getName(), true, endpointProperties(type, key.columns()));
+        else if (!key.columns().equals(ends))
+          CreateIndexPlan.treeIndex(database, type.getName(), true, endpointProperties(type, ends, key.columns()));
       if (edge) {
-        declare(type, endTables.get(Column.SOURCE_ID), EdgeEndpoints.SOURCE_KEY, EdgeEndpoints.SOURCE_COLUMN_KEY,
+        type.setCustomValue(EdgeEndpoints.END_COLUMNS_KEY, new JSONArray(ends).toString());
+        declare(type, endTables.get(ends.get(0)), EdgeEndpoints.SOURCE_KEY, EdgeEndpoints.SOURCE_COLUMN_KEY,
             EdgeEndpoints.SOURCE_ON_DELETE_KEY, EdgeEndpoints.SOURCE_ON_UPDATE_KEY);
-        declare(type, endTables.get(Column.TARGET_ID), EdgeEndpoints.TARGET_KEY, EdgeEndpoints.TARGET_COLUMN_KEY,
+        declare(type, endTables.get(ends.get(1)), EdgeEndpoints.TARGET_KEY, EdgeEndpoints.TARGET_COLUMN_KEY,
             EdgeEndpoints.TARGET_ON_DELETE_KEY, EdgeEndpoints.TARGET_ON_UPDATE_KEY);
       }
       type.setCustomValue(TableDefinition.CUSTOM_KEY, definition.toJson());
@@ -1701,17 +1707,17 @@ public final class CreateTablePlan {
   }
 
   /**
-   * The properties of a key over the columns of an edge type, in their order: {@code source_id} is the endpoint {@code @out} and
-   * {@code target_id} is {@code @in}, declared as links as a unique edge type declares them for its index. The endpoint of an
+   * The properties of a key over the columns of an edge type, in their order: the source column is the endpoint {@code @out} and
+   * the target column is {@code @in}, declared as links as a unique edge type declares them for its index. The endpoint of an
    * edge is one vertex, and a vertex has one key, so the index keeps what the key over the columns says.
    */
-  private static String[] endpointProperties(final DocumentType type, final List<String> columns) {
+  private static String[] endpointProperties(final DocumentType type, final List<String> ends, final List<String> columns) {
     final String[] properties = new String[columns.size()];
     for (int i = 0; i < properties.length; i++) {
       final String column = columns.get(i);
-      properties[i] = Column.SOURCE_ID.equals(column) ? Property.OUT_PROPERTY
-          : Column.TARGET_ID.equals(column) ? Property.IN_PROPERTY : column;
-      if (!properties[i].equals(column) && !type.existsProperty(properties[i]))
+      final int end = ends.indexOf(column);
+      properties[i] = end < 0 ? column : end == 0 ? Property.OUT_PROPERTY : Property.IN_PROPERTY;
+      if (end >= 0 && !type.existsProperty(properties[i]))
         type.createProperty(properties[i], Type.LINK);
     }
     return properties;
