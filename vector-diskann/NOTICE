@@ -11,3 +11,7 @@ native/src/graph.rs follows the shape of the accessors of diskann-inmem of DiskA
 
 native/src/store.rs, graph.rs and persist.rs are copied or adapted from humemai/tiervec (Apache License 2.0),
 research/752-core-bakeoff/adapters/diskann3-store at commit 18444784.
+
+src/main/java/com/arcadedb/index/vector/VectorForms.java ports the stored vector formats of HumemDB (Apache License 2.0),
+humemai/humemdb docs/vector-formats.md and crates/humemdb-vector-form at commit f2acc1a9. Its test reads a copy of the golden
+vectors of that crate (src/test/resources/vector-forms/SOURCE.md).

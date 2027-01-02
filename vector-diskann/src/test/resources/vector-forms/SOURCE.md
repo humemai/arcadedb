@@ -1,0 +1,1 @@
+`vectors.json` is an unchanged copy of `crates/humemdb-vector-form/golden/vectors.json` of [humemai/humemdb](https://github.com/humemai/humemdb) at commit `f2acc1a9ef17b1f6879734c0e6c1e90a60b2bbe5`. HumemDB is under the Apache License 2.0, as ArcadeDB is. To update it, copy the file again and name the new commit here.

@@ -109,3 +109,7 @@ The [platform workflow](../.github/workflows/diskann-platforms.yml) compares the
 | `windows-x86_64` | | built only |
 
 On x86-64 the library is compiled for every processor and picks AVX2 or AVX-512 code when it runs. `diskann_vector`'s prefetch helpers do nothing in such a build (they need compile-time AVX2), so `store.rs` has its own. On ARM the crates pick their fast code only when they are compiled, with `neon`, `dotprod`, and `fhm`: a plain `aarch64` build scores with scalar code. So Linux on ARM has a second library, `-simd`, and the binding asks the system (`getauxval`) whether the processor has those instructions. Every Apple processor has them.
+
+## Stored vector formats
+
+`com.arcadedb.index.vector.VectorForms` writes and reads the blobs of HumemDB's vector columns (`float32`, `float16`, `int8`, `uint8`, `bit`, `sq8`, `sq4`, `sq2`), byte for byte, and makes bits as pgvector's `binary_quantize` does. It is a codec only: no property type, SQL function, schema, or index uses it. Its test, `VectorFormsTest`, needs no native library; `build.sh` runs it with `TEST=com.arcadedb.index.vector.VectorFormsTest`.
