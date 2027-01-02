@@ -26,6 +26,7 @@ import com.arcadedb.index.TypeIndex;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -63,6 +64,10 @@ public final class ForeignKeys {
       ForeignKey.Action onUpdate) {
   }
 
+  /** A key with edges: its type and the column that names them. */
+  private record Edged(String type, String column) {
+  }
+
   private final long                    serial;
   /** every declared key, with the registration sequence of the moment it was seen first, 0 for those the database was opened with */
   private final Map<Rule, Long>         addedAt = new HashMap<>();
@@ -71,6 +76,9 @@ public final class ForeignKeys {
   /** the keys of {@link #keys} that have a relationship */
   private final List<Resolved>          relationships = new ArrayList<>();
   private final List<Broken>            broken = new ArrayList<>();
+  private final Set<Edged>              edged  = new HashSet<>();
+  /** the types that lost a key with edges since the database was opened, with the registration sequence of that moment */
+  private final Map<String, Long>       unrelatedAt = new HashMap<>();
   private final Map<String, List<Role>> roles  = new HashMap<>();
 
   private ForeignKeys(final long serial) {
@@ -109,7 +117,19 @@ public final class ForeignKeys {
         if (before == null && result.lastAddedAt == 0L)
           result.lastAddedAt = sequence.getAsLong();
         result.addedAt.put(rule, before != null ? before : result.lastAddedAt);
+        if (key.hasEdges())
+          result.edged.add(new Edged(type.getName(), key.columns().getFirst()));
       }
+    }
+    if (previous != null) {
+      result.unrelatedAt.putAll(previous.unrelatedAt);
+      for (final Edged each : previous.edged)
+        if (!result.edged.contains(each)) {
+          // fork issue #1137: a transaction that wrote such an edge and has not committed is refused, no key would follow it
+          if (result.lastAddedAt == 0L)
+            result.lastAddedAt = sequence.getAsLong();
+          result.unrelatedAt.put(each.type(), result.lastAddedAt);
+        }
     }
     return result;
   }
@@ -150,7 +170,7 @@ public final class ForeignKeys {
     }
     final Resolved resolved = new Resolved(type.getName(), key, referringIndex, referencedIndex);
     keys.add(resolved);
-    if (key.relationship())
+    if (key.hasEdges())
       relationships.add(resolved);
     roles.computeIfAbsent(referringIndex.getName(), name -> new ArrayList<>(2)).add(new Role(resolved, false));
     roles.computeIfAbsent(referencedIndex.getName(), name -> new ArrayList<>(2)).add(new Role(resolved, true));
@@ -181,13 +201,19 @@ public final class ForeignKeys {
     return now;
   }
 
-  /** Asks {@code wroteBefore}, with a type and a sequence, of both types of every key added after {@code since}: the first type it says yes to. */
+  /**
+   * Asks {@code wroteBefore}, with a type and a sequence, of both types of every key added after {@code since}, and of every type
+   * that lost a key with edges after it: the first type it says yes to.
+   */
   String firstTypeWrittenBefore(final long since, final BiPredicate<String, Long> wroteBefore) {
     for (final Map.Entry<Rule, Long> each : addedAt.entrySet())
       if (each.getValue() > since)
         for (final String type : List.of(each.getKey().type(), each.getKey().referencedType()))
           if (wroteBefore.test(type, each.getValue()))
             return type;
+    for (final Map.Entry<String, Long> each : unrelatedAt.entrySet())
+      if (each.getValue() > since && wroteBefore.test(each.getKey(), each.getValue()))
+        return each.getKey();
     return null;
   }
 

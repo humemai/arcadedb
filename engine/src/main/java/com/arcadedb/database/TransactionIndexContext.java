@@ -1250,7 +1250,7 @@ public class TransactionIndexContext {
       return;
     for (final ForeignKeys.Role role : keys.rolesOf(typeIndex.getName())) {
       // fork issue #1137: a referenced row that takes or loses a key moves the relationships of the rows that hold it
-      if (role.referencedSide() && role.key().key().relationship() && !Arrays.asList(keysValues).contains(null)) {
+      if (role.referencedSide() && role.key().key().hasEdges() && !Arrays.asList(keysValues).contains(null)) {
         if (relinks == null)
           relinks = new LinkedHashSet<>();
         relinks.add(new ForeignKeyRelationships.Relink(role.key().type(), role.key().key().name(), new ComparableKey(keysValues.clone())));

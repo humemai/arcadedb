@@ -11131,8 +11131,6 @@ public class LocalSchema implements Schema {
    */
   public void refuseForeignKeysAddedSince(final TransactionContext tx, final long sequence) {
     final ForeignKeys keys = getForeignKeys();
-    if (keys.isEmpty())
-      return;
     final String type = keys.firstTypeWrittenBefore(sequence,
         (typeName, addedAt) -> !tx.hasAddedForeignKeys(addedAt) && wroteToTypeBefore(tx, typeName, addedAt));
     if (type != null)

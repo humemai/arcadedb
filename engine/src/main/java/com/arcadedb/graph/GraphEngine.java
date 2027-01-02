@@ -4368,15 +4368,19 @@ public class GraphEngine {
       final RID oldIdentity = vertex.getIdentity();
       final Map<String, Object> properties = replacement == null ? vertex.propertiesAsMap() : null;
       final List<Edge> outEdges = new ArrayList<>();
+      // fork issue #1137: the relationships of the foreign keys are not moved, the save of the new record and of the key it takes
+      // back make them again
       for (Edge edge : vertex.getEdges(Vertex.DIRECTION.OUT))
-        outEdges.add(edge.asEdge(true));
+        if (!ForeignKeyRelationships.isManaged(edge.getType()))
+          outEdges.add(edge.asEdge(true));
       final List<Edge> inEdges = new ArrayList<>();
       for (Edge edge : vertex.getEdges(Vertex.DIRECTION.IN)) {
         if (RID.linkOf(edge.getIdentity().getBucketId()) > 0)
           // #15819: IT WOULD HAVE TO BE CREATED AGAIN THERE, FROM ITS SOURCE
           throw new UnsupportedOperationException(
               "Cannot move vertex " + oldIdentity + ": the edge " + edge.getIdentity() + ", stored in a linked database, ends in it");
-        inEdges.add(edge.asEdge(true));
+        if (!ForeignKeyRelationships.isManaged(edge.getType()))
+          inEdges.add(edge.asEdge(true));
       }
       // THE EDGES OF A UNIDIRECTIONAL TYPE THAT END IN THE VERTEX ARE NOT IN ITS IN LIST, AND DELETING THE VERTEX DELETES THEM
       // (ISSUE #8676): RECREATED TOWARDS THE NEW RECORD LIKE THE OTHERS. A SELF-LOOP IS IN outEdges ALREADY.

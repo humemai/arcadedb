@@ -1731,13 +1731,17 @@ public final class AlterTablePlan {
           index.predicate() == null ? null : CheckExpression.renamed(index.predicate(), from, to)));
       declare(typeName, declared);
     }
+    // fork issue #1137: the keys of the column that want a relationship, which keep that wish under the new name
+    final Set<String> wanting = keys.getOrDefault(typeName, List.of()).stream()
+        .filter(key -> key.columns().contains(from) && key.relationship() != ForeignKey.Relationship.NONE).map(ForeignKey::name)
+        .collect(Collectors.toSet());
     keys.forEach((declaring, before) -> setCustomValue(declaring, ForeignKey.CUSTOM_KEY, ForeignKey.toJson(before.stream()
         .map(key -> new ForeignKey(key.name(),
             declaring.equals(typeName) ? renamed(key.columns(), from, to) : key.columns(), key.referencedType(),
             key.referencedType().equals(typeName) ? renamed(key.referencedColumns(), from, to) : key.referencedColumns(),
             key.onDelete(), key.onUpdate(), key.deferral(),
             // the edge type is named after the column: the old relationships go now, the new ones come once the column is renamed
-            key.relationship() && !(declaring.equals(typeName) && key.columns().contains(from))))
+            declaring.equals(typeName) && key.columns().contains(from) ? ForeignKey.Relationship.NONE : key.relationship()))
         .toList())));
     if (!checks.isEmpty())
       setCustomValue(typeName, CheckConstraint.CUSTOM_KEY, CheckConstraint.toJson(renamedChecks));
@@ -1751,7 +1755,7 @@ public final class AlterTablePlan {
         setCustomValue(link.getName(), EdgeEndpoints.TARGET_COLUMN_KEY, to);
     }
     moveNotNullNames(typeName, from, to);
-    relateRenamed(typeName, to);
+    relateRenamed(typeName, wanting);
   }
 
   /** The foreign keys, of the type itself too, that refer to the property of the type. */
@@ -1777,11 +1781,10 @@ public final class AlterTablePlan {
   }
 
   /** Gives the keys of a renamed column the relationships of its new name (fork issue #1137). */
-  private void relateRenamed(final String typeName, final String column) {
-    final DocumentType type = database.getSchema().getType(typeName);
-    final List<ForeignKey> keys = foreignKeys(type);
+  private void relateRenamed(final String typeName, final Set<String> wanting) {
+    final List<ForeignKey> keys = foreignKeys(database.getSchema().getType(typeName));
     final List<ForeignKey> related = keys.stream()
-        .map(key -> key.columns().contains(column) ? CreateTablePlan.related(database, type, key, notices) : key).toList();
+        .map(key -> wanting.contains(key.name()) ? CreateTablePlan.namedRelationship(database, key, notices) : key).toList();
     if (!related.equals(keys))
       setCustomValue(typeName, ForeignKey.CUSTOM_KEY, ForeignKey.toJson(related));
   }

@@ -18,13 +18,21 @@
  */
 package com.arcadedb.query.postgresql;
 
+import com.arcadedb.ContextConfiguration;
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.LocalDatabase;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.event.BeforeRecordCreateListener;
 import com.arcadedb.event.BeforeRecordDeleteListener;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.postgresql.plan.PostgreSQLResultSet;
+import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.security.SecurityDatabaseUser;
@@ -32,6 +40,9 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiPredicate;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -212,5 +223,197 @@ class ForeignKeyRelationshipSafetyTest {
     assertThatThrownBy(() -> database.command("sql", "DROP TYPE orders UNSAFE")).isNotNull();
     assertThat(database.getSchema().existsType("orders")).isTrue();
     assertThat(relationships()).isOne();
+  }
+
+  /** No edge list points at a record that is not there. */
+  private void assertSound() {
+    try (final ResultSet result = database.command("sql", "CHECK DATABASE")) {
+      final Result row = result.next();
+      for (final String property : List.of("totalErrors", "invalidLinks", "missingReferenceBack"))
+        assertThat(row.<Number>getProperty(property).longValue()).as(property + " " + row.toJSON()).isZero();
+    }
+  }
+
+  private long edges(final String type) {
+    return database.countType(type, false);
+  }
+
+  private long incoming(final int person) {
+    return database.query("sql", "SELECT FROM person WHERE id = " + person).next().getVertex().get()
+        .countEdges(Vertex.DIRECTION.IN, "person_id");
+  }
+
+  private void sql(final String statement) {
+    database.transaction(() -> database.command("sql", statement).close());
+  }
+
+  /** Runs in a thread of its own, which is another session. */
+  private void elsewhere(final Runnable work) {
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    final Thread thread = new Thread(() -> {
+      try {
+        work.run();
+      } catch (final Throwable e) {
+        failure.set(e);
+      }
+    });
+    thread.start();
+    try {
+      thread.join(60_000);
+    } catch (final InterruptedException e) {
+      throw new IllegalStateException(e);
+    }
+    assertThat(thread.isAlive()).isFalse();
+    assertThat(failure.get()).isNull();
+  }
+
+  private List<String> notices(final String statement) {
+    final List<String> notices = new ArrayList<>();
+    database.transaction(() -> {
+      try (final ResultSet result = database.command("postgresql", statement)) {
+        notices.clear();
+        notices.addAll(((PostgreSQLResultSet) result).notices());
+      }
+    });
+    return notices;
+  }
+
+  /** A user's own subtype of a relationship type is not the engine's to change. */
+  @Test
+  void theEdgesOfAUserSubtypeAreLeftAlone() {
+    sql("CREATE EDGE TYPE mine EXTENDS person_id");
+    sql("CREATE EDGE mine FROM (SELECT FROM orders WHERE id = 10) TO (SELECT FROM person WHERE id = 2)");
+    run("ALTER TABLE orders ADD COLUMN note text");
+    run("UPDATE orders SET note = 'x' WHERE id = 10");
+    assertThat(edges("mine")).isOne();
+    run("UPDATE orders SET person_id = NULL WHERE id = 10");
+    assertThat(edges("mine")).isOne();
+    assertThat(edges("person_id")).isZero();
+    run("ALTER TABLE orders DROP CONSTRAINT orders_person_id_fkey");
+    assertThat(edges("mine")).isOne();
+    assertThat(database.getSchema().getType("mine").instanceOf("person_id")).isTrue();
+  }
+
+  @Test
+  void aRefusedCommitKeepsTheRelationshipsOfAConstraintItDropped() {
+    run("CREATE TABLE child (id int PRIMARY KEY, ref_id int REFERENCES person DEFERRABLE INITIALLY DEFERRED)");
+    database.begin();
+    database.command("postgresql", "INSERT INTO orders VALUES (11, 2)").close();
+    database.command("postgresql", "ALTER TABLE orders DROP CONSTRAINT orders_person_id_fkey").close();
+    database.command("postgresql", "INSERT INTO child VALUES (1, 99)").close();
+    assertThatThrownBy(database::commit).hasStackTraceContaining("is not present");
+    if (database.isTransactionActive())
+      database.rollback();
+    assertThat(database.getSchema().existsType("person_id")).isTrue();
+    assertThat(relationships()).isOne();
+    assertThat(edges("person_id")).isOne();
+    assertThat(incoming(1)).isOne();
+    assertThat(incoming(2)).isZero();
+    assertSound();
+  }
+
+  /** A commit of high availability ends the transaction itself, and does not call {@code commit()} of the database. */
+  @Test
+  void theUnusedTypeAlsoGoesWithACommitThatIsNotTheDatabases() {
+    database.begin();
+    // also of the table that loses the key: a transaction is not refused for its own drop
+    database.command("postgresql", "INSERT INTO orders VALUES (11, 2)").close();
+    database.command("postgresql", "ALTER TABLE orders DROP CONSTRAINT orders_person_id_fkey").close();
+    final DatabaseInternal internal = (DatabaseInternal) database;
+    final TransactionContext tx = internal.getTransaction();
+    ((LocalDatabase) internal.getEmbedded()).endTransactionAndItsSchemaChanges(tx, false, tx::commit);
+    assertThat(database.getSchema().existsType("person_id")).isFalse();
+  }
+
+  @Test
+  void aParentCommittedMeanwhileGetsItsDeferredRelationship() {
+    run("CREATE TABLE child (id int PRIMARY KEY, ref_id int REFERENCES person DEFERRABLE INITIALLY DEFERRED)");
+    database.setTransactionIsolationLevel(Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
+    database.begin();
+    database.command("postgresql", "INSERT INTO child VALUES (1, 3)").close();
+    elsewhere(() -> run("INSERT INTO person VALUES (3)"));
+    database.command("postgresql", "INSERT INTO child VALUES (2, 3)").close();
+    database.commit();
+    assertThat(edges("ref_id")).isEqualTo(2);
+  }
+
+  /** The type is shared, so its files stay: the write that no constraint would follow any more is refused. */
+  @Test
+  void aWriteOfARelationshipWhoseKeyWasDroppedMeanwhileIsRefused() {
+    run("CREATE TABLE invoice (id int PRIMARY KEY, person_id int CONSTRAINT fk REFERENCES person)");
+    database.begin();
+    database.command("postgresql", "INSERT INTO invoice VALUES (1, 1)").close();
+    elsewhere(() -> run("ALTER TABLE invoice DROP CONSTRAINT fk"));
+    assertThatThrownBy(database::commit).isInstanceOf(ConcurrentModificationException.class);
+    assertThat(edges("person_id")).isOne();
+  }
+
+  @Test
+  void aMovedVertexKeepsItsRelationships() {
+    sql("CREATE BUCKET orders_more");
+    sql("ALTER TYPE orders BUCKET +orders_more");
+    sql("CREATE BUCKET person_more");
+    sql("ALTER TYPE person BUCKET +person_more");
+    sql("CREATE EDGE TYPE likes");
+    sql("CREATE EDGE likes FROM (SELECT FROM orders WHERE id = 10) TO (SELECT FROM person WHERE id = 2)");
+    sql("MOVE VERTEX (SELECT FROM orders WHERE id = 10) TO BUCKET:orders_more");
+    assertThat(relationships()).isOne();
+    assertThat(edges("person_id")).isOne();
+    assertThat(edges("likes")).isOne();
+    assertThat(incoming(1)).isOne();
+    sql("MOVE VERTEX (SELECT FROM person WHERE id = 1) TO BUCKET:person_more");
+    assertThat(relationships()).isOne();
+    assertThat(edges("person_id")).isOne();
+    assertThat(incoming(1)).isOne();
+  }
+
+  @Test
+  void aDroppedSubtypeTakesTheInheritedRelationshipsAlong() {
+    sql("CREATE VERTEX TYPE special EXTENDS orders");
+    sql("INSERT INTO special SET id = 11, person_id = 2");
+    assertThat(incoming(2)).isOne();
+    sql("DROP TYPE special UNSAFE");
+    assertThat(incoming(2)).isZero();
+    assertThat(edges("person_id")).isOne();
+    assertThat(relationships()).isOne();
+  }
+
+  /** The rows of a subtype no longer have the key of the dropped type, so they have no relationship of it. */
+  @Test
+  void aDroppedSupertypeTakesTheRelationshipsOfItsSubtypesAlong() {
+    sql("CREATE VERTEX TYPE special EXTENDS orders");
+    sql("INSERT INTO special SET id = 11, person_id = 2");
+    // the type of the relationships stays for this table
+    run("CREATE TABLE invoice (id int PRIMARY KEY, person_id int REFERENCES person)");
+    sql("DROP TYPE orders UNSAFE");
+    assertThat(incoming(1)).isZero();
+    assertThat(incoming(2)).isZero();
+    assertThat(edges("person_id")).isZero();
+    assertSound();
+  }
+
+  @Test
+  void aColumnNameThatNoEdgeTypeCanHaveKeepsTheKey() {
+    assertThat(notices("CREATE TABLE t (id int PRIMARY KEY, \"person,id\" int REFERENCES person)")).singleElement().asString()
+        .contains("person,id");
+    assertThatThrownBy(() -> run("INSERT INTO t VALUES (1, 99)")).hasStackTraceContaining("is not present");
+    assertThat(notices("ALTER TABLE orders RENAME COLUMN person_id TO \"a,b\"")).singleElement().asString().contains("a,b");
+    assertThatThrownBy(() -> run("INSERT INTO orders VALUES (11, 99)")).hasStackTraceContaining("is not present");
+    assertThat(database.getSchema().existsType("person_id")).isFalse();
+    assertThat(notices("ALTER TABLE orders RENAME COLUMN \"a,b\" TO person_id")).isEmpty();
+    assertThat(relationships()).isOne();
+  }
+
+  @Test
+  void aRenamedColumnKeepsWhatWasDecidedForItsKey() {
+    final ContextConfiguration configuration = ((DatabaseInternal) database).getConfiguration();
+    configuration.setValue(GlobalConfiguration.POSTGRESQL_FOREIGN_KEY_RELATIONSHIPS, false);
+    run("CREATE TABLE invoice (id int PRIMARY KEY, payer int REFERENCES person)");
+    run("INSERT INTO invoice VALUES (1, 1)");
+    run("ALTER TABLE orders RENAME COLUMN person_id TO buyer_id");
+    assertThat(edges("buyer_id")).isOne();
+    configuration.setValue(GlobalConfiguration.POSTGRESQL_FOREIGN_KEY_RELATIONSHIPS, true);
+    run("ALTER TABLE invoice RENAME COLUMN payer TO payer_id");
+    assertThat(database.getSchema().existsType("payer_id")).isFalse();
   }
 }

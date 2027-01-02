@@ -60,21 +60,22 @@ opencypher> MATCH (o:orders)-[:person_id]->(p:person) RETURN o.id, p.name
 
 The column is the data. The engine keeps the relationship in step with it, in the same transaction, for writes from `sql`, openCypher, `postgresql`, and the Java API. A `NULL` means no relationship. To change a relationship, change the column: openCypher and `sql` cannot create or delete it directly. Deleting a node still works.
 
-The relationship is an ordinary edge without properties. Its edge type is not a table of `postgresql`. Tables with a foreign key column of the same name share the edge type, and the type goes with the last such constraint.
+The relationship is an ordinary edge without properties. Its edge type is not a table of `postgresql`. Tables with a foreign key column of the same name share the edge type, and the type goes with the last such constraint. An edge type that you create as a subtype of it is yours: the engine leaves its edges alone, and keeps the type.
 
 ## Name the column `person_id`
 
-The relationship takes the name of the column, as it is. A table and a relationship type cannot share a name, so a column `person` that refers to the table `person` gets no relationship, and the statement says so in a `NOTICE`. Name the column `person_id`. Renaming the column later gives it the relationship.
+The relationship takes the name of the column, as it is. A table and a relationship type cannot share a name, so a column `person` that refers to the table `person` gets no relationship, and the statement says so in a `NOTICE`. Name the column `person_id`. Renaming the column later gives it the relationship. A rename keeps what the setting said when the key was declared.
 
 ## What gets no relationship
 
 - A foreign key of several columns (a `NOTICE` says so).
 - A key whose referring or referenced type is not a vertex type.
 - A column whose name another type has.
+- A column whose name no relationship type can have, such as one with a comma. The key itself works, and a `NOTICE` says so.
 
 A link table is a relationship already.
 
-Dropping or replacing the last constraint of a column removes its relationship type. A transaction of another session that wrote such a relationship and has not committed then fails with a write conflict, and can run again.
+Dropping or replacing the last constraint of a column removes its relationship type. A transaction of another session that wrote to a table which loses such a constraint, and has not committed, fails with a write conflict and can run again.
 
 ## Turning it off
 

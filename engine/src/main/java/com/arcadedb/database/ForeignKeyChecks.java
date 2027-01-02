@@ -93,6 +93,8 @@ final class ForeignKeyChecks {
     private       int      lastStep = -1;
     /** for the referring side, the record that held the key when a relationship was made, see {@link #found} */
     private       RID      target;
+    /** for the referring side, whether a row was left without its relationship because no record held the key yet */
+    private       boolean  missed;
   }
 
   /** What was left before a change, to go back to. */
@@ -158,6 +160,13 @@ final class ForeignKeyChecks {
     final Note note = all.get(new Id(key.type(), key.key().name(), false, new TransactionIndexContext.ComparableKey(value)));
     if (note != null)
       note.left().target = target;
+  }
+
+  /** No record held the value when a relationship of the key was to be made: the check makes it when it finds one. */
+  void missed(final ForeignKeys.Resolved key, final Object[] value) {
+    final Note note = all.get(new Id(key.type(), key.key().name(), false, new TransactionIndexContext.ComparableKey(value)));
+    if (note != null)
+      note.left().missed = true;
   }
 
   /** Whether {@code rid} is a record of the referenced table of the key that holds the value. */
@@ -429,6 +438,12 @@ final class ForeignKeyChecks {
     if (!note.referencedSide())
       // asked before the lookup, whose answer says whether the referenced table holds the value (fork issue #359)
       SecurityHelper.requireReadOfTable(database, database.getSchema().getType(key.referencedType()), true, key.referencedType());
+    if (note.left().missed && !find(note.key().referencedIndex(), note.value(), 1).isEmpty()) {
+      // under READ COMMITTED, another session committed the referenced record after the row was written (fork issue #1137)
+      note.left().missed = false;
+      ForeignKeyRelationships.targetFound(database, note.key(), note.value());
+      return;
+    }
     if (!note.referencedSide() && note.left().target != null && holdsReferenced(database, note.key(), note.left().target, note.value()))
       return;
     if (!find(note.key().referencedIndex(), note.value(), 1).isEmpty())

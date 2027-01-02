@@ -56,6 +56,7 @@ import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.schema.CheckConstraint;
 import com.arcadedb.schema.GeneratedColumn;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
@@ -529,7 +530,8 @@ public final class CreateTablePlan {
             "Declare the column " + key.columns().get(i) + " " + (referring == ColumnType.TIMESTAMPTZ ? "timestamptz" : "timestamp")
                 + (digits.get(i) == Column.MICROSECONDS ? "" : "(" + digits.get(i) + ")") + ", the precision of its key");
     }
-    return new com.arcadedb.schema.ForeignKey(name, key.columns(), target, properties, onDelete, onUpdate, reference.deferral(), false);
+    return new com.arcadedb.schema.ForeignKey(name, key.columns(), target, properties, onDelete, onUpdate, reference.deferral(),
+        com.arcadedb.schema.ForeignKey.Relationship.NONE);
   }
 
   /**
@@ -615,41 +617,48 @@ public final class CreateTablePlan {
     final List<com.arcadedb.schema.ForeignKey> all = new ArrayList<>(
         declared == null ? List.of() : com.arcadedb.schema.ForeignKey.fromJson(declared.toString()));
     for (final com.arcadedb.schema.ForeignKey key : checked)
-      all.add(related(database, type, key, notices));
+      all.add(declaredRelationship(database, type, key, notices));
     type.setCustomValue(com.arcadedb.schema.ForeignKey.CUSTOM_KEY, com.arcadedb.schema.ForeignKey.toJson(all));
   }
 
   /**
    * The key with the relationship it gets (fork issue #1137): one of the edge type named after its column, from the referring row to
-   * the referenced one, for a key of one column between two vertex types, unless the setting is off or the name is taken. What it does
-   * not get and why is added to {@code notices}.
+   * the referenced one, for a key of one column between two vertex types, unless the setting is off. What it does not get and why is
+   * added to {@code notices}.
    */
-  static com.arcadedb.schema.ForeignKey related(final Database database, final DocumentType referring,
+  private static com.arcadedb.schema.ForeignKey declaredRelationship(final Database database, final DocumentType referring,
       final com.arcadedb.schema.ForeignKey key, final List<String> notices) {
-    final boolean relationship = relationshipOf(database, referring, key, notices);
-    return new com.arcadedb.schema.ForeignKey(key.name(), key.columns(), key.referencedType(), key.referencedColumns(), key.onDelete(),
-        key.onUpdate(), key.deferral(), relationship);
-  }
-
-  private static boolean relationshipOf(final Database database, final DocumentType referring, final com.arcadedb.schema.ForeignKey key,
-      final List<String> notices) {
     if (!((DatabaseInternal) database).getConfiguration()
         .getValueAsBoolean(GlobalConfiguration.POSTGRESQL_FOREIGN_KEY_RELATIONSHIPS))
-      return false;
+      return key;
     final Schema schema = database.getSchema();
     if (!(referring instanceof VertexType) || !(schema.getType(key.referencedType()) instanceof VertexType))
-      return false;
+      return key;
     if (key.columns().size() > 1) {
       notices.add("foreign key \"" + key.name() + "\" has several columns, so openCypher gets no relationship for it");
-      return false;
+      return key;
     }
+    return namedRelationship(database, key, notices);
+  }
+
+  /** A key that wants a relationship, with it when an edge type can have the name of its column. */
+  static com.arcadedb.schema.ForeignKey namedRelationship(final Database database, final com.arcadedb.schema.ForeignKey key,
+      final List<String> notices) {
     final String column = key.columns().getFirst();
-    if (schema.existsType(column) && !ForeignKeyRelationships.isManaged(schema.getType(column))) {
-      notices.add("openCypher gets no relationship for column \"" + column + "\" because a table or type has that name: name the column "
-          + column + "_id to get one");
-      return false;
+    final Schema schema = database.getSchema();
+    String refusal = null;
+    try {
+      LocalSchema.checkValidTypeName(column);
+    } catch (final IllegalArgumentException e) {
+      refusal = "no relationship type can have that name: rename the column to get one";
     }
-    return true;
+    if (refusal == null && schema.existsType(column) && !ForeignKeyRelationships.isManaged(schema.getType(column)))
+      refusal = "a table or type has that name: name the column " + column + "_id to get one";
+    if (refusal != null)
+      notices.add("openCypher gets no relationship for column \"" + column + "\" because " + refusal);
+    return new com.arcadedb.schema.ForeignKey(key.name(), key.columns(), key.referencedType(), key.referencedColumns(), key.onDelete(),
+        key.onUpdate(), key.deferral(), refusal == null ? com.arcadedb.schema.ForeignKey.Relationship.EDGES
+        : com.arcadedb.schema.ForeignKey.Relationship.NAME_REFUSED);
   }
 
   private static PostgreSQLResultSet answer(final String step) {

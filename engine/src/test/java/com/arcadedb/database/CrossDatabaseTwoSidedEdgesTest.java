@@ -483,7 +483,7 @@ class CrossDatabaseTwoSidedEdgesTest {
       child.createProperty("pid", Integer.class);
       child.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "pid");
       child.setCustomValue(ForeignKey.CUSTOM_KEY, ForeignKey.toJson(List.of(new ForeignKey("edge_key", List.of("pid"),
-          "Contains", List.of("id"), ForeignKey.Action.CASCADE, ForeignKey.Action.NO_ACTION, ForeignKey.Deferral.NOT_DEFERRABLE, false))));
+          "Contains", List.of("id"), ForeignKey.Action.CASCADE, ForeignKey.Action.NO_ACTION, ForeignKey.Deferral.NOT_DEFERRABLE, ForeignKey.Relationship.NONE))));
       final RID edge = connect("id", 1);
       final RID linkedMaker = DatabaseLinks.newRID(orders, "makers", maker);
       orders.transaction(() -> order.asVertex().newEdge("DependsOn", linkedMaker, "pid", 1));
@@ -1278,7 +1278,7 @@ class CrossDatabaseTwoSidedEdgesTest {
     childType.createProperty("pid", Integer.class);
     childType.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "pid");
     childType.setCustomValue(ForeignKey.CUSTOM_KEY, ForeignKey.toJson(List.of(new ForeignKey("parent_key", List.of("pid"),
-        "Parent", List.of("id"), ForeignKey.Action.CASCADE, ForeignKey.Action.NO_ACTION, ForeignKey.Deferral.NOT_DEFERRABLE, false))));
+        "Parent", List.of("id"), ForeignKey.Action.CASCADE, ForeignKey.Action.NO_ACTION, ForeignKey.Deferral.NOT_DEFERRABLE, ForeignKey.Relationship.NONE))));
     db.transaction(() -> {
       db.newDocument("Parent").set("id", 1).save();
       child.asVertex().modify().set("pid", 1).save();

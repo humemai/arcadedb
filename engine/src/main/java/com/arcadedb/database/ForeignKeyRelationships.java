@@ -47,7 +47,7 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 /**
- * The relationships of the foreign keys of one column (fork issue #1137). A key with {@link ForeignKey#relationship()} also exists as
+ * The relationships of the foreign keys of one column (fork issue #1137). A key with {@link ForeignKey#hasEdges()} also exists as
  * edges of the edge type named after its column, from the referring vertex to the referenced one, so that openCypher can
  * follow it. The column is the truth: the engine brings the edges of a row in step with it after every write of the row and of the
  * referenced key, in the same transaction, so a rollback takes both back.
@@ -168,17 +168,39 @@ public final class ForeignKeyRelationships {
         // without a holder there is nothing to link to, and a deleted row took its relationships along
         final List<RID> holders = find(database, key.referencedIndex(), value);
         for (final RID rid : find(database, key.referringIndex(), value))
-          if (!holders.isEmpty() || isLinkedToOtherKey(database, rid, key, value))
+          if (!holders.isEmpty() || isLinkedToOtherKey(database, rid, key))
             sync(database, rid, Set.of(), null);
       }
     });
   }
 
   /** Whether the row still has a relationship of the column to a record that is there: the one that lost the key. */
-  private static boolean isLinkedToOtherKey(final DatabaseInternal database, final RID rid, final ForeignKeys.Resolved key,
-      final Object[] value) {
+  private static boolean isLinkedToOtherKey(final DatabaseInternal database, final RID rid, final ForeignKeys.Resolved key) {
     final Vertex row = load(database, rid);
-    return row != null && row.getEdges(Vertex.DIRECTION.OUT, key.key().columns().getFirst()).iterator().hasNext();
+    return row != null && !edges(row, key.key().columns().getFirst()).isEmpty();
+  }
+
+  /**
+   * Makes the relationships of the rows that hold a key value for which there was no referenced row when they were written, and for
+   * which the check of the key finds one now: another session committed it meanwhile.
+   */
+  static void targetFound(final DatabaseInternal database, final ForeignKeys.Resolved key, final Object[] value) {
+    maintain(database, () -> {
+      for (final RID rid : find(database, key.referringIndex(), value))
+        sync(database, rid, Set.of(), null);
+    });
+  }
+
+  /**
+   * The relationships of the column that a vertex holds. Of the managed type only: the edges of a subtype that a user made are the
+   * user's.
+   */
+  private static List<Edge> edges(final Vertex row, final String column) {
+    final List<Edge> edges = new ArrayList<>(1);
+    for (final Edge edge : row.getEdges(Vertex.DIRECTION.OUT, column))
+      if (column.equals(edge.getTypeName()))
+        edges.add(edge);
+    return edges;
   }
 
   /**
@@ -209,21 +231,34 @@ public final class ForeignKeyRelationships {
 
   /**
    * Called when nothing can refuse the drop of a type any more: its rows lose their relationships, which are entries of the
-   * referenced vertices too. Returns the columns whose edge types can be unused once the type is gone.
+   * referenced vertices too. The rows of its subtypes, which stay, lose those of the keys that the type declares, which they inherit
+   * no longer. Returns the columns whose edge types can be unused once the type is gone.
    */
   public static List<String> beforeDrop(final DatabaseInternal database, final DocumentType type) {
-    final List<String> columns = columns(type.getCustomValue(ForeignKey.CUSTOM_KEY));
-    if (columns.isEmpty())
-      return columns;
+    final ForeignKeys keys = database.getSchema().getEmbedded().getForeignKeys();
+    final List<String> declared = columns(type.getCustomValue(ForeignKey.CUSTOM_KEY));
+    final Set<String> all = new LinkedHashSet<>(declared);
+    for (final ForeignKeys.Resolved key : keys.relationshipsOf(type))
+      all.add(key.key().columns().getFirst());
+    if (all.isEmpty())
+      return List.of();
     maintain(database, () -> {
       try {
-        forEachRow(database, type.getName(), false, rid -> {
+        forEachRow(database, type.getName(), true, rid -> {
           final Vertex row = load(database, rid);
-          if (row != null)
-            for (final String column : columns)
-              if (database.getSchema().existsType(column))
-                for (final Edge edge : list(row.getEdges(Vertex.DIRECTION.OUT, column)))
-                  delete(database, edge);
+          if (row == null)
+            return;
+          final boolean own = row.getType() == type;
+          final Set<String> lost = new LinkedHashSet<>(own ? all : declared);
+          if (!own)
+            // but for a column that a key of another type gives the row too
+            for (final ForeignKeys.Resolved key : keys.relationshipsOf(row.getType()))
+              if (!key.type().equals(type.getName()))
+                lost.remove(key.key().columns().getFirst());
+          for (final String column : lost)
+            if (database.getSchema().existsType(column) && isManaged(database.getSchema().getType(column)))
+              for (final Edge edge : edges(load(database, rid), column))
+                delete(database, edge);
         }, () -> {
         });
       } catch (final RuntimeException | Error e) {
@@ -236,7 +271,7 @@ public final class ForeignKeyRelationships {
         throw e;
       }
     });
-    return columns;
+    return List.copyOf(all);
   }
 
   private static void syncAll(final DatabaseInternal database, final String typeName, final Set<String> columns) {
@@ -306,17 +341,29 @@ public final class ForeignKeyRelationships {
       drop(database, column);
   }
 
-  /** Drops the edge types that a transaction left to its end, unless a key uses them again. */
+  /**
+   * Drops the edge types that a transaction left to its end, unless a key uses them again. To be called once the transaction has
+   * ended, however it ended.
+   */
   static void drop(final DatabaseInternal database, final Collection<String> columns) {
     if (columns != null)
       for (final String column : columns)
         drop(database, column);
   }
 
+  /**
+   * A type that still has edges stays: a rollback brought them back, and their files cannot go while the vertices list them. So does
+   * one that a user made a subtype of.
+   */
   private static void drop(final DatabaseInternal database, final String column) {
     final Schema schema = database.getSchema();
-    if (schema.existsType(column) && isManaged(schema.getType(column)) && !isUsed(schema, column, null))
-      maintain(database, () -> schema.dropType(column));
+    if (schema.existsType(column) && isManaged(schema.getType(column)) && !isUsed(schema, column, null)
+        && schema.getType(column).getSubTypes().isEmpty())
+      // counted as the engine: whoever ends the transaction needs no grant on the type
+      maintain(database, () -> {
+        if (database.countType(column, false) == 0)
+          schema.dropType(column);
+      });
   }
 
   /** Refuses the rename of an edge type that a foreign key still maintains, which is found by the name of its column. */
@@ -346,7 +393,7 @@ public final class ForeignKeyRelationships {
     }
     final List<String> columns = new ArrayList<>();
     for (final ForeignKey key : keys)
-      if (key.relationship())
+      if (key.hasEdges())
         columns.add(key.columns().getFirst());
     Collections.sort(columns);
     return columns;
@@ -383,7 +430,7 @@ public final class ForeignKeyRelationships {
       if (!schema.existsType(column) || !isManaged(schema.getType(column)))
         continue;
       // the row again: a relationship added or removed before can have changed the head of its lists
-      final List<Edge> extra = list(load(database, rid).getEdges(Vertex.DIRECTION.OUT, column));
+      final List<Edge> extra = edges(load(database, rid), column);
       final List<Vertex> missing = new ArrayList<>(1);
       for (final ForeignKeys.Resolved key : each.getValue()) {
         final Object value = load(database, rid).get(column);
@@ -395,6 +442,8 @@ public final class ForeignKeyRelationships {
           final Vertex target = lookup(database, key, value);
           if (target != null)
             missing.add(target);
+          else
+            missed(database, key, value);
         }
       }
       for (final Edge edge : extra)
@@ -439,11 +488,11 @@ public final class ForeignKeyRelationships {
       checks.found(key, new Object[] { value }, target);
   }
 
-  private static List<Edge> list(final Iterable<Edge> edges) {
-    final List<Edge> list = new ArrayList<>(1);
-    for (final Edge edge : edges)
-      list.add(edge);
-    return list;
+  /** Tells the check of the key that no row holds the value yet, see {@link #targetFound}. */
+  private static void missed(final DatabaseInternal database, final ForeignKeys.Resolved key, final Object value) {
+    final ForeignKeyChecks checks = database.getTransaction().getIndexChanges().getForeignKeyChecks();
+    if (checks != null)
+      checks.missed(key, new Object[] { value });
   }
 
   private static List<RID> find(final DatabaseInternal database, final com.arcadedb.index.TypeIndex index, final Object[] value) {

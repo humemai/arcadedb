@@ -2524,10 +2524,9 @@ public class TransactionContext implements Transaction {
     relationshipTypesToDrop.add(name);
   }
 
-  Set<String> takeRelationshipTypesToDrop() {
-    final Set<String> taken = relationshipTypesToDrop;
-    relationshipTypesToDrop = null;
-    return taken;
+  /** The types left to the end of the transaction, null for none: gone once it has ended. */
+  Set<String> getRelationshipTypesToDrop() {
+    return relationshipTypesToDrop;
   }
 
   /**

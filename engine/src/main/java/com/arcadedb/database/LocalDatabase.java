@@ -1089,9 +1089,6 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
   @Override
   public void commit() {
-    // fork issue #1137: before the read lock of the commit, which a drop of a type cannot be made under
-    if (getTransactionIfExists() instanceof TransactionContext tx && tx.isActive())
-      ForeignKeyRelationships.drop((DatabaseInternal) wrappedDatabaseInstance, tx.takeRelationshipTypesToDrop());
     endTransactionAndItsSchemaChanges(getTransactionIfExists(), false, this::commitInReadLock);
   }
 
@@ -1183,6 +1180,25 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
   private void endAndItsSchemaChanges(final TransactionContext transaction, final boolean replicated, final boolean commits,
       final Runnable end) {
+    // fork issue #1137: asked before the end, which forgets them
+    final Set<String> unused = transaction == null ? null : transaction.getRelationshipTypesToDrop();
+    try {
+      endAndRunSchemaChanges(transaction, replicated, commits, end);
+    } finally {
+      // however it ended, and once the database lock is released, which the drop of a type takes. A transaction that is still open
+      // keeps them
+      if (unused != null && transaction.getRelationshipTypesToDrop() != unused && isSchemaChangeAllowedHere())
+        try {
+          ForeignKeyRelationships.drop((DatabaseInternal) wrappedDatabaseInstance, unused);
+        } catch (final RuntimeException e) {
+          // the transaction has ended: its outcome stands, and the unused type stays
+          LogManager.instance().log(this, Level.WARNING, "Cannot drop the relationship types %s that no foreign key uses", e, unused);
+        }
+    }
+  }
+
+  private void endAndRunSchemaChanges(final TransactionContext transaction, final boolean replicated, final boolean commits,
+      final Runnable end) {
     // looked at first: a transaction that changed no schema through the language pays for this lookup only
     final Consumer<Throwable> schemaEnd = transaction == null ? null
         : PostgreSQLQueryEngine.endOf(transaction, replicated, commits, this::isSchemaChangeAllowedHere);
@@ -1215,10 +1231,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   @Override
   public void rollback() {
     stats.txRollbacks.incrementAndGet();
-    final Set<String> unused = getTransactionIfExists() instanceof TransactionContext tx ? tx.takeRelationshipTypesToDrop() : null;
     rollbackTransactionAndItsSchemaChanges(getTransactionIfExists(), this::rollbackUncounted);
-    // a type that the transaction made for a constraint that failed: nothing uses it (fork issue #1137)
-    ForeignKeyRelationships.drop((DatabaseInternal) wrappedDatabaseInstance, unused);
   }
 
   /**
