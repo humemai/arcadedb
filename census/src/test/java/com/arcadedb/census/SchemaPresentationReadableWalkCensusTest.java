@@ -84,6 +84,10 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("server/security/ServerSecurityDatabaseUser#withFileAccess", "derives the per-type permissions themselves"),
       Map.entry("database/GlobalVariableStore#requireWriteGrant", "answers a yes/no on the grants of the user: describes no type"),
       // SCHEMA
+      Map.entry("database/ForeignKeyRelationships#isUsed",
+          "whether a foreign key of any type still keeps the relationships of a column, before their edge type is dropped or "
+              + "renamed: DDL, where the key of a type that the caller cannot read needs it too, and the refusal names only the "
+              + "edge type that the caller gave (fork issue #1137)"),
       Map.entry("schema/Schema#hasUnidirectionalEdgeTypes", "answers a yes/no for the engine's own edge handling"),
       Map.entry("schema/MultiTypeIndexes#entries", SCHEMA_INTERNAL),
       Map.entry("schema/MultiTypeIndexes#find", SCHEMA_INTERNAL),

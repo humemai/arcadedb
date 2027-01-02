@@ -24,6 +24,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.ForeignKeyRelationships;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
@@ -1869,7 +1870,9 @@ public class PostgreSQLQueryEngine implements QueryEngine {
    */
   public static Consumer<Throwable> endOf(final TransactionContext transaction, final boolean replicated,
       final boolean commits, final BooleanSupplier now) {
-    final Consumer<Throwable> rows = commits ? keepBesideRows(transaction) : null;
+    // the batches that make relationships commit rows of their own, which the take-back of the foreign key changes back: they are
+    // no rows that a change has to stay beside (fork issue #1137)
+    final Consumer<Throwable> rows = commits && !ForeignKeyRelationships.isWriting() ? keepBesideRows(transaction) : null;
     if (!(transaction.getAttachment(OWED) instanceof Owed owed) || owed.driven)
       return rows;
     owed.driven = true;

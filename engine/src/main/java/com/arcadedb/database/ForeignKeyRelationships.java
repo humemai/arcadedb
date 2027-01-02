@@ -105,6 +105,14 @@ public final class ForeignKeyRelationships {
     };
   }
 
+  /**
+   * Whether this thread is writing relationships. A transaction that commits meanwhile is a batch of the engine's, which holds no
+   * rows of the caller's.
+   */
+  public static boolean isWriting() {
+    return MAINTAINING.get() != null;
+  }
+
   public static boolean isManaged(final DocumentType type) {
     return type instanceof EdgeType && type.getCustomValue(CUSTOM_KEY) != null;
   }
@@ -499,7 +507,6 @@ public final class ForeignKeyRelationships {
       final RID target = each.next().getIn();
       if (ForeignKeyChecks.holdsReferenced(database, key, target, new Object[] { value })) {
         each.remove();
-        found(database, key, value, target);
         return true;
       }
     }
@@ -508,17 +515,7 @@ public final class ForeignKeyRelationships {
 
   private static Vertex lookup(final DatabaseInternal database, final ForeignKeys.Resolved key, final Object value) {
     final List<RID> found = find(database, key.referencedIndex(), new Object[] { value });
-    if (found.isEmpty())
-      return null;
-    found(database, key, value, found.getFirst());
-    return load(database, found.getFirst());
-  }
-
-  /** Tells the check of the key which row holds the value, so that it does not look it up again. */
-  private static void found(final DatabaseInternal database, final ForeignKeys.Resolved key, final Object value, final RID target) {
-    final ForeignKeyChecks checks = database.getTransaction().getIndexChanges().getForeignKeyChecks();
-    if (checks != null)
-      checks.found(key, new Object[] { value }, target);
+    return found.isEmpty() ? null : load(database, found.getFirst());
   }
 
   /** Tells the check of the key that no row holds the value yet, see {@link #targetFound}. */

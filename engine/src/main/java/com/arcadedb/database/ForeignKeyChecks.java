@@ -91,8 +91,6 @@ final class ForeignKeyChecks {
     private       int      times;
     /** where in {@link #steps} its last step is, -1 for none */
     private       int      lastStep = -1;
-    /** for the referring side, the record that held the key when a relationship was made, see {@link #found} */
-    private       RID      target;
     /** for the referring side, whether a row was left without its relationship because no record held the key yet */
     private       boolean  missed;
   }
@@ -150,16 +148,6 @@ final class ForeignKeyChecks {
     if (rid != null)
       note.records().add(rid);
     pending.put(id, note);
-  }
-
-  /**
-   * The record that a relationship of the key found under a value a referring record took: the check reads that record instead of
-   * looking the value up again, as long as it still holds it.
-   */
-  void found(final ForeignKeys.Resolved key, final Object[] value, final RID target) {
-    final Note note = all.get(new Id(key.type(), key.key().name(), false, new TransactionIndexContext.ComparableKey(value)));
-    if (note != null)
-      note.left().target = target;
   }
 
   /** No record held the value when a relationship of the key was to be made: the check makes it when it finds one. */
@@ -444,8 +432,6 @@ final class ForeignKeyChecks {
       ForeignKeyRelationships.targetFound(database, note.key(), note.value());
       return;
     }
-    if (!note.referencedSide() && note.left().target != null && holdsReferenced(database, note.key(), note.left().target, note.value()))
-      return;
     if (!find(note.key().referencedIndex(), note.value(), 1).isEmpty())
       return;
     if (missesOwnRows(note))

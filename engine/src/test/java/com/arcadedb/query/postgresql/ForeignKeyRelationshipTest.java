@@ -72,6 +72,26 @@ class ForeignKeyRelationshipTest extends TestHelper {
     return found;
   }
 
+  /** The edges that ADD FOREIGN KEY makes are committed apart from the block, which still takes back all it changed. */
+  @Test
+  void aRollbackTakesBackWhatTheBlockChangedBeforeTheKey() {
+    pg("CREATE TABLE person (id int PRIMARY KEY, name text)");
+    pg("CREATE TABLE orders (id int PRIMARY KEY, person_id int, price int)");
+    pg("INSERT INTO person VALUES (1, 'Ada')");
+    pg("INSERT INTO orders VALUES (10, 1, 5)");
+
+    database.begin();
+    database.command("postgresql", "ALTER TABLE orders ADD CONSTRAINT cheap CHECK (price < 10)").close();
+    database.command("postgresql", "ALTER TABLE orders ADD CONSTRAINT one_price UNIQUE (price)").close();
+    database.command("postgresql", "ALTER TABLE orders ADD FOREIGN KEY (person_id) REFERENCES person").close();
+    database.rollback();
+
+    // neither the check nor the unique key is left
+    pg("INSERT INTO orders VALUES (11, 1, 50)");
+    pg("INSERT INTO orders VALUES (12, 1, 50)");
+    assertThat(database.getSchema().existsType("person_id")).isFalse();
+  }
+
   @Test
   void insertUpdateNullAndDelete() {
     tables("");
