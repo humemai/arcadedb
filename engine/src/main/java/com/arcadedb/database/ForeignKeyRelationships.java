@@ -67,6 +67,8 @@ public final class ForeignKeyRelationships {
 
   /** Set while this thread writes relationships: the user set aside meanwhile, and the context it belongs to. */
   private static final ThreadLocal<Engine>  MAINTAINING = new ThreadLocal<>();
+  /** Set while this thread commits a batch of relationships, see {@link #callerRowsOfBatch}. */
+  private static final ThreadLocal<Set<Integer>> BATCH = new ThreadLocal<>();
   /** The rows whose relationships this thread is writing: the first one of a row writes the row itself, which is no change of it. */
   private static final ThreadLocal<Set<RID>> SYNCING = ThreadLocal.withInitial(HashSet::new);
 
@@ -106,11 +108,18 @@ public final class ForeignKeyRelationships {
   }
 
   /**
-   * Whether this thread is writing relationships. A transaction that commits meanwhile is a batch of the engine's, which holds no
-   * rows of the caller's.
+   * For the commit of a batch of relationships, the buckets that triggers and listeners wrote rows of in it: the only rows of the
+   * caller's that it holds. Null for any other commit.
    */
-  public static boolean isWriting() {
-    return MAINTAINING.get() != null;
+  public static Set<Integer> callerRowsOfBatch() {
+    return MAINTAINING.get() == null ? null : BATCH.get();
+  }
+
+  /** Called for every row that is written or deleted, to tell those of the caller apart within a batch. */
+  static void noteCallerRow(final Record record) {
+    final Set<Integer> buckets = BATCH.get();
+    if (buckets != null && MAINTAINING.get() == null && record.getIdentity() != null)
+      buckets.add(record.getIdentity().getBucketId());
   }
 
   public static boolean isManaged(final DocumentType type) {
@@ -133,6 +142,7 @@ public final class ForeignKeyRelationships {
 
   /** Called after a row was created or updated, in the transaction of the write. */
   static void rowWritten(final DatabaseInternal database, final Record record) {
+    noteCallerRow(record);
     final ForeignKeys keys = database.getSchema().getEmbedded().getForeignKeys();
     try {
       if (keys.hasRelationships() && record instanceof Vertex vertex && !keys.relationshipsOf(vertex.getType()).isEmpty()) {
@@ -360,6 +370,8 @@ public final class ForeignKeyRelationships {
   }
 
   private static void commit(final DatabaseInternal database, final List<RID> rows, final Consumer<RID> change) {
+    final Set<Integer> outer = BATCH.get();
+    BATCH.set(new HashSet<>());
     try {
       database.transaction(() -> rows.forEach(change), false, 1);
     } catch (final HeapLimitExceededException e) {
@@ -367,6 +379,11 @@ public final class ForeignKeyRelationships {
         throw e;
       commit(database, rows.subList(0, rows.size() / 2), change);
       commit(database, rows.subList(rows.size() / 2, rows.size()), change);
+    } finally {
+      if (outer == null)
+        BATCH.remove();
+      else
+        BATCH.set(outer);
     }
   }
 

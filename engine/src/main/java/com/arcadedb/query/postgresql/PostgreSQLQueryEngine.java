@@ -159,6 +159,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.function.Consumer;
 import java.util.concurrent.locks.ReentrantLock;
@@ -1870,9 +1871,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
    */
   public static Consumer<Throwable> endOf(final TransactionContext transaction, final boolean replicated,
       final boolean commits, final BooleanSupplier now) {
-    // the batches that make relationships commit rows of their own, which the take-back of the foreign key changes back: they are
-    // no rows that a change has to stay beside (fork issue #1137)
-    final Consumer<Throwable> rows = commits && !ForeignKeyRelationships.isWriting() ? keepBesideRows(transaction) : null;
+    final Consumer<Throwable> rows = commits ? keepBesideRows(transaction) : null;
     if (!(transaction.getAttachment(OWED) instanceof Owed owed) || owed.driven)
       return rows;
     owed.driven = true;
@@ -1910,16 +1909,21 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         transaction.getDatabase().getDatabasePath());
     if (context == null)
       return null;
+    // a batch that makes relationships writes the referring rows, which the take-back of the foreign key changes back: of it, only
+    // the rows that triggers and listeners wrote are there to stay beside (fork issue #1137)
+    final Set<Integer> ofCallers = ForeignKeyRelationships.callerRowsOfBatch();
+    final Predicate<DocumentType> written = table -> ofCallers == null ? writesTo(transaction, table) :
+        table.getBucketIds(true).stream().anyMatch(ofCallers::contains);
     // what the level wrote can only be asked while it is open
     final Map<Owed, Map<Change, Change>> kept = new IdentityHashMap<>();
     final Map<Owed, List<DocumentType>> filled = new IdentityHashMap<>();
     for (int level = context.getTransactionDepth() - 2; level >= 0; level--)
       if (context.getTransactionAt(level).getAttachment(OWED) instanceof Owed enclosing) {
         for (final Change change : enclosing.changes)
-          if (change.hasRowsOf(transaction))
+          if (change.alters() && written.test(change.table()))
             kept.computeIfAbsent(enclosing, owed -> new IdentityHashMap<>()).put(change, change.staying());
         for (final DocumentType table : enclosing.created.keySet())
-          if (writesTo(transaction, table))
+          if (written.test(table))
             filled.computeIfAbsent(enclosing, owed -> new ArrayList<>()).add(table);
       }
     if (kept.isEmpty() && filled.isEmpty())

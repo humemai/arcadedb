@@ -22,6 +22,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.event.AfterRecordCreateListener;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.postgresql.plan.PostgreSQLResultSet;
@@ -90,6 +91,33 @@ class ForeignKeyRelationshipTest extends TestHelper {
     pg("INSERT INTO orders VALUES (11, 1, 50)");
     pg("INSERT INTO orders VALUES (12, 1, 50)");
     assertThat(database.getSchema().existsType("person_id")).isFalse();
+  }
+
+  /** A row that a listener writes while the edges are made is committed with them, so what the block changed for it stays. */
+  @Test
+  void aRollbackKeepsWhatARowOfAListenerNeeds() {
+    pg("CREATE TABLE person (id int PRIMARY KEY, name text)");
+    pg("CREATE TABLE orders (id int PRIMARY KEY, person_id int)");
+    pg("CREATE TABLE audit (id int, note text NOT NULL)");
+    pg("INSERT INTO person VALUES (1, 'Ada')");
+    pg("INSERT INTO orders VALUES (10, 1)");
+    final AfterRecordCreateListener audit = record -> {
+      if (record.asDocument() instanceof Edge)
+        database.command("postgresql", "INSERT INTO audit (id) VALUES (1)").close();
+    };
+    database.getEvents().registerListener(audit);
+    try {
+      database.begin();
+      database.command("postgresql", "ALTER TABLE audit ALTER COLUMN note DROP NOT NULL").close();
+      database.command("postgresql", "ALTER TABLE orders ADD FOREIGN KEY (person_id) REFERENCES person").close();
+      database.rollback();
+    } finally {
+      database.getEvents().unregisterListener(audit);
+    }
+
+    // the row of the listener is there, so the column stays nullable
+    pg("INSERT INTO audit (id) VALUES (2)");
+    assertThat(database.countType("audit", false)).isEqualTo(2);
   }
 
   @Test

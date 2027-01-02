@@ -3115,6 +3115,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       }
 
       // fork issue #1137: a key that the deleted row gave up can have another holder
+      ForeignKeyRelationships.noteCallerRow(record);
       ForeignKeyRelationships.relink((DatabaseInternal) wrappedDatabaseInstance);
 
       success = true;
