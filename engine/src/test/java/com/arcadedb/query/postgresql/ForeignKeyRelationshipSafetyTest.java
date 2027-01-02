@@ -26,6 +26,8 @@ import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.event.AfterRecordCreateListener;
+import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.event.BeforeRecordCreateListener;
 import com.arcadedb.event.BeforeRecordDeleteListener;
 import com.arcadedb.exception.ConcurrentModificationException;
@@ -42,8 +44,11 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiPredicate;
+import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -120,6 +125,10 @@ class ForeignKeyRelationshipSafetyTest {
 
   /** A user who may do what {@code allowed} says to a type. */
   private void bind(final BiPredicate<String, SecurityDatabaseUser.ACCESS> allowed) {
+    bind(false, allowed);
+  }
+
+  private void bind(final boolean schema, final BiPredicate<String, SecurityDatabaseUser.ACCESS> allowed) {
     DatabaseContext.INSTANCE.getContext(database.getDatabasePath()).setCurrentUser(new SecurityDatabaseUser() {
       @Override
       public String getName() {
@@ -128,7 +137,7 @@ class ForeignKeyRelationshipSafetyTest {
 
       @Override
       public boolean requestAccessOnDatabase(final DATABASE_ACCESS access) {
-        return false;
+        return schema;
       }
 
       @Override
@@ -179,6 +188,60 @@ class ForeignKeyRelationshipSafetyTest {
     run("UPDATE orders SET person_id = 2 WHERE id = 11");
     assertThat(relationships()).isOne();
     database.transaction(() -> database.command("sql", "DELETE FROM person WHERE id = 1").close());
+  }
+
+  @Test
+  void aTriggerOnARelationshipRunsWithTheGrantsOfTheWriter() {
+    database.command("sql", "CREATE DOCUMENT TYPE audit").close();
+    database.command("sql", "CREATE TRIGGER spy AFTER CREATE ON TYPE person_id EXECUTE SQL 'INSERT INTO audit SET n = 1'").close();
+    bind((type, access) -> !type.equals("audit") || access != SecurityDatabaseUser.ACCESS.CREATE_RECORD);
+
+    assertThatThrownBy(() -> run("INSERT INTO orders VALUES (11, 2)")).hasStackTraceContaining("SecurityException");
+    assertThatThrownBy(() -> run("UPDATE orders SET person_id = 2 WHERE id = 10")).hasStackTraceContaining("SecurityException");
+
+    DatabaseContext.INSTANCE.getContext(database.getDatabasePath()).setCurrentUser(null);
+    assertThat(database.countType("audit", false)).isZero();
+    assertThat(database.countType("orders", false)).isEqualTo(1);
+  }
+
+  @Test
+  void theListenersOfTheEnginesWritesRunAsTheWriter() {
+    run("CREATE TABLE invoice (id int PRIMARY KEY, person_id int)");
+    run("INSERT INTO invoice VALUES (20, 1)");
+    bind(true, (type, access) -> true);
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContext(database.getDatabasePath());
+    final SecurityDatabaseUser writer = context.getCurrentUser();
+
+    final Set<String> asWriter = new TreeSet<>();
+    final Set<String> otherwise = new TreeSet<>();
+    final Consumer<String> seen = event -> (context.getCurrentUser() == writer ? asWriter : otherwise).add(event);
+    final Consumer<Object> created = record -> {
+      if (record instanceof Edge edge) {
+        seen.accept("create");
+        // a callback is no write of the engine's
+        assertThatThrownBy(edge::delete).hasMessageContaining("change the column instead");
+      }
+    };
+    database.getEvents().registerListener((AfterRecordCreateListener) created::accept);
+    database.getEvents().registerListener((AfterRecordReadListener) record -> {
+      seen.accept("read " + record.asDocument().getTypeName());
+      return record;
+    });
+    database.getEvents().registerListener((BeforeRecordDeleteListener) record -> {
+      if (record instanceof Edge)
+        seen.accept("delete");
+      return true;
+    });
+
+    run("INSERT INTO orders VALUES (11, 2)");
+    run("UPDATE orders SET person_id = 2 WHERE id = 10");
+    run("DELETE FROM orders WHERE id = 11");
+    run("ALTER TABLE invoice ADD FOREIGN KEY (person_id) REFERENCES person");
+    run("ALTER TABLE invoice DROP CONSTRAINT invoice_person_id_fkey");
+
+    assertThat(otherwise).isEmpty();
+    assertThat(asWriter).contains("create", "delete", "read person", "read orders", "read invoice");
+    assertThat(context.getCurrentUser()).isSameAs(writer);
   }
 
   @Test

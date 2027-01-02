@@ -279,10 +279,11 @@ public class RecordEventsRegistry implements RecordEvents {
     if (beforeCreateListeners.isEmpty() || !isListenedRecord(record))
       return true;
 
-    for (BeforeRecordCreateListener listener : beforeCreateListeners)
-      if (!listener.onBeforeCreate(record))
-        return false;
-
+    try (final ForeignKeyRelationships.CallerScope caller = ForeignKeyRelationships.asCaller()) {
+      for (BeforeRecordCreateListener listener : beforeCreateListeners)
+        if (!listener.onBeforeCreate(record))
+          return false;
+    }
     return true;
   }
 
@@ -341,10 +342,11 @@ public class RecordEventsRegistry implements RecordEvents {
     if (beforeReadListeners.isEmpty())
       return true;
 
-    for (BeforeRecordReadListener listener : beforeReadListeners)
-      if (!listener.onBeforeRead(rid))
-        return false;
-
+    try (final ForeignKeyRelationships.CallerScope caller = ForeignKeyRelationships.asCaller()) {
+      for (BeforeRecordReadListener listener : beforeReadListeners)
+        if (!listener.onBeforeRead(rid))
+          return false;
+    }
     return true;
   }
 
@@ -352,10 +354,11 @@ public class RecordEventsRegistry implements RecordEvents {
     if (beforeUpdateListeners.isEmpty() || !isListenedRecord(record))
       return true;
 
-    for (BeforeRecordUpdateListener listener : beforeUpdateListeners)
-      if (!listener.onBeforeUpdate(record))
-        return false;
-
+    try (final ForeignKeyRelationships.CallerScope caller = ForeignKeyRelationships.asCaller()) {
+      for (BeforeRecordUpdateListener listener : beforeUpdateListeners)
+        if (!listener.onBeforeUpdate(record))
+          return false;
+    }
     return true;
   }
 
@@ -363,10 +366,11 @@ public class RecordEventsRegistry implements RecordEvents {
     if (beforeDeleteListeners.isEmpty() || !isListenedRecord(record))
       return true;
 
-    for (BeforeRecordDeleteListener listener : beforeDeleteListeners)
-      if (!listener.onBeforeDelete(record))
-        return false;
-
+    try (final ForeignKeyRelationships.CallerScope caller = ForeignKeyRelationships.asCaller()) {
+      for (BeforeRecordDeleteListener listener : beforeDeleteListeners)
+        if (!listener.onBeforeDelete(record))
+          return false;
+    }
     return true;
   }
 
@@ -374,18 +378,23 @@ public class RecordEventsRegistry implements RecordEvents {
     if (afterCreateListeners.isEmpty() || !isListenedRecord(record))
       return;
 
-    for (AfterRecordCreateListener listener : afterCreateListeners)
-      listener.onAfterCreate(record);
+    try (final ForeignKeyRelationships.CallerScope caller = ForeignKeyRelationships.asCaller()) {
+      for (AfterRecordCreateListener listener : afterCreateListeners)
+        listener.onAfterCreate(record);
+    }
   }
 
   public Record onAfterRead(Record record) {
     if (afterReadListeners.isEmpty() || !isListenedRecord(record))
       return record;
 
-    for (AfterRecordReadListener listener : afterReadListeners) {
-      record = listener.onAfterRead(record);
-      if (record == null) return null;
+    try (final ForeignKeyRelationships.CallerScope caller = ForeignKeyRelationships.asCaller()) {
+      for (AfterRecordReadListener listener : afterReadListeners) {
+        record = listener.onAfterRead(record);
+        if (record == null) return null;
+    
     }
+  }
     return record;
   }
 
@@ -393,15 +402,19 @@ public class RecordEventsRegistry implements RecordEvents {
     if (afterUpdateListeners.isEmpty() || !isListenedRecord(record))
       return;
 
-    for (AfterRecordUpdateListener listener : afterUpdateListeners)
-      listener.onAfterUpdate(record);
+    try (final ForeignKeyRelationships.CallerScope caller = ForeignKeyRelationships.asCaller()) {
+      for (AfterRecordUpdateListener listener : afterUpdateListeners)
+        listener.onAfterUpdate(record);
+    }
   }
 
   public void onAfterDelete(final Record record) {
     if (afterDeleteListeners.isEmpty() || !isListenedRecord(record))
       return;
 
-    for (AfterRecordDeleteListener listener : afterDeleteListeners)
-      listener.onAfterDelete(record);
+    try (final ForeignKeyRelationships.CallerScope caller = ForeignKeyRelationships.asCaller()) {
+      for (AfterRecordDeleteListener listener : afterDeleteListeners)
+        listener.onAfterDelete(record);
+    }
   }
 }

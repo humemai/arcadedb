@@ -65,11 +65,44 @@ public final class ForeignKeyRelationships {
   /** The rows of one transaction of a change of a whole table, halved while they do not fit its heap budget. */
   private static final int BATCH_ROWS = 5_000;
 
-  private static final ThreadLocal<Boolean> MAINTAINING = new ThreadLocal<>();
+  /** Set while this thread writes relationships: the user set aside meanwhile, and the context it belongs to. */
+  private static final ThreadLocal<Engine>  MAINTAINING = new ThreadLocal<>();
   /** The rows whose relationships this thread is writing: the first one of a row writes the row itself, which is no change of it. */
   private static final ThreadLocal<Set<RID>> SYNCING = ThreadLocal.withInitial(HashSet::new);
 
+  private record Engine(DatabaseContext.DatabaseContextTL context, SecurityDatabaseUser user) {
+  }
+
+  /** The time of a callback within the engine's writes, see {@link #asCaller}. */
+  public interface CallerScope extends AutoCloseable {
+    @Override
+    void close();
+  }
+
+  private static final CallerScope UNCHANGED = () -> {
+  };
+
   private ForeignKeyRelationships() {
+  }
+
+  /**
+   * To be held around the triggers and record listeners, which are not the engine's writes: within a write of relationships they run
+   * as the writer, with its permissions, and may not write a relationship.
+   */
+  public static CallerScope asCaller() {
+    final Engine engine = MAINTAINING.get();
+    if (engine == null)
+      return UNCHANGED;
+    final DatabaseContext.DatabaseContextTL context = engine.context();
+    final SecurityDatabaseUser set = context == null ? null : context.getCurrentUser();
+    MAINTAINING.remove();
+    if (context != null)
+      context.setCurrentUser(engine.user());
+    return () -> {
+      if (context != null)
+        context.setCurrentUser(set);
+      MAINTAINING.set(engine);
+    };
   }
 
   public static boolean isManaged(final DocumentType type) {
@@ -520,13 +553,15 @@ public final class ForeignKeyRelationships {
 
   /**
    * Runs the engine's own writes of relationships. No permission is asked: the user writes a column, and the relationship is part of
-   * that write.
+   * that write. The triggers and listeners that those writes and their reads fire do ask, see {@link #asCaller}.
    */
   private static void maintain(final DatabaseInternal database, final Runnable body) {
-    final Boolean outer = MAINTAINING.get();
+    final Engine outer = MAINTAINING.get();
     final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContext(database.getDatabasePath());
     final SecurityDatabaseUser user = context == null ? null : context.getCurrentUser();
-    MAINTAINING.set(Boolean.TRUE);
+    // a write within a write of the same database has no user left to set aside: the outer one stays the writer
+    if (outer == null || outer.context() != context)
+      MAINTAINING.set(new Engine(context, user));
     if (context != null)
       context.setCurrentUser(null);
     try {
@@ -536,6 +571,8 @@ public final class ForeignKeyRelationships {
         context.setCurrentUser(user);
       if (outer == null)
         MAINTAINING.remove();
+      else
+        MAINTAINING.set(outer);
     }
   }
 }
