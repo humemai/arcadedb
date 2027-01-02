@@ -177,6 +177,12 @@ public final class Column {
         modifier, enumType, generation, fractionDigits, undeclared, onlyIn);
   }
 
+  /** The same column, part of {@code *} again. */
+  Column show() {
+    return new Column(name, type, nullable, kind, property, link, false, listed, defaultText, identity, endKey,
+        modifier, enumType, generation, fractionDigits, undeclared, onlyIn);
+  }
+
   /** The same column with the text that {@code column_default} shows for it. */
   Column withDefaultText(final String text) {
     return new Column(name, type, nullable, kind, property, link, hidden, listed, text, identity, endKey,

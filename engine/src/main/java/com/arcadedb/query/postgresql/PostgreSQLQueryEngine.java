@@ -288,6 +288,14 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     }
   }
 
+  /**
+   * What a statement that only reads is bound against. A write and a schema change are bound against every column: what a value
+   * without a column list is written to, and what a view depends on, are not for the read grants of the user to decide.
+   */
+  private RelationalCatalog readCatalog() {
+    return catalog().withoutUnreadableColumns(database);
+  }
+
   /** The parsed statements this engine keeps (fork issue #76), for the tests. */
   StatementCache statements() {
     return statements;
@@ -1468,7 +1476,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       }
       if (statement instanceof WriteStatement write)
         return inSessionZone(new WritePlanner(database, catalog(), timed).plan(write).execute(database));
-      final SelectPlanner planner = new SelectPlanner(database, catalog(), timed).scanningInParallel(scans);
+      final SelectPlanner planner = new SelectPlanner(database, readCatalog(), timed).scanningInParallel(scans);
       if (statement instanceof ExplainStatement explain) {
         final QueryPlan explained = planner.planQuery(explain.select());
         return explain(explained.steps(), explained.warnings());
@@ -2404,7 +2412,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       throw new PostgreSQLEvaluationException("25P01", "DECLARE CURSOR can only be used in transaction blocks");
     if (cursorNamed(name, state) != null)
       throw new PostgreSQLEvaluationException("42P03", "cursor \"" + name + "\" already exists");
-    final QueryPlan plan = new SelectPlanner(database, catalog(), timed).planQuery(declare.query());
+    final QueryPlan plan = new SelectPlanner(database, readCatalog(), timed).planQuery(declare.query());
     final Cursor cursor = new Cursor(state, name, inSessionZone(plan.execute(database)).outliveStatement(),
         Boolean.FALSE.equals(declare.scroll()));
     cursors.add(cursor);
@@ -2670,7 +2678,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       return new WritePlanner(database, catalog(), parameters).plan(explain.statement()).columns();
     if (statement instanceof WriteStatement write)
       return new WritePlanner(database, catalog(), parameters).plan(write).columns();
-    final SelectPlanner planner = new SelectPlanner(database, catalog(), parameters);
+    final SelectPlanner planner = new SelectPlanner(database, readCatalog(), parameters);
     if (statement instanceof ExplainStatement explain)
       return planner.planQuery(explain.select()).columns();
     return planner.planQuery(statement).columns();

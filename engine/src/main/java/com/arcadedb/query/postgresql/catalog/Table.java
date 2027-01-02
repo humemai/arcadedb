@@ -302,8 +302,13 @@ public final class Table {
 
   /** This table as a planner sees it without one column: the test of whether a view still plans (fork issue #555). */
   Table withoutColumn(final String column) {
-    return new Table(name, kind, documentType, columns.stream().filter(each -> !each.name().equals(column)).toList(), primaryKey,
-        uniqueKeys, foreignKeys, superTables, subTables, edgeStorage, sourceTable, targetTable, walkFromTables, ends, referencedByKey, ridListedByInference);
+    return withColumns(columns.stream().filter(each -> !each.name().equals(column)).toList());
+  }
+
+  /** This table with these columns in place of its own. */
+  Table withColumns(final List<Column> changed) {
+    return new Table(name, kind, documentType, changed, primaryKey, uniqueKeys, foreignKeys, superTables, subTables, edgeStorage,
+        sourceTable, targetTable, walkFromTables, ends, referencedByKey, ridListedByInference);
   }
 
   /** This table without its primary key, which a grouping query may rely on to read the other columns (fork issue #555). */

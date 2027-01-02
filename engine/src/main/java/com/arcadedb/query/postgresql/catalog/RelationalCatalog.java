@@ -383,16 +383,47 @@ public final class RelationalCatalog {
     final List<Table> visible = new ArrayList<>(tables.size());
     for (final Table table : tables)
       if (readable.contains(table.name())) {
-        // a property or a key that only records of subtypes have, none of which the user may read, is not told (fork issue #1096)
-        Table shown = table.withForeignKeys(table.foreignKeys().stream()
+        // a key that only records of subtypes have, none of which the user may read, is not told (fork issue #1096)
+        final Table shown = table.withForeignKeys(table.foreignKeys().stream()
             .filter(key -> readable.contains(key.referencedTable()))
             .filter(key -> key.onlyIn() == null || !Collections.disjoint(key.onlyIn(), readable)).toList());
-        for (final Column column : table.columns())
-          if (column.onlyIn() != null && Collections.disjoint(column.onlyIn(), readable))
-            shown = shown.withoutColumn(column.name());
-        visible.add(shown);
+        visible.add(withoutColumnsOfOthers(shown, readable));
       }
     return new RelationalCatalog(databaseName, this.database, visible, views, enums);
+  }
+
+  /**
+   * This catalog, every table of it, without the columns of properties that only records of types that the user bound to the
+   * database's context may not read have: what the queries of that user are bound against. With no user bound, or nothing to
+   * leave out, it is this catalog. The stored queries of the views keep the columns they were made with.
+   */
+  public RelationalCatalog withoutUnreadableColumns(final Database database) {
+    final SecurityDatabaseUser user = SecurityHelper.currentUser(database);
+    if (user == null || tables.stream().noneMatch(table -> table.columns().stream().anyMatch(column -> column.onlyIn() != null)))
+      return this;
+
+    final Set<String> readable = new HashSet<>();
+    for (final DocumentType type : SecurityHelper.readableTypes(database, user))
+      readable.add(type.getName());
+
+    final List<Table> shown = new ArrayList<>(tables.size());
+    for (final Table table : tables)
+      shown.add(withoutColumnsOfOthers(table, readable));
+    if (shown.equals(tables))
+      return this;
+    final RelationalCatalog catalog = new RelationalCatalog(databaseName, this.database, shown, views, enums);
+    catalog.made = asMade();
+    return catalog;
+  }
+
+  private static Table withoutColumnsOfOthers(final Table table, final Set<String> readable) {
+    final List<Column> columns = table.columns().stream()
+        .filter(column -> column.onlyIn() == null || !Collections.disjoint(column.onlyIn(), readable)).toList();
+    if (columns.size() == table.columns().size())
+      return table;
+    // a record id that was left out of * for the sake of another column is in it when no other is left
+    return table.withColumns(
+        columns.stream().allMatch(Column::isHidden) ? columns.stream().map(Column::show).toList() : columns);
   }
 
   /**

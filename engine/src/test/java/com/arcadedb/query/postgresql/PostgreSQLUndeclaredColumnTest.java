@@ -27,6 +27,8 @@ import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.event.AfterRecordReadListener;
+import com.arcadedb.event.BeforeRecordReadListener;
+import com.arcadedb.query.postgresql.catalog.UndeclaredColumns;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
@@ -395,17 +397,13 @@ class PostgreSQLUndeclaredColumnTest extends TestHelper {
   @Test
   void theFirstReadOfTheRecordsEndsWithTheTimeOfTheStatement() {
     cypher("UNWIND range(1, 300) AS i CREATE (:t {a: i})");
-    final AfterRecordReadListener slow = record -> {
-      LockSupport.parkNanos(2_000_000L);
-      return record;
-    };
-    database.getEvents().registerListener(slow);
+    UndeclaredColumns.testHookPerRecord = () -> LockSupport.parkNanos(2_000_000L);
     database.getConfiguration().setValue(GlobalConfiguration.COMMAND_TIMEOUT, 100L);
     try {
       assertThatThrownBy(() -> rows("SELECT * FROM t LIMIT 0")).hasMessageContaining("statement timeout");
     } finally {
       database.getConfiguration().setValue(GlobalConfiguration.COMMAND_TIMEOUT, 0L);
-      database.getEvents().unregisterListener(slow);
+      UndeclaredColumns.testHookPerRecord = null;
     }
     assertThat(saved("t")).isNull();
     assertThat(columns("t")).containsExactly("a");
@@ -415,17 +413,15 @@ class PostgreSQLUndeclaredColumnTest extends TestHelper {
   void aCatalogWhoseReadFailedIsNotKept() {
     cypher("CREATE (:t {a: 1})");
     final AtomicBoolean fail = new AtomicBoolean(true);
-    final AfterRecordReadListener once = record -> {
+    UndeclaredColumns.testHookPerRecord = () -> {
       if (fail.getAndSet(false))
         throw new IllegalStateException("not readable now");
-      return record;
     };
-    database.getEvents().registerListener(once);
     try {
       rows("SELECT * FROM t");
       assertThat(rows("SELECT * FROM t")).containsExactly("a=1");
     } finally {
-      database.getEvents().unregisterListener(once);
+      UndeclaredColumns.testHookPerRecord = null;
     }
   }
 
@@ -492,6 +488,83 @@ class PostgreSQLUndeclaredColumnTest extends TestHelper {
     asUser(Set.of("c"), false, () -> assertThat(columns("p")).containsExactly("x"));
     assertThat(columns("p")).containsExactly("x", "hidden");
     asUser(Set.of("p"), false, () -> assertThat(columns("c")).containsExactly("x", "hidden"));
+  }
+
+  @Test
+  void aColumnOfASupertypeIsNotShownToWhoMayNotReadIt() {
+    database.command("sql", "CREATE DOCUMENT TYPE p").close();
+    database.command("sql", "CREATE DOCUMENT TYPE c EXTENDS p").close();
+    sql("INSERT INTO p SET secret = 1, x = 2");
+    sql("INSERT INTO c SET x = 3");
+    asUser(Set.of("p"), false, () -> {
+      assertThat(columns("c")).containsExactly("x");
+      assertThat(rows("SELECT * FROM c")).containsExactly("x=3");
+      assertThatThrownBy(() -> rows("SELECT secret FROM c")).hasMessageContaining("does not exist");
+      assertThatThrownBy(() -> rows("SELECT nope FROM c")).message().doesNotContain("secret");
+    });
+    assertThat(columns("c")).containsExactlyInAnyOrder("secret", "x");
+    assertThat(rows("SELECT * FROM c")).hasSize(1).first().asString().contains("secret=null");
+  }
+
+  @Test
+  void whatMayBeReadChangesNeitherTheTargetOfAnInsertNorAView() {
+    database.command("sql", "CREATE DOCUMENT TYPE p").close();
+    database.command("sql", "CREATE DOCUMENT TYPE c EXTENDS p").close();
+    sql("INSERT INTO p SET x = 1");
+    sql("INSERT INTO c SET y = 2");
+    run("CREATE VIEW v AS SELECT x FROM c");
+    asUser(Set.of("p"), false, () -> {
+      run("INSERT INTO c VALUES (7)");
+      assertThat(rows("SELECT x FROM v")).hasSize(2);
+    });
+    assertThat(rows("SELECT x FROM c WHERE x = 7")).containsExactly("x=7");
+  }
+
+  @Test
+  void aColumnThatAReadableSubtypeDeclaresStaysWhenItsSupertypeMayNotBeRead() {
+    database.command("sql", "CREATE DOCUMENT TYPE a").close();
+    database.command("sql", "CREATE DOCUMENT TYPE b EXTENDS a").close();
+    database.command("sql", "CREATE DOCUMENT TYPE c EXTENDS b").close();
+    database.command("sql", "CREATE PROPERTY c.x INTEGER").close();
+    sql("INSERT INTO a SET x = 1");
+    sql("INSERT INTO c SET x = 2");
+    asUser(Set.of("a"), false, () -> assertThat(rows("SELECT x FROM b")).containsExactly("x=2"));
+  }
+
+  @Test
+  void theRecordIdIsInStarWhenTheOnlyOtherColumnIsNotShown() {
+    database.command("sql", "CREATE DOCUMENT TYPE p").close();
+    database.command("sql", "CREATE DOCUMENT TYPE c EXTENDS p").close();
+    sql("INSERT INTO p SET id = 1");
+    sql("INSERT INTO c");
+    asUser(Set.of("p"), false, () -> assertThat(rows("SELECT * FROM c")).singleElement().asString().startsWith("rid=#"));
+  }
+
+  @Test
+  void readingTheColumnsFiresNoReadEvent() {
+    database.command("sql", "CREATE DOCUMENT TYPE mine").close();
+    database.command("sql", "CREATE DOCUMENT TYPE other").close();
+    sql("INSERT INTO mine SET a = 1");
+    sql("INSERT INTO other SET b = 1");
+    final List<String> fired = new ArrayList<>();
+    final BeforeRecordReadListener before = rid -> {
+      fired.add("before " + rid);
+      return false;
+    };
+    final AfterRecordReadListener after = record -> {
+      fired.add("after " + record.getIdentity());
+      return null;
+    };
+    database.getEvents().registerListener(before).registerListener(after);
+    try {
+      // a listener that hides every record from its reader hides no column from the others
+      asUser(Set.of("other"), false, () -> assertThat(columns("mine")).containsExactly("a"));
+      run("ANALYZE mine");
+      assertThat(columns("other")).containsExactly("b");
+      assertThat(fired).isEmpty();
+    } finally {
+      database.getEvents().unregisterListener(before).unregisterListener(after);
+    }
   }
 
   @Test
