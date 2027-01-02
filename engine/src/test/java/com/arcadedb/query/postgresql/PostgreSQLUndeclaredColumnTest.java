@@ -27,6 +27,7 @@ import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.event.AfterRecordReadListener;
+import com.arcadedb.event.BeforeRecordReadListener;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
@@ -492,6 +493,48 @@ class PostgreSQLUndeclaredColumnTest extends TestHelper {
     asUser(Set.of("c"), false, () -> assertThat(columns("p")).containsExactly("x"));
     assertThat(columns("p")).containsExactly("x", "hidden");
     asUser(Set.of("p"), false, () -> assertThat(columns("c")).containsExactly("x", "hidden"));
+  }
+
+  @Test
+  void aColumnOfASupertypeIsNotShownToWhoMayNotReadIt() {
+    database.command("sql", "CREATE DOCUMENT TYPE p").close();
+    database.command("sql", "CREATE DOCUMENT TYPE c EXTENDS p").close();
+    sql("INSERT INTO p SET secret = 1, x = 2");
+    sql("INSERT INTO c SET x = 3");
+    asUser(Set.of("p"), false, () -> {
+      assertThat(columns("c")).containsExactly("x");
+      assertThat(rows("SELECT * FROM c")).containsExactly("x=3");
+      assertThatThrownBy(() -> rows("SELECT secret FROM c")).hasMessageContaining("does not exist");
+      assertThatThrownBy(() -> rows("SELECT nope FROM c")).message().doesNotContain("secret");
+    });
+    assertThat(columns("c")).containsExactlyInAnyOrder("secret", "x");
+    assertThat(rows("SELECT * FROM c")).hasSize(1).first().asString().contains("secret=null");
+  }
+
+  @Test
+  void readingTheColumnsFiresReadEventsOnlyAsTheUserWhoMayReadTheRecords() {
+    database.command("sql", "CREATE DOCUMENT TYPE mine").close();
+    database.command("sql", "CREATE DOCUMENT TYPE other").close();
+    sql("INSERT INTO mine SET a = 1");
+    sql("INSERT INTO other SET b = 1");
+    final List<String> fired = new ArrayList<>();
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContext(database.getDatabasePath());
+    final BeforeRecordReadListener before = rid -> fired.add("before " + database.getSchema().getTypeByBucketId(rid.getBucketId())
+        .getName() + " as " + (context.getCurrentUser() == null ? "nobody" : context.getCurrentUser().getName()));
+    final AfterRecordReadListener after = record -> {
+      fired.add("after " + record.asDocument().getTypeName() + " as "
+          + (context.getCurrentUser() == null ? "nobody" : context.getCurrentUser().getName()));
+      return record;
+    };
+    database.getEvents().registerListener(before).registerListener(after);
+    try {
+      asUser(Set.of("other"), false, () -> assertThat(columns("mine")).containsExactly("a"));
+      assertThat(fired).containsExactly("before mine as reader", "after mine as reader");
+    } finally {
+      database.getEvents().unregisterListener(before).unregisterListener(after);
+    }
+    // the list of the type that the user may not read is there for who may
+    assertThat(columns("other")).containsExactly("b");
   }
 
   @Test

@@ -175,6 +175,7 @@ public final class UndeclaredColumns {
   private static Read read(final DatabaseInternal database, final List<DocumentType> types, final boolean again) {
     if (types.isEmpty())
       return new Read(Map.of(), List.of(), false);
+    final SecurityDatabaseUser caller = SecurityHelper.currentUser((Database) database);
     return asEngine(database, () -> {
       final List<Views> views = Views.all(database);
       // asked of every type before the first list is saved
@@ -205,7 +206,7 @@ public final class UndeclaredColumns {
             addBuckets(before, FROM, from);
             addBuckets(before, TO, to);
           }
-          final boolean records = readRecords(database, (LocalDocumentType) type, columns, from, to);
+          final boolean records = readAsCaller(database, caller, (LocalDocumentType) type, columns, from, to);
           keepViewedId(views, type, before, columns);
 
           if (recordIds.get(type))
@@ -239,6 +240,28 @@ public final class UndeclaredColumns {
       }
       return new Read(uncommitted, empty, failed);
     });
+  }
+
+  /**
+   * {@link #readRecords} of a type that the caller may read is a read of theirs: their read triggers and record listeners run as
+   * for any other. The list is for every user, so the records of any other type are read too, but no read event fires for them.
+   */
+  private static boolean readAsCaller(final DatabaseInternal database, final SecurityDatabaseUser caller,
+      final LocalDocumentType type, final Map<String, Long> columns, final Set<Integer> from, final Set<Integer> to) {
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContext(database.getDatabasePath());
+    final SecurityDatabaseUser engine = context.getCurrentUser();
+    final boolean silent = context.isFiringReadEvents();
+    context.setCurrentUser(caller);
+    try {
+      if (!SecurityHelper.canReadTable(database, type, false)) {
+        context.setCurrentUser(null);
+        context.setFiringReadEvents(true);
+      }
+      return readRecords(database, type, columns, from, to);
+    } finally {
+      context.setCurrentUser(engine);
+      context.setFiringReadEvents(silent);
+    }
   }
 
   /**
@@ -446,8 +469,8 @@ public final class UndeclaredColumns {
    * An undeclared property of a table.
    *
    * @param kinds  the kinds of value under it
-   * @param onlyIn the subtypes whose records alone have it, for a user who may read none of them not to be told of it;
-   *               {@code null} when the type of the table or a supertype has it
+   * @param onlyIn the supertypes and subtypes whose records alone have it, for a user who may read none of them not to be told
+   *               of it; {@code null} when the type of the table has it
    */
   record Inferred(long kinds, Set<String> onlyIn) {
   }
@@ -461,16 +484,16 @@ public final class UndeclaredColumns {
       return Map.of();
     final List<DocumentType> below = descendants(type);
     final Map<String, Long> kindsOf = new LinkedHashMap<>();
-    final Map<String, Set<String>> subTypesOf = new HashMap<>();
+    final Map<String, Set<String>> othersOf = new HashMap<>();
     final Set<String> own = new HashSet<>();
     for (final DocumentType each : family(type))
       forEachColumn(read.uncommitted().containsKey(each) ? read.uncommitted().get(each) : list(each), (name, kinds) -> {
         if (!declared.containsKey(name) && !name.startsWith("@")) {
           kindsOf.merge(name, kinds, (a, b) -> a | b);
-          if (below.contains(each))
-            subTypesOf.computeIfAbsent(name, key -> new HashSet<>()).add(each.getName());
-          else
+          if (each == type)
             own.add(name);
+          else
+            othersOf.computeIfAbsent(name, key -> new HashSet<>()).add(each.getName());
         }
       });
     final Map<String, Inferred> columns = new LinkedHashMap<>();
@@ -482,7 +505,7 @@ public final class UndeclaredColumns {
         if (property != null)
           all |= bit(property.getType().getBinaryType());
       }
-      columns.put(name, new Inferred(all, own.contains(name) ? null : subTypesOf.get(name)));
+      columns.put(name, new Inferred(all, own.contains(name) ? null : othersOf.get(name)));
     });
     return columns;
   }

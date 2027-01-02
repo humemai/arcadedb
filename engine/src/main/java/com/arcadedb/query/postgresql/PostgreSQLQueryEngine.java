@@ -270,6 +270,11 @@ public class PostgreSQLQueryEngine implements QueryEngine {
    * before building so a change during the build invalidates the result on the next call.
    */
   RelationalCatalog catalog() {
+    return sharedCatalog().withoutUnreadableColumns(database);
+  }
+
+  /** The catalog that every user of the database shares, kept until the schema changes. */
+  private RelationalCatalog sharedCatalog() {
     final long schemaChanges = database.getExecutionPlanCache().getInvalidationEpoch();
     final long typeChanges = database.getSchema().getEmbedded().getTypesChangeSerial();
     final CatalogSnapshot kept = catalogSnapshot;
