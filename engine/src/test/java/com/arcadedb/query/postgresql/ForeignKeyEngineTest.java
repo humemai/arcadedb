@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.event.AfterRecordReadListener;
@@ -61,7 +62,7 @@ class ForeignKeyEngineTest extends TestHelper {
     database.command("sql", "CREATE INDEX ON child (pid) NOTUNIQUE");
     database.getSchema().getType("child").setCustomValue(ForeignKey.CUSTOM_KEY, ForeignKey.toJson(
         List.of(new ForeignKey("child_pid_fkey", List.of("pid"), "parent", List.of("id"), onDelete, onUpdate,
-            ForeignKey.Deferral.NOT_DEFERRABLE))));
+            ForeignKey.Deferral.NOT_DEFERRABLE, ForeignKey.Relationship.NONE))));
     write("sql", "INSERT INTO parent SET id = 1");
     write("sql", "INSERT INTO parent SET id = 2");
     write("sql", "INSERT INTO child SET id = 10, pid = 1");
@@ -343,6 +344,9 @@ class ForeignKeyEngineTest extends TestHelper {
       "INSERT INTO c VALUES (2, 2) | ALTER TABLE c ADD COLUMN note text",
       "INSERT INTO c VALUES (2, 2) | CREATE TABLE d (p_id integer REFERENCES q)" })
   void aTransactionCommitsBesideAnotherChange(final String write, final String change) throws Exception {
+    // without relationships: a drop of the last constraint of a column drops their edge type, which the open transaction wrote to
+    // (fork issue #1137)
+    ((DatabaseInternal) database).getConfiguration().setValue(GlobalConfiguration.POSTGRESQL_FOREIGN_KEY_RELATIONSHIPS, false);
     tables();
     openWhile(write, change);
     database.commit();
@@ -378,6 +382,8 @@ class ForeignKeyEngineTest extends TestHelper {
   @ParameterizedTest
   @ValueSource(booleans = { true, false })
   void aRowIsCommittedWhileAddConstraintReadsTheTable(final boolean wroteBefore) throws Exception {
+    // the relationships of a key are made while the database is held, which no commit gets past (fork issue #1137)
+    database.command("sql", "ALTER DATABASE `arcadedb.postgresql.foreignKeyRelationships` false").close();
     tables();
     database.command("postgresql", "ALTER TABLE c DROP CONSTRAINT fk").close();
     final ExecutorService other = Executors.newSingleThreadExecutor();

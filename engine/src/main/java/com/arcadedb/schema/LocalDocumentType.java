@@ -20,6 +20,7 @@ package com.arcadedb.schema;
 
 import com.arcadedb.query.postgresql.plan.CheckExpression;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.ForeignKeyRelationships;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.ExistingRecordsCheck;
@@ -1142,6 +1143,7 @@ public class LocalDocumentType implements DocumentType {
     LinkedCommit.checkNotPendingType(schema.getDatabase(), newName);
     // fork issue #228: a foreign key refers to a type by its name
     schema.getForeignKeys().checkRenamable(name);
+    ForeignKeyRelationships.checkRenamable(schema, this);
 
     // BEFORE A FILE MOVES: THE FILES ARE RENAMED FIRST AND THE FRAME THAT REFUSES A READ-ONLY DATABASE IS OPENED AFTER THEM, WHICH WOULD
     // HAVE MOVED THEM UNDER THE NEW NAME AND BACK IN A DIRECTORY THE HANDLE DOES NOT OWN (issue #14360)
@@ -4885,8 +4887,32 @@ public class LocalDocumentType implements DocumentType {
       custom = Collections.unmodifiableMap(copy);
       return previous;
     };
-    return recordFileChanges(() -> ForeignKey.CUSTOM_KEY.equals(key) ? schema.changingForeignKeys(change) : change.get(),
+    final Object declared = custom.get(ForeignKey.CUSTOM_KEY);
+    final Object replaced = recordFileChanges(
+        () -> ForeignKey.CUSTOM_KEY.equals(key) ? schema.changingForeignKeys(change) : change.get(),
         () -> SchemaValueSize.ofEntry(key, value) - SchemaValueSize.ofEntry(key, custom.get(key)));
+    if (ForeignKey.CUSTOM_KEY.equals(key))
+      followDeclarations(declared);
+    return replaced;
+  }
+
+  /**
+   * Brings the relationships of the foreign keys in step with a declaration that has changed from {@code declared} (fork issue
+   * #1137). A failure puts the declaration back and makes the opposite change, once, which takes back what the change made.
+   */
+  private void followDeclarations(final Object declared) {
+    final Object changed = custom.get(ForeignKey.CUSTOM_KEY);
+    try {
+      ForeignKeyRelationships.declarationsChanged((DatabaseInternal) schema.getDatabase(), name, declared, changed);
+    } catch (final RuntimeException | Error e) {
+      try {
+        putCustomValues(Collections.singletonMap(ForeignKey.CUSTOM_KEY, declared), false, false);
+        ForeignKeyRelationships.declarationsChanged((DatabaseInternal) schema.getDatabase(), name, changed, declared);
+      } catch (final RuntimeException failed) {
+        e.addSuppressed(failed);
+      }
+      throw e;
+    }
   }
 
   private record UnsavedValue(Object over, String value) {
@@ -4931,7 +4957,7 @@ public class LocalDocumentType implements DocumentType {
         throw SchemaValueNesting.refusal("the custom value '" + entry.getKey() + "' of type '" + name + "'");
     for (final Map.Entry<String, Object> entry : values.entrySet())
       requireCustomValueSize(entry.getKey(), entry.getValue());
-    putCustomValues(values, true);
+    putCustomValues(values, true, true);
   }
 
   /**
@@ -4940,10 +4966,10 @@ public class LocalDocumentType implements DocumentType {
    */
   public void restoreCustomValues(final Map<String, Object> values) {
     checkForSchemaMutation();
-    putCustomValues(values, false);
+    putCustomValues(values, false, true);
   }
 
-  private void putCustomValues(final Map<String, Object> values, final boolean checkSize) {
+  private void putCustomValues(final Map<String, Object> values, final boolean checkSize, final boolean follow) {
     if (values.isEmpty())
       return;
     final Supplier<Object> change = () -> {
@@ -4954,8 +4980,11 @@ public class LocalDocumentType implements DocumentType {
       custom = AbstractProperty.withCustomValues(custom, values);
       return null;
     };
+    final Object declared = custom.get(ForeignKey.CUSTOM_KEY);
     recordFileChanges(() -> values.containsKey(ForeignKey.CUSTOM_KEY) ? schema.changingForeignKeys(change) : change.get(),
         () -> growthOfCustomValues(values));
+    if (follow && values.containsKey(ForeignKey.CUSTOM_KEY))
+      followDeclarations(declared);
   }
 
   @Override

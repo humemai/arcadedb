@@ -36,9 +36,25 @@ import java.util.Objects;
  *
  * @param columns           the referring properties
  * @param referencedColumns the referenced properties, one for each referring one, in the same order
+ * @param relationship      what was decided when the key was declared about the edges it also exists as, see
+ *                          {@link com.arcadedb.database.ForeignKeyRelationships}
  */
 public record ForeignKey(String name, List<String> columns, String referencedType, List<String> referencedColumns, Action onDelete,
-    Action onUpdate, Deferral deferral) {
+    Action onUpdate, Deferral deferral, Relationship relationship) {
+
+  /** Whether a key also exists as edges. Only a key of one column between two vertex types can. */
+  public enum Relationship {
+    /** none is wanted */
+    NONE,
+    /** one is wanted, but no edge type can take the name of the column: a rename of the column asks again */
+    NAME_REFUSED,
+    /** the key exists as edges */
+    EDGES
+  }
+
+  public boolean hasEdges() {
+    return relationship == Relationship.EDGES;
+  }
 
   /**
    * The custom value of a type that holds its foreign keys. Custom values are open to users, so the ones the engine acts on have
@@ -90,6 +106,8 @@ public record ForeignKey(String name, List<String> columns, String referencedTyp
       json.put("onUpdate", key.onUpdate.name());
       if (key.deferral != Deferral.NOT_DEFERRABLE)
         json.put("deferral", key.deferral.name());
+      if (key.relationship != Relationship.NONE)
+        json.put("relationship", key.relationship.name());
       array.put(json);
     }
     return array.toString();
@@ -104,7 +122,8 @@ public record ForeignKey(String name, List<String> columns, String referencedTyp
       keys.add(new ForeignKey(json.getString("name"), strings(json.getJSONArray("columns")), json.getString("table"),
           strings(json.getJSONArray("references")), Action.valueOf(json.getString("onDelete", Action.NO_ACTION.name())),
           Action.valueOf(json.getString("onUpdate", Action.NO_ACTION.name())),
-          Deferral.valueOf(json.getString("deferral", Deferral.NOT_DEFERRABLE.name()))));
+          Deferral.valueOf(json.getString("deferral", Deferral.NOT_DEFERRABLE.name())), 
+          Relationship.valueOf(json.getString("relationship", Relationship.NONE.name()))));
     }
     return keys;
   }

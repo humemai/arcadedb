@@ -91,6 +91,8 @@ final class ForeignKeyChecks {
     private       int      times;
     /** where in {@link #steps} its last step is, -1 for none */
     private       int      lastStep = -1;
+    /** for the referring side, whether a row was left without its relationship because no record held the key yet */
+    private       boolean  missed;
   }
 
   /** What was left before a change, to go back to. */
@@ -146,6 +148,25 @@ final class ForeignKeyChecks {
     if (rid != null)
       note.records().add(rid);
     pending.put(id, note);
+  }
+
+  /** No record held the value when a relationship of the key was to be made: the check makes it when it finds one. */
+  void missed(final ForeignKeys.Resolved key, final Object[] value) {
+    final Note note = all.get(new Id(key.type(), key.key().name(), false, new TransactionIndexContext.ComparableKey(value)));
+    if (note != null)
+      note.left().missed = true;
+  }
+
+  /** Whether {@code rid} is a record of the referenced table of the key that holds the value. */
+  static boolean holdsReferenced(final DatabaseInternal database, final ForeignKeys.Resolved key, final RID rid,
+      final Object[] value) {
+    try {
+      final Document row = (Document) database.lookupByRID(rid, true);
+      return row.getType().instanceOf(key.key().referencedType())
+          && holds(key.referencedIndex(), valueOf(row, key.referencedIndex().getPropertyNames()), value);
+    } catch (final RecordNotFoundException e) {
+      return false;
+    }
   }
 
   /** How much waited to be checked, and how much was acted on, when {@link #mark()} was called. */
@@ -405,6 +426,12 @@ final class ForeignKeyChecks {
     if (!note.referencedSide())
       // asked before the lookup, whose answer says whether the referenced table holds the value (fork issue #359)
       SecurityHelper.requireReadOfTable(database, database.getSchema().getType(key.referencedType()), true, key.referencedType());
+    if (note.left().missed && !find(note.key().referencedIndex(), note.value(), 1).isEmpty()) {
+      // under READ COMMITTED, another session committed the referenced record after the row was written (fork issue #1137)
+      note.left().missed = false;
+      ForeignKeyRelationships.targetFound(database, note.key(), note.value());
+      return;
+    }
     if (!find(note.key().referencedIndex(), note.value(), 1).isEmpty())
       return;
     if (missesOwnRows(note))

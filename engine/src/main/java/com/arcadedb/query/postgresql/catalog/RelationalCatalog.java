@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.catalog;
 
+import com.arcadedb.database.ForeignKeyRelationships;
 import com.arcadedb.database.Database;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.postgresql.PostgreSQLAmbiguousIdentifierException;
@@ -159,7 +160,9 @@ public final class RelationalCatalog {
       // a time series type is a table: its samples are no records and have no record id (fork issue #36)
       if (!Sequences.TYPE_NAME.equals(type.getName())
           && !Views.TYPE_NAME.equals(type.getName()) && !EnumTypes.TYPE_NAME.equals(type.getName())
-          && !TablesSetAside.isSetAside(type.getName()) && !CommitWitnesses.TYPE_NAME.equals(type.getName()))
+          && !TablesSetAside.isSetAside(type.getName()) && !CommitWitnesses.TYPE_NAME.equals(type.getName())
+          // the relationships of a foreign key are its column, which is listed (fork issue #1137)
+          && !ForeignKeyRelationships.isManaged(type))
         types.add(type);
     types.sort(Comparator.comparing(DocumentType::getName));
 

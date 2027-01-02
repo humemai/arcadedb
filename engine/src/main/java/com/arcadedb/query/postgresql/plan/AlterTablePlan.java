@@ -147,6 +147,8 @@ public final class AlterTablePlan {
   private final RelationalCatalog   catalog;
   private final AlterTableStatement statement;
   private final Parameters          parameters;
+  /** What the client is told about the relationships of the foreign keys. */
+  private final List<String>        notices          = new ArrayList<>();
   private final CreateTablePlan     declarations;
   private final PostgreSQLQueryEngine.IndexGuard indexes;
   /** how to take back each change of the schema, the last one first */
@@ -239,7 +241,7 @@ public final class AlterTablePlan {
           LogManager.instance().log(this, Level.WARNING, "Cannot take back a change of ALTER TABLE", e);
         }
     }
-    return answer("ALTER TABLE " + table.name());
+    return answer("ALTER TABLE " + table.name()).withNotices(notices);
   }
 
   /** A key that refers to what the statement drops, named only when the user may read its table. */
@@ -668,7 +670,7 @@ public final class AlterTablePlan {
     keys.forEach((declaring, before) -> setCustomValue(declaring.equals(from) ? to : declaring, ForeignKey.CUSTOM_KEY,
         ForeignKey.toJson(before.stream().map(key -> key.referencedType().equals(from) ?
             new ForeignKey(key.name(), key.columns(), to, key.referencedColumns(), key.onDelete(), key.onUpdate(),
-                key.deferral()) :
+                key.deferral(), key.relationship()) :
             key).toList())));
     for (final DocumentType link : database.getSchema().getTypes()) {
       if (from.equals(link.getCustomValue(EdgeEndpoints.SOURCE_KEY)))
@@ -1729,11 +1731,17 @@ public final class AlterTablePlan {
           index.predicate() == null ? null : CheckExpression.renamed(index.predicate(), from, to)));
       declare(typeName, declared);
     }
+    // fork issue #1137: the keys of the column that want a relationship, which keep that wish under the new name
+    final Set<String> wanting = keys.getOrDefault(typeName, List.of()).stream()
+        .filter(key -> key.columns().contains(from) && key.relationship() != ForeignKey.Relationship.NONE).map(ForeignKey::name)
+        .collect(Collectors.toSet());
     keys.forEach((declaring, before) -> setCustomValue(declaring, ForeignKey.CUSTOM_KEY, ForeignKey.toJson(before.stream()
         .map(key -> new ForeignKey(key.name(),
             declaring.equals(typeName) ? renamed(key.columns(), from, to) : key.columns(), key.referencedType(),
             key.referencedType().equals(typeName) ? renamed(key.referencedColumns(), from, to) : key.referencedColumns(),
-            key.onDelete(), key.onUpdate(), key.deferral()))
+            key.onDelete(), key.onUpdate(), key.deferral(),
+            // the edge type is named after the column: the old relationships go now, the new ones come once the column is renamed
+            declaring.equals(typeName) && key.columns().contains(from) ? ForeignKey.Relationship.NONE : key.relationship()))
         .toList())));
     if (!checks.isEmpty())
       setCustomValue(typeName, CheckConstraint.CUSTOM_KEY, CheckConstraint.toJson(renamedChecks));
@@ -1747,6 +1755,7 @@ public final class AlterTablePlan {
         setCustomValue(link.getName(), EdgeEndpoints.TARGET_COLUMN_KEY, to);
     }
     moveNotNullNames(typeName, from, to);
+    relateRenamed(typeName, wanting);
   }
 
   /** The foreign keys, of the type itself too, that refer to the property of the type. */
@@ -1769,6 +1778,15 @@ public final class AlterTablePlan {
           && property.equals(each.getCustomValue(EdgeEndpoints.TARGET_COLUMN_KEY)))
         found.add(each.getName());
     return found;
+  }
+
+  /** Gives the keys of a renamed column the relationships of its new name (fork issue #1137). */
+  private void relateRenamed(final String typeName, final Set<String> wanting) {
+    final List<ForeignKey> keys = foreignKeys(database.getSchema().getType(typeName));
+    final List<ForeignKey> related = keys.stream()
+        .map(key -> wanting.contains(key.name()) ? CreateTablePlan.namedRelationship(database, key, notices) : key).toList();
+    if (!related.equals(keys))
+      setCustomValue(typeName, ForeignKey.CUSTOM_KEY, ForeignKey.toJson(related));
   }
 
   static List<ForeignKey> foreignKeys(final DocumentType type) {
@@ -2110,7 +2128,7 @@ public final class AlterTablePlan {
     }
     setCustomValue(typeName, ForeignKey.CUSTOM_KEY, ForeignKey.toJson(keys.stream()
         .map(key -> key.name().equals(name) ? new ForeignKey(name, key.columns(), key.referencedType(), key.referencedColumns(),
-            key.onDelete(), key.onUpdate(), alter.deferral()) : key).toList()));
+            key.onDelete(), key.onUpdate(), alter.deferral(), key.relationship()) : key).toList()));
   }
 
   /**
@@ -2168,7 +2186,7 @@ public final class AlterTablePlan {
     } else if (foreign) {
       setCustomValue(typeName, ForeignKey.CUSTOM_KEY, ForeignKey.toJson(foreignKeys(type).stream()
           .map(key -> key.name().equals(from) ? new ForeignKey(to, key.columns(), key.referencedType(), key.referencedColumns(),
-              key.onDelete(), key.onUpdate(), key.deferral()) : key).toList()));
+              key.onDelete(), key.onUpdate(), key.deferral(), key.relationship()) : key).toList()));
       ((DatabaseInternal) database).getTransaction().renameConstraintMode(from, to);
     } else if (check) {
       setCustomValue(typeName, CheckConstraint.CUSTOM_KEY, CheckConstraint.toJson(checks(type).stream()
@@ -2539,6 +2557,7 @@ public final class AlterTablePlan {
           database.getSchema().dropIndex(index.getName());
     });
     keys.createForeignKeys(type, List.of(key));
+    notices.addAll(keys.notices);
     markValidity(typeName, key.name(), unchecked.contains(constraint));
     if (!unchecked.contains(constraint))
       checkReferences(table.name(), typeName, key);

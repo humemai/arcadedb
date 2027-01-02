@@ -20,6 +20,8 @@ package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.ForeignKeyRelationships;
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.query.postgresql.PostgreSQLAmbiguousIdentifierException;
@@ -54,6 +56,7 @@ import com.arcadedb.query.postgresql.eval.PostgreSQLEvaluationException;
 import com.arcadedb.schema.CheckConstraint;
 import com.arcadedb.schema.GeneratedColumn;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
@@ -235,6 +238,8 @@ public final class CreateTablePlan {
   private final Database             database;
   private final RelationalCatalog    catalog;
   private final CreateTableStatement statement;
+  /** What the client is told about the relationships of the foreign keys. */
+  final         List<String>         notices = new ArrayList<>();
   private       DocumentType         created;
 
   public CreateTablePlan(final Database database, final RelationalCatalog catalog, final CreateTableStatement statement) {
@@ -383,9 +388,8 @@ public final class CreateTablePlan {
       type.setCustomValue(AlterTablePlan.NOT_NULL_COLUMNS_KEY, new JSONObject(notNull).toString());
     }
     if (bothEnds && !linkTable)
-      return answer("CREATE TABLE " + table).withNotices(List.of("table \"" + table + "\" is an ordinary table, not a link table,"
-          + " because " + String.join(" and ", nullableEnds) + (nullableEnds.size() == 1 ? " is" : " are")
-          + " nullable: declare source_id and target_id NOT NULL to make it a link table"));
+      notices.add("table \"" + table + "\" is an ordinary table, not a link table, because " + String.join(" and ", nullableEnds)
+          + (nullableEnds.size() == 1 ? " is" : " are") + " nullable: declare source_id and target_id NOT NULL to make it a link table");
     final List<String> joined = linkTable ? List.of() : joinColumns(table, columns, primary, unique, checked);
     if (!joined.isEmpty()) {
       final String refusal = linkRefusal(table, columns, joined, foreignKeys, written, indexes);
@@ -394,13 +398,13 @@ public final class CreateTablePlan {
           .filter(name -> !joined.contains(name) && (name.equals("source_id") || name.equals("target_id")))
           .collect(Collectors.joining(" and "));
       final String first = taken.isEmpty() ? "" : "give the other column " + taken + " another name, then ";
-      return answer("CREATE TABLE " + table).withNotices(List.of("table \"" + table + "\" is an ordinary table, not a link table,"
-          + " so openCypher does not see it as a relationship" + (refusal == null
+      notices.add("table \"" + table + "\" is an ordinary table, not a link table, so openCypher does not see it as a relationship"
+          + (refusal == null
           ? ": " + first + "name " + joined.get(0) + " source_id and " + joined.get(1) + " target_id to make it a link table"
           : ". Naming " + joined.get(0) + " source_id and " + joined.get(1) + " target_id is not enough to make it a link table: "
-              + refusal)));
+              + refusal));
     }
-    return answer("CREATE TABLE " + table);
+    return answer("CREATE TABLE " + table).withNotices(notices);
   }
 
   /**
@@ -526,7 +530,8 @@ public final class CreateTablePlan {
             "Declare the column " + key.columns().get(i) + " " + (referring == ColumnType.TIMESTAMPTZ ? "timestamptz" : "timestamp")
                 + (digits.get(i) == Column.MICROSECONDS ? "" : "(" + digits.get(i) + ")") + ", the precision of its key");
     }
-    return new com.arcadedb.schema.ForeignKey(name, key.columns(), target, properties, onDelete, onUpdate, reference.deferral());
+    return new com.arcadedb.schema.ForeignKey(name, key.columns(), target, properties, onDelete, onUpdate, reference.deferral(),
+        com.arcadedb.schema.ForeignKey.Relationship.NONE);
   }
 
   /**
@@ -611,8 +616,49 @@ public final class CreateTablePlan {
     final Object declared = type.getCustomValue(com.arcadedb.schema.ForeignKey.CUSTOM_KEY);
     final List<com.arcadedb.schema.ForeignKey> all = new ArrayList<>(
         declared == null ? List.of() : com.arcadedb.schema.ForeignKey.fromJson(declared.toString()));
-    all.addAll(checked);
+    for (final com.arcadedb.schema.ForeignKey key : checked)
+      all.add(declaredRelationship(database, type, key, notices));
     type.setCustomValue(com.arcadedb.schema.ForeignKey.CUSTOM_KEY, com.arcadedb.schema.ForeignKey.toJson(all));
+  }
+
+  /**
+   * The key with the relationship it gets (fork issue #1137): one of the edge type named after its column, from the referring row to
+   * the referenced one, for a key of one column between two vertex types, unless the setting is off. What it does not get and why is
+   * added to {@code notices}.
+   */
+  private static com.arcadedb.schema.ForeignKey declaredRelationship(final Database database, final DocumentType referring,
+      final com.arcadedb.schema.ForeignKey key, final List<String> notices) {
+    if (!((DatabaseInternal) database).getConfiguration()
+        .getValueAsBoolean(GlobalConfiguration.POSTGRESQL_FOREIGN_KEY_RELATIONSHIPS))
+      return key;
+    final Schema schema = database.getSchema();
+    if (!(referring instanceof VertexType) || !(schema.getType(key.referencedType()) instanceof VertexType))
+      return key;
+    if (key.columns().size() > 1) {
+      notices.add("foreign key \"" + key.name() + "\" has several columns, so openCypher gets no relationship for it");
+      return key;
+    }
+    return namedRelationship(database, key, notices);
+  }
+
+  /** A key that wants a relationship, with it when an edge type can have the name of its column. */
+  static com.arcadedb.schema.ForeignKey namedRelationship(final Database database, final com.arcadedb.schema.ForeignKey key,
+      final List<String> notices) {
+    final String column = key.columns().getFirst();
+    final Schema schema = database.getSchema();
+    String refusal = null;
+    try {
+      LocalSchema.checkValidTypeName(column);
+    } catch (final IllegalArgumentException e) {
+      refusal = "no relationship type can have that name: rename the column to get one";
+    }
+    if (refusal == null && schema.existsType(column) && !ForeignKeyRelationships.isManaged(schema.getType(column)))
+      refusal = "a table or type has that name: name the column " + column + "_id to get one";
+    if (refusal != null)
+      notices.add("openCypher gets no relationship for column \"" + column + "\" because " + refusal);
+    return new com.arcadedb.schema.ForeignKey(key.name(), key.columns(), key.referencedType(), key.referencedColumns(), key.onDelete(),
+        key.onUpdate(), key.deferral(), refusal == null ? com.arcadedb.schema.ForeignKey.Relationship.EDGES
+        : com.arcadedb.schema.ForeignKey.Relationship.NAME_REFUSED);
   }
 
   private static PostgreSQLResultSet answer(final String step) {

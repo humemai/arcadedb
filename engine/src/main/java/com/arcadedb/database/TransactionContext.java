@@ -529,6 +529,7 @@ public class TransactionContext implements Transaction {
   private       Set<Long>                            indexesReconciled;
   // fork issue #1017: the sequences of the foreign keys this transaction added itself, whose tables it can have written before
   private       Set<Long>                            foreignKeysAdded;
+  private       Set<String>                          relationshipTypesToDrop;
   // #10588: for each bucket this transaction has written to, the index registration sequence when it first wrote there. An index
   // bound after that write owes the write an entry; one bound before it does not. lastNotedBucket spares the lookup for a run of
   // writes into one bucket, the common case; it is reset wherever the map is (begin() and reset(), which a rollback reaches)
@@ -2514,6 +2515,18 @@ public class TransactionContext implements Transaction {
     if (afterCommitCallbacks == null)
       afterCommitCallbacks = new ArrayList<>();
     afterCommitCallbacks.add(callback);
+  }
+
+  /** Leaves the drop of an unused relationship type to the end of the transaction (fork issue #1137). */
+  void dropRelationshipTypeAtEnd(final String name) {
+    if (relationshipTypesToDrop == null)
+      relationshipTypesToDrop = new LinkedHashSet<>(1);
+    relationshipTypesToDrop.add(name);
+  }
+
+  /** The types left to the end of the transaction, null for none: gone once it has ended. */
+  Set<String> getRelationshipTypesToDrop() {
+    return relationshipTypesToDrop;
   }
 
   /**
@@ -7332,6 +7345,7 @@ public class TransactionContext implements Transaction {
     endMergedEdges();
     indexesReconciled = null;
     foreignKeysAdded = null;
+    relationshipTypesToDrop = null;
     closeDerived();
     fileStamps = null;
     bucketFirstWriteSequences = null;
@@ -9081,8 +9095,12 @@ public class TransactionContext implements Transaction {
 
     try {
       DocumentIndexer indexer = null;
+      List<Record> assigned = null;
       for (final Record rec : updatedRecords.values())
         if (rec instanceof MutableDocument document && document.isAssignedAfterSave()) {
+          if (assigned == null)
+            assigned = new ArrayList<>(1);
+          assigned.add(rec);
           // what was assigned after the save of the body of a trigger is not the body's: checked against the user who commits
           if (updatesOfTriggerBodies != null)
             updatesOfTriggerBodies.remove(rec.getIdentity());
@@ -9104,6 +9122,10 @@ public class TransactionContext implements Transaction {
           }
           indexer.updateDocumentAssignedAfterSave(this, document);
         }
+      // fork issue #1137: the relationships follow what is written. Not within the loop: a relationship writes vertices
+      if (assigned != null)
+        for (final Record rec : assigned)
+          ForeignKeyRelationships.rowWritten(database, rec);
     } catch (final ArcadeDBException e) {
       // a UNIQUE key another record holds (DuplicatedKeyException), a retryable conflict, a refusal of the index
       rollback();

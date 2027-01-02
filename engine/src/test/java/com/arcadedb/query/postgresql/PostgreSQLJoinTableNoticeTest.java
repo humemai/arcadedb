@@ -80,11 +80,11 @@ class PostgreSQLJoinTableNoticeTest extends TestHelper {
   @Test
   void otherTablesSayNothing() {
     // no key over the two, a nullable column, a key with a third column, and one foreign key
-    assertThat(run("CREATE TABLE a (a int NOT NULL REFERENCES person, b int NOT NULL REFERENCES city)")).isEmpty();
-    assertThat(run("CREATE TABLE b (a int NOT NULL REFERENCES person, b int REFERENCES city, UNIQUE (a, b))")).isEmpty();
-    assertThat(run("CREATE TABLE c (a int REFERENCES person, b int REFERENCES city, n int, PRIMARY KEY (a, b, n))")).isEmpty();
-    assertThat(run("CREATE TABLE d (a int REFERENCES person, n int, PRIMARY KEY (a, n))")).isEmpty();
-    assertThat(run("CREATE TABLE e (source_id int NOT NULL REFERENCES person, target_id int NOT NULL REFERENCES city,"
+    assertThat(run("CREATE TABLE t_a (a int NOT NULL REFERENCES person, b int NOT NULL REFERENCES city)")).isEmpty();
+    assertThat(run("CREATE TABLE t_b (a int NOT NULL REFERENCES person, b int REFERENCES city, UNIQUE (a, b))")).isEmpty();
+    assertThat(run("CREATE TABLE t_c (a int REFERENCES person, b int REFERENCES city, n int, PRIMARY KEY (a, b, n))")).isEmpty();
+    assertThat(run("CREATE TABLE t_d (a int REFERENCES person, n int, PRIMARY KEY (a, n))")).isEmpty();
+    assertThat(run("CREATE TABLE t_e (source_id int NOT NULL REFERENCES person, target_id int NOT NULL REFERENCES city,"
         + " PRIMARY KEY (source_id, target_id))")).isEmpty();
   }
 }

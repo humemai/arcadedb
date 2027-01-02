@@ -1180,6 +1180,25 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
   private void endAndItsSchemaChanges(final TransactionContext transaction, final boolean replicated, final boolean commits,
       final Runnable end) {
+    // fork issue #1137: asked before the end, which forgets them
+    final Set<String> unused = transaction == null ? null : transaction.getRelationshipTypesToDrop();
+    try {
+      endAndRunSchemaChanges(transaction, replicated, commits, end);
+    } finally {
+      // however it ended, and once the database lock is released, which the drop of a type takes. A transaction that is still open
+      // keeps them
+      if (unused != null && transaction.getRelationshipTypesToDrop() != unused && isSchemaChangeAllowedHere())
+        try {
+          ForeignKeyRelationships.drop((DatabaseInternal) wrappedDatabaseInstance, unused);
+        } catch (final RuntimeException e) {
+          // the transaction has ended: its outcome stands, and the unused type stays
+          LogManager.instance().log(this, Level.WARNING, "Cannot drop the relationship types %s that no foreign key uses", e, unused);
+        }
+    }
+  }
+
+  private void endAndRunSchemaChanges(final TransactionContext transaction, final boolean replicated, final boolean commits,
+      final Runnable end) {
     // looked at first: a transaction that changed no schema through the language pays for this lookup only
     final Consumer<Throwable> schemaEnd = transaction == null ? null
         : PostgreSQLQueryEngine.endOf(transaction, replicated, commits, this::isSchemaChangeAllowedHere);
@@ -1968,6 +1987,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
     // fork issue #228: a foreign key that cannot be checked refuses the writes of its types
     schema.getForeignKeys().checkWritable(record);
+    // fork issue #1137: the relationships of a foreign key are created by writing the column
+    if (record instanceof MutableDocument document && document.getTypeName() != null)
+      ForeignKeyRelationships.checkDirectWrite(document.getType());
 
     // INVOKE EVENT CALLBACKS
     final boolean beforeListened = events.hasBeforeCreateListeners()
@@ -2070,6 +2092,13 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
           ((LocalDocumentType) doc.getType()).fireAfterCreate(record);
       } finally {
         resumeEdgeAppendAfterListeners(edgeAppendAfter);
+      }
+
+      // fork issue #1137: the relationships of the foreign keys follow the row, and a row is not committed without them
+      if (record instanceof MutableDocument) {
+        success = false;
+        ForeignKeyRelationships.rowWritten((DatabaseInternal) wrappedDatabaseInstance, record);
+        success = true;
       }
 
     } finally {
@@ -2354,6 +2383,10 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
     useCurrentTypeOf(record);
 
+    // fork issue #1137: the relationships of a foreign key are changed by changing the column
+    if (record instanceof Edge edge && record instanceof MutableDocument)
+      ForeignKeyRelationships.checkDirectWrite(edge.getType());
+
     // only the refresh of a materialized view or a continuous aggregate writes its backing type (issue #11020)
     schema.checkBackingTypeWrite(record.getIdentity().getBucketId(), "update a record of");
     // fork issue #228: a foreign key that cannot be checked refuses the writes of its types
@@ -2450,6 +2483,12 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
    */
   private boolean applyUpdate(final Record record, final boolean writeNow, final boolean discardRecordAfter,
       final boolean fireEvents) {
+    // fork issue #1137: an update without a transaction commits when it is written, and its relationships have to go with it
+    if (record instanceof Vertex && autoTransaction && !isTransactionActive() && schema.getForeignKeys().hasRelationships()) {
+      final boolean[] updated = new boolean[1];
+      wrappedDatabaseInstance.transaction(() -> updated[0] = applyUpdate(record, writeNow, discardRecordAfter, fireEvents));
+      return updated[0];
+    }
     deriveProperties(record, fireEvents);
 
     // Whether the update is an edge-list write only, read ONCE here, before either arm writes anything (issue #11024): the write-now
@@ -2550,6 +2589,10 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     stats.updateRecord.incrementAndGet();
     // THE IN-TRANSACTION BRANCH DEFERS THE WRITE TO COMMIT AND NEVER REACHES updateRecordNoLock()
     markModified();
+
+    // fork issue #1137: the relationships of the foreign keys follow the row, not a write of its edge lists
+    if (record instanceof MutableDocument && !structural && !headOnly)
+      ForeignKeyRelationships.rowWritten((DatabaseInternal) wrappedDatabaseInstance, record);
 
     // INVOKE EVENT CALLBACKS
     if (fireEvents) {
@@ -2875,6 +2918,13 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
             + keptBy.getName() + "'. Delete the vertices or the edges instead");
     }
 
+    // fork issue #1137: the relationships of a foreign key are deleted by changing the column, or with their vertex. The delete of a
+    // vertex is the one that skips an endpoint in both directions
+    final boolean ofDeletedVertex = skipEdgeEndpoint != null && skipEdgeDirection == null;
+    final boolean relationship = record instanceof Edge edge && ForeignKeyRelationships.isManaged(edge.getType());
+    if (relationship && !ofDeletedVertex)
+      ForeignKeyRelationships.checkDirectWrite(((Edge) record).getType());
+
     // AN EDGE RECORD THIS TRANSACTION ALREADY DELETED IS NOT DELETED A SECOND TIME (issue #12253). GraphEngine.deleteEdge ignores
     // the not-found of its physical delete, so the -1 folded below would drift the persisted record count behind count(*) and the
     // listeners and the index cleanup would run again. A vertex and a document already answer a second delete with their
@@ -2902,8 +2952,10 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     // never runs for it and THIS is the only place its DELETE_RECORD grant can be enforced. Its LightEdgeRID carries the
     // edge type's first bucket id, the file id the grant array is keyed on, and every bucket of a type carries the same
     // access array, so the first bucket answers for the type.
-    checkPermissionsOnFile(schema.getBucketById(record.getIdentity().getBucketId()).getFileId(),
-        SecurityDatabaseUser.ACCESS.DELETE_RECORD);
+    // A relationship of a foreign key goes with the row that holds the column, so the grants of the row are the ones asked
+    if (!relationship)
+      checkPermissionsOnFile(schema.getBucketById(record.getIdentity().getBucketId()).getFileId(),
+          SecurityDatabaseUser.ACCESS.DELETE_RECORD);
 
     // INVOKE EVENT CALLBACKS. This is the ONE place the delete listeners are dispatched from: every caller, the
     // asynchronous delete task included, reaches the listeners through here (issue #7003).
@@ -2987,7 +3039,12 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
       try {
         if (record instanceof Edge edge) {
-          if (!graphEngine.deleteEdge(edge, skipEdgeEndpoint, skipEdgeDirection))
+          // a relationship of a foreign key goes with its vertex whatever the grants on its type say (fork issue #1137)
+          final boolean deleted = relationship ?
+              ForeignKeyRelationships.asEngine((DatabaseInternal) wrappedDatabaseInstance,
+                  () -> graphEngine.deleteEdge(edge, skipEdgeEndpoint, skipEdgeDirection)) :
+              graphEngine.deleteEdge(edge, skipEdgeEndpoint, skipEdgeDirection);
+          if (!deleted)
             // THE EDGE RECORD WAS NOT THERE TO REMOVE (issue #13190): A HANDLE LOADED BY AN EARLIER TRANSACTION, OF AN EDGE A TRANSACTION
             // THAT COMMITTED SINCE DELETED. The same not-found a vertex or a document answers, and the one this transaction's own second
             // delete answers above (issue #12253), raised before the delete is counted or reported to the listeners. Normally refused
@@ -3056,6 +3113,10 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         failedInDelete(record, writesBefore, cleaned, ofVertex, e);
         throw e;
       }
+
+      // fork issue #1137: a key that the deleted row gave up can have another holder
+      ForeignKeyRelationships.noteCallerRow(record);
+      ForeignKeyRelationships.relink((DatabaseInternal) wrappedDatabaseInstance);
 
       success = true;
       stats.deleteRecord.incrementAndGet();

@@ -156,6 +156,7 @@ public class TransactionIndexContext {
   private       int                                                          recordUndoHolders;
   /** What the foreign keys have to check, see {@link #noteForeignKeys}. */
   private       ForeignKeyChecks                                             foreignKeyChecks;
+  private       Set<ForeignKeyRelationships.Relink>                          relinks;
   /** How many entries {@link #recordUndo} holds right now; -1 when nothing is journalled. */
   private       int                                                          recordUndoSize   = -1;
   /** Where the entries of the record being indexed right now begin: the ones before it belong to the statement (issue #10346). */
@@ -1247,12 +1248,26 @@ public class TransactionIndexContext {
     final ForeignKeys keys = database.getSchema().getEmbedded().getForeignKeys();
     if (keys.isEmpty())
       return;
-    for (final ForeignKeys.Role role : keys.rolesOf(typeIndex.getName()))
+    for (final ForeignKeys.Role role : keys.rolesOf(typeIndex.getName())) {
+      // fork issue #1137: a referenced row that takes or loses a key moves the relationships of the rows that hold it
+      if (role.referencedSide() && role.key().key().hasEdges() && !Arrays.asList(keysValues).contains(null)) {
+        if (relinks == null)
+          relinks = new LinkedHashSet<>();
+        relinks.add(new ForeignKeyRelationships.Relink(role.key().type(), role.key().key().name(), new ComparableKey(keysValues.clone())));
+      }
       if (role.referencedSide() == (operation == IndexKey.IndexKeyOperation.REMOVE)) {
         if (foreignKeyChecks == null)
           foreignKeyChecks = new ForeignKeyChecks(database, this);
         foreignKeyChecks.note(role.key(), role.referencedSide(), keysValues, rid);
       }
+    }
+  }
+
+  /** The key values whose relationships are to be brought in step, null for none; they are not asked for again. */
+  Set<ForeignKeyRelationships.Relink> takeRelinks() {
+    final Set<ForeignKeyRelationships.Relink> taken = relinks;
+    relinks = null;
+    return taken;
   }
 
   /** What the foreign keys have to check for this transaction, {@code null} when no change touched one. */
@@ -1471,6 +1486,7 @@ public class TransactionIndexContext {
   public void reset() {
     earlyUniqueCheck = false;
     foreignKeyChecks = null;
+    relinks = null;
     indexEntries.clear();
     unorderedEntries.clear();
     indexPerLane.clear();

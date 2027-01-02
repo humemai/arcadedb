@@ -21,6 +21,7 @@ package com.arcadedb.schema;
 import com.arcadedb.Constants;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.ForeignKeyRelationships;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
@@ -5473,6 +5474,8 @@ public class LocalSchema implements Schema {
     // (#9978). A view or an aggregate registered on this type after this check and before the lock below is taken would
     // otherwise be left naming a type the drop then removes - the shape #7672 fixed on dropProperty
     checkTypeHasNoDependants(typeName);
+    ForeignKeyRelationships.checkDroppable(this, getType(typeName));
+    final List<String> relationships = new ArrayList<>();
 
     recordFileChanges(() -> {
       // UNDER THE WRITE LOCK EVERY VIEW AND AGGREGATE REGISTRATION TAKES TOO, SO NOTHING CAN COME TO DEPEND ON THE TYPE
@@ -5509,6 +5512,9 @@ public class LocalSchema implements Schema {
         final List<IndexInternal> subIndexesOfTheDrop = new ArrayList<>();
         collectFilesOfTheDrop(type, filesOfTheDrop, indexFilesOfTheDrop, subIndexesOfTheDrop);
         executeDroppingFiles("drop the type '" + type.getName() + "'", filesOfTheDrop, indexFilesOfTheDrop, subIndexesOfTheDrop, () -> {
+          // fork issue #1137: the rows of a dropped table lose their relationships, while they can still be read and once nothing
+          // refuses the drop
+          relationships.addAll(ForeignKeyRelationships.beforeDrop(database, type));
           dropTypeInternal(type, typeName, canonicalTypeName);
           return null;
         });
@@ -5527,6 +5533,7 @@ public class LocalSchema implements Schema {
       MaterializedViewRefresher.refreshViewsAfterTypeDrop(this, viewsLosingRows, canonicalTypeName);
       return null;
     }, () -> -sizeOfType(typeName));
+    relationships.forEach(column -> ForeignKeyRelationships.dropUnused(database, column));
   }
 
   /**
@@ -11101,6 +11108,21 @@ public class LocalSchema implements Schema {
   }
 
   /**
+   * Called under the write lock once the relationships of the rows of {@code typeName} have been made (fork issue #1137): a
+   * transaction that wrote to a table of its keys in the meantime is refused as if the keys were added now.
+   */
+  public void foreignKeysMadeAnew(final String typeName) {
+    final ForeignKeys keys = getForeignKeys();
+    final long now;
+    synchronized (foreignKeysLock) {
+      now = keys.addedAnew(typeName, database.getTransactionManager()::foreignKeyAdded);
+    }
+    final TransactionContext tx = database.getTransactionIfExists();
+    if (tx != null && tx.isActive() && now != 0L)
+      tx.foreignKeysAdded(now);
+  }
+
+  /**
    * Refuses, with a conflict, the commit of a transaction that wrote to a table of a foreign key before another session added the key, or
    * changed what it says (fork issue #1017). The session that added it did not see those records, and the transaction noted nothing to
    * check for them. It can run again, under the key.
@@ -11109,8 +11131,6 @@ public class LocalSchema implements Schema {
    */
   public void refuseForeignKeysAddedSince(final TransactionContext tx, final long sequence) {
     final ForeignKeys keys = getForeignKeys();
-    if (keys.isEmpty())
-      return;
     final String type = keys.firstTypeWrittenBefore(sequence,
         (typeName, addedAt) -> !tx.hasAddedForeignKeys(addedAt) && wroteToTypeBefore(tx, typeName, addedAt));
     if (type != null)
