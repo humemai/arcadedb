@@ -25,6 +25,7 @@ import com.arcadedb.exception.SchemaException;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.ForeignKey;
 import com.arcadedb.schema.Schema;
 
@@ -212,7 +213,9 @@ public final class TablesSetAside {
             // a table that another one refers to was made whole: the link table cannot take its place again
             if (made != null && (database.countType(made.getName(), false) > 0 || database.getSchema().getTypes().stream()
                 .anyMatch(each -> each.getCustomValue(ForeignKey.CUSTOM_KEY) instanceof Object keys && ForeignKey.fromJson(keys.toString())
-                    .stream().anyMatch(key -> key.referencedType().equals(made.getName())))))
+                    .stream().anyMatch(key -> key.referencedType().equals(made.getName())))
+                || database.getSchema().getTypes().stream().anyMatch(each -> each instanceof EdgeType link
+                    && (made.getName().equals(EdgeEndpoints.sourceTable(link)) || made.getName().equals(EdgeEndpoints.targetTable(link))))))
               drop(database, hidden);
             else {
               // one that the stop left with nothing in it has no mark yet

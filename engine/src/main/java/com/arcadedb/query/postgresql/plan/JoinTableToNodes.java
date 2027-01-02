@@ -32,6 +32,7 @@ import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.Comments;
 import com.arcadedb.query.postgresql.catalog.DeclaredIndexes;
 import com.arcadedb.query.postgresql.catalog.EdgeEndpoints;
+import com.arcadedb.query.postgresql.catalog.Identifier;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Sequences;
 import com.arcadedb.query.postgresql.catalog.Table;
@@ -84,8 +85,7 @@ public final class JoinTableToNodes {
           constraints.add(add.constraint());
         else if (action instanceof AlterTableStatement.AddColumn add
             // a column that is there is not added, nor is its foreign key
-            && !(add.ifNotExists() && RelationalCatalog.of(database).findTable(CreateTablePlan.identifier(alter.table().getLast()))
-            .findColumn(CreateTablePlan.identifier(add.column().name())) != null))
+            && !(add.ifNotExists() && stays(database, alter, CreateTablePlan.identifier(add.column().name()))))
           constraints.addAll(add.column().constraints());
     }
     final List<Converted> converted = new ArrayList<>();
@@ -111,6 +111,13 @@ public final class JoinTableToNodes {
     return converted;
   }
 
+  /** Whether the altered table has the column when its columns are added, which is after those it drops are gone. */
+  private static boolean stays(final Database database, final AlterTableStatement alter, final Identifier column) {
+    return RelationalCatalog.of(database).findTable(CreateTablePlan.identifier(alter.table().getLast())).findColumn(column) != null
+        && alter.actions().stream().noneMatch(action -> action instanceof AlterTableStatement.DropColumn drop
+        && CreateTablePlan.identifier(drop.column()).equals(column));
+  }
+
   /** Gives the link tables their names back, the last one first. */
   public static void takeBack(final Database database, final List<Converted> converted) {
     StatementGuard.unstopped(() -> converted.reversed().forEach(each -> takeBack(database, each)));
@@ -133,9 +140,14 @@ public final class JoinTableToNodes {
     if (database.countType(type.getName(), false) > 0)
       return "it has rows: delete them, declare the foreign key, and insert them again";
     // a lightweight edge of the Java API is no record that the count sees
-    for (final Iterator<Record> ends = database.iterateType(EdgeEndpoints.sourceTable(type), true); ends.hasNext(); )
-      if (ends.next().asVertex().countEdges(Vertex.DIRECTION.OUT, type.getName()) > 0)
-        return "it has rows: delete them, declare the foreign key, and insert them again";
+    try {
+      for (final Iterator<Record> ends = database.iterateType(EdgeEndpoints.sourceTable(type), true); ends.hasNext(); )
+        if (ends.next().asVertex().countEdges(Vertex.DIRECTION.OUT, type.getName()) > 0)
+          return "it has rows: delete them, declare the foreign key, and insert them again";
+    } catch (final SecurityException e) {
+      // a role that may refer to the link table but not read the tables at its ends
+      return "that it is empty cannot be checked without read access to " + EdgeEndpoints.sourceTable(type);
+    }
     final Schema schema = database.getSchema();
     if (schema.getTriggersForType(type.getName()).length > 0 || Arrays.stream(schema.getMaterializedViews())
         .anyMatch(view -> view.getSourceTypeNames().contains(type.getName())))

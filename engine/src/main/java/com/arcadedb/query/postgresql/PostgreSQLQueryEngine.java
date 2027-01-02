@@ -1870,9 +1870,13 @@ public class PostgreSQLQueryEngine implements QueryEngine {
     final List<JoinTableToNodes.Converted> converted = JoinTableToNodes.convert(database, statement, told);
     if (database.isTransactionActive())
       for (final JoinTableToNodes.Converted each : converted) {
-        TablesSetAside.markAtCommit(database, ((DatabaseInternal) database).getTransaction(), each.hidden());
-        owed().add(new Change(() -> JoinTableToNodes.takeBack(database, each), () -> TablesSetAside.drop(database, each.hidden()),
+        final Owed owed = owed();
+        owed.add(new Change(() -> JoinTableToNodes.takeBack(database, each), () -> TablesSetAside.drop(database, each.hidden()),
             database.getSchema().getType(each.hidden()), false, false));
+        Owed outermost = owed;
+        while (outermost.outer != null)
+          outermost = outermost.outer;
+        TablesSetAside.markAtCommit(database, outermost.transaction, each.hidden());
       }
     return converted;
   }
