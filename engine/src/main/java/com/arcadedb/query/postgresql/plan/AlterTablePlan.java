@@ -2319,7 +2319,10 @@ public final class AlterTablePlan {
     final RelationalCatalog current = RelationalCatalog.of(database);
     final Table table = current.findTable(Identifier.quoted(typeName));
     switch (constraint.kind()) {
-    case PRIMARY_KEY, UNIQUE -> addKey(table, constraint);
+    case PRIMARY_KEY, UNIQUE -> {
+      addKey(table, constraint);
+      CreateTablePlan.noteJoinTableThatStays(table.name(), table.documentType(), notices);
+    }
     case CHECK -> addCheck(table, constraint);
     case FOREIGN_KEY -> addForeignKey(current, table, constraint);
     default -> throw new IllegalStateException("Not a constraint of a table: " + constraint.kind());

@@ -167,6 +167,34 @@ class JoinTableRelationshipTest extends TestHelper {
   }
 
   @Test
+  void aCascadeDoesNotTakeARowThatAJoinTableKeeps() {
+    ends();
+    pg("CREATE TABLE pet (id int PRIMARY KEY, owner int REFERENCES person ON DELETE CASCADE)");
+    pg("CREATE TABLE seen (pet_id int REFERENCES pet, city_id int REFERENCES city, PRIMARY KEY (pet_id, city_id))");
+    pg("INSERT INTO pet VALUES (5, 1)");
+    pg("INSERT INTO seen VALUES (5, 7)");
+    assertThatThrownBy(() -> pg("DELETE FROM person WHERE id = 1")).hasMessageContaining("seen");
+    assertThat(rows("SELECT pet_id, city_id FROM seen")).containsExactly("5,7");
+    pg("DELETE FROM seen");
+    pg("DELETE FROM person WHERE id = 1");
+    assertThat(rows("SELECT count(*) FROM pet")).containsExactly("0");
+  }
+
+  @Test
+  void anUpdateOfAnEndAndTheReferencedKeyAtOnceDoesNotDeleteWhatRefersToIt() {
+    ends();
+    pg("CREATE TABLE likes (id int PRIMARY KEY, person_id int NOT NULL REFERENCES person, city_id int NOT NULL REFERENCES city, "
+        + "UNIQUE (person_id, city_id))");
+    pg("CREATE TABLE remark (id int PRIMARY KEY, like_id int REFERENCES likes ON DELETE CASCADE ON UPDATE CASCADE)");
+    pg("INSERT INTO likes VALUES (1, 1, 7)");
+    pg("INSERT INTO remark VALUES (1, 1)");
+    assertThatThrownBy(() -> pg("UPDATE likes SET id = 2, city_id = 8")).hasMessageContaining("two statements");
+    pg("UPDATE likes SET city_id = 8");
+    pg("UPDATE likes SET id = 2");
+    assertThat(rows("SELECT like_id FROM remark")).containsExactly("2");
+  }
+
+  @Test
   void alterTableDoesNotChangeWhatATableIs() {
     ends();
     pg("CREATE TABLE t (a int NOT NULL, b int NOT NULL, PRIMARY KEY (a, b))");

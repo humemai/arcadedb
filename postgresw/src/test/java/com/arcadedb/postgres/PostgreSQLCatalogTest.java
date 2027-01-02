@@ -192,7 +192,8 @@ class PostgreSQLCatalogTest extends PostgresWireProtocolTestBase {
   void aTableWithNullableEndsIsCreatedWithANotice() throws Exception {
     try (final Connection connection = connect(LANGUAGE_OPTION); final Statement statement = connection.createStatement()) {
       statement.execute("CREATE TABLE pal (id int PRIMARY KEY)");
-      statement.execute("CREATE TABLE pals (source_id int REFERENCES pal, target_id int REFERENCES pal)");
+      statement.execute("CREATE TABLE pals (id int PRIMARY KEY, source_id int REFERENCES pal, target_id int REFERENCES pal, "
+          + "UNIQUE (source_id, target_id))");
       assertThat(statement.getWarnings().getMessage()).contains("is an ordinary table, not a link table");
     }
   }

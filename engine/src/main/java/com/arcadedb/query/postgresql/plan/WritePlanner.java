@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.plan;
 
+import com.arcadedb.schema.ForeignKey;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
@@ -1396,6 +1397,7 @@ public final class WritePlanner {
         properties.put(column.property(), value);
     }
     requireValues(table, properties::get);
+    requireKeysStay(db, table, old, properties);
     final NewEdge proposal = new NewEdge(null, null, properties);
     old.delete();
     checkEdgeKeys(db, table, ends[0], ends[1], proposal);
@@ -1403,6 +1405,23 @@ public final class WritePlanner {
       return createEdge(db, table, ends[0], ends[1], proposal);
     } catch (final DuplicatedKeyException e) {
       throw WriteErrors.translate(e, db);
+    }
+  }
+
+  /**
+   * A moved link is deleted and inserted again. With its key unchanged, a foreign key finds the new one; with another key it would
+   * see a delete and run {@code ON DELETE} where {@code ON UPDATE} is meant (fork issue #1138).
+   */
+  private static void requireKeysStay(final Database db, final Table table, final Edge old, final Map<String, Object> properties) {
+    for (final DocumentType type : db.getSchema().getTypes()) {
+      final Object declared = type.getCustomValue(ForeignKey.CUSTOM_KEY);
+      if (declared == null)
+        continue;
+      for (final ForeignKey key : ForeignKey.fromJson(declared.toString()))
+        if (old.getType().instanceOf(key.referencedType()) && key.referencedColumns().stream()
+            .anyMatch(column -> !Objects.equals(old.get(column), properties.get(column))))
+          throw new PostgreSQLFeatureNotSupportedException("UPDATE of a key column of an end and of a referenced key of the link"
+              + " table " + table.name() + " in one statement is not supported by the postgresql language. Hint: Write two statements");
     }
   }
 

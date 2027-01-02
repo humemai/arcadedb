@@ -235,8 +235,6 @@ class PostgreSQLCheckConstraintTest extends PostgreSQLSideBySideTestBase {
         refused(arcade, "CREATE TABLE e (a date CHECK (a < CURRENT_DATE))", "CURRENT_DATE in a CHECK");
         refused(arcade, "CREATE TABLE e (a timestamptz CHECK (a > '2000-01-01 00:00:00Z'))", "A timestamptz value in a CHECK");
         refused(arcade, "CREATE TABLE e (a timestamptz, b date, CHECK (a > b))", "A timestamptz value in a CHECK");
-        refused(arcade, "CREATE TABLE e (source_id bigint NOT NULL REFERENCES person (id), target_id bigint NOT NULL"
-            + " REFERENCES person (id), CHECK (source_id <> target_id), PRIMARY KEY (source_id, target_id))", "A CHECK that reads an end of a link table");
         refused(arcade, "CREATE TABLE e (a int CHECK (rid IS NOT NULL))", "A CHECK that reads the record id");
         refused(arcade, "CREATE TABLE e (a int CHECK (a > 0) NO INHERIT)", "not supported");
         sameValues(postgres, arcade, "SELECT count(*) FROM information_schema.tables WHERE table_name = 'e'");

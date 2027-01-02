@@ -319,7 +319,8 @@ public final class CreateTablePlan {
     final List<String> joined = joinColumns(columns, primary, distinctKeys(keys, primary), foreignKeys);
     final String refusal = joined.isEmpty() ? null : linkRefusal(table, columns, joined, foreignKeys, written, indexes);
     // an end that refers to a record id is no ordinary foreign key, so that form stays a link table, and is refused
-    final boolean linkTable = !joined.isEmpty() && (refusal == null || refersToRecordId(joined, foreignKeys));
+    final boolean linkTable = !joined.isEmpty() && joined.stream().noneMatch(CreateTablePlan::isRecordIdName)
+        && (refusal == null || refersToRecordId(joined, foreignKeys));
     final List<String> ends = linkTable ? joined : List.of();
     final List<ForeignKey> endKeys = foreignKeys.stream()
         .filter(key -> key.columns().size() == 1 && ends.contains(key.columns().get(0))).toList();
@@ -406,6 +407,10 @@ public final class CreateTablePlan {
     return unique.stream().map(Key::columns).filter(key -> sameColumns(key, List.copyOf(ends))).findFirst().orElse(List.of());
   }
 
+  private static boolean isRecordIdName(final String column) {
+    return Column.ID.equalsIgnoreCase(column) || Column.RID.equals(column);
+  }
+
   /** Why a join table is no link table, by the rules of the ends of one, or {@code null} when it is one. */
   private String linkRefusal(final String table, final Map<String, Spec> columns, final List<String> joined,
       final List<ForeignKey> foreignKeys, final List<CreateTableStatement.Constraint> written,
@@ -415,7 +420,7 @@ public final class CreateTablePlan {
       return String.join(" and ", nullable) + (nullable.size() == 1 ? " is" : " are") + " nullable, so declare "
           + (nullable.size() == 1 ? "it" : "them") + " NOT NULL";
     // the record id takes these names where no property has them
-    if (joined.stream().anyMatch(end -> Column.ID.equalsIgnoreCase(end) || Column.RID.equals(end)))
+    if (joined.stream().anyMatch(CreateTablePlan::isRecordIdName))
       return "a column of an end of a link table cannot be named id or rid";
     if (foreignKeys.stream().anyMatch(key -> key.reference().table().getLast().value().equals(table)))
       return "a foreign key refers to the table itself";
@@ -624,7 +629,7 @@ public final class CreateTablePlan {
     if (keys.size() != 2 || keys.stream().anyMatch(key -> key.columns().size() != 1 || key.referencedType().equals(type.getName())))
       return;
     final List<String> ends = keys.stream().map(key -> key.columns().getFirst()).distinct().toList();
-    if (ends.size() == 2 && type.getAllIndexes(false).stream()
+    if (ends.size() == 2 && TableDefinition.of(type).primaryKey() != null && type.getAllIndexes(false).stream()
         .anyMatch(index -> index.isUnique() && sameColumns(index.getPropertyNames(), ends)))
       notices.add("table \"" + table + "\" stays an ordinary table, so openCypher does not see it as a relationship: declare its"
           + " primary key, unique key and both foreign keys in CREATE TABLE to make it one");

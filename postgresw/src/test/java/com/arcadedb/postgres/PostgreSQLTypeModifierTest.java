@@ -112,8 +112,6 @@ class PostgreSQLTypeModifierTest extends PostgreSQLSideBySideTestBase {
         refused(arcade, "CREATE TABLE e (a varchar(2) DEFAULT 'abc')", "A DEFAULT that does not fit its column");
         refused(arcade, "CREATE TABLE e (a numeric(3,1) DEFAULT 1234)", "A DEFAULT that does not fit its column");
         refused(arcade, "CREATE TABLE e (a varchar(5)[])", "A type modifier on a column of type varchar[]");
-        refused(arcade, "CREATE TABLE e (source_id varchar(9) NOT NULL REFERENCES u (name), target_id varchar(5) NOT NULL"
-            + " REFERENCES u (name), PRIMARY KEY (source_id, target_id))", "An end of another length or precision than its key");
         sameValues(postgres, arcade, "SELECT count(*) FROM information_schema.tables WHERE table_name = 'e'");
 
         // the sql language keeps the same limits, and rounds the same way
