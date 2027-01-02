@@ -117,7 +117,7 @@ public final class VectorForms {
   /**
    * The numbers of a blob, as the type that {@link #typeOf(byte[])} gives reads them.
    *
-   * @throws IllegalArgumentException when the blob is not a vector
+   * @throws IllegalArgumentException when the blob is not a vector, or has more numbers than a Java array holds
    */
   public static float[] decode(final byte[] blob) {
     final Type type = typeOf(blob);
@@ -149,7 +149,7 @@ public final class VectorForms {
       return result;
     }
     case BIT: {
-      final float[] result = new float[payload * 8];
+      final float[] result = new float[count(payload, 8)];
       for (int i = 0; i < result.length; i++)
         result[i] = code(blob, i, 1);
       return result;
@@ -157,6 +157,14 @@ public final class VectorForms {
     default:
       return decodeRangeCoded(blob, payload, type == Type.SQ8 ? 8 : type == Type.SQ4 ? 4 : 2);
     }
+  }
+
+  /** The count of numbers of {@code bytes} bytes of codes, refused where it does not fit in an array. */
+  private static int count(final int bytes, final int perByte) {
+    final long count = (long) bytes * perByte;
+    if (count > Integer.MAX_VALUE - 8)
+      throw new IllegalArgumentException("Too many numbers for a Java array: " + count);
+    return (int) count;
   }
 
   private static ByteBuffer littleEndian(final byte[] bytes) {
@@ -333,16 +341,17 @@ public final class VectorForms {
 
     final int top = (1 << width) - 1;
     final boolean close = isClose(low, high, top);
-    final int count = codeBytes * (8 / width);
     boolean hasBottom = false;
     boolean hasTop = false;
-    for (int i = 0; i < count; i++) {
-      final int code = code(blob, i, width);
-      hasBottom |= code == 0;
-      hasTop |= code == top;
-      if (close && codeOf(numberOf(code, low, high, top), low, high, top) != code)
-        return false;
-    }
+    // byte by byte: the count of codes of a very large blob does not fit in an int
+    for (int i = 0; i < codeBytes; i++)
+      for (int shift = 0; shift < 8; shift += width) {
+        final int code = (blob[i] >>> shift) & top;
+        hasBottom |= code == 0;
+        hasTop |= code == top;
+        if (close && codeOf(numberOf(code, low, high, top), low, high, top) != code)
+          return false;
+      }
     return hasBottom && hasTop;
   }
 
@@ -352,7 +361,7 @@ public final class VectorForms {
     final float low = buffer.getFloat(codeBytes);
     final float high = buffer.getFloat(codeBytes + 4);
     final int top = (1 << width) - 1;
-    final float[] numbers = new float[codeBytes * (8 / width)];
+    final float[] numbers = new float[count(codeBytes, 8 / width)];
     for (int i = 0; i < numbers.length; i++)
       numbers[i] = numberOf(code(blob, i, width), low, high, top);
     return numbers;

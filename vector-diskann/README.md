@@ -112,4 +112,4 @@ On x86-64 the library is compiled for every processor and picks AVX2 or AVX-512 
 
 ## Stored vector formats
 
-`com.arcadedb.index.vector.VectorForms` writes and reads the blobs of HumemDB's vector columns (`float32`, `float16`, `int8`, `uint8`, `bit`, `sq8`, `sq4`, `sq2`), byte for byte, and makes bits as pgvector's `binary_quantize` does. It is a codec only: no property type, SQL function, schema, or index uses it. Its test, `VectorFormsTest`, needs no native library; `build.sh` runs it with `TEST=com.arcadedb.index.vector.VectorFormsTest`.
+`com.arcadedb.index.vector.VectorForms` writes and reads the blobs of HumemDB's vector columns (`float32`, `float16`, `int8`, `uint8`, `bit`, `sq8`, `sq4`, `sq2`), byte for byte, and makes bits as pgvector's `binary_quantize` does. It is a codec only: no property type, SQL function, schema, or index uses it. Its test, `VectorFormsTest`, needs no native library; `build.sh <out dir> test` runs it after the index tests, and `TEST=com.arcadedb.index.vector.VectorFormsTest` runs it alone.

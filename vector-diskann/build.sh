@@ -53,4 +53,4 @@ rm -rf -- "$O/test"; mkdir -p "$O/test/classes" "$O/test/tmp"
 cp -r "$M/src/test/resources/." "$O/test/classes/"
 # the limit ends a hang that the test's own cannot interrupt, so that it frees its slot
 (cd "$O/test" && timeout -k 10 900 "$J/java" -Xmx1g -ea -Djava.io.tmpdir="$O/test/tmp" --enable-native-access=ALL-UNNAMED --add-modules jdk.incubator.vector "${library[@]}" \
-    -cp "$O/arcadedb-vector-diskann.jar:$O/arcadedb-engine.jar:$O/test/classes:$CP" Run "${TEST:-com.arcadedb.index.vector.diskann.DiskAnnIndexTest}")
+    -cp "$O/arcadedb-vector-diskann.jar:$O/arcadedb-engine.jar:$O/test/classes:$CP" Run ${TEST:-com.arcadedb.index.vector.diskann.DiskAnnIndexTest com.arcadedb.index.vector.VectorFormsTest})
