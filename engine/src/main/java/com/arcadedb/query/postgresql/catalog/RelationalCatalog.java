@@ -417,7 +417,8 @@ public final class RelationalCatalog {
     for (final Column column : table.columns())
       if (column.onlyIn() != null && Collections.disjoint(column.onlyIn(), readable))
         shown = shown.withoutColumn(column.name());
-    return shown;
+    // a record id that was left out of * for the sake of another column is in it when no other is left
+    return shown != table && shown.columns().stream().allMatch(Column::isHidden) ? shown.withShownColumns() : shown;
   }
 
   /**

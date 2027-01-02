@@ -86,6 +86,9 @@ public final class UndeclaredColumns {
   private static final String FROM       = "from";
   private static final String TO         = "to";
 
+  /** Runs after each record that is read, for the tests: no record listener fires for this read. */
+  public static volatile Runnable testHookPerRecord;
+
   private static final long TEXTS     = kinds(BinaryTypes.TYPE_STRING, BinaryTypes.TYPE_COMPRESSED_STRING);
   private static final long INT2S     = kinds(BinaryTypes.TYPE_BYTE, BinaryTypes.TYPE_SHORT);
   private static final long INT4S     = INT2S | kinds(BinaryTypes.TYPE_INT);
@@ -175,7 +178,6 @@ public final class UndeclaredColumns {
   private static Read read(final DatabaseInternal database, final List<DocumentType> types, final boolean again) {
     if (types.isEmpty())
       return new Read(Map.of(), List.of(), false);
-    final SecurityDatabaseUser caller = SecurityHelper.currentUser((Database) database);
     return asEngine(database, () -> {
       final List<Views> views = Views.all(database);
       // asked of every type before the first list is saved
@@ -206,7 +208,7 @@ public final class UndeclaredColumns {
             addBuckets(before, FROM, from);
             addBuckets(before, TO, to);
           }
-          final boolean records = readAsCaller(database, caller, (LocalDocumentType) type, columns, from, to);
+          final boolean records = readRecords(database, (LocalDocumentType) type, columns, from, to);
           keepViewedId(views, type, before, columns);
 
           if (recordIds.get(type))
@@ -243,28 +245,6 @@ public final class UndeclaredColumns {
   }
 
   /**
-   * {@link #readRecords} of a type that the caller may read is a read of theirs: their read triggers and record listeners run as
-   * for any other. The list is for every user, so the records of any other type are read too, but no read event fires for them.
-   */
-  private static boolean readAsCaller(final DatabaseInternal database, final SecurityDatabaseUser caller,
-      final LocalDocumentType type, final Map<String, Long> columns, final Set<Integer> from, final Set<Integer> to) {
-    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContext(database.getDatabasePath());
-    final SecurityDatabaseUser engine = context.getCurrentUser();
-    final boolean silent = context.isFiringReadEvents();
-    context.setCurrentUser(caller);
-    try {
-      if (!SecurityHelper.canReadTable(database, type, false)) {
-        context.setCurrentUser(null);
-        context.setFiringReadEvents(true);
-      }
-      return readRecords(database, type, columns, from, to);
-    } finally {
-      context.setCurrentUser(engine);
-      context.setFiringReadEvents(silent);
-    }
-  }
-
-  /**
    * Adds the names that the records of the type hold and it does not declare, and for edges the types of their ends; true when it
    * has a record.
    */
@@ -276,6 +256,9 @@ public final class UndeclaredColumns {
       guard.tick();
       final Document record = iterator.next().asDocument(true);
       records = true;
+      final Runnable hook = testHookPerRecord;
+      if (hook != null)
+        hook.run();
       if (record instanceof Edge edge) {
         from.add(bucketAt(edge.getOut()));
         to.add(bucketAt(edge.getIn()));
@@ -420,15 +403,22 @@ public final class UndeclaredColumns {
         column.accept(name, columns.getLong(name));
   }
 
-  /** The columns of a table are the same for every user, whatever the one who asks may read or change. */
+  /**
+   * The columns of a table are the same for every user, whatever the one who asks may read or change. So no user is bound, and
+   * as this is no read of anybody's, no read trigger or record listener fires: one would run without a user, and what it hides
+   * from a user would be missing from the list of every user.
+   */
   private static <T> T asEngine(final DatabaseInternal database, final Supplier<T> work) {
     final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContext(database.getDatabasePath());
     final SecurityDatabaseUser user = context.getCurrentUser();
+    final boolean silent = context.isFiringReadEvents();
     context.setCurrentUser(null);
+    context.setFiringReadEvents(true);
     try {
       return work.get();
     } finally {
       context.setCurrentUser(user);
+      context.setFiringReadEvents(silent);
     }
   }
 
@@ -469,8 +459,8 @@ public final class UndeclaredColumns {
    * An undeclared property of a table.
    *
    * @param kinds  the kinds of value under it
-   * @param onlyIn the supertypes and subtypes whose records alone have it, for a user who may read none of them not to be told
-   *               of it; {@code null} when the type of the table has it
+   * @param onlyIn the supertypes and subtypes whose records alone have it, and the subtypes that declare it, for a user who may
+   *               read none of them not to be told of it; {@code null} when the type of the table has it
    */
   record Inferred(long kinds, Set<String> onlyIn) {
   }
@@ -502,8 +492,13 @@ public final class UndeclaredColumns {
       // the rows of a subtype that declares the property hold values of its type, which its list does not say
       for (final DocumentType subType : below) {
         final Property property = subType.getPolymorphicPropertyIfExists(name);
-        if (property != null)
+        if (property != null) {
           all |= bit(property.getType().getBinaryType());
+          // and who may read those rows is told of the column: a declared property is not in the list of its type
+          final Set<String> others = othersOf.get(name);
+          if (others != null)
+            others.add(subType.getName());
+        }
       }
       columns.put(name, new Inferred(all, own.contains(name) ? null : othersOf.get(name)));
     });

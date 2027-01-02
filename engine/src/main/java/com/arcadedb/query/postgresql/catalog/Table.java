@@ -306,6 +306,12 @@ public final class Table {
         uniqueKeys, foreignKeys, superTables, subTables, edgeStorage, sourceTable, targetTable, walkFromTables, ends, referencedByKey, ridListedByInference);
   }
 
+  /** This table with no column left out of {@code *}. */
+  Table withShownColumns() {
+    return new Table(name, kind, documentType, columns.stream().map(Column::show).toList(), primaryKey, uniqueKeys, foreignKeys,
+        superTables, subTables, edgeStorage, sourceTable, targetTable, walkFromTables, ends, referencedByKey, ridListedByInference);
+  }
+
   /** This table without its primary key, which a grouping query may rely on to read the other columns (fork issue #555). */
   Table withoutPrimaryKey() {
     return new Table(name, kind, documentType, columns, null, uniqueKeys, foreignKeys, superTables, subTables, edgeStorage,
