@@ -20,6 +20,7 @@ package com.arcadedb.query.postgresql.plan.join;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
+import com.arcadedb.engine.PageManager;
 import com.arcadedb.query.postgresql.plan.PostgreSQLResultSet;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
@@ -32,7 +33,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * The rows that one lookup returns count in the choice between an index nested loop and a hash join (fork issue #1095): 100
  * suppliers with 25 different numbers, and 6000 lines of which each of 20 numbers of a supplier has 300, and each of 2000 parts
- * has 3.
+ * has 3. In a table that the page cache cannot hold, the lookups count against the pages of the table (fork issue #1132).
  */
 class JoinRowsPerKeyTest extends TestHelper {
   private static final int SUPPLIERS = 100;
@@ -52,6 +53,7 @@ class JoinRowsPerKeyTest extends TestHelper {
     line.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "supp");
     line.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "part");
     line.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "mode", "lid");
+    line.createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, "lid");
 
     database.transaction(() -> {
       for (int i = 0; i < SUPPLIERS; i++)
@@ -125,6 +127,31 @@ class JoinRowsPerKeyTest extends TestHelper {
     } finally {
       database.getConfiguration().setValue(GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT,
           GlobalConfiguration.POSTGRESQL_TEMPORARY_FILE_LIMIT.getDefValue());
+    }
+  }
+
+  @Test
+  void moreRandomRowsThanPagesAreScannedWhenTheCacheCannotHoldTheTable() {
+    // 100 suppliers with 3 lines each: too few rows of one key to count, but 300 records at random in the few pages of the lines
+    final String sql = "SELECT count(*) FROM supplier s JOIN line l ON l.part = s.sid";
+    final String oneSupplier = sql + " WHERE s.no = 7";
+    final String unique = "SELECT count(*) FROM supplier s JOIN line l ON l.lid = s.no";
+    final String derived = "SELECT count(*) FROM (SELECT sid FROM supplier) s JOIN line l ON l.part = s.sid";
+
+    // the page manager reads its size when the first database opens
+    GlobalConfiguration.MAX_PAGE_RAM.setValue(0L);
+    try {
+      reopenDatabase();
+      assertThat(PageManager.INSTANCE.getStats().maxRAM).isZero();
+      assertThat(plan(sql)).contains("HASH JOIN INNER").doesNotContain("INDEX NESTED LOOP");
+      assertThat(count(sql)).isEqualTo(SUPPLIERS * 3);
+      // 3 records are fewer than the pages, one row of a unique key is not counted, and the rows of a derived table may be few
+      assertThat(plan(oneSupplier)).contains("INDEX NESTED LOOP INNER");
+      assertThat(plan(unique)).contains("INDEX NESTED LOOP INNER");
+      assertThat(plan(derived)).contains("INDEX NESTED LOOP INNER");
+    } finally {
+      GlobalConfiguration.MAX_PAGE_RAM.reset();
+      reopenDatabase();
     }
   }
 

@@ -527,6 +527,11 @@ public final class TableSource implements RelationSource {
         rowsRead, scans, later, condition, series);
   }
 
+  /** Whether the values of a subquery may give a lookup of few rows when the table is read, see {@link #withLater}. */
+  public boolean hasLaterLookup() {
+    return later != null;
+  }
+
   /** What is read: this source, or the lookup that the values of a subquery gave, for the same columns and with the same condition. */
   private TableSource decided() {
     final TableSource lookup = later == null ? null : later.get();
@@ -1657,6 +1662,18 @@ public final class TableSource implements RelationSource {
   /** Whether the statement may write temporary files for this database. */
   public boolean canWriteTemporaryFiles() {
     return new TemporaryFiles(database).enabled();
+  }
+
+  /** The pages of the table when the page cache cannot hold them all, 0 when it can. */
+  public long pagesOverPageCache() {
+    long pages = 0;
+    long bytes = 0;
+    for (final Bucket bucket : table.documentType().getBuckets(!only))
+      if (bucket instanceof LocalBucket stored) {
+        pages += stored.getTotalPages();
+        bytes += (long) stored.getTotalPages() * stored.getPageSize();
+      }
+    return bytes > PageManager.INSTANCE.getStats().maxRAM ? pages : 0;
   }
 
   /** The keys of the sample of {@link #sampledRowsPerKey}. */
