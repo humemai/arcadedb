@@ -361,6 +361,19 @@ class JoinTableRelationshipTest extends TestHelper {
     assertThat(database.getSchema().existsType(hidden)).isTrue();
   }
 
+  /** A sequence that the referred column owns stays that column's, also when the join table is dropped. */
+  @Test
+  void aConvertedJoinTableDoesNotOwnTheSequenceOfTheKeyItRefersTo() {
+    ends();
+    pg("CREATE SEQUENCE numbers");
+    pg("ALTER SEQUENCE numbers OWNED BY person.id");
+    pg(LIKES);
+    pg("CREATE TABLE remark (id int PRIMARY KEY, like_id int REFERENCES likes)");
+    assertThat(database.getSchema().getType("likes")).isInstanceOf(VertexType.class);
+    database.command("postgresql", "DROP TABLE remark, likes").close();
+    assertThat(rows("SELECT nextval('numbers')")).containsExactly("1");
+  }
+
   @Test
   void aColumnThatIsThereAddsNoForeignKey() {
     ends();

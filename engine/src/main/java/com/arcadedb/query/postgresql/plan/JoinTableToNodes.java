@@ -290,6 +290,8 @@ public final class JoinTableToNodes {
     final Map<String, Object> custom = new LinkedHashMap<>(referenced.custom());
     custom.remove(Comments.KEY);
     custom.remove(Sequences.IDENTITY_NAME_KEY);
+    // nor the sequence it owns, which a drop of this table would take with it
+    custom.remove(Sequences.OWNED_KEY);
     // a text column takes any length of a varchar key
     final boolean text = definition.textColumns().contains(key.columns().getFirst());
     if (text)
