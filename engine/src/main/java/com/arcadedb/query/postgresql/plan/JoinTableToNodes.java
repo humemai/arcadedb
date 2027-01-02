@@ -19,8 +19,10 @@
 package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Record;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
@@ -68,6 +70,9 @@ public final class JoinTableToNodes {
   /** The link table set aside, and the name it had. */
   public record Converted(String hidden, String name) {
   }
+
+  /** Runs between the check that a link table is empty and its rename. */
+  static volatile Runnable beforeRenameForTesting;
 
   private JoinTableToNodes() {
   }
@@ -155,19 +160,9 @@ public final class JoinTableToNodes {
     if (type.getCustomValue(EdgeEndpoints.END_COLUMNS_KEY) == null || TableDefinition.of(type) == null
         || !type.getSuperTypes().isEmpty() || !type.getSubTypes().isEmpty())
       return "CREATE TABLE did not make it as it is";
-    if (database.countType(type.getName(), false) > 0)
-      return "it has rows: delete them, declare the foreign key, and insert them again";
-    // a lightweight edge of the Java API is no record that the count sees, and starts at a vertex of any table
-    for (final DocumentType each : database.getSchema().getTypes())
-      if (each instanceof VertexType)
-        try {
-          for (final Iterator<Record> ends = database.iterateType(each.getName(), false); ends.hasNext(); )
-            if (ends.next().asVertex().countEdges(Vertex.DIRECTION.OUT, type.getName()) > 0)
-              return "it has rows: delete them, declare the foreign key, and insert them again";
-        } catch (final SecurityException e) {
-          // a role that may refer to the link table but not read every table of nodes
-          return "that it is empty cannot be checked without read access to " + each.getName();
-        }
+    final String rows = rows(database, type);
+    if (rows != null)
+      return rows;
     final Schema schema = database.getSchema();
     if (schema.getTriggersForType(type.getName()).length > 0 || Arrays.stream(schema.getMaterializedViews())
         .anyMatch(view -> view.getSourceTypeNames().contains(type.getName())))
@@ -183,6 +178,58 @@ public final class JoinTableToNodes {
           || !index.getName().equals(type.getName() + "[" + String.join(",", index.getPropertyNames()) + "]"))
         return "it has the index " + index.getName() + ", which cannot be moved: drop it and create it again afterwards";
     return null;
+  }
+
+  /** Why the link table is not known to be empty, {@code null} when it is. */
+  private static String rows(final Database database, final EdgeType type) {
+    if (database.countType(type.getName(), false) > 0)
+      return "it has rows: delete them, declare the foreign key, and insert them again";
+    // a lightweight edge of the Java API is no record that the count sees, and starts at a vertex of any table
+    for (final DocumentType each : database.getSchema().getTypes())
+      if (each instanceof VertexType)
+        try {
+          for (final Iterator<Record> ends = database.iterateType(each.getName(), false); ends.hasNext(); )
+            if (ends.next().asVertex().countEdges(Vertex.DIRECTION.OUT, type.getName()) > 0)
+              return "it has rows: delete them, declare the foreign key, and insert them again";
+        } catch (final SecurityException e) {
+          // a role that may refer to the link table but not read every table of nodes
+          return "that it is empty cannot be checked without read access to " + each.getName();
+        }
+    return null;
+  }
+
+  /**
+   * What is committed to the link table, as {@link #rows} says it. A transaction that reads the same twice does not see what
+   * another session committed since it first read, so a new one looks too.
+   */
+  private static String rowsByNow(final Database database, final EdgeType type) {
+    final String own = rows(database, type);
+    if (own != null || !database.isTransactionActive())
+      return own;
+    database.begin(Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
+    try {
+      return rows(database, type);
+    } finally {
+      database.rollback();
+    }
+  }
+
+  /**
+   * Waits for the commits under way, and refuses the later commit of every transaction that has begun by now and writes
+   * records: it may have written the table whose name another one takes. The transactions of this thread go on, but for an outer
+   * one that has writes, which the check of the emptiness did not see.
+   */
+  private static void refuseEarlierWriters(final Database database) {
+    final DatabaseInternal internal = (DatabaseInternal) database;
+    internal.executeInWriteLock(() -> {
+      final long replacement = internal.getTransactionManager().countTypeReplacement();
+      final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
+      if (context != null)
+        for (final TransactionContext transaction : context.transactions)
+          if (transaction == context.getLastTransaction() || !transaction.writesBuckets())
+            transaction.acceptTypeReplacement(replacement);
+      return null;
+    });
   }
 
   private static Converted convert(final Database database, final EdgeType type, final List<String> notices) {
@@ -226,6 +273,10 @@ public final class JoinTableToNodes {
         definition.primaryKey(), definition.uniqueKeys(), definition.defaults(), Map.of(), definition.timestamptzColumns(),
         definition.identity(), definition.uuidColumns(), definition.jsonColumns()).toJson());
 
+    final Runnable beforeRename = beforeRenameForTesting;
+    if (beforeRename != null)
+      beforeRename.run();
+
     final String hidden;
     try {
       hidden = TablesSetAside.setAsideToConvert(database, type);
@@ -239,6 +290,14 @@ public final class JoinTableToNodes {
     final Converted converted = new Converted(hidden, name);
     boolean made = false;
     try {
+      // The emptiness check and the rename are not one step against writes (fork issue #1149): from here on no transaction that
+      // could have written the link table under its name commits, so a second look sees all that it will ever have
+      refuseEarlierWriters(database);
+      if (rowsByNow(database, type) != null) {
+        TablesSetAside.putBack(database, hidden, name);
+        made = true;
+        return null;
+      }
       final DocumentType vertex = database.getSchema().buildVertexType().withName(name).create();
       // first: a server that stops from here on finds which link table this one was made from
       vertex.setCustomValue(TablesSetAside.MADE_FROM_KEY, hidden);
