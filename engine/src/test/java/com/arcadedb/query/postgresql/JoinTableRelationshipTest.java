@@ -170,7 +170,7 @@ class JoinTableRelationshipTest extends TestHelper {
     assertThat(notices("CREATE TABLE remark (id int PRIMARY KEY, like_id int REFERENCES likes ON DELETE CASCADE)"))
         .anySatisfy(notice -> assertThat(notice).contains("\"likes\" is an ordinary table now"));
     assertThat(database.getSchema().getType("likes")).isInstanceOf(VertexType.class);
-    assertThat(database.getSchema().getTypes()).noneMatch(type -> type.getName().startsWith("_postgresql_dropped_"));
+    assertNothingSetAside();
 
     pg("INSERT INTO likes (person_id, city_id) VALUES (1, 7)");
     assertThat(rows("SELECT * FROM likes")).containsExactly("1,1,7,yes");
@@ -247,7 +247,7 @@ class JoinTableRelationshipTest extends TestHelper {
     database.command("postgresql", "INSERT INTO likes (person_id, city_id) VALUES (1, 7)").close();
     database.commit();
     assertThat(database.getSchema().getType("likes")).isInstanceOf(VertexType.class);
-    assertThat(database.getSchema().getTypes()).noneMatch(type -> type.getName().startsWith("_postgresql_dropped_"));
+    assertNothingSetAside();
     assertThat(rows("SELECT person_id, city_id FROM likes")).containsExactly("1,7");
   }
 
@@ -259,7 +259,7 @@ class JoinTableRelationshipTest extends TestHelper {
         "CREATE TABLE remark (like_id int REFERENCES likes, x int REFERENCES nothing)")).hasMessageContaining("nothing");
     assertThat(database.getSchema().existsType("remark")).isFalse();
     assertThat(database.getSchema().getType("likes")).isInstanceOf(EdgeType.class);
-    assertThat(database.getSchema().getTypes()).noneMatch(type -> type.getName().startsWith("_postgresql_dropped_"));
+    assertNothingSetAside();
     pg("INSERT INTO likes (person_id, city_id) VALUES (1, 7)");
     assertThat(rows("SELECT * FROM likes")).containsExactly("1,1,7,yes");
   }
@@ -275,9 +275,47 @@ class JoinTableRelationshipTest extends TestHelper {
       database.getSchema().createVertexType("likes");
     reopenDatabase();
     assertThat(database.getSchema().getType("likes")).isInstanceOf(EdgeType.class);
-    assertThat(database.getSchema().getTypes()).noneMatch(type -> type.getName().startsWith("_postgresql_dropped_"));
+    assertNothingSetAside();
     pg("INSERT INTO likes (person_id, city_id) VALUES (1, 7)");
     assertThat(rows("SELECT * FROM likes")).containsExactly("1,1,7,yes");
+  }
+
+  /** What is on the type and would not follow it keeps the join table a relationship. */
+  @Test
+  void aJoinTableThatSomethingElseIsOnStaysARelationship() {
+    ends();
+    pg(LIKES);
+    database.transaction(() -> {
+      final var from = database.query("sql", "SELECT FROM person WHERE id = 1").next().getVertex().orElseThrow();
+      final var to = database.query("sql", "SELECT FROM city WHERE id = 7").next().getVertex().orElseThrow();
+      from.newLightEdge("likes", to);
+    });
+    pg("CREATE TABLE remark (id int PRIMARY KEY, like_id int REFERENCES likes)");
+    assertThat(database.getSchema().getType("likes")).isInstanceOf(EdgeType.class);
+  }
+
+  @Test
+  void aColumnThatIsThereAddsNoForeignKey() {
+    ends();
+    pg(LIKES);
+    pg("CREATE TABLE remark (id int PRIMARY KEY, like_id int)");
+    pg("ALTER TABLE remark ADD COLUMN IF NOT EXISTS like_id int REFERENCES likes");
+    assertThat(database.getSchema().getType("likes")).isInstanceOf(EdgeType.class);
+  }
+
+  /** A stop after the reference was declared keeps the table of nodes, which is whole. */
+  @Test
+  void aStopAfterTheReferenceWasDeclaredKeepsTheOrdinaryTable() {
+    ends();
+    pg(LIKES);
+    database.begin();
+    database.command("postgresql", "CREATE TABLE remark (id int PRIMARY KEY, like_id int REFERENCES likes)").close();
+    database.rollback();
+    assertThat(database.getSchema().getType("likes")).isInstanceOf(EdgeType.class);
+    pg("CREATE TABLE remark (id int PRIMARY KEY, like_id int REFERENCES likes)");
+    reopenDatabase();
+    assertThat(database.getSchema().getType("likes")).isInstanceOf(VertexType.class);
+    assertNothingSetAside();
   }
 
   @Test
@@ -391,6 +429,11 @@ class JoinTableRelationshipTest extends TestHelper {
     database.command("postgresql", "DROP TABLE saw").close();
     pg("DELETE FROM city");
     assertThat(database.getSchema().existsType("saw")).isFalse();
+  }
+
+  private void assertNothingSetAside() {
+    assertThat(database.getSchema().getTypes()).noneMatch(
+        type -> TablesSetAside.isSetAside(type.getName()) && !TablesSetAside.MARKS.equals(type.getName()));
   }
 
   private void pg(final String statement) {

@@ -1274,7 +1274,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
           dropIfRolledBack(plan.created());
         if (!database.isTransactionActive())
           converted.forEach(each -> TablesSetAside.drop(database, each.hidden()));
-        return told.isEmpty() ? made : made.withNotices(told);
+        return told.isEmpty() ? made : made.withNotices(joined(told, made.notices()));
       }
       if (statement instanceof CreateTableAsStatement create) {
         final CreateTableAsPlan plan = new CreateTableAsPlan(database, catalog(), parameters.at(TransactionClock.now(database), files),
@@ -1378,7 +1378,7 @@ public class PostgreSQLQueryEngine implements QueryEngine {
           plan.finish();
         if (!database.isTransactionActive())
           converted.forEach(each -> TablesSetAside.drop(database, each.hidden()));
-        return told.isEmpty() ? changed : changed.withNotices(told);
+        return told.isEmpty() ? changed : changed.withNotices(joined(told, changed.notices()));
       }
       if (statement instanceof DropStatement drop && drop.kind() == DropStatement.Kind.VIEW) {
         // only definitions go, so a rollback can bring them back: DROP VIEW runs in a transaction block (fork issue #491)
@@ -1869,10 +1869,18 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   private List<JoinTableToNodes.Converted> joinTablesToNodes(final Statement statement, final List<String> told) {
     final List<JoinTableToNodes.Converted> converted = JoinTableToNodes.convert(database, statement, told);
     if (database.isTransactionActive())
-      for (final JoinTableToNodes.Converted each : converted)
+      for (final JoinTableToNodes.Converted each : converted) {
+        TablesSetAside.markAtCommit(database, ((DatabaseInternal) database).getTransaction(), each.hidden());
         owed().add(new Change(() -> JoinTableToNodes.takeBack(database, each), () -> TablesSetAside.drop(database, each.hidden()),
             database.getSchema().getType(each.hidden()), false, false));
+      }
     return converted;
+  }
+
+  private static List<String> joined(final List<String> first, final List<String> then) {
+    final List<String> all = new ArrayList<>(first);
+    all.addAll(then);
+    return all;
   }
 
   private void takenBackBy(final Runnable back) {

@@ -499,7 +499,8 @@ public final class CreateTablePlan {
         if (column.kind() == Column.Kind.SOURCE || column.kind() == Column.Kind.TARGET)
           throw new PostgreSQLFeatureNotSupportedException("A foreign key to a key column of the link table " + target
               + " is not supported by the postgresql language (" + reference.position() + ")",
-              target + " cannot become an ordinary table, because " + JoinTableToNodes.obstacle(database, (EdgeType) referenced.documentType()));
+              target + " cannot become an ordinary table, because " + Objects.requireNonNullElse(
+                  JoinTableToNodes.obstacle(database, (EdgeType) referenced.documentType()), "it cannot be renamed"));
         if (column.kind() != Column.Kind.PROPERTY)
           // the record id: only the two ends of a link table refer to it
           throw refusedReference(reference.position());

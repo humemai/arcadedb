@@ -46,7 +46,7 @@ A table becomes a link table only in `CREATE TABLE`, so write the primary key, t
 - `DROP CONSTRAINT` leaves a link table a relationship. A foreign key of an end cannot be dropped, and neither can the primary key over the two ends.
 - A foreign key that refers to an empty link table, in `CREATE TABLE` or `ALTER TABLE`, turns it into an ordinary table, with its columns, defaults, constraints, indexes, comments, and grants, and says so in a `NOTICE`. A schema such as TPC-C (`stock`) or TPC-H (`partsupp`) loads as written. A block that rolls back leaves it a link table.
 - A link table with rows stays a relationship. A foreign key to another column of it, such as its own `id`, is checked but gets no relationship, with a `NOTICE`. A foreign key to its two key columns is refused (`0A000`), which PostgreSQL accepts: delete the rows, declare the foreign key, and insert them again.
-- A link table stays one also when an end refers to a record id (`rid`), or when it has an index that is partial or not a B-tree or hash index. The error of a refused foreign key says which of these holds.
+- A link table stays one also when an end refers to a record id (`rid`), when it has an index that is partial or not a B-tree or hash index, when a trigger or a materialized view is on it, or when per-type grants would change with a rename. The error of a refused foreign key says which of these holds.
 
 ### Join tables that stay nodes
 

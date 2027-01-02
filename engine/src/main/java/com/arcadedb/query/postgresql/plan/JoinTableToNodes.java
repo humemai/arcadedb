@@ -19,6 +19,8 @@
 package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.Record;
+import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.postgresql.StatementGuard;
@@ -28,6 +30,7 @@ import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.ast.Statement;
 import com.arcadedb.query.postgresql.catalog.Column;
 import com.arcadedb.query.postgresql.catalog.Comments;
+import com.arcadedb.query.postgresql.catalog.DeclaredIndexes;
 import com.arcadedb.query.postgresql.catalog.EdgeEndpoints;
 import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
 import com.arcadedb.query.postgresql.catalog.Sequences;
@@ -43,6 +46,8 @@ import com.arcadedb.schema.TypeModifier;
 import com.arcadedb.serializer.json.JSONArray;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -77,7 +82,10 @@ public final class JoinTableToNodes {
       for (final AlterTableStatement.Action action : alter.actions())
         if (action instanceof AlterTableStatement.AddConstraint add)
           constraints.add(add.constraint());
-        else if (action instanceof AlterTableStatement.AddColumn add)
+        else if (action instanceof AlterTableStatement.AddColumn add
+            // a column that is there is not added, nor is its foreign key
+            && !(add.ifNotExists() && RelationalCatalog.of(database).findTable(CreateTablePlan.identifier(alter.table().getLast()))
+            .findColumn(CreateTablePlan.identifier(add.column().name())) != null))
           constraints.addAll(add.column().constraints());
     }
     final List<Converted> converted = new ArrayList<>();
@@ -90,6 +98,8 @@ public final class JoinTableToNodes {
         if (table == null || !(table.documentType() instanceof EdgeType type) || obstacle(database, type) != null)
           continue;
         final Converted made = convert(database, type, notices);
+        if (made == null)
+          continue;
         converted.add(made);
         notices.add("table \"" + made.name() + "\" is an ordinary table now, not a link table, because a foreign key refers to it:"
             + " openCypher sees its rows as nodes");
@@ -122,6 +132,14 @@ public final class JoinTableToNodes {
       return "CREATE TABLE did not make it as it is";
     if (database.countType(type.getName(), false) > 0)
       return "it has rows: delete them, declare the foreign key, and insert them again";
+    // a lightweight edge of the Java API is no record that the count sees
+    for (final Iterator<Record> ends = database.iterateType(EdgeEndpoints.sourceTable(type), true); ends.hasNext(); )
+      if (ends.next().asVertex().countEdges(Vertex.DIRECTION.OUT, type.getName()) > 0)
+        return "it has rows: delete them, declare the foreign key, and insert them again";
+    final Schema schema = database.getSchema();
+    if (schema.getTriggersForType(type.getName()).length > 0 || Arrays.stream(schema.getMaterializedViews())
+        .anyMatch(view -> view.getSourceTypeNames().contains(type.getName())))
+      return "a trigger or a materialized view is on it: drop that and create it again afterwards";
     if (EdgeEndpoints.declaredColumn(type, true) == null || EdgeEndpoints.declaredColumn(type, false) == null)
       return "a key column of it refers to a record id, which only a link table can hold";
     for (final DocumentType each : database.getSchema().getTypes())
@@ -168,7 +186,7 @@ public final class JoinTableToNodes {
       if (!EdgeEndpoints.isDeclaration(key) && !ForeignKey.CUSTOM_KEY.equals(key)) {
         Object value = type.getCustomValue(key);
         // the names that CREATE INDEX gave list the endpoints under the names of the engine
-        if (value instanceof String text)
+        if (DeclaredIndexes.CUSTOM_KEY.equals(key) && value instanceof String text)
           value = text.replace(quoted(Property.OUT_PROPERTY), quoted(source)).replace(quoted(Property.IN_PROPERTY), quoted(target));
         custom.put(key, value);
       }
@@ -176,10 +194,22 @@ public final class JoinTableToNodes {
         definition.primaryKey(), definition.uniqueKeys(), definition.defaults(), Map.of(), definition.timestamptzColumns(),
         definition.identity(), definition.uuidColumns(), definition.jsonColumns()).toJson());
 
-    final Converted converted = new Converted(TablesSetAside.setAsideToConvert(database, type), name);
+    final String hidden;
+    try {
+      hidden = TablesSetAside.setAsideToConvert(database, type);
+    } catch (final RuntimeException e) {
+      if (!database.getSchema().existsType(name))
+        throw e;
+      // per-type grants that would change with the name: it stays a link table
+      notices.add("table \"" + name + "\" stays a link table, because it cannot be renamed: " + e.getMessage());
+      return null;
+    }
+    final Converted converted = new Converted(hidden, name);
     boolean made = false;
     try {
       final DocumentType vertex = database.getSchema().buildVertexType().withName(name).create();
+      // first: a server that stops from here on finds which link table this one was made from
+      vertex.setCustomValue(TablesSetAside.MADE_FROM_KEY, hidden);
       properties.forEach((column, property) -> property.create(vertex, column));
       custom.forEach(vertex::setCustomValue);
       // a key over the columns first, so that the index of a foreign key does not take its place
@@ -192,8 +222,6 @@ public final class JoinTableToNodes {
       final CreateTablePlan plan = new CreateTablePlan(database, RelationalCatalog.of(database), null);
       plan.createForeignKeys(vertex, keys);
       notices.addAll(plan.notices);
-      // last: a server that stops before this has a table that is not whole, which is dropped for the one set aside
-      vertex.setCustomValue(TablesSetAside.MADE_FROM_KEY, converted.hidden());
       made = true;
     } finally {
       if (!made)
