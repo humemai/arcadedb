@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.plan;
 
+import com.arcadedb.query.postgresql.catalog.EdgeEndpoints;
 import com.arcadedb.database.Database;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexInternal;
@@ -108,10 +109,9 @@ public final class ConstraintNames {
 
   private static String shownName(final Table table, final String property) {
     // the endpoints of an index of a link table are its columns source_id and target_id
-    if (Property.OUT_PROPERTY.equals(property))
-      return Column.SOURCE_ID;
-    if (Property.IN_PROPERTY.equals(property))
-      return Column.TARGET_ID;
+    final String end = EdgeEndpoints.endColumnOf(table.documentType(), property);
+    if (end != null)
+      return end;
     for (final Column column : table.columns())
       if (property.equals(column.property()))
         return column.name();

@@ -6,7 +6,7 @@ How many statements of PostgreSQL's own regression files pass, are refused, or a
 
 ## Example: a join through an edge type
 
-The tested [examples page](postgresql-examples.md) runs the same query text on both systems, over these PostgreSQL tables:
+The tested [examples page](postgresql-examples.md) runs the same query text on both systems, over these PostgreSQL tables. On the ArcadeDB side `knows` is an edge type that `sql` creates, which can hold two links between the same pair. In `postgresql`, `CREATE TABLE` makes a link table only when [the two ends are unique together](postgresql-graph-tables.md#join-tables-are-relationships):
 
 ```sql
 CREATE TABLE person (rid bigint GENERATED ALWAYS AS IDENTITY UNIQUE, id bigint PRIMARY KEY, name text, age int, city text, created bigint);
@@ -25,7 +25,7 @@ An end of a link table can refer to a column that is alone a unique key of the t
 
 ```sql
 CREATE TABLE person (id bigint PRIMARY KEY, name text);
-CREATE TABLE knows (source_id bigint NOT NULL REFERENCES person (id), target_id bigint NOT NULL REFERENCES person, since int);
+CREATE TABLE knows (source_id bigint NOT NULL REFERENCES person (id), target_id bigint NOT NULL REFERENCES person, since int, PRIMARY KEY (source_id, target_id));
 INSERT INTO person VALUES (1, 'Ada'), (2, 'Bo');
 INSERT INTO knows VALUES (1, 2, 2022);
 SELECT q.name FROM person p JOIN knows k ON k.source_id = p.id JOIN person q ON q.id = k.target_id WHERE p.id = 1;
@@ -49,10 +49,10 @@ CREATE EDGE TYPE knows CUSTOM source_table = 'person', source_column = 'id', tar
 
 | area | PostgreSQL | `postgresql` |
 | --- | --- | --- |
-| Who holds `ON DELETE` and `ON UPDATE` | every writer | the writes of this language only. `sql` and openCypher do not read the declaration: they delete a linked record together with its links, and a key that they change shows its new value on every link, as `ON UPDATE CASCADE` would |
+| Who holds `ON DELETE` and `ON UPDATE` | every writer | the writes of this language only. `sql` and openCypher do not read the declaration: they delete a linked record together with its links, and a key that they change shows its new value on every link, as `ON UPDATE CASCADE` would. One exception: a delete that a foreign key cascades to a record is refused, from any language, where an end of a link table that holds the record says `NO ACTION` or `RESTRICT` |
 | `ON DELETE RESTRICT` | cannot wait for the end of the statement | checked as `NO ACTION`, after what the statement cascades, with PostgreSQL's `23001` |
-| `CREATE TABLE` | | makes a table with a nullable end an ordinary table with two foreign keys, not a link table, and says so in a `NOTICE` (fork issue [#1100](https://github.com/humemai/arcadedb/issues/1100); a nullable end that refers to a record id is `0A000`). It refuses with `0A000` a `DEFAULT` on an end, a reference over several columns, `SET NULL`, `SET DEFAULT`, and `ON UPDATE RESTRICT` |
-| The type of an end | any type that compares with the key's | the type of the key (`text` and `varchar` count as one). Another type that PostgreSQL accepts, such as `int` for a `bigint` key, is `0A000`, and the hint writes the column |
+| `CREATE TABLE` | | makes a [join table](postgresql-graph-tables.md#join-tables-are-relationships) that an edge cannot hold, such as one with a nullable end, an ordinary table with two foreign keys, not a link table, and says so in a `NOTICE`. Where an end refers to a record id, which only a link table can, it refuses with `0A000` instead |
+| The type of an end | any type that compares with the key's | the type of the key (`text` and `varchar` count as one). With another type that PostgreSQL accepts, such as `int` for a `bigint` key, the table is an ordinary table, with a `NOTICE` |
 | A delete or a change of a key that races the insert of a link to the same row | one of the two waits | one of the two commits fails as a conflict (`40001`). Run again, which the server does for a write in autocommit ([write conflicts](#write-conflicts)), it answers from what the other committed: `23503` for the delete, the key change, and the insert alike. Under `ON UPDATE CASCADE` both commit when the link is committed first, and the link follows the key; a key change committed first refuses the insert (`PostgreSQLLinkKeyRaceTest`, `LinkKeyRaceTest`). One case is still open: for a lightweight link type (declared in `sql`), a key change in a block that has already written something can miss a link committed while the statement reads the row, and both commit (from reading the code, not tested) |
 | On a replica of a high availability cluster | | a transaction block, or a run of several statements, that inserts a link by its keys, or changes a key that links refer to, is refused at `COMMIT` or at the `Sync`: run it on the leader (from reading the code, not tested) |
 | A one-way (`UNIDIRECTIONAL`) edge type | | the records at its target end do not know their links, so a delete or a key change of such a record reads every link of the type, once for each statement |

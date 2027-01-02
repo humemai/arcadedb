@@ -40,7 +40,7 @@ import java.util.Set;
  * endpoints of an edge, which are not properties) or a declared property ({@link Kind#PROPERTY}). A property that records carry
  * and the schema does not declare is a column
  * only where the type is not of {@code CREATE TABLE}, see {@link UndeclaredColumns}. A declared property is shown under its own name, except when that name is an
- * end of an edge table ({@code source_id} or {@code target_id}): then an underscore is appended until the name is free, so such a
+ * end of an edge table (see {@link EdgeEndpoints#sourceColumn}): then an underscore is appended until the name is free, so such a
  * property {@code source_id} is the column {@code source_id_}.
  */
 public final class Column {
@@ -52,9 +52,9 @@ public final class Column {
      * other.
      */
     IDENTITY,
-    /** {@code source_id}: the record id of the out vertex of an edge, read from the edge record. */
+    /** The source column of an edge: the record id of its out vertex, read from the edge record. */
     SOURCE,
-    /** {@code target_id}: the record id of the in vertex of an edge, read from the edge record. */
+    /** The target column of an edge: the record id of its in vertex, read from the edge record. */
     TARGET,
     /** A declared property. */
     PROPERTY,
@@ -73,6 +73,7 @@ public final class Column {
 
   public static final String ID         = "id";
   public static final String RID        = "rid";
+  /** The names of the two end columns of an edge type that {@code CREATE TABLE} did not make. */
   public static final String SOURCE_ID  = "source_id";
   public static final String TARGET_ID  = "target_id";
   /** The name of the {@link Kind#CONTENT} column, which no statement can write: PostgreSQL has no such character in a text. */

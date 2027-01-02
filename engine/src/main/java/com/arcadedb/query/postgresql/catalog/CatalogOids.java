@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.postgresql.catalog;
 
+import com.arcadedb.schema.EdgeType;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.ForeignKey;
@@ -245,8 +246,10 @@ public final class CatalogOids {
         shownByProperty.put(column.property(), column.name());
     }
     // the endpoints of a UNIQUE edge type are backed by an index over the two properties the view does not list as columns
-    shownByProperty.put("@out", Column.SOURCE_ID);
-    shownByProperty.put("@in", Column.TARGET_ID);
+    if (type instanceof EdgeType) {
+      shownByProperty.put("@out", EdgeEndpoints.sourceColumn(type));
+      shownByProperty.put("@in", EdgeEndpoints.targetColumn(type));
+    }
 
     final List<TypeIndex> indexes = new ArrayList<>(type.getAllIndexes(false));
     // a DROP INDEX of a transaction block is yet to drop these

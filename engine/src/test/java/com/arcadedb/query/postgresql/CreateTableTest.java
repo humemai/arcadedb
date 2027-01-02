@@ -142,11 +142,12 @@ class CreateTableTest extends TestHelper {
     run(PERSON);
     run("CREATE TABLE likes (id bigint PRIMARY KEY, source_id text NOT NULL, target_id text NOT NULL,"
         + " CONSTRAINT likes_from FOREIGN KEY (source_id) REFERENCES public.person (rid) ON DELETE CASCADE,"
-        + " FOREIGN KEY (target_id) REFERENCES person (rid) ON UPDATE NO ACTION ON DELETE CASCADE)");
+        + " FOREIGN KEY (target_id) REFERENCES person (rid) ON UPDATE NO ACTION ON DELETE CASCADE, UNIQUE (source_id, target_id))");
 
     assertThat(columns("SELECT * FROM likes")).containsExactly("id", "source_id", "target_id");
     assertThat(lines("SELECT constraint_name FROM information_schema.table_constraints WHERE table_name = 'likes'"
-        + " AND constraint_type <> 'CHECK' ORDER BY constraint_name")).containsExactly("likes_from", "likes_pkey", "likes_target_id_fkey");
+        + " AND constraint_type <> 'CHECK' ORDER BY constraint_name")).containsExactly("likes_from", "likes_pkey",
+        "likes_source_id_target_id_key", "likes_target_id_fkey");
   }
 
   @Test
@@ -163,7 +164,7 @@ class CreateTableTest extends TestHelper {
         .containsExactly("name");
 
     run("CREATE TABLE tagged (source_id text NOT NULL REFERENCES tag (rid) ON DELETE CASCADE,"
-        + " target_id text NOT NULL REFERENCES topic (rid) ON DELETE CASCADE)");
+        + " target_id text NOT NULL REFERENCES topic (rid) ON DELETE CASCADE, PRIMARY KEY (source_id, target_id))");
     run("INSERT INTO tagged SELECT t.rid, p.rid FROM tag t, topic p");
 
     assertThat(columns("SELECT * FROM tag")).containsExactly("name");
@@ -195,21 +196,27 @@ class CreateTableTest extends TestHelper {
 
     // that rid is a column like another, and a key an end refers to has to be unique (fork issue #213)
     assertState("CREATE TABLE tagged (source_id text NOT NULL REFERENCES tag (rid) ON DELETE CASCADE,"
-        + " target_id text NOT NULL REFERENCES tag (rid) ON DELETE CASCADE)", "42830");
+        + " target_id text NOT NULL REFERENCES tag (rid) ON DELETE CASCADE, PRIMARY KEY (source_id, target_id))", "42830");
   }
 
   @Test
-  void anEndThatRefersToADocumentTypeOrALinkTableSaysSo() {
+  void anEndThatRefersToADocumentTypeOrALinkTableMakesNoEdge() {
     database.command("sql", "CREATE DOCUMENT TYPE note");
     database.command("sql", "CREATE PROPERTY note.id INTEGER");
     database.command("sql", "CREATE INDEX ON note (id) UNIQUE");
     run("CREATE TABLE city (id int PRIMARY KEY)");
-    run("CREATE TABLE road (id int PRIMARY KEY, source_id int NOT NULL REFERENCES city, target_id int NOT NULL REFERENCES city)");
+    run("CREATE TABLE road (id int PRIMARY KEY, source_id int NOT NULL REFERENCES city, target_id int NOT NULL REFERENCES city, UNIQUE (source_id, target_id))");
+    // with a row it stays a link table when another table refers to it
+    run("INSERT INTO city VALUES (1)");
+    run("INSERT INTO road VALUES (1, 1, 1)");
 
-    assertThatThrownBy(() -> run("CREATE TABLE cites (source_id int NOT NULL REFERENCES note (id),"
-        + " target_id int NOT NULL REFERENCES city (id))")).hasMessageContaining("refers to the document type note");
-    assertThatThrownBy(() -> run("CREATE TABLE closes (source_id int NOT NULL REFERENCES city (id),"
-        + " target_id int NOT NULL REFERENCES road (id))")).hasMessageContaining("refers to the link table road");
+    run("CREATE TABLE cites (source_id int NOT NULL REFERENCES note (id),"
+        + " target_id int NOT NULL REFERENCES city (id), PRIMARY KEY (source_id, target_id))");
+    run("CREATE TABLE closes (source_id int NOT NULL REFERENCES city (id),"
+        + " target_id int NOT NULL REFERENCES road (id), PRIMARY KEY (source_id, target_id))");
+    // an edge ends at a vertex, so these two are ordinary tables
+    assertThat(database.getSchema().getType("cites")).isInstanceOf(VertexType.class);
+    assertThat(database.getSchema().getType("closes")).isInstanceOf(VertexType.class);
   }
 
   @Test
@@ -218,7 +225,7 @@ class CreateTableTest extends TestHelper {
     database.command("sql", "CREATE PROPERTY tag.name STRING");
 
     run("CREATE TABLE tagged (source_id text NOT NULL REFERENCES tag (rid) ON DELETE CASCADE,"
-        + " target_id text NOT NULL REFERENCES tag (rid) ON DELETE CASCADE)");
+        + " target_id text NOT NULL REFERENCES tag (rid) ON DELETE CASCADE, PRIMARY KEY (source_id, target_id))");
     try (final var inserted = database.command("postgresql", "INSERT INTO tag (name) VALUES ('red') RETURNING rid")) {
       assertThat(inserted.next().<String>getProperty("rid")).startsWith("#");
     }
@@ -287,7 +294,7 @@ class CreateTableTest extends TestHelper {
     run("CREATE TABLE tag (name text)");
 
     assertTaken("CREATE TABLE tagged (source_id text NOT NULL CONSTRAINT ends REFERENCES tag (rid) ON DELETE CASCADE,"
-            + " target_id text NOT NULL CONSTRAINT ends REFERENCES tag (rid) ON DELETE CASCADE)", "42710",
+            + " target_id text NOT NULL CONSTRAINT ends REFERENCES tag (rid) ON DELETE CASCADE, PRIMARY KEY (source_id, target_id))", "42710",
         AlreadyExistsException.Kind.CONSTRAINT);
     assertThat(database.getSchema().existsType("tagged")).isFalse();
   }
@@ -309,7 +316,7 @@ class CreateTableTest extends TestHelper {
       "CREATE TABLE t (a vector(0)); 22023", "CREATE TABLE t (a varchar(0)); 22023",
       "CREATE TABLE t (a numeric(1001)); 22023", "CREATE TABLE t (a numeric(1, 2, 3)); 22023",
       "CREATE TABLE nowhere.t (a int); 3F000",
-      "CREATE TABLE t (source_id text NOT NULL REFERENCES nobody (rid) ON DELETE CASCADE, target_id text NOT NULL REFERENCES nobody (rid) ON DELETE CASCADE); 42P01" })
+      "CREATE TABLE t (source_id text NOT NULL REFERENCES nobody (rid) ON DELETE CASCADE, target_id text NOT NULL REFERENCES nobody (rid) ON DELETE CASCADE, PRIMARY KEY (source_id, target_id)); 42P01" })
   void anErrorOfPostgreSqlKeepsItsState(final String statement, final String sqlState) {
     assertState(statement, sqlState);
     assertThat(database.getSchema().existsType("t")).isFalse();
@@ -337,7 +344,7 @@ class CreateTableTest extends TestHelper {
       "CREATE TABLE t (a numeric REFERENCES person (id) MATCH FULL)",
       "CREATE TABLE t (a int, FOREIGN KEY (a) REFERENCES person (rid) ON DELETE CASCADE)",
       "CREATE TABLE t (source_id text NOT NULL REFERENCES person (rid) ON DELETE CASCADE)",
-      "CREATE TABLE t (source_id text NOT NULL REFERENCES person (rid), target_id text NOT NULL REFERENCES person (rid))",
+      "CREATE TABLE t (source_id text NOT NULL REFERENCES person (rid), target_id text NOT NULL REFERENCES person (rid), PRIMARY KEY (source_id, target_id))",
       "CREATE TABLE t (source_id text REFERENCES person (rid) ON DELETE CASCADE, target_id text REFERENCES person (rid) ON DELETE CASCADE)",
       "CREATE TABLE t (source_id text NOT NULL REFERENCES person (rid) MATCH FULL, target_id text NOT NULL)" })
   void whatTheEngineCannotKeepIsNotSupportedWithItsPosition(final String statement) {
@@ -367,7 +374,7 @@ class CreateTableTest extends TestHelper {
     run("BEGIN");
     run("CREATE TABLE t (id serial PRIMARY KEY, a int)");
     run("CREATE TABLE knows (source_id text NOT NULL REFERENCES t (rid) ON DELETE CASCADE,"
-        + " target_id text NOT NULL REFERENCES t (rid) ON DELETE CASCADE)");
+        + " target_id text NOT NULL REFERENCES t (rid) ON DELETE CASCADE, PRIMARY KEY (source_id, target_id))");
     run("INSERT INTO t (a) VALUES (1), (2)");
     run("INSERT INTO knows (source_id, target_id) SELECT x.rid, y.rid FROM t x, t y WHERE x.a = 1 AND y.a = 2");
     assertThat(lines("SELECT id, a FROM t ORDER BY id")).containsExactly("1|1", "2|2");
@@ -570,7 +577,7 @@ class CreateTableTest extends TestHelper {
   void anEdgeCanUseTheNewUniqueKeyAfterCommit() {
     run("CREATE TABLE t (a int)");
     run("INSERT INTO t VALUES (1)");
-    final String edge = "CREATE TABLE e (source_id int NOT NULL REFERENCES t (a), target_id int NOT NULL REFERENCES t (a))";
+    final String edge = "CREATE TABLE e (source_id int NOT NULL REFERENCES t (a), target_id int NOT NULL REFERENCES t (a), PRIMARY KEY (source_id, target_id))";
     run("BEGIN");
     run("CREATE UNIQUE INDEX i ON t (a)");
     run("SAVEPOINT s");
@@ -590,7 +597,7 @@ class CreateTableTest extends TestHelper {
     run("INSERT INTO child (a) VALUES (1)");
     run("BEGIN");
     run("CREATE UNIQUE INDEX i ON parent (a)");
-    assertState("CREATE TABLE e (source_id int NOT NULL REFERENCES child (a), target_id int NOT NULL REFERENCES child (a))", "55P03");
+    assertState("CREATE TABLE e (source_id int NOT NULL REFERENCES child (a), target_id int NOT NULL REFERENCES child (a), PRIMARY KEY (source_id, target_id))", "55P03");
     run("ROLLBACK");
     assertThat(database.getSchema().existsType("e")).isFalse();
     run("INSERT INTO child (a) VALUES (1)");
@@ -603,7 +610,7 @@ class CreateTableTest extends TestHelper {
     database.command("sql", "CREATE VERTEX TYPE child EXTENDS firstparent, otherparent").close();
     run("BEGIN");
     run("CREATE UNIQUE INDEX first_key ON firstparent (k)");
-    run("CREATE TABLE e (source_id int NOT NULL REFERENCES child (k), target_id int NOT NULL REFERENCES child (k))");
+    run("CREATE TABLE e (source_id int NOT NULL REFERENCES child (k), target_id int NOT NULL REFERENCES child (k), PRIMARY KEY (source_id, target_id))");
     run("COMMIT");
     run("INSERT INTO child (k) VALUES (1)");
     run("INSERT INTO e VALUES (1, 1)");
@@ -617,7 +624,7 @@ class CreateTableTest extends TestHelper {
     run("BEGIN");
     run("CREATE UNIQUE INDEX first_key ON firstparent (k)");
     run("CREATE UNIQUE INDEX second_key ON otherparent (k)");
-    assertState("CREATE TABLE e (source_id int NOT NULL REFERENCES child (k), target_id int NOT NULL REFERENCES child (k))", "55P03");
+    assertState("CREATE TABLE e (source_id int NOT NULL REFERENCES child (k), target_id int NOT NULL REFERENCES child (k), PRIMARY KEY (source_id, target_id))", "55P03");
     run("ROLLBACK");
     assertThat(database.getSchema().existsType("e")).isFalse();
   }
@@ -765,7 +772,7 @@ class CreateTableTest extends TestHelper {
     run("BEGIN");
     run("CREATE UNIQUE INDEX parent_i ON parent (a)");
     run("CREATE TABLE c (x int REFERENCES child (a))");
-    run("CREATE TABLE e (source_id int NOT NULL REFERENCES child (a), target_id int NOT NULL REFERENCES child (a))");
+    run("CREATE TABLE e (source_id int NOT NULL REFERENCES child (a), target_id int NOT NULL REFERENCES child (a), PRIMARY KEY (source_id, target_id))");
     run("ROLLBACK");
     assertThat(database.getSchema().getType("parent").getAllIndexes(false)).isEmpty();
     assertThat(database.getSchema().getType("child").getAllIndexes(false)).hasSize(1);

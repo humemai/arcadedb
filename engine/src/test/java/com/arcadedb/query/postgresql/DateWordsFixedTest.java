@@ -101,7 +101,7 @@ class DateWordsFixedTest extends TestHelper {
   @Test
   void anIndexOfALinkTableMayReadItsEnds() {
     run("CREATE TABLE person (id bigint PRIMARY KEY)");
-    run("CREATE TABLE knows (source_id bigint NOT NULL REFERENCES person (id), target_id bigint NOT NULL REFERENCES person, d date)");
+    run("CREATE TABLE knows (source_id bigint NOT NULL REFERENCES person (id), target_id bigint NOT NULL REFERENCES person, d date, PRIMARY KEY (source_id, target_id))");
     run("CREATE INDEX knows_new ON knows (d) WHERE source_id > 5 AND d > 'today'");
   }
 

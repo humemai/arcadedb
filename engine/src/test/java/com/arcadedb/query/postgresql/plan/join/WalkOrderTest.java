@@ -128,7 +128,7 @@ class WalkOrderTest extends TestHelper {
   @Test
   void aWalkOverEdgesWhoseEndsAreKeysStartsAtTheNamedVertexInEveryOrder() {
     for (final String command : new String[] { "CREATE TABLE person (id integer PRIMARY KEY)",
-        "CREATE TABLE follows (source_id integer NOT NULL REFERENCES person (id), target_id integer NOT NULL REFERENCES person (id))" })
+        "CREATE TABLE follows (source_id integer NOT NULL REFERENCES person (id), target_id integer NOT NULL REFERENCES person (id), PRIMARY KEY (source_id, target_id))" })
       database.command("postgresql", command);
     database.transaction(() -> {
       rows("INSERT INTO person SELECT g FROM generate_series(0, 1999) g");

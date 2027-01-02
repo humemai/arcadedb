@@ -91,7 +91,7 @@ The page starts from the nine tasks of the timed study on fork issue #13, with s
 
 ## The data
 
-The same records serve all three ArcadeDB languages. A vertex type or document type is a table, and an edge type is a table with `source_id` and `target_id`. They hold record ids, as in `knows`, or the value of a unique column of the table at that end when the edge type declares it, as in `follows`. In `postgresql` the record id of every table is the column `rid`, and `id` is a column only where the type declares it. The PostgreSQL 18 tables declare `rid` as an identity column, and foreign keys with `ON DELETE CASCADE` so that a deleted person takes its edges along.
+The same records serve all three ArcadeDB languages. A vertex type or document type is a table, and an edge type that `sql` creates is a table with `source_id` and `target_id`. They hold record ids, as in `knows`, or the value of a unique column of the table at that end when the edge type declares it, as in `follows`. In `postgresql` the record id of every table is the column `rid`, and `id` is a column only where the type declares it. The PostgreSQL 18 tables declare `rid` as an identity column, and foreign keys with `ON DELETE CASCADE` so that a deleted person takes its edges along.
 
 ArcadeDB `sql` setup, schema:
 

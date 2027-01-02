@@ -53,7 +53,7 @@ class AlterTablePermissionTest {
     database = factory.create();
     run("CREATE TABLE parent (id int PRIMARY KEY, code text UNIQUE, v text)");
     run("CREATE TABLE secret_child (code text REFERENCES parent (code))");
-    run("CREATE TABLE secret_link (source_id int NOT NULL REFERENCES parent (id), target_id int NOT NULL REFERENCES parent (id))");
+    run("CREATE TABLE secret_link (source_id int NOT NULL REFERENCES parent (id), target_id int NOT NULL REFERENCES parent (id), PRIMARY KEY (source_id, target_id))");
     run("CREATE SEQUENCE s");
   }
 

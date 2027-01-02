@@ -63,7 +63,7 @@ class ReadPermissionNamesTest {
     run("CREATE TABLE parent (id int PRIMARY KEY)");
     run("CREATE TABLE \"SecretChild\" (pid int REFERENCES parent)");
     run("CREATE TABLE node (id int PRIMARY KEY)");
-    run("CREATE TABLE \"SecretLink\" (source_id int NOT NULL REFERENCES node (id), target_id int NOT NULL REFERENCES node (id))");
+    run("CREATE TABLE \"SecretLink\" (source_id int NOT NULL REFERENCES node (id), target_id int NOT NULL REFERENCES node (id), PRIMARY KEY (source_id, target_id))");
   }
 
   @AfterEach

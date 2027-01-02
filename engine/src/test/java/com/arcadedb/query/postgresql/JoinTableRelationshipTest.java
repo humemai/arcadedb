@@ -1,0 +1,558 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.postgresql;
+
+import com.arcadedb.TestHelper;
+import com.arcadedb.exception.SchemaException;
+import com.arcadedb.query.postgresql.catalog.TablesSetAside;
+import com.arcadedb.query.postgresql.plan.JoinTableToNodes;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.EdgeType;
+import com.arcadedb.schema.VertexType;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/** A join table is a relationship in openCypher, whatever its columns are called (fork issue #1138). */
+class JoinTableRelationshipTest extends TestHelper {
+
+  private void ends() {
+    pg("CREATE TABLE person (id int PRIMARY KEY, name text)");
+    pg("CREATE TABLE city (id int PRIMARY KEY, name text)");
+    pg("INSERT INTO person VALUES (1, 'Ada')");
+    pg("INSERT INTO person VALUES (2, 'Bob')");
+    pg("INSERT INTO city VALUES (7, 'Delft')");
+    pg("INSERT INTO city VALUES (8, 'Gouda')");
+  }
+
+  private static final String VISITED = "CREATE TABLE visited (person_id int NOT NULL REFERENCES person (id), "
+      + "city_id int NOT NULL REFERENCES city (id), times int, PRIMARY KEY (person_id, city_id))";
+
+  @Test
+  void theTwoKeysAsThePrimaryKey() {
+    ends();
+    pg(VISITED);
+    assertThat(database.getSchema().getType("visited")).isInstanceOf(EdgeType.class);
+    pg("INSERT INTO visited VALUES (1, 7, 3)");
+    assertThat(visits()).containsExactly("Ada>Delft:3");
+    assertThat(rows("SELECT * FROM visited")).containsExactly("1,7,3");
+    assertThat(rows("SELECT column_name FROM information_schema.columns WHERE table_name = 'visited' "
+        + "ORDER BY ordinal_position")).containsExactly("person_id", "city_id", "times");
+    assertThat(rows("SELECT constraint_name FROM information_schema.table_constraints WHERE table_name = 'visited' "
+        + "AND constraint_type <> 'CHECK' ORDER BY 1")).containsExactly("visited_city_id_fkey", "visited_person_id_fkey",
+        "visited_pkey");
+    assertThat(rows("SELECT p.name, c.name FROM visited v JOIN person p ON p.id = v.person_id "
+        + "JOIN city c ON c.id = v.city_id")).containsExactly("Ada,Delft");
+
+    assertThatThrownBy(() -> pg("INSERT INTO visited VALUES (1, 7, 4)")).hasMessageContaining("visited");
+    pg("INSERT INTO visited VALUES (1, 7, 4) ON CONFLICT (person_id, city_id) DO UPDATE SET times = 5");
+    pg("INSERT INTO visited VALUES (1, 7, 4) ON CONFLICT ON CONSTRAINT visited_pkey DO NOTHING");
+    assertThat(visits()).containsExactly("Ada>Delft:5");
+
+    // an update of a key column moves the relationship
+    pg("UPDATE visited SET city_id = 8 WHERE person_id = 1");
+    assertThat(visits()).containsExactly("Ada>Gouda:5");
+    assertThatThrownBy(() -> pg("UPDATE visited SET city_id = 99")).hasMessageContaining("visited_city_id_fkey");
+    pg("DELETE FROM visited WHERE person_id = 1 AND city_id = 8");
+    assertThat(visits()).isEmpty();
+  }
+
+  @Test
+  void rowsOfTheOtherLanguagesAndRollbacks() {
+    ends();
+    pg(VISITED);
+    write("opencypher", "MATCH (p:person {id: 2}), (c:city {id: 7}) CREATE (p)-[:visited {times: 1}]->(c)");
+    write("sql", "CREATE EDGE visited FROM (SELECT FROM person WHERE id = 1) TO (SELECT FROM city WHERE id = 8)");
+    assertThat(rows("SELECT person_id, city_id, times FROM visited ORDER BY person_id")).containsExactly("1,8,null", "2,7,1");
+
+    database.begin();
+    database.command("postgresql", "UPDATE visited SET city_id = 8 WHERE person_id = 2").close();
+    database.command("postgresql", "INSERT INTO visited VALUES (1, 7, 9)").close();
+    database.rollback();
+    assertThat(visits()).containsExactly("Ada>Gouda:null", "Bob>Delft:1");
+  }
+
+  @Test
+  void anOwnKeyAndAUniquePair() {
+    ends();
+    // the source is the first column of the unique key, whatever the order of the columns
+    pg("CREATE TABLE likes (id int GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, city_id int NOT NULL REFERENCES city, "
+        + "person_id int NOT NULL REFERENCES person, UNIQUE (person_id, city_id))");
+    assertThat(database.getSchema().getType("likes")).isInstanceOf(EdgeType.class);
+    pg("INSERT INTO likes (city_id, person_id) VALUES (7, 1)");
+    assertThat(rows("SELECT * FROM likes")).containsExactly("1,7,1");
+    assertThat(rows("opencypher", "MATCH (p:person)-[r:likes]->(c:city) RETURN p.name, r.id, c.name"))
+        .containsExactly("Ada,1,Delft");
+    assertThatThrownBy(() -> pg("INSERT INTO likes (city_id, person_id) VALUES (7, 1)"))
+        .hasMessageContaining("likes_person_id_city_id_key");
+  }
+
+  @Test
+  void bothKeysOnOneTable() {
+    ends();
+    pg("CREATE TABLE follows (follower int REFERENCES person, followed int REFERENCES person, PRIMARY KEY (follower, followed))");
+    pg("INSERT INTO follows VALUES (1, 2)");
+    assertThat(rows("opencypher", "MATCH (a)-[:follows]->(b) RETURN a.name, b.name")).containsExactly("Ada,Bob");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {
+      // no key over the pair
+      "(a int NOT NULL REFERENCES person, b int NOT NULL REFERENCES city)",
+      // a unique pair without a key of its own
+      "(a int NOT NULL REFERENCES person, b int NOT NULL REFERENCES city, UNIQUE (a, b))",
+      // each alone is unique
+      "(id int PRIMARY KEY, a int NOT NULL UNIQUE REFERENCES person, b int NOT NULL UNIQUE REFERENCES city)",
+      // three foreign keys
+      "(a int REFERENCES person, b int REFERENCES city, c int REFERENCES city, PRIMARY KEY (a, b))" })
+  void everyOtherTableStaysANode(final String columns) {
+    ends();
+    assertThat(notices("CREATE TABLE t " + columns)).isEmpty();
+    assertThat(database.getSchema().getType("t")).isInstanceOf(VertexType.class);
+  }
+
+  @Test
+  void aJoinTableThatNoEdgeCanHoldStaysANodeAndSaysWhy() {
+    ends();
+    assertThat(notices("CREATE TABLE t (id int PRIMARY KEY, a int REFERENCES person, b int NOT NULL REFERENCES city, UNIQUE (a, b))"))
+        .singleElement().asString().contains("a is nullable");
+    assertThat(notices("CREATE TABLE u (a bigint REFERENCES person, b int REFERENCES city, PRIMARY KEY (a, b))"))
+        .singleElement().asString().contains("another type");
+    assertThat(database.getSchema().getType("t")).isInstanceOf(VertexType.class);
+    assertThat(database.getSchema().getType("u")).isInstanceOf(VertexType.class);
+  }
+
+  private static final String LIKES = "CREATE TABLE likes (id int GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, "
+      + "person_id int NOT NULL REFERENCES person ON DELETE CASCADE, city_id int NOT NULL REFERENCES city, "
+      + "word text DEFAULT 'yes', UNIQUE (person_id, city_id))";
+
+  @Test
+  void aTableWithRowsThatIsReferredToLaterStaysARelationship() {
+    ends();
+    pg(LIKES);
+    pg("INSERT INTO likes (person_id, city_id) VALUES (1, 7)");
+    assertThat(notices("CREATE TABLE remark (id int PRIMARY KEY, like_id int REFERENCES likes)")).singleElement().asString()
+        .contains("is a relationship itself");
+    pg("INSERT INTO remark VALUES (1, 1)");
+    assertThatThrownBy(() -> pg("DELETE FROM likes")).hasMessageContaining("remark_like_id_fkey");
+    assertThat(database.getSchema().getType("likes")).isInstanceOf(EdgeType.class);
+  }
+
+  @Test
+  void anEmptyJoinTableThatIsReferredToBecomesAnOrdinaryTable() {
+    ends();
+    pg(LIKES);
+    pg("COMMENT ON TABLE likes IS 'who likes what'");
+    pg("COMMENT ON COLUMN likes.word IS 'how'");
+    pg("CREATE INDEX likes_city ON likes (city_id)");
+    assertThat(notices("CREATE TABLE remark (id int PRIMARY KEY, like_id int REFERENCES likes ON DELETE CASCADE)"))
+        .anySatisfy(notice -> assertThat(notice).contains("\"likes\" is an ordinary table now"));
+    assertThat(database.getSchema().getType("likes")).isInstanceOf(VertexType.class);
+    assertNothingSetAside();
+
+    pg("INSERT INTO likes (person_id, city_id) VALUES (1, 7)");
+    assertThat(rows("SELECT * FROM likes")).containsExactly("1,1,7,yes");
+    assertThat(rows("SELECT obj_description('likes'::regclass), col_description('likes'::regclass, 4)"))
+        .containsExactly("who likes what,how");
+    assertThat(rows("SELECT constraint_name FROM information_schema.table_constraints WHERE table_name = 'likes' "
+        + "AND constraint_type <> 'CHECK' ORDER BY 1")).containsExactly("likes_city_id_fkey", "likes_person_id_city_id_key",
+        "likes_person_id_fkey", "likes_pkey");
+    pg("DROP INDEX likes_city");
+    assertThatThrownBy(() -> pg("INSERT INTO likes (person_id, city_id) VALUES (1, 7)"))
+        .hasMessageContaining("likes_person_id_city_id_key");
+    assertThatThrownBy(() -> pg("INSERT INTO likes (person_id, city_id) VALUES (9, 7)")).hasMessageContaining("likes_person_id_fkey");
+    assertThatThrownBy(() -> pg("INSERT INTO likes (city_id) VALUES (7)")).hasMessageContaining("person_id");
+    assertThatThrownBy(() -> pg("DELETE FROM city WHERE id = 7")).hasMessageContaining("likes_city_id_fkey");
+    // the relationships of its foreign keys
+    assertThat(rows("opencypher", "MATCH (p:person)<-[:person_id]-(:likes)-[:city_id]->(c:city) RETURN p.name, c.name"))
+        .containsExactly("Ada,Delft");
+    pg("INSERT INTO remark VALUES (1, 1)");
+    pg("DELETE FROM person WHERE id = 1");
+    assertThat(rows("SELECT count(*) FROM remark")).containsExactly("0");
+  }
+
+  @Test
+  void aForeignKeyToTheKeyColumnsOfAnEmptyJoinTableIsTaken() {
+    ends();
+    pg(VISITED);
+    pg("CREATE TABLE remark (p int, c int, FOREIGN KEY (p, c) REFERENCES visited)");
+    assertThat(database.getSchema().getType("visited")).isInstanceOf(VertexType.class);
+    pg("INSERT INTO visited VALUES (1, 7, 3)");
+    pg("INSERT INTO remark VALUES (1, 7)");
+    assertThatThrownBy(() -> pg("INSERT INTO remark VALUES (1, 8)")).hasMessageContaining("remark_p_c_fkey");
+  }
+
+  /** PostgreSQL accepts this one: the ends of an edge are no properties that a foreign key could refer to. */
+  @Test
+  void aForeignKeyToTheKeyColumnsOfAJoinTableWithRowsIsRefused() {
+    ends();
+    pg(VISITED);
+    pg("INSERT INTO visited VALUES (1, 7, 3)");
+    assertThatThrownBy(() -> pg("CREATE TABLE remark (p int, c int, FOREIGN KEY (p, c) REFERENCES visited)"))
+        .hasMessageContaining("key column of the link table visited");
+    assertThat(database.getSchema().existsType("remark")).isFalse();
+    assertThat(visits()).containsExactly("Ada>Delft:3");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = { "ALTER TABLE remark ADD CONSTRAINT r FOREIGN KEY (like_id) REFERENCES likes",
+      "ALTER TABLE remark ADD COLUMN other int REFERENCES likes" })
+  void alterTableThatRefersToAnEmptyJoinTable(final String alter) {
+    ends();
+    pg(LIKES);
+    pg("CREATE TABLE remark (id int PRIMARY KEY, like_id int)");
+    pg(alter);
+    assertThat(database.getSchema().getType("likes")).isInstanceOf(VertexType.class);
+  }
+
+  @Test
+  void aBlockThatRollsBackLeavesTheJoinTableARelationship() {
+    ends();
+    pg(LIKES);
+    database.begin();
+    database.command("postgresql", "CREATE TABLE remark (id int PRIMARY KEY, like_id int REFERENCES likes)").close();
+    database.command("postgresql", "INSERT INTO likes (person_id, city_id) VALUES (1, 7)").close();
+    database.command("postgresql", "INSERT INTO remark VALUES (1, 1)").close();
+    database.rollback();
+    assertThat(database.getSchema().existsType("remark")).isFalse();
+    assertThat(database.getSchema().getType("likes")).isInstanceOf(EdgeType.class);
+    pg("INSERT INTO likes (person_id, city_id) VALUES (2, 8)");
+    assertThat(rows("opencypher", "MATCH (p)-[:likes]->(c) RETURN p.name, c.name")).containsExactly("Bob,Gouda");
+
+    pg("DELETE FROM likes");
+    database.begin();
+    database.command("postgresql", "CREATE TABLE remark (id int PRIMARY KEY, like_id int REFERENCES likes)").close();
+    database.command("postgresql", "INSERT INTO likes (person_id, city_id) VALUES (1, 7)").close();
+    database.commit();
+    assertThat(database.getSchema().getType("likes")).isInstanceOf(VertexType.class);
+    assertNothingSetAside();
+    assertThat(rows("SELECT person_id, city_id FROM likes")).containsExactly("1,7");
+  }
+
+  @Test
+  void aStatementThatFailsLeavesTheJoinTableARelationship() {
+    ends();
+    pg(LIKES);
+    assertThatThrownBy(() -> database.command("postgresql",
+        "CREATE TABLE remark (like_id int REFERENCES likes, x int REFERENCES nothing)")).hasMessageContaining("nothing");
+    assertThat(database.getSchema().existsType("remark")).isFalse();
+    assertThat(database.getSchema().getType("likes")).isInstanceOf(EdgeType.class);
+    assertNothingSetAside();
+    pg("INSERT INTO likes (person_id, city_id) VALUES (1, 7)");
+    assertThat(rows("SELECT * FROM likes")).containsExactly("1,1,7,yes");
+  }
+
+  /** A server that stops between the steps of a conversion finds the join table or the table of nodes, whole. */
+  @ParameterizedTest
+  @ValueSource(booleans = { false, true })
+  void aConversionThatAServerStopCutShortIsTakenBack(final boolean begun) {
+    ends();
+    pg(LIKES);
+    TablesSetAside.setAsideToConvert(database, database.getSchema().getType("likes"));
+    if (begun)
+      database.getSchema().createVertexType("likes");
+    reopenDatabase();
+    assertThat(database.getSchema().getType("likes")).isInstanceOf(EdgeType.class);
+    assertNothingSetAside();
+    pg("INSERT INTO likes (person_id, city_id) VALUES (1, 7)");
+    assertThat(rows("SELECT * FROM likes")).containsExactly("1,1,7,yes");
+  }
+
+  /** What is on the type and would not follow it keeps the join table a relationship. */
+  @Test
+  void aJoinTableThatSomethingElseIsOnStaysARelationship() {
+    ends();
+    pg(LIKES);
+    database.transaction(() -> {
+      final var from = database.query("sql", "SELECT FROM person WHERE id = 1").next().getVertex().orElseThrow();
+      final var to = database.query("sql", "SELECT FROM city WHERE id = 7").next().getVertex().orElseThrow();
+      from.newLightEdge("likes", to);
+    });
+    pg("CREATE TABLE remark (id int PRIMARY KEY, like_id int REFERENCES likes)");
+    assertThat(database.getSchema().getType("likes")).isInstanceOf(EdgeType.class);
+  }
+
+  /** The Java API puts a lightweight edge between any two vertices, also from outside the table of the first key. */
+  @Test
+  void aLightweightEdgeFromAnotherTableKeepsItARelationship() {
+    ends();
+    pg(LIKES);
+    database.transaction(() -> {
+      final var from = database.query("sql", "SELECT FROM city WHERE id = 8").next().getVertex().orElseThrow();
+      final var to = database.query("sql", "SELECT FROM city WHERE id = 7").next().getVertex().orElseThrow();
+      from.newLightEdge("likes", to);
+    });
+    pg("CREATE TABLE remark (id int PRIMARY KEY, like_id int REFERENCES likes)");
+    assertThat(database.getSchema().getType("likes")).isInstanceOf(EdgeType.class);
+  }
+
+  /** Rows that another session commits into the table of nodes outlive the rollback of the block that made it. */
+  @Test
+  void aRollbackKeepsTheRowsThatAnotherSessionCommitted() throws Exception {
+    ends();
+    pg(LIKES);
+    database.begin();
+    database.command("postgresql", "CREATE TABLE remark (id int PRIMARY KEY, like_id int REFERENCES likes)").close();
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    final Thread other = new Thread(() -> {
+      try {
+        pg("INSERT INTO likes (person_id, city_id) VALUES (1, 7)");
+      } catch (final Throwable e) {
+        failure.set(e);
+      }
+    });
+    other.start();
+    other.join();
+    database.rollback();
+    assertThat(failure.get()).isNull();
+    assertThat(database.getSchema().getType("likes")).isInstanceOf(VertexType.class);
+    assertThat(rows("SELECT person_id, city_id FROM likes")).containsExactly("1,7");
+    assertThat(database.getSchema().existsType("remark")).isFalse();
+    assertNothingSetAside();
+  }
+
+  /** A subtype that {@code sql} gives a link table is held by the rule of that table. */
+  @Test
+  void aCascadeIsRefusedByTheRuleThatASubtypeInherits() {
+    ends();
+    pg("CREATE TABLE pet (id int PRIMARY KEY, owner int REFERENCES person ON DELETE CASCADE)");
+    pg("CREATE TABLE walk (pet_id int NOT NULL REFERENCES pet, city_id int NOT NULL REFERENCES city, PRIMARY KEY (pet_id, city_id))");
+    pg("INSERT INTO pet VALUES (5, 1)");
+    write("sql", "CREATE EDGE TYPE stroll EXTENDS walk");
+    write("sql", "CREATE EDGE stroll FROM (SELECT FROM pet WHERE id = 5) TO (SELECT FROM city WHERE id = 7)");
+    assertThatThrownBy(() -> pg("DELETE FROM person WHERE id = 1")).hasMessageContaining("violates a foreign key constraint on table \"walk\"");
+  }
+
+  /** A table that took the name before the table of nodes was made is not the one to drop. */
+  @Test
+  void takingBackLeavesATableThatAnotherSessionMadeUnderTheName() {
+    ends();
+    pg(LIKES);
+    final String hidden = TablesSetAside.setAsideToConvert(database, database.getSchema().getType("likes"));
+    database.getSchema().createVertexType("likes");
+    assertThatThrownBy(() -> JoinTableToNodes.takeBack(database, new JoinTableToNodes.Converted(hidden, "likes")))
+        .isInstanceOf(SchemaException.class);
+    assertThat(database.getSchema().getType("likes")).isInstanceOf(VertexType.class);
+    assertThat(database.getSchema().existsType(hidden)).isTrue();
+  }
+
+  /** A sequence that the referred column owns stays that column's, also when the join table is dropped. */
+  @Test
+  void aConvertedJoinTableDoesNotOwnTheSequenceOfTheKeyItRefersTo() {
+    ends();
+    pg("CREATE SEQUENCE numbers");
+    pg("ALTER SEQUENCE numbers OWNED BY person.id");
+    pg(LIKES);
+    pg("CREATE TABLE remark (id int PRIMARY KEY, like_id int REFERENCES likes)");
+    assertThat(database.getSchema().getType("likes")).isInstanceOf(VertexType.class);
+    database.command("postgresql", "DROP TABLE remark, likes").close();
+    assertThat(rows("SELECT nextval('numbers')")).containsExactly("1");
+  }
+
+  @Test
+  void aColumnThatIsThereAddsNoForeignKey() {
+    ends();
+    pg(LIKES);
+    pg("CREATE TABLE remark (id int PRIMARY KEY, like_id int)");
+    pg("ALTER TABLE remark ADD COLUMN IF NOT EXISTS like_id int REFERENCES likes");
+    assertThat(database.getSchema().getType("likes")).isInstanceOf(EdgeType.class);
+  }
+
+  /** A stop after the reference was declared keeps the table of nodes, which is whole. */
+  @Test
+  void aStopAfterTheReferenceWasDeclaredKeepsTheOrdinaryTable() {
+    ends();
+    pg(LIKES);
+    database.begin();
+    database.command("postgresql", "CREATE TABLE remark (id int PRIMARY KEY, like_id int REFERENCES likes)").close();
+    database.rollback();
+    assertThat(database.getSchema().getType("likes")).isInstanceOf(EdgeType.class);
+    pg("CREATE TABLE remark (id int PRIMARY KEY, like_id int REFERENCES likes)");
+    reopenDatabase();
+    assertThat(database.getSchema().getType("likes")).isInstanceOf(VertexType.class);
+    assertNothingSetAside();
+  }
+
+  @Test
+  void theTpchSchemaLoads() {
+    pg("CREATE TABLE part (p_partkey int PRIMARY KEY, p_name text)");
+    pg("CREATE TABLE supplier (s_suppkey int PRIMARY KEY, s_name text)");
+    pg("CREATE TABLE partsupp (ps_partkey int NOT NULL, ps_suppkey int NOT NULL, ps_availqty int, "
+        + "ps_supplycost decimal(15,2), PRIMARY KEY (ps_partkey, ps_suppkey))");
+    pg("CREATE TABLE lineitem (l_orderkey int, l_partkey int NOT NULL, l_suppkey int NOT NULL, l_linenumber int, "
+        + "PRIMARY KEY (l_orderkey, l_linenumber))");
+    pg("ALTER TABLE partsupp ADD FOREIGN KEY (ps_suppkey) REFERENCES supplier (s_suppkey)");
+    pg("ALTER TABLE partsupp ADD FOREIGN KEY (ps_partkey) REFERENCES part (p_partkey)");
+    pg("ALTER TABLE lineitem ADD FOREIGN KEY (l_partkey, l_suppkey) REFERENCES partsupp (ps_partkey, ps_suppkey)");
+    pg("INSERT INTO part VALUES (1, 'bolt')");
+    pg("INSERT INTO supplier VALUES (2, 'Acme')");
+    pg("INSERT INTO partsupp VALUES (1, 2, 5, 1.50)");
+    pg("INSERT INTO lineitem VALUES (1, 1, 2, 1)");
+    assertThatThrownBy(() -> pg("INSERT INTO lineitem VALUES (2, 1, 3, 1)")).hasMessageContaining("partsupp");
+  }
+
+  /** The same with the keys declared in {@code CREATE TABLE}, which makes partsupp a link table until lineitem refers to it. */
+  @Test
+  void theTpchSchemaWithInlineKeysLoads() {
+    pg("CREATE TABLE part (p_partkey int PRIMARY KEY)");
+    pg("CREATE TABLE supplier (s_suppkey int PRIMARY KEY)");
+    pg("CREATE TABLE partsupp (ps_partkey int NOT NULL REFERENCES part, ps_suppkey int NOT NULL REFERENCES supplier, "
+        + "PRIMARY KEY (ps_partkey, ps_suppkey))");
+    assertThat(database.getSchema().getType("partsupp")).isInstanceOf(EdgeType.class);
+    pg("CREATE TABLE lineitem (l_partkey int, l_suppkey int, "
+        + "FOREIGN KEY (l_partkey, l_suppkey) REFERENCES partsupp (ps_partkey, ps_suppkey))");
+    assertThat(database.getSchema().getType("partsupp")).isInstanceOf(VertexType.class);
+    assertThat(rows("SELECT column_name, is_nullable FROM information_schema.columns WHERE table_name = 'partsupp' "
+        + "ORDER BY ordinal_position")).containsExactly("ps_partkey,NO", "ps_suppkey,NO");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = { "CASCADE", "RESTRICT" })
+  void aCascadeThatReachesAJoinTableFollowsItsRule(final String rule) {
+    ends();
+    pg("CREATE TABLE pet (id int PRIMARY KEY, owner int REFERENCES person ON DELETE CASCADE)");
+    pg("CREATE TABLE seen (pet_id int REFERENCES pet ON DELETE " + rule + ", city_id int REFERENCES city, "
+        + "PRIMARY KEY (pet_id, city_id))");
+    pg("INSERT INTO pet VALUES (5, 1)");
+    pg("INSERT INTO seen VALUES (5, 7)");
+    if (rule.equals("CASCADE")) {
+      pg("DELETE FROM person WHERE id = 1");
+      assertThat(rows("SELECT count(*) FROM seen")).containsExactly("0");
+    } else {
+      assertThatThrownBy(() -> pg("DELETE FROM person WHERE id = 1")).hasMessageContaining("seen");
+      assertThat(rows("SELECT pet_id, city_id FROM seen")).containsExactly("5,7");
+    }
+  }
+
+  @Test
+  void aCascadeDoesNotTakeARowThatAJoinTableKeeps() {
+    ends();
+    pg("CREATE TABLE pet (id int PRIMARY KEY, owner int REFERENCES person ON DELETE CASCADE)");
+    pg("CREATE TABLE seen (pet_id int REFERENCES pet, city_id int REFERENCES city, PRIMARY KEY (pet_id, city_id))");
+    pg("INSERT INTO pet VALUES (5, 1)");
+    pg("INSERT INTO seen VALUES (5, 7)");
+    assertThatThrownBy(() -> pg("DELETE FROM person WHERE id = 1")).hasMessageContaining("seen");
+    assertThat(rows("SELECT pet_id, city_id FROM seen")).containsExactly("5,7");
+    pg("DELETE FROM seen");
+    pg("DELETE FROM person WHERE id = 1");
+    assertThat(rows("SELECT count(*) FROM pet")).containsExactly("0");
+  }
+
+  @Test
+  void anUpdateOfAnEndAndTheReferencedKeyAtOnceDoesNotDeleteWhatRefersToIt() {
+    ends();
+    pg("CREATE TABLE likes (id int PRIMARY KEY, person_id int NOT NULL REFERENCES person, city_id int NOT NULL REFERENCES city, "
+        + "UNIQUE (person_id, city_id))");
+    pg("INSERT INTO likes VALUES (1, 1, 7)");
+    pg("CREATE TABLE remark (id int PRIMARY KEY, like_id int REFERENCES likes ON DELETE CASCADE ON UPDATE CASCADE)");
+    pg("INSERT INTO remark VALUES (1, 1)");
+    assertThatThrownBy(() -> pg("UPDATE likes SET id = 2, city_id = 8")).hasMessageContaining("two statements");
+    pg("UPDATE likes SET city_id = 8");
+    pg("UPDATE likes SET id = 2");
+    assertThat(rows("SELECT like_id FROM remark")).containsExactly("2");
+  }
+
+  @Test
+  void alterTableDoesNotChangeWhatATableIs() {
+    ends();
+    pg("CREATE TABLE t (a int NOT NULL, b int NOT NULL, PRIMARY KEY (a, b))");
+    pg("INSERT INTO t VALUES (1, 7)");
+    assertThat(notices("ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES person")).isEmpty();
+    assertThat(notices("ALTER TABLE t ADD FOREIGN KEY (b) REFERENCES city")).singleElement().asString()
+        .contains("stays an ordinary table");
+    assertThat(database.getSchema().getType("t")).isInstanceOf(VertexType.class);
+    assertThat(rows("opencypher", "MATCH (p)-[:a]->(x) RETURN x.name")).containsExactly("Ada");
+
+    pg(VISITED);
+    pg("INSERT INTO visited VALUES (1, 7, 3)");
+    assertThatThrownBy(() -> pg("ALTER TABLE visited DROP CONSTRAINT visited_city_id_fkey")).hasMessageContaining("link table");
+    assertThatThrownBy(() -> pg("ALTER TABLE visited DROP CONSTRAINT visited_pkey")).hasMessageContaining("link table");
+    assertThat(database.getSchema().getType("visited")).isInstanceOf(EdgeType.class);
+    assertThatThrownBy(() -> pg("ALTER TABLE visited ADD CHECK (city_id > 0)")).hasMessageContaining("end of a link table");
+    assertThat(visits()).containsExactly("Ada>Delft:3");
+  }
+
+  @Test
+  void renameAndDrop() {
+    ends();
+    pg(VISITED);
+    pg("INSERT INTO visited VALUES (1, 7, 3)");
+    assertThatThrownBy(() -> pg("ALTER TABLE visited RENAME COLUMN city_id TO town_id")).hasMessageContaining("city_id");
+    pg("ALTER TABLE visited RENAME TO saw");
+    assertThat(rows("SELECT person_id, city_id FROM saw")).containsExactly("1,7");
+    assertThat(rows("opencypher", "MATCH (p)-[:saw]->(c) RETURN p.name, c.name")).containsExactly("Ada,Delft");
+    database.command("postgresql", "DROP TABLE saw").close();
+    pg("DELETE FROM city");
+    assertThat(database.getSchema().existsType("saw")).isFalse();
+  }
+
+  private void assertNothingSetAside() {
+    assertThat(database.getSchema().getTypes()).noneMatch(
+        type -> TablesSetAside.isSetAside(type.getName()) && !TablesSetAside.MARKS.equals(type.getName()));
+  }
+
+  private void pg(final String statement) {
+    write("postgresql", statement);
+  }
+
+  private void write(final String language, final String statement) {
+    database.transaction(() -> database.command(language, statement).close());
+  }
+
+  private List<String> notices(final String statement) {
+    final List<String> notices = new ArrayList<>();
+    database.transaction(() -> {
+      try (final ResultSet result = database.command("postgresql", statement)) {
+        notices.clear();
+        notices.addAll(((com.arcadedb.query.postgresql.plan.PostgreSQLResultSet) result).notices());
+      }
+    });
+    return notices;
+  }
+
+  private List<String> visits() {
+    final List<String> found = rows("opencypher", "MATCH (p:person)-[r:visited]->(c:city) RETURN p.name, c.name, r.times")
+        .stream().map(row -> row.split(",")).map(cell -> cell[0] + ">" + cell[1] + ":" + cell[2]).sorted().toList();
+    return new ArrayList<>(found);
+  }
+
+  private List<String> rows(final String statement) {
+    return rows("postgresql", statement);
+  }
+
+  private List<String> rows(final String language, final String statement) {
+    final List<String> rows = new ArrayList<>();
+    try (final ResultSet result = database.query(language, statement)) {
+      while (result.hasNext()) {
+        final Result row = result.next();
+        rows.add(String.join(",", row.getPropertyNames().stream().map(name -> String.valueOf(row.<Object>getProperty(name))).toList()));
+      }
+    }
+    return rows;
+  }
+}

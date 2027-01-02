@@ -39,13 +39,13 @@ class PostgreSQLRecordIdTest extends PostgreSQLSessionAgainstPostgresTestBase {
   private static final List<String> POSTGRES_SETUP = List.of(
       "CREATE TABLE person (rid bigint GENERATED ALWAYS AS IDENTITY UNIQUE, id bigint PRIMARY KEY, name text)",
       "CREATE TABLE knows (source_id bigint NOT NULL REFERENCES person (rid) ON DELETE CASCADE,"
-          + " target_id bigint NOT NULL REFERENCES person (rid) ON DELETE CASCADE, since int)",
+          + " target_id bigint NOT NULL REFERENCES person (rid) ON DELETE CASCADE, since int, PRIMARY KEY (source_id, target_id))",
       "CREATE TABLE ticket (rid int, label text)");
 
   private static final List<String> LANGUAGE_SETUP = List.of(
       "CREATE TABLE person (id bigint PRIMARY KEY, name text)",
       "CREATE TABLE knows (source_id text NOT NULL REFERENCES person (rid) ON DELETE CASCADE,"
-          + " target_id text NOT NULL REFERENCES person (rid) ON DELETE CASCADE, since int)",
+          + " target_id text NOT NULL REFERENCES person (rid) ON DELETE CASCADE, since int, PRIMARY KEY (source_id, target_id))",
       "CREATE TABLE ticket (rid int, label text)");
 
   private static final List<String> WRITES = List.of(

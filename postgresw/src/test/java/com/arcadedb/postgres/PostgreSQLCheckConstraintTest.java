@@ -58,7 +58,7 @@ class PostgreSQLCheckConstraintTest extends PostgreSQLSideBySideTestBase {
           + " w text CHECK (coalesce(w, 'ok') LIKE 'o%' AND times.id > 0))",
       "CREATE TABLE g (a int CHECK (10 / a > 0))", "CREATE TABLE person (id bigint PRIMARY KEY)",
       "CREATE TABLE knows (source_id bigint NOT NULL REFERENCES person (id), target_id bigint NOT NULL"
-          + " REFERENCES person (id), weight int CHECK (weight > 0))");
+          + " REFERENCES person (id), weight int CHECK (weight > 0), PRIMARY KEY (source_id, target_id))");
 
   /** Every shape of an expression whose text is written back (fork issue #297), each under a name of its own. */
   private static final List<String> SHAPES = List.of("s > 0 AND i > 0 AND b > 0", "s < i OR i < b",
@@ -235,8 +235,6 @@ class PostgreSQLCheckConstraintTest extends PostgreSQLSideBySideTestBase {
         refused(arcade, "CREATE TABLE e (a date CHECK (a < CURRENT_DATE))", "CURRENT_DATE in a CHECK");
         refused(arcade, "CREATE TABLE e (a timestamptz CHECK (a > '2000-01-01 00:00:00Z'))", "A timestamptz value in a CHECK");
         refused(arcade, "CREATE TABLE e (a timestamptz, b date, CHECK (a > b))", "A timestamptz value in a CHECK");
-        refused(arcade, "CREATE TABLE e (source_id bigint NOT NULL REFERENCES person (id), target_id bigint NOT NULL"
-            + " REFERENCES person (id), CHECK (source_id <> target_id))", "A CHECK that reads an end of a link table");
         refused(arcade, "CREATE TABLE e (a int CHECK (rid IS NOT NULL))", "A CHECK that reads the record id");
         refused(arcade, "CREATE TABLE e (a int CHECK (a > 0) NO INHERIT)", "not supported");
         sameValues(postgres, arcade, "SELECT count(*) FROM information_schema.tables WHERE table_name = 'e'");

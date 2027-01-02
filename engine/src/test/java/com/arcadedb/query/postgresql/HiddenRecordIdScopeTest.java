@@ -87,7 +87,7 @@ class HiddenRecordIdScopeTest extends TestHelper {
   @Test
   void aRecordIdThatTheCatalogListsIsAColumnOfItsTable() {
     run("CREATE TABLE likes (source_id text NOT NULL REFERENCES person (rid) ON DELETE CASCADE,"
-        + " target_id text NOT NULL REFERENCES person (rid) ON DELETE CASCADE)");
+        + " target_id text NOT NULL REFERENCES person (rid) ON DELETE CASCADE, PRIMARY KEY (source_id, target_id))");
 
     // of a table of the subquery: it wins over the column of the query around
     assertThat(lines("SELECT (SELECT rid <> '#999:7' FROM person WHERE id = 1) AS other FROM ticket")).containsExactly("true");
@@ -105,7 +105,7 @@ class HiddenRecordIdScopeTest extends TestHelper {
     assertThat(lines("SELECT rid FROM person, ticket")).containsExactly("7", "7");
 
     run("CREATE TABLE likes (source_id text NOT NULL REFERENCES person (rid) ON DELETE CASCADE,"
-        + " target_id text NOT NULL REFERENCES person (rid) ON DELETE CASCADE)");
+        + " target_id text NOT NULL REFERENCES person (rid) ON DELETE CASCADE, PRIMARY KEY (source_id, target_id))");
 
     for (final String statement : List.of("SELECT rid FROM person, ticket", "SELECT rid FROM ticket, person",
         "SELECT 1 FROM person JOIN ticket ON rid = 7", "SELECT name FROM person, ticket WHERE rid = 7",

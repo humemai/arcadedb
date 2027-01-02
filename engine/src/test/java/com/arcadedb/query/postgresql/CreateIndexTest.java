@@ -52,7 +52,7 @@ class CreateIndexTest extends TestHelper {
         CREATE PROPERTY person.photo ARRAY_OF_FLOATS;""");
     run("CREATE TABLE memory (id int PRIMARY KEY, body text, embedding vector(3))");
     run("CREATE TABLE link (source_id text NOT NULL REFERENCES memory (rid) ON DELETE CASCADE,"
-        + " target_id text NOT NULL REFERENCES memory (rid) ON DELETE CASCADE, weight int)");
+        + " target_id text NOT NULL REFERENCES memory (rid) ON DELETE CASCADE, weight int, PRIMARY KEY (source_id, target_id))");
   }
 
   @Test

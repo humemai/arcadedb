@@ -468,7 +468,7 @@ class WriteOfAJoinedRowTest extends TestHelper {
   /** Deleting a vertex deletes its edges, which changes the records of its neighbours: no other transaction did that. */
   @Test
   void rowsThatAreLinkedToEachOtherAreWrittenInOneStatement() {
-    database.command("postgresql", "CREATE TABLE knows (source_id text NOT NULL REFERENCES a (rid) ON DELETE CASCADE, target_id text NOT NULL REFERENCES a (rid) ON DELETE CASCADE)").close();
+    database.command("postgresql", "CREATE TABLE knows (source_id text NOT NULL REFERENCES a (rid) ON DELETE CASCADE, target_id text NOT NULL REFERENCES a (rid) ON DELETE CASCADE, PRIMARY KEY (source_id, target_id))").close();
     for (final String sql : new String[] { "MERGE INTO a USING d ON a.id = d.id WHEN MATCHED AND a.id % 2 = 0 THEN DELETE "
         + "WHEN MATCHED THEN UPDATE SET v = a.v + 1", "DELETE FROM a USING d WHERE d.id = a.id" }) {
       database.transaction(() -> rows("INSERT INTO knows (source_id, target_id) SELECT x.rid, y.rid FROM a x JOIN a y ON x.id <> y.id"));

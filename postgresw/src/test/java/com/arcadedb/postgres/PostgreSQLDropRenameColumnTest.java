@@ -183,7 +183,7 @@ class PostgreSQLDropRenameColumnTest extends PostgreSQLSideBySideTestBase {
         // what the language refuses says what to write
         run(arcade, "CREATE TABLE person (id int PRIMARY KEY, name text)");
         run(arcade, "CREATE TABLE knows (source_id int NOT NULL REFERENCES person (id),"
-            + " target_id int NOT NULL REFERENCES person (id), since int)");
+            + " target_id int NOT NULL REFERENCES person (id), since int, PRIMARY KEY (source_id, target_id))");
         compare("a column that links refer to", "2BP01", state(arcade, "ALTER TABLE person DROP COLUMN id"));
         refused(arcade, "ALTER TABLE person DROP COLUMN id CASCADE", "DROP TABLE knows");
         refused(arcade, "ALTER TABLE knows DROP COLUMN source_id", "Leave the column");

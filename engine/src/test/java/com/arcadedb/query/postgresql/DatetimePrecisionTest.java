@@ -209,12 +209,12 @@ class DatetimePrecisionTest extends TestHelper {
     // a bare timestamp takes the precision of the key, a written one has to be it
     for (final String other : List.of("timestamp(0)", "timestamp(6)"))
       Answers.assertRefused(database, "CREATE TABLE e (source_id " + other + " NOT NULL REFERENCES v (at_),"
-          + " target_id timestamp NOT NULL REFERENCES v (at_))", "0A000", "An end of another length or precision");
+          + " target_id timestamp NOT NULL REFERENCES v (at_), PRIMARY KEY (source_id, target_id))", "0A000", "another precision than its key");
     assertThatThrownBy(() -> run("CREATE TABLE e (source_id timestamp(0) NOT NULL REFERENCES v (at_),"
-        + " target_id timestamp NOT NULL REFERENCES v (at_))")).isInstanceOfSatisfying(
+        + " target_id timestamp NOT NULL REFERENCES v (at_), PRIMARY KEY (source_id, target_id))")).isInstanceOfSatisfying(
         PostgreSQLFeatureNotSupportedException.class,
-        e -> assertThat(e.getMessage() + e.getHint()).contains("source_id timestamp(3) NOT NULL REFERENCES v (at_)"));
-    run("CREATE TABLE e (source_id timestamp NOT NULL REFERENCES v (at_), target_id timestamp(3) NOT NULL REFERENCES v (at_))");
+        e -> assertThat(e.getMessage() + e.getHint()).contains("Declare the column source_id timestamp(3)"));
+    run("CREATE TABLE e (source_id timestamp NOT NULL REFERENCES v (at_), target_id timestamp(3) NOT NULL REFERENCES v (at_), PRIMARY KEY (source_id, target_id))");
     run("INSERT INTO v (at_) VALUES ('2026-03-04 05:06:07.123956')");
 
     run("INSERT INTO e VALUES ('2026-03-04 05:06:07.123956', '2026-03-04 05:06:07.123956')");

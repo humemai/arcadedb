@@ -25,6 +25,8 @@ import com.arcadedb.exception.SchemaException;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.EdgeType;
+import com.arcadedb.schema.ForeignKey;
 import com.arcadedb.schema.Schema;
 
 import java.util.HashSet;
@@ -55,6 +57,10 @@ public final class TablesSetAside {
   private static final String NAME_KEY = "postgresql_dropped_name";
   private static final String HIDDEN   = "hidden";
   private static final Object NEW_TYPE = new Object();
+  /** On a link table set aside to be made again as a table of nodes (fork issue #1138), which has its counters. */
+  private static final String CONVERTING_KEY = "postgresql_converting";
+  /** On the table of nodes, once it is whole: the hidden name of the link table it was made from. */
+  public static final String MADE_FROM_KEY = "postgresql_made_from";
 
   private TablesSetAside() {
   }
@@ -70,6 +76,27 @@ public final class TablesSetAside {
     makeMarks(database);
     type.setCustomValue(NAME_KEY, type.getName());
     type.rename(hidden);
+    return hidden;
+  }
+
+  /**
+   * Sets aside a link table that a table of nodes takes the place of. The same counters serve both.
+   */
+  public static String setAsideToConvert(final Database database, final DocumentType type) {
+    final String hidden = PREFIX + UUID.randomUUID().toString().replace("-", "");
+    makeMarks(database);
+    final String name = type.getName();
+    type.setCustomValue(NAME_KEY, name);
+    type.setCustomValue(CONVERTING_KEY, Boolean.TRUE);
+    try {
+      type.rename(hidden);
+    } catch (final RuntimeException e) {
+      if (database.getSchema().existsType(name)) {
+        type.setCustomValue(NAME_KEY, null);
+        type.setCustomValue(CONVERTING_KEY, null);
+      }
+      throw e;
+    }
     return hidden;
   }
 
@@ -131,6 +158,7 @@ public final class TablesSetAside {
     final DocumentType type = schema.getType(hidden);
     type.rename(name);
     schema.getType(name).setCustomValue(NAME_KEY, null);
+    schema.getType(name).setCustomValue(CONVERTING_KEY, null);
   }
 
   /**
@@ -144,7 +172,13 @@ public final class TablesSetAside {
       unmark(database, Set.of(hidden));
       return;
     }
-    final List<String> counters = Sequences.keysOf(schema.getType(hidden));
+    final boolean converted = schema.getType(hidden).getCustomValue(CONVERTING_KEY) != null;
+    if (converted && database.countType(hidden, false) > 0) {
+      // a session that wrote the link table while it was set aside: its rows are not dropped
+      LogManager.instance().log(TablesSetAside.class, Level.WARNING, "The table %s has rows and is kept", null, hidden);
+      return;
+    }
+    final List<String> counters = converted ? List.of() : Sequences.keysOf(schema.getType(hidden));
     database.transaction(() -> {
       for (final Iterator<Record> records = database.iterateType(hidden, false); records.hasNext(); ) {
         final Record record = records.next();
@@ -172,7 +206,25 @@ public final class TablesSetAside {
           final String hidden = type.getName();
           seen.add(hidden);
           final Object name = type.getCustomValue(NAME_KEY);
-          if (committed.contains(hidden) || name == null)
+          if (type.getCustomValue(CONVERTING_KEY) != null && name != null && !committed.contains(hidden)) {
+            // the table of nodes made from it, under whatever name it has by now
+            final DocumentType made = database.getSchema().getTypes().stream()
+                .filter(each -> hidden.equals(each.getCustomValue(MADE_FROM_KEY))).findFirst().orElse(null);
+            // a table that another one refers to was made whole: the link table cannot take its place again
+            if (made != null && (database.countType(made.getName(), false) > 0 || database.getSchema().getTypes().stream()
+                .anyMatch(each -> each.getCustomValue(ForeignKey.CUSTOM_KEY) instanceof Object keys && ForeignKey.fromJson(keys.toString())
+                    .stream().anyMatch(key -> key.referencedType().equals(made.getName())))
+                || database.getSchema().getTypes().stream().anyMatch(each -> each instanceof EdgeType link
+                    && (made.getName().equals(EdgeEndpoints.sourceTable(link)) || made.getName().equals(EdgeEndpoints.targetTable(link))))))
+              drop(database, hidden);
+            else {
+              // one that the stop left with nothing in it has no mark yet
+              final DocumentType begun = made != null ? made : database.getSchema().getTypeOrNull(name.toString());
+              if (begun != null && (made != null || begun.getProperties().isEmpty() && database.countType(begun.getName(), false) == 0))
+                database.getSchema().dropType(begun.getName());
+              putBack(database, hidden, name.toString());
+            }
+          } else if (committed.contains(hidden) || name == null)
             drop(database, hidden);
           else
             putBack(database, hidden, name.toString());

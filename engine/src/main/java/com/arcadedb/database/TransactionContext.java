@@ -611,6 +611,8 @@ public class TransactionContext implements Transaction {
    * commit would never reach Raft.
    */
   private       String                               begunUnderWriteRefusal = null;
+  // TransactionManager.getTypeReplacements() when the transaction began, see countTypeReplacement()
+  private       long                                 typeReplacementsSeen;
   // KEEPS TRACK OF MODIFIED RECORD IN TX. AT 1ST PHASE COMMIT TIME THE RECORD ARE SERIALIZED AND INDEXES UPDATED. THIS DEFERRING IMPROVES SPEED ESPECIALLY
   // WITH GRAPHS WHERE EDGES ARE CREATED AND CHUNKS ARE UPDATED MULTIPLE TIMES IN THE SAME TX
   // TODO: OPTIMIZE modifiedRecordsCache STRUCTURE, MAYBE JOIN IT WITH UPDATED RECORDS?
@@ -750,6 +752,7 @@ public class TransactionContext implements Transaction {
     lastNotedBucket = -1;
     validatesOutsideTheLock = false;
     begunUnderWriteRefusal = database instanceof LocalDatabase local ? local.getWriteRefusal() : null;
+    typeReplacementsSeen = database.getTransactionManager().getTypeReplacements();
 
     // Read once per transaction (DATABASE-scope, constant for the DB lifetime): keeps the per-append hot path
     // to a plain field read instead of a configuration lookup.
@@ -2737,6 +2740,33 @@ public class TransactionContext implements Transaction {
       owed = takeDeferredCallbacks();
     }
     return owed;
+  }
+
+  /** Whether the transaction has a record to write, or a changed page in a bucket, which a lightweight edge changes too. */
+  public boolean writesBuckets() {
+    if (updatedRecords != null && !updatedRecords.isEmpty())
+      return true;
+    final LocalSchema schema = database.getSchema().getEmbedded();
+    if (modifiedPages != null)
+      for (final PageId page : modifiedPages.keySet())
+        if (schema.getBucketById(page.getFileId(), false) != null)
+          return true;
+    if (newPages != null)
+      for (final PageId page : newPages.keySet())
+        if (schema.getBucketById(page.getFileId(), false) != null)
+          return true;
+    return false;
+  }
+
+  /**
+   * Keeps this transaction able to commit after a type replacement that it made itself, or that it had written nothing before.
+   * One that another replacement already refuses stays refused.
+   *
+   * @param replacement what {@code TransactionManager.countTypeReplacement()} returned
+   */
+  public void acceptTypeReplacement(final long replacement) {
+    if (typeReplacementsSeen == replacement - 1)
+      typeReplacementsSeen = replacement;
   }
 
   /**
@@ -6210,6 +6240,11 @@ public class TransactionContext implements Transaction {
       throw new NeedRetryException("Database '" + local.getName() + "' did not accept writes when this transaction "
           + "began (" + begunUnderWriteRefusal + "). Retry it");
     }
+
+    // Fork issue #1138: under the read lock of the commit, which a replacement waits for
+    if (typeReplacementsSeen != database.getTransactionManager().getTypeReplacements() && writesBuckets())
+      throw new ConcurrentModificationException("A table was replaced by another one of the same name while this transaction ran."
+          + " Please retry the operation");
 
     // Before any lock is taken: the pages could not be published until the read this commit was asked from is over. A before-commit
     // callback may write too

@@ -147,7 +147,7 @@ class SerialColumnTest extends TestHelper {
   void anEdgeTableCountsItsKeyToo() {
     run("CREATE TABLE person (id serial PRIMARY KEY, name text)");
     run("CREATE TABLE knows (id serial PRIMARY KEY, source_id text NOT NULL REFERENCES person (rid) ON DELETE CASCADE,"
-        + " target_id text NOT NULL REFERENCES person (rid) ON DELETE CASCADE)");
+        + " target_id text NOT NULL REFERENCES person (rid) ON DELETE CASCADE, UNIQUE (source_id, target_id))");
     run("INSERT INTO person (name) VALUES ('Ada'), ('Bob')");
     run("INSERT INTO knows (source_id, target_id) SELECT a.rid, b.rid FROM person a, person b WHERE a.id = 1 AND b.id = 2");
 

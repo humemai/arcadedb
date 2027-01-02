@@ -18,6 +18,10 @@
  */
 package com.arcadedb.database;
 
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.EdgeType;
+import com.arcadedb.query.postgresql.catalog.EdgeEndpoints;
+import com.arcadedb.graph.Vertex;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.ForeignKeyException;
 import com.arcadedb.exception.RecordNotFoundException;
@@ -405,8 +409,38 @@ final class ForeignKeyChecks {
 
   private void delete(final RID rid) {
     final Document row = load(rid);
-    if (row != null)
-      database.deleteRecord(row);
+    if (row == null)
+      return;
+    if (row instanceof Vertex vertex)
+      requireNoLinkKeeps(vertex);
+    database.deleteRecord(row);
+  }
+
+  /**
+   * The engine deletes the edges of a vertex with it. An end of a link table of the {@code postgresql} language that says
+   * {@code NO ACTION} or {@code RESTRICT} keeps its row, also from a delete that cascades to it (fork issue #1138). Refused too
+   * when another action of the same statement would have deleted the link, which PostgreSQL accepts.
+   */
+  private void requireNoLinkKeeps(final Vertex vertex) {
+    for (final Vertex.DIRECTION direction : List.of(Vertex.DIRECTION.OUT, Vertex.DIRECTION.IN)) {
+      final String rule = direction == Vertex.DIRECTION.OUT ? EdgeEndpoints.SOURCE_ON_DELETE_KEY
+          : EdgeEndpoints.TARGET_ON_DELETE_KEY;
+      // only the edge types that have such a rule are walked
+      final String[] kept = database.getSchema().getTypes().stream()
+          .filter(type -> type instanceof EdgeType && type.getCustomValue(rule) != null
+              && !"CASCADE".equalsIgnoreCase(type.getCustomValue(rule).toString()))
+          .map(DocumentType::getName)
+          .toArray(String[]::new);
+      // one type at a time: its edges may be of a subtype, which declares no rule of its own
+      for (final String link : kept)
+        if (vertex.getEdges(direction, link).iterator().hasNext()) {
+          final boolean restrict = "RESTRICT".equalsIgnoreCase(
+              database.getSchema().getType(link).getCustomValue(rule).toString());
+          throw new ForeignKeyException(restrict ? "23001" : "23503", "delete on table \"" + vertex.getTypeName()
+              + "\" violates a foreign key constraint on table \"" + link + "\". Detail: Key is still referenced from table \""
+              + link + "\".");
+        }
+    }
   }
 
   private void assign(final RID rid, final List<String> columns, final Object[] values) {

@@ -84,6 +84,14 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("server/security/ServerSecurityDatabaseUser#withFileAccess", "derives the per-type permissions themselves"),
       Map.entry("database/GlobalVariableStore#requireWriteGrant", "answers a yes/no on the grants of the user: describes no type"),
       // SCHEMA
+      Map.entry("database/ForeignKeyChecks#requireNoLinkKeeps",
+          "the edge types whose rule keeps the row that a cascade would delete: a check of the write, which no reader asks for"),
+      Map.entry("query/postgresql/plan/JoinTableToNodes#obstacle",
+          "whether a foreign key refers to the link table already, before DDL turns it into a vertex type: it describes no type"),
+      Map.entry("query/postgresql/plan/JoinTableToNodes#rows",
+          "the tables of nodes that a lightweight edge of the link table could start at, before DDL turns it: it describes no type"),
+      Map.entry("query/postgresql/plan/WritePlanner#requireKeysStay",
+          "the foreign keys that refer to the link table an UPDATE writes: a check of the write, which describes no type"),
       Map.entry("database/ForeignKeyRelationships#isUsed",
           "whether a foreign key of any type still keeps the relationships of a column, before their edge type is dropped or "
               + "renamed: DDL, where the key of a type that the caller cannot read needs it too, and the refusal names only the "

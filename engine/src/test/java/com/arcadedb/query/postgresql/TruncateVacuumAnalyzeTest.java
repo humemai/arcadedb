@@ -167,7 +167,7 @@ class TruncateVacuumAnalyzeTest extends TestHelper {
   @Test
   void aLinkTableIsAReferringTable() {
     run("CREATE TABLE person (id int PRIMARY KEY, name text)");
-    run("CREATE TABLE knows (source_id int NOT NULL REFERENCES person (id), target_id int NOT NULL REFERENCES person (id))");
+    run("CREATE TABLE knows (source_id int NOT NULL REFERENCES person (id), target_id int NOT NULL REFERENCES person (id), PRIMARY KEY (source_id, target_id))");
     run("INSERT INTO person VALUES (1, 'a'), (2, 'b')");
     run("INSERT INTO knows VALUES (1, 2)");
     assertThat(refusal("TRUNCATE person")).startsWith("0A000 cannot truncate a table referenced in a foreign key constraint")

@@ -122,6 +122,7 @@ public class TransactionManager {
   // (#11592). Allocated on the first vertex delete: most databases never delete one. 16K stripes, 384KB
   private static final int                   VERTEX_DELETE_STRIPES = 1 << 14;
   private final AtomicLong                   vertexDeleteSequence = new AtomicLong();
+  private final AtomicLong                   typeReplacements     = new AtomicLong();
   private volatile VertexDeletes             vertexDeletes;
   // For each stripe of vertex bucket pages, the sequence the last replicated apply that wrote one of them took once its pages were
   // published, and how many applies are writing one of them now (#11592). An entry carries page images, not the records it
@@ -324,6 +325,21 @@ public class TransactionManager {
     final long sequence = unidirectionalEdgeSequence.incrementAndGet();
     // merge(max): with an explicit lock list two commits can reach here out of order
     targetBuckets.forEach(bucketId -> unidirectionalEdgeLastCommit.merge(bucketId, sequence, Math::max));
+  }
+
+  public long getTypeReplacements() {
+    return typeReplacements.get();
+  }
+
+  /**
+   * Counts a type that took the place of another under its name. A transaction that began before and wrote records is refused
+   * at its commit with a retryable error, because what it wrote may be in the type that was replaced. The caller holds the
+   * database write lock, so that no commit is between this check and the publication of its pages.
+   *
+   * @return the count with this one
+   */
+  public long countTypeReplacement() {
+    return typeReplacements.incrementAndGet();
   }
 
   /** The sequence a transaction takes at its begin: a vertex deleted by a commit after it is one it may have read alive (#11592). */
