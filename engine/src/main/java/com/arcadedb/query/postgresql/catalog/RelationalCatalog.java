@@ -394,8 +394,8 @@ public final class RelationalCatalog {
 
   /**
    * This catalog, every table of it, without the columns of properties that only records of types that the user bound to the
-   * database's context may not read have: what the statements of that user are bound against. With no user bound, or nothing to
-   * leave out, it is this catalog.
+   * database's context may not read have: what the queries of that user are bound against. With no user bound, or nothing to
+   * leave out, it is this catalog. The stored queries of the views keep the columns they were made with.
    */
   public RelationalCatalog withoutUnreadableColumns(final Database database) {
     final SecurityDatabaseUser user = SecurityHelper.currentUser(database);
@@ -409,16 +409,21 @@ public final class RelationalCatalog {
     final List<Table> shown = new ArrayList<>(tables.size());
     for (final Table table : tables)
       shown.add(withoutColumnsOfOthers(table, readable));
-    return shown.equals(tables) ? this : new RelationalCatalog(databaseName, this.database, shown, views, enums);
+    if (shown.equals(tables))
+      return this;
+    final RelationalCatalog catalog = new RelationalCatalog(databaseName, this.database, shown, views, enums);
+    catalog.made = asMade();
+    return catalog;
   }
 
   private static Table withoutColumnsOfOthers(final Table table, final Set<String> readable) {
-    Table shown = table;
-    for (final Column column : table.columns())
-      if (column.onlyIn() != null && Collections.disjoint(column.onlyIn(), readable))
-        shown = shown.withoutColumn(column.name());
+    final List<Column> columns = table.columns().stream()
+        .filter(column -> column.onlyIn() == null || !Collections.disjoint(column.onlyIn(), readable)).toList();
+    if (columns.size() == table.columns().size())
+      return table;
     // a record id that was left out of * for the sake of another column is in it when no other is left
-    return shown != table && shown.columns().stream().allMatch(Column::isHidden) ? shown.withShownColumns() : shown;
+    return table.withColumns(
+        columns.stream().allMatch(Column::isHidden) ? columns.stream().map(Column::show).toList() : columns);
   }
 
   /**

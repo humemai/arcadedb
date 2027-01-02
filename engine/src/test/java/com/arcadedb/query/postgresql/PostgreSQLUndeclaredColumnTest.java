@@ -507,6 +507,20 @@ class PostgreSQLUndeclaredColumnTest extends TestHelper {
   }
 
   @Test
+  void whatMayBeReadChangesNeitherTheTargetOfAnInsertNorAView() {
+    database.command("sql", "CREATE DOCUMENT TYPE p").close();
+    database.command("sql", "CREATE DOCUMENT TYPE c EXTENDS p").close();
+    sql("INSERT INTO p SET x = 1");
+    sql("INSERT INTO c SET y = 2");
+    run("CREATE VIEW v AS SELECT x FROM c");
+    asUser(Set.of("p"), false, () -> {
+      run("INSERT INTO c VALUES (7)");
+      assertThat(rows("SELECT x FROM v")).hasSize(2);
+    });
+    assertThat(rows("SELECT x FROM c WHERE x = 7")).containsExactly("x=7");
+  }
+
+  @Test
   void aColumnThatAReadableSubtypeDeclaresStaysWhenItsSupertypeMayNotBeRead() {
     database.command("sql", "CREATE DOCUMENT TYPE a").close();
     database.command("sql", "CREATE DOCUMENT TYPE b EXTENDS a").close();
