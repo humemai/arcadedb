@@ -427,11 +427,15 @@ final class ForeignKeyChecks {
           : EdgeEndpoints.TARGET_ON_DELETE_KEY;
       // only the edge types that have such a rule are walked
       final String[] kept = database.getSchema().getTypes().stream()
-          .filter(type -> type instanceof EdgeType && type.getCustomValue(rule) != null).map(DocumentType::getName)
+          .filter(type -> type instanceof EdgeType && type.getCustomValue(rule) != null
+              && !"CASCADE".equalsIgnoreCase(type.getCustomValue(rule).toString()))
+          .map(DocumentType::getName)
           .toArray(String[]::new);
       if (kept.length > 0 && vertex.getEdges(direction, kept).iterator().hasNext()) {
         final String link = vertex.getEdges(direction, kept).iterator().next().getTypeName();
-        throw new ForeignKeyException("23503", "delete on table \"" + vertex.getTypeName()
+        final boolean restrict = "RESTRICT".equalsIgnoreCase(
+            database.getSchema().getType(link).getCustomValue(rule).toString());
+        throw new ForeignKeyException(restrict ? "23001" : "23503", "delete on table \"" + vertex.getTypeName()
             + "\" violates a foreign key constraint on table \"" + link + "\". Detail: Key is still referenced from table \""
             + link + "\".");
       }
