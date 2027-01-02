@@ -431,14 +431,15 @@ final class ForeignKeyChecks {
               && !"CASCADE".equalsIgnoreCase(type.getCustomValue(rule).toString()))
           .map(DocumentType::getName)
           .toArray(String[]::new);
-      if (kept.length > 0 && vertex.getEdges(direction, kept).iterator().hasNext()) {
-        final String link = vertex.getEdges(direction, kept).iterator().next().getTypeName();
-        final boolean restrict = "RESTRICT".equalsIgnoreCase(
-            database.getSchema().getType(link).getCustomValue(rule).toString());
-        throw new ForeignKeyException(restrict ? "23001" : "23503", "delete on table \"" + vertex.getTypeName()
-            + "\" violates a foreign key constraint on table \"" + link + "\". Detail: Key is still referenced from table \""
-            + link + "\".");
-      }
+      // one type at a time: its edges may be of a subtype, which declares no rule of its own
+      for (final String link : kept)
+        if (vertex.getEdges(direction, link).iterator().hasNext()) {
+          final boolean restrict = "RESTRICT".equalsIgnoreCase(
+              database.getSchema().getType(link).getCustomValue(rule).toString());
+          throw new ForeignKeyException(restrict ? "23001" : "23503", "delete on table \"" + vertex.getTypeName()
+              + "\" violates a foreign key constraint on table \"" + link + "\". Detail: Key is still referenced from table \""
+              + link + "\".");
+        }
     }
   }
 

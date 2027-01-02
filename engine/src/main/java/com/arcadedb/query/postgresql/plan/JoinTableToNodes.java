@@ -19,10 +19,12 @@
 package com.arcadedb.query.postgresql.plan;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Record;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.log.LogManager;
 import com.arcadedb.query.postgresql.StatementGuard;
 import com.arcadedb.query.postgresql.ast.AlterTableStatement;
 import com.arcadedb.query.postgresql.ast.CreateTableStatement;
@@ -44,6 +46,7 @@ import com.arcadedb.schema.ForeignKey;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.TypeModifier;
+import com.arcadedb.schema.VertexType;
 import com.arcadedb.serializer.json.JSONArray;
 
 import java.util.ArrayList;
@@ -52,6 +55,7 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.logging.Level;
 
 /**
  * A join table is a relationship as long as no table refers to it (fork issue #1138). The foreign key that first refers to an
@@ -127,9 +131,21 @@ public final class JoinTableToNodes {
     final Schema schema = database.getSchema();
     if (!schema.existsType(converted.hidden()))
       return;
-    if (schema.existsType(converted.name()))
-      schema.dropType(converted.name());
-    TablesSetAside.putBack(database, converted.hidden(), converted.name());
+    // no commit comes between the look and the drop: a table that another session has written by now stays
+    final boolean written = ((DatabaseInternal) database).executeInWriteLock(() -> {
+      if (schema.existsType(converted.name())) {
+        if (database.countType(converted.name(), true) > 0)
+          return true;
+        schema.dropType(converted.name());
+      }
+      TablesSetAside.putBack(database, converted.hidden(), converted.name());
+      return false;
+    });
+    if (written) {
+      LogManager.instance().log(JoinTableToNodes.class, Level.WARNING,
+          "The table %s stays an ordinary table, because it has rows of another session", null, converted.name());
+      TablesSetAside.drop(database, converted.hidden());
+    }
   }
 
   /** Why the link table cannot become a table of nodes, {@code null} when it can. */
@@ -139,15 +155,17 @@ public final class JoinTableToNodes {
       return "CREATE TABLE did not make it as it is";
     if (database.countType(type.getName(), false) > 0)
       return "it has rows: delete them, declare the foreign key, and insert them again";
-    // a lightweight edge of the Java API is no record that the count sees
-    try {
-      for (final Iterator<Record> ends = database.iterateType(EdgeEndpoints.sourceTable(type), true); ends.hasNext(); )
-        if (ends.next().asVertex().countEdges(Vertex.DIRECTION.OUT, type.getName()) > 0)
-          return "it has rows: delete them, declare the foreign key, and insert them again";
-    } catch (final SecurityException e) {
-      // a role that may refer to the link table but not read the tables at its ends
-      return "that it is empty cannot be checked without read access to " + EdgeEndpoints.sourceTable(type);
-    }
+    // a lightweight edge of the Java API is no record that the count sees, and starts at a vertex of any table
+    for (final DocumentType each : database.getSchema().getTypes())
+      if (each instanceof VertexType)
+        try {
+          for (final Iterator<Record> ends = database.iterateType(each.getName(), false); ends.hasNext(); )
+            if (ends.next().asVertex().countEdges(Vertex.DIRECTION.OUT, type.getName()) > 0)
+              return "it has rows: delete them, declare the foreign key, and insert them again";
+        } catch (final SecurityException e) {
+          // a role that may refer to the link table but not read every table of nodes
+          return "that it is empty cannot be checked without read access to " + each.getName();
+        }
     final Schema schema = database.getSchema();
     if (schema.getTriggersForType(type.getName()).length > 0 || Arrays.stream(schema.getMaterializedViews())
         .anyMatch(view -> view.getSourceTypeNames().contains(type.getName())))

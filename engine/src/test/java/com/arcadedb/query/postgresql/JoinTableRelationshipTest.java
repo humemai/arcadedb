@@ -31,6 +31,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -292,6 +293,57 @@ class JoinTableRelationshipTest extends TestHelper {
     });
     pg("CREATE TABLE remark (id int PRIMARY KEY, like_id int REFERENCES likes)");
     assertThat(database.getSchema().getType("likes")).isInstanceOf(EdgeType.class);
+  }
+
+  /** The Java API puts a lightweight edge between any two vertices, also from outside the table of the first key. */
+  @Test
+  void aLightweightEdgeFromAnotherTableKeepsItARelationship() {
+    ends();
+    pg(LIKES);
+    database.transaction(() -> {
+      final var from = database.query("sql", "SELECT FROM city WHERE id = 8").next().getVertex().orElseThrow();
+      final var to = database.query("sql", "SELECT FROM city WHERE id = 7").next().getVertex().orElseThrow();
+      from.newLightEdge("likes", to);
+    });
+    pg("CREATE TABLE remark (id int PRIMARY KEY, like_id int REFERENCES likes)");
+    assertThat(database.getSchema().getType("likes")).isInstanceOf(EdgeType.class);
+  }
+
+  /** Rows that another session commits into the table of nodes outlive the rollback of the block that made it. */
+  @Test
+  void aRollbackKeepsTheRowsThatAnotherSessionCommitted() throws Exception {
+    ends();
+    pg(LIKES);
+    database.begin();
+    database.command("postgresql", "CREATE TABLE remark (id int PRIMARY KEY, like_id int REFERENCES likes)").close();
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    final Thread other = new Thread(() -> {
+      try {
+        pg("INSERT INTO likes (person_id, city_id) VALUES (1, 7)");
+      } catch (final Throwable e) {
+        failure.set(e);
+      }
+    });
+    other.start();
+    other.join();
+    database.rollback();
+    assertThat(failure.get()).isNull();
+    assertThat(database.getSchema().getType("likes")).isInstanceOf(VertexType.class);
+    assertThat(rows("SELECT person_id, city_id FROM likes")).containsExactly("1,7");
+    assertThat(database.getSchema().existsType("remark")).isFalse();
+    assertNothingSetAside();
+  }
+
+  /** A subtype that {@code sql} gives a link table is held by the rule of that table. */
+  @Test
+  void aCascadeIsRefusedByTheRuleThatASubtypeInherits() {
+    ends();
+    pg("CREATE TABLE pet (id int PRIMARY KEY, owner int REFERENCES person ON DELETE CASCADE)");
+    pg("CREATE TABLE walk (pet_id int NOT NULL REFERENCES pet, city_id int NOT NULL REFERENCES city, PRIMARY KEY (pet_id, city_id))");
+    pg("INSERT INTO pet VALUES (5, 1)");
+    write("sql", "CREATE EDGE TYPE stroll EXTENDS walk");
+    write("sql", "CREATE EDGE stroll FROM (SELECT FROM pet WHERE id = 5) TO (SELECT FROM city WHERE id = 7)");
+    assertThatThrownBy(() -> pg("DELETE FROM person WHERE id = 1")).hasMessageContaining("violates a foreign key constraint on table \"walk\"");
   }
 
   @Test
