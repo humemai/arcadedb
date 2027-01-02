@@ -54,6 +54,8 @@ public final class VectorForms {
   public static byte[] encode(final Type type, final double[] numbers) {
     if (numbers.length == 0)
       throw new IllegalArgumentException("A vector has at least one number");
+    // the widest blobs take 4 bytes for each number: refused here, before a length wraps around in int
+    count(numbers.length, type == Type.FLOAT32 ? 4 : type == Type.FLOAT16 ? 2 : 1);
 
     return switch (type) {
       case FLOAT32 -> encodeFloat32(numbers);
@@ -159,11 +161,12 @@ public final class VectorForms {
     }
   }
 
-  /** The count of numbers of {@code bytes} bytes of codes, refused where it does not fit in an array. */
-  private static int count(final int bytes, final int perByte) {
-    final long count = (long) bytes * perByte;
-    if (count > Integer.MAX_VALUE - 8)
-      throw new IllegalArgumentException("Too many numbers for a Java array: " + count);
+  /** {@code size} times {@code each}, as numbers or bytes of an array, refused where no array holds that many. */
+  private static int count(final int size, final int each) {
+    final long count = (long) size * each;
+    // room for a tail and a range after it
+    if (count > Integer.MAX_VALUE - 16)
+      throw new IllegalArgumentException("Too large for a Java array: " + count);
     return (int) count;
   }
 
