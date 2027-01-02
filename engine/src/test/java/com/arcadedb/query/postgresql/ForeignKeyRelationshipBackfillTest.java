@@ -103,6 +103,18 @@ class ForeignKeyRelationshipBackfillTest extends TestHelper {
     assertThat(database.countType("orders", false)).isEqualTo(ROWS);
   }
 
+  @Test
+  void aDropTableThatFailsAfterSomeBatchesKeepsEveryRelationship() {
+    pg("ALTER TABLE orders ADD CONSTRAINT fk FOREIGN KEY (person_id) REFERENCES person");
+    final AtomicInteger deleted = new AtomicInteger();
+    final BeforeRecordDeleteListener veto = record -> !(record instanceof Edge) || deleted.incrementAndGet() != ROWS / 2;
+    database.getEvents().registerListener(veto);
+    assertThatThrownBy(() -> database.getSchema().dropType("orders")).hasStackTraceContaining("veto");
+    database.getEvents().unregisterListener(veto);
+    assertThat(database.countType("orders", false)).isEqualTo(ROWS);
+    assertThat(database.countType("person_id", false)).isEqualTo(ROWS);
+  }
+
   /** The change that takes a failure back can fail too: it is tried once. */
   @Test
   void aFailureThatCannotBeTakenBackEnds() {

@@ -215,15 +215,27 @@ public final class ForeignKeyRelationships {
     final List<String> columns = columns(type.getCustomValue(ForeignKey.CUSTOM_KEY));
     if (columns.isEmpty())
       return columns;
-    maintain(database, () -> forEachRow(database, type.getName(), false, rid -> {
-      final Vertex row = load(database, rid);
-      if (row != null)
-        for (final String column : columns)
-          if (database.getSchema().existsType(column))
-            for (final Edge edge : list(row.getEdges(Vertex.DIRECTION.OUT, column)))
-              delete(database, edge);
-    }, () -> {
-    }));
+    maintain(database, () -> {
+      try {
+        forEachRow(database, type.getName(), false, rid -> {
+          final Vertex row = load(database, rid);
+          if (row != null)
+            for (final String column : columns)
+              if (database.getSchema().existsType(column))
+                for (final Edge edge : list(row.getEdges(Vertex.DIRECTION.OUT, column)))
+                  delete(database, edge);
+        }, () -> {
+        });
+      } catch (final RuntimeException | Error e) {
+        // the type stays, so the rows of the batches that were committed get their relationships back
+        try {
+          syncAll(database, type.getName(), Set.of());
+        } catch (final RuntimeException failed) {
+          e.addSuppressed(failed);
+        }
+        throw e;
+      }
+    });
     return columns;
   }
 
