@@ -38,13 +38,15 @@ MATCH (p:person)-[r:visited]->(c:city) RETURN p.name, type(r), c.name
 
 `postgresql` reads and writes `visited` as the table it declared: `SELECT * FROM visited` shows the columns in the declared order, and `UPDATE` of a key column moves the relationship. `sql` and openCypher see an edge, so they write it with `CREATE EDGE` and `CREATE (a)-[:visited]->(b)`, and the two columns are its ends and not properties.
 
-### Only `CREATE TABLE` decides
+### Only `CREATE TABLE` makes a link table
 
-What a table is does not change afterwards. Write the primary key, the unique key, and both foreign keys in `CREATE TABLE`:
+A table becomes a link table only in `CREATE TABLE`, so write the primary key, the unique key, and both foreign keys there. A link table stays one unless another table refers to it while it is empty:
 
 - `ALTER TABLE` that gives an ordinary table the keys of a join table leaves its rows nodes, and says so in a `NOTICE`. This includes a dump or a migration tool that creates a table first and adds its constraints later.
 - `DROP CONSTRAINT` leaves a link table a relationship. A foreign key of an end cannot be dropped, and neither can the primary key over the two ends.
-- A table that refers to a link table later leaves it a relationship. A foreign key to another column of it, such as its own `id`, is checked but gets no relationship, with a `NOTICE`. A foreign key to its two key columns is refused (`0A000`), which PostgreSQL accepts: a schema with such a table, as `stock` in TPC-C or `partsupp` in TPC-H, has to declare the pair `UNIQUE` with no `PRIMARY KEY`.
+- A foreign key that refers to an empty link table, in `CREATE TABLE` or `ALTER TABLE`, turns it into an ordinary table, with its columns, defaults, constraints, indexes, comments, and grants, and says so in a `NOTICE`. A schema such as TPC-C (`stock`) or TPC-H (`partsupp`) loads as written. A block that rolls back leaves it a link table.
+- A link table with rows stays a relationship. A foreign key to another column of it, such as its own `id`, is checked but gets no relationship, with a `NOTICE`. A foreign key to its two key columns is refused (`0A000`), which PostgreSQL accepts: delete the rows, declare the foreign key, and insert them again.
+- A link table stays one also when an end refers to a record id (`rid`), or when it has an index that is partial or not a B-tree or hash index. The error of a refused foreign key says which of these holds.
 
 ### Join tables that stay nodes
 

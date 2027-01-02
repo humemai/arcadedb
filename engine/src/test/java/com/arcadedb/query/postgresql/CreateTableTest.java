@@ -206,6 +206,9 @@ class CreateTableTest extends TestHelper {
     database.command("sql", "CREATE INDEX ON note (id) UNIQUE");
     run("CREATE TABLE city (id int PRIMARY KEY)");
     run("CREATE TABLE road (id int PRIMARY KEY, source_id int NOT NULL REFERENCES city, target_id int NOT NULL REFERENCES city, UNIQUE (source_id, target_id))");
+    // with a row it stays a link table when another table refers to it
+    run("INSERT INTO city VALUES (1)");
+    run("INSERT INTO road VALUES (1, 1, 1)");
 
     run("CREATE TABLE cites (source_id int NOT NULL REFERENCES note (id),"
         + " target_id int NOT NULL REFERENCES city (id), PRIMARY KEY (source_id, target_id))");

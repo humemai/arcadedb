@@ -1,0 +1,241 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.postgresql.plan;
+
+import com.arcadedb.database.Database;
+import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.TypeIndex;
+import com.arcadedb.query.postgresql.StatementGuard;
+import com.arcadedb.query.postgresql.ast.AlterTableStatement;
+import com.arcadedb.query.postgresql.ast.CreateTableStatement;
+import com.arcadedb.query.postgresql.ast.Name;
+import com.arcadedb.query.postgresql.ast.Statement;
+import com.arcadedb.query.postgresql.catalog.Column;
+import com.arcadedb.query.postgresql.catalog.Comments;
+import com.arcadedb.query.postgresql.catalog.EdgeEndpoints;
+import com.arcadedb.query.postgresql.catalog.RelationalCatalog;
+import com.arcadedb.query.postgresql.catalog.Sequences;
+import com.arcadedb.query.postgresql.catalog.Table;
+import com.arcadedb.query.postgresql.catalog.TableDefinition;
+import com.arcadedb.query.postgresql.catalog.TablesSetAside;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.EdgeType;
+import com.arcadedb.schema.ForeignKey;
+import com.arcadedb.schema.Property;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.TypeModifier;
+import com.arcadedb.serializer.json.JSONArray;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * A join table is a relationship as long as no table refers to it (fork issue #1138). The foreign key that first refers to an
+ * empty one, which a schema script declares right after its {@code CREATE TABLE}, turns it into an ordinary table of nodes: the
+ * link table is set aside and a vertex type is made under its name, with its columns, indexes, and the custom values that hold
+ * its constraints and comments. The set aside one is dropped when the statement or the block succeeds, and gets its name back
+ * otherwise, see {@link TablesSetAside}. A table with rows is left as it is.
+ */
+public final class JoinTableToNodes {
+  /** The link table set aside, and the name it had. */
+  public record Converted(String hidden, String name) {
+  }
+
+  private JoinTableToNodes() {
+  }
+
+  /** Turns into tables of nodes the empty join tables that the foreign keys of a {@code CREATE} or {@code ALTER TABLE} refer to. */
+  public static List<Converted> convert(final Database database, final Statement statement, final List<String> notices) {
+    final List<CreateTableStatement.Constraint> constraints = new ArrayList<>();
+    if (statement instanceof CreateTableStatement create) {
+      // IF NOT EXISTS of a table that is there declares nothing
+      if (RelationalCatalog.of(database).findTable(CreateTablePlan.identifier(create.table().getLast())) != null)
+        return List.of();
+      create.columns().forEach(column -> constraints.addAll(column.constraints()));
+      constraints.addAll(create.constraints());
+    } else if (statement instanceof AlterTableStatement alter) {
+      if (alter.skipped() || RelationalCatalog.of(database).findTable(CreateTablePlan.identifier(alter.table().getLast())) == null)
+        return List.of();
+      for (final AlterTableStatement.Action action : alter.actions())
+        if (action instanceof AlterTableStatement.AddConstraint add)
+          constraints.add(add.constraint());
+        else if (action instanceof AlterTableStatement.AddColumn add)
+          constraints.addAll(add.column().constraints());
+    }
+    final List<Converted> converted = new ArrayList<>();
+    try {
+      for (final CreateTableStatement.Constraint constraint : constraints) {
+        if (constraint.reference() == null)
+          continue;
+        final List<Name> referenced = constraint.reference().table();
+        final Table table = RelationalCatalog.of(database).findTable(CreateTablePlan.identifier(referenced.getLast()));
+        if (table == null || !(table.documentType() instanceof EdgeType type) || obstacle(database, type) != null)
+          continue;
+        final Converted made = convert(database, type, notices);
+        converted.add(made);
+        notices.add("table \"" + made.name() + "\" is an ordinary table now, not a link table, because a foreign key refers to it:"
+            + " openCypher sees its rows as nodes");
+      }
+    } catch (final RuntimeException e) {
+      takeBack(database, converted);
+      throw e;
+    }
+    return converted;
+  }
+
+  /** Gives the link tables their names back, the last one first. */
+  public static void takeBack(final Database database, final List<Converted> converted) {
+    StatementGuard.unstopped(() -> converted.reversed().forEach(each -> takeBack(database, each)));
+  }
+
+  public static void takeBack(final Database database, final Converted converted) {
+    final Schema schema = database.getSchema();
+    if (!schema.existsType(converted.hidden()))
+      return;
+    if (schema.existsType(converted.name()))
+      schema.dropType(converted.name());
+    TablesSetAside.putBack(database, converted.hidden(), converted.name());
+  }
+
+  /** Why the link table cannot become a table of nodes, {@code null} when it can. */
+  static String obstacle(final Database database, final EdgeType type) {
+    if (type.getCustomValue(EdgeEndpoints.END_COLUMNS_KEY) == null || TableDefinition.of(type) == null
+        || !type.getSuperTypes().isEmpty() || !type.getSubTypes().isEmpty())
+      return "CREATE TABLE did not make it as it is";
+    if (database.countType(type.getName(), false) > 0)
+      return "it has rows: delete them, declare the foreign key, and insert them again";
+    if (EdgeEndpoints.declaredColumn(type, true) == null || EdgeEndpoints.declaredColumn(type, false) == null)
+      return "a key column of it refers to a record id, which only a link table can hold";
+    for (final DocumentType each : database.getSchema().getTypes())
+      if (AlterTablePlan.foreignKeys(each).stream().anyMatch(key -> key.referencedType().equals(type.getName())))
+        return "another table refers to it already";
+    for (final TypeIndex index : type.getAllIndexes(false))
+      if (index.getType() != Schema.INDEX_TYPE.LSM_TREE && index.getType() != Schema.INDEX_TYPE.HASH
+          || ((IndexInternal) index.getIndexesOnBuckets()[0]).getCondition() != null
+          || !index.getName().equals(type.getName() + "[" + String.join(",", index.getPropertyNames()) + "]"))
+        return "it has the index " + index.getName() + ", which cannot be moved: drop it and create it again afterwards";
+    return null;
+  }
+
+  private static Converted convert(final Database database, final EdgeType type, final List<String> notices) {
+    final String name = type.getName();
+    final TableDefinition definition = TableDefinition.of(type);
+    final String source = EdgeEndpoints.sourceColumn(type);
+    final String target = EdgeEndpoints.targetColumn(type);
+    final List<ForeignKey> keys = new ArrayList<>();
+    keys.add(key(type, definition, source, true));
+    keys.add(key(type, definition, target, false));
+
+    // the keys that ALTER TABLE gave its other columns
+    if (type.getCustomValue(ForeignKey.CUSTOM_KEY) instanceof Object declared)
+      keys.addAll(ForeignKey.fromJson(declared.toString()));
+
+    final Map<String, PropertySnapshot> properties = new LinkedHashMap<>();
+    for (final Property property : type.getProperties())
+      if (!Property.OUT_PROPERTY.equals(property.getName()) && !Property.IN_PROPERTY.equals(property.getName()))
+        properties.put(property.getName(), PropertySnapshot.of(property));
+    properties.put(source, endProperty(database, keys.get(0), definition));
+    properties.put(target, endProperty(database, keys.get(1), definition));
+
+    record Indexed(Schema.INDEX_TYPE kind, boolean unique, String[] columns) {
+    }
+    final List<Indexed> indexes = new ArrayList<>();
+    for (final TypeIndex index : type.getAllIndexes(false))
+      indexes.add(new Indexed(index.getType(), index.isUnique(), index.getPropertyNames().stream()
+          .map(each -> Property.OUT_PROPERTY.equals(each) ? source : Property.IN_PROPERTY.equals(each) ? target : each)
+          .toArray(String[]::new)));
+
+    final Map<String, Object> custom = new LinkedHashMap<>();
+    for (final String key : type.getCustomKeys())
+      if (!EdgeEndpoints.isDeclaration(key) && !ForeignKey.CUSTOM_KEY.equals(key)) {
+        Object value = type.getCustomValue(key);
+        // the names that CREATE INDEX gave list the endpoints under the names of the engine
+        if (value instanceof String text)
+          value = text.replace(quoted(Property.OUT_PROPERTY), quoted(source)).replace(quoted(Property.IN_PROPERTY), quoted(target));
+        custom.put(key, value);
+      }
+    custom.put(TableDefinition.CUSTOM_KEY, new TableDefinition(definition.columns(), definition.textColumns(),
+        definition.primaryKey(), definition.uniqueKeys(), definition.defaults(), Map.of(), definition.timestamptzColumns(),
+        definition.identity(), definition.uuidColumns(), definition.jsonColumns()).toJson());
+
+    final Converted converted = new Converted(TablesSetAside.setAsideToConvert(database, type), name);
+    boolean made = false;
+    try {
+      final DocumentType vertex = database.getSchema().buildVertexType().withName(name).create();
+      properties.forEach((column, property) -> property.create(vertex, column));
+      custom.forEach(vertex::setCustomValue);
+      // a key over the columns first, so that the index of a foreign key does not take its place
+      indexes.sort((a, b) -> Boolean.compare(b.unique(), a.unique()));
+      for (final Indexed index : indexes)
+        if (index.kind() == Schema.INDEX_TYPE.LSM_TREE)
+          CreateIndexPlan.treeIndex(database, name, index.unique(), index.columns());
+        else
+          database.getSchema().buildTypeIndex(name, index.columns()).withType(index.kind()).withUnique(index.unique()).create();
+      final CreateTablePlan plan = new CreateTablePlan(database, RelationalCatalog.of(database), null);
+      plan.createForeignKeys(vertex, keys);
+      notices.addAll(plan.notices);
+      // last: a server that stops before this has a table that is not whole, which is dropped for the one set aside
+      vertex.setCustomValue(TablesSetAside.MADE_FROM_KEY, converted.hidden());
+      made = true;
+    } finally {
+      if (!made)
+        StatementGuard.unstopped(() -> takeBack(database, converted));
+    }
+    return converted;
+  }
+
+  /** The name as a JSON text. */
+  private static String quoted(final String name) {
+    final String list = new JSONArray().put(name).toString();
+    return list.substring(1, list.length() - 1);
+  }
+
+  private static ForeignKey key(final EdgeType type, final TableDefinition definition, final String column, final boolean source) {
+    final String onDelete = type.getCustomValue(source ? EdgeEndpoints.SOURCE_ON_DELETE_KEY : EdgeEndpoints.TARGET_ON_DELETE_KEY)
+        instanceof Object rule ? rule.toString() : "CASCADE";
+    final String onUpdate = type.getCustomValue(source ? EdgeEndpoints.SOURCE_ON_UPDATE_KEY : EdgeEndpoints.TARGET_ON_UPDATE_KEY)
+        instanceof Object rule ? rule.toString() : "NO ACTION";
+    return new ForeignKey(definition.foreignKeys().get(column), List.of(column),
+        source ? EdgeEndpoints.sourceTable(type) : EdgeEndpoints.targetTable(type),
+        List.of(EdgeEndpoints.declaredColumn(type, source)), action(onDelete), action(onUpdate),
+        ForeignKey.Deferral.NOT_DEFERRABLE, ForeignKey.Relationship.NONE);
+  }
+
+  private static ForeignKey.Action action(final String rule) {
+    return ForeignKey.Action.valueOf(rule.replace(' ', '_'));
+  }
+
+  /** The property of a column that was an end: what the key it refers to has, without that key's default and comment. */
+  private static PropertySnapshot endProperty(final Database database, final ForeignKey key, final TableDefinition definition) {
+    final PropertySnapshot referenced = PropertySnapshot.of(database.getSchema().getType(key.referencedType())
+        .getPolymorphicProperty(key.referencedColumns().getFirst()));
+    final Map<String, Object> custom = new LinkedHashMap<>(referenced.custom());
+    custom.remove(Comments.KEY);
+    custom.remove(Sequences.IDENTITY_NAME_KEY);
+    // a text column takes any length of a varchar key
+    final boolean text = definition.textColumns().contains(key.columns().getFirst());
+    if (text)
+      custom.remove(TypeModifier.CUSTOM_KEY);
+    return new PropertySnapshot(referenced.type(), referenced.ofType(), true, true, false, false, false, referenced.compression(),
+        null, property -> {
+    }, referenced.min(), text ? null : referenced.max(), referenced.regexp(), custom);
+  }
+}

@@ -77,6 +77,7 @@ import com.arcadedb.query.postgresql.ast.Name;
 import com.arcadedb.query.postgresql.ast.Statement;
 import com.arcadedb.query.postgresql.ast.TableReference;
 import com.arcadedb.query.postgresql.ast.TransactionStatement;
+import com.arcadedb.query.postgresql.plan.JoinTableToNodes;
 import com.arcadedb.query.postgresql.plan.SetConstraintsPlan;
 import com.arcadedb.query.postgresql.ast.SetConstraintsStatement;
 import com.arcadedb.query.postgresql.ast.UpdateStatement;
@@ -1259,11 +1260,21 @@ public class PostgreSQLQueryEngine implements QueryEngine {
       if (statement instanceof CreateTableStatement create) {
         // the time that 'now' in its definition reads and keeps (fork issue #1016), not that of an earlier statement
         TransactionClock.now(database);
+        final List<String> told = new ArrayList<>();
+        final List<JoinTableToNodes.Converted> converted = joinTablesToNodes(create, told);
         final CreateTablePlan plan = new CreateTablePlan(database, catalog(), create);
-        final PostgreSQLResultSet made = plan.execute();
+        final PostgreSQLResultSet made;
+        try {
+          made = plan.execute();
+        } catch (final RuntimeException e) {
+          JoinTableToNodes.takeBack(database, converted);
+          throw e;
+        }
         if (plan.created() != null && database.isTransactionActive())
           dropIfRolledBack(plan.created());
-        return made;
+        if (!database.isTransactionActive())
+          converted.forEach(each -> TablesSetAside.drop(database, each.hidden()));
+        return told.isEmpty() ? made : made.withNotices(told);
       }
       if (statement instanceof CreateTableAsStatement create) {
         final CreateTableAsPlan plan = new CreateTableAsPlan(database, catalog(), parameters.at(TransactionClock.now(database), files),
@@ -1341,6 +1352,8 @@ public class PostgreSQLQueryEngine implements QueryEngine {
         return made;
       }
       if (statement instanceof AlterTableStatement alter) {
+        final List<String> told = new ArrayList<>();
+        final List<JoinTableToNodes.Converted> converted = joinTablesToNodes(alter, told);
         final AlterTablePlan plan = new AlterTablePlan(database, catalog(), alter, parameters.at(TransactionClock.now(database), files));
         final PostgreSQLResultSet changed;
         try {
@@ -1353,6 +1366,9 @@ public class PostgreSQLQueryEngine implements QueryEngine {
             owed().add(new Change(plan::takeBack, new UndoFailedAlter(plan), plan.table(), true, false));
           else if (plan.takeBackPending())
             complete(plan::takeBack);
+          // the failed statement leaves no key that refers to them
+          if (!plan.takeBackPending())
+            JoinTableToNodes.takeBack(database, converted);
           throw e;
         }
         if (database.isTransactionActive() && plan.changedSchema())
@@ -1360,7 +1376,9 @@ public class PostgreSQLQueryEngine implements QueryEngine {
           owed().add(new Change(plan::takeBack, plan::finish, plan.table(), true, plan.rowsWritten()));
         else if (!database.isTransactionActive())
           plan.finish();
-        return changed;
+        if (!database.isTransactionActive())
+          converted.forEach(each -> TablesSetAside.drop(database, each.hidden()));
+        return told.isEmpty() ? changed : changed.withNotices(told);
       }
       if (statement instanceof DropStatement drop && drop.kind() == DropStatement.Kind.VIEW) {
         // only definitions go, so a rollback can bring them back: DROP VIEW runs in a transaction block (fork issue #491)
@@ -1844,6 +1862,19 @@ public class PostgreSQLQueryEngine implements QueryEngine {
   }
 
   /** Notes how to take back a change of the current transaction. */
+  /**
+   * The empty join tables that the foreign keys of the statement refer to, turned into tables of nodes (fork issue #1138): a
+   * block that rolls back takes that back, and its commit drops the link tables.
+   */
+  private List<JoinTableToNodes.Converted> joinTablesToNodes(final Statement statement, final List<String> told) {
+    final List<JoinTableToNodes.Converted> converted = JoinTableToNodes.convert(database, statement, told);
+    if (database.isTransactionActive())
+      for (final JoinTableToNodes.Converted each : converted)
+        owed().add(new Change(() -> JoinTableToNodes.takeBack(database, each), () -> TablesSetAside.drop(database, each.hidden()),
+            database.getSchema().getType(each.hidden()), false, false));
+    return converted;
+  }
+
   private void takenBackBy(final Runnable back) {
     owed().add(Change.takenBackBy(null, back));
   }

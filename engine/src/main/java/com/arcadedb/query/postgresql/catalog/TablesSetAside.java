@@ -55,6 +55,10 @@ public final class TablesSetAside {
   private static final String NAME_KEY = "postgresql_dropped_name";
   private static final String HIDDEN   = "hidden";
   private static final Object NEW_TYPE = new Object();
+  /** On a link table set aside to be made again as a table of nodes (fork issue #1138), which has its counters. */
+  private static final String CONVERTING_KEY = "postgresql_converting";
+  /** On the table of nodes, once it is whole: the hidden name of the link table it was made from. */
+  public static final String MADE_FROM_KEY = "postgresql_made_from";
 
   private TablesSetAside() {
   }
@@ -69,6 +73,18 @@ public final class TablesSetAside {
     final String hidden = PREFIX + UUID.randomUUID().toString().replace("-", "");
     makeMarks(database);
     type.setCustomValue(NAME_KEY, type.getName());
+    type.rename(hidden);
+    return hidden;
+  }
+
+  /**
+   * Sets aside a link table that a table of nodes takes the place of. The same counters serve both, and no marker is written:
+   * the table of nodes says when it is whole.
+   */
+  public static String setAsideToConvert(final Database database, final DocumentType type) {
+    final String hidden = PREFIX + UUID.randomUUID().toString().replace("-", "");
+    type.setCustomValue(NAME_KEY, type.getName());
+    type.setCustomValue(CONVERTING_KEY, Boolean.TRUE);
     type.rename(hidden);
     return hidden;
   }
@@ -131,6 +147,7 @@ public final class TablesSetAside {
     final DocumentType type = schema.getType(hidden);
     type.rename(name);
     schema.getType(name).setCustomValue(NAME_KEY, null);
+    schema.getType(name).setCustomValue(CONVERTING_KEY, null);
   }
 
   /**
@@ -144,7 +161,13 @@ public final class TablesSetAside {
       unmark(database, Set.of(hidden));
       return;
     }
-    final List<String> counters = Sequences.keysOf(schema.getType(hidden));
+    final boolean converted = schema.getType(hidden).getCustomValue(CONVERTING_KEY) != null;
+    if (converted && database.countType(hidden, false) > 0) {
+      // a session that wrote the link table while it was set aside: its rows are not dropped
+      LogManager.instance().log(TablesSetAside.class, Level.WARNING, "The table %s has rows and is kept", null, hidden);
+      return;
+    }
+    final List<String> counters = converted ? List.of() : Sequences.keysOf(schema.getType(hidden));
     database.transaction(() -> {
       for (final Iterator<Record> records = database.iterateType(hidden, false); records.hasNext(); ) {
         final Record record = records.next();
@@ -172,7 +195,16 @@ public final class TablesSetAside {
           final String hidden = type.getName();
           seen.add(hidden);
           final Object name = type.getCustomValue(NAME_KEY);
-          if (committed.contains(hidden) || name == null)
+          if (type.getCustomValue(CONVERTING_KEY) != null && name != null) {
+            final DocumentType made = database.getSchema().getTypeOrNull(name.toString());
+            if (made != null && hidden.equals(made.getCustomValue(MADE_FROM_KEY)))
+              drop(database, hidden);
+            else {
+              if (made != null)
+                database.getSchema().dropType(name.toString());
+              putBack(database, hidden, name.toString());
+            }
+          } else if (committed.contains(hidden) || name == null)
             drop(database, hidden);
           else
             putBack(database, hidden, name.toString());

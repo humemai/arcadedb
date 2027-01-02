@@ -23,6 +23,8 @@ import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.serializer.json.JSONArray;
 
+import java.util.List;
+
 /**
  * The endpoint tables of an edge type, which the schema does not record (an {@link EdgeType} knows bidirectional, lightweight
  * and unique, nothing else). They are declared, never inferred, in two custom metadata entries of the edge type, the form
@@ -107,6 +109,17 @@ public final class EdgeEndpoints {
         return inherited;
     }
     return undeclared;
+  }
+
+  /** The column of the table at an end that the end refers to, {@code null} for the record id. */
+  public static String declaredColumn(final EdgeType type, final boolean source) {
+    return declared(type, source ? SOURCE_COLUMN_KEY : TARGET_COLUMN_KEY);
+  }
+
+  /** Whether the custom value of an edge type under this key declares its ends. */
+  public static boolean isDeclaration(final String key) {
+    return List.of(SOURCE_KEY, TARGET_KEY, SOURCE_COLUMN_KEY, TARGET_COLUMN_KEY, SOURCE_ON_DELETE_KEY, TARGET_ON_DELETE_KEY,
+        SOURCE_ON_UPDATE_KEY, TARGET_ON_UPDATE_KEY, END_COLUMNS_KEY).contains(key);
   }
 
   /** The declared source table of the edge type, or {@code null} when none is declared. */
