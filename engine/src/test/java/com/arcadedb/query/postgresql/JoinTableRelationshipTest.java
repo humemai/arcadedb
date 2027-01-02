@@ -19,7 +19,9 @@
 package com.arcadedb.query.postgresql;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.exception.SchemaException;
 import com.arcadedb.query.postgresql.catalog.TablesSetAside;
+import com.arcadedb.query.postgresql.plan.JoinTableToNodes;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.EdgeType;
@@ -344,6 +346,19 @@ class JoinTableRelationshipTest extends TestHelper {
     write("sql", "CREATE EDGE TYPE stroll EXTENDS walk");
     write("sql", "CREATE EDGE stroll FROM (SELECT FROM pet WHERE id = 5) TO (SELECT FROM city WHERE id = 7)");
     assertThatThrownBy(() -> pg("DELETE FROM person WHERE id = 1")).hasMessageContaining("violates a foreign key constraint on table \"walk\"");
+  }
+
+  /** A table that took the name before the table of nodes was made is not the one to drop. */
+  @Test
+  void takingBackLeavesATableThatAnotherSessionMadeUnderTheName() {
+    ends();
+    pg(LIKES);
+    final String hidden = TablesSetAside.setAsideToConvert(database, database.getSchema().getType("likes"));
+    database.getSchema().createVertexType("likes");
+    assertThatThrownBy(() -> JoinTableToNodes.takeBack(database, new JoinTableToNodes.Converted(hidden, "likes")))
+        .isInstanceOf(SchemaException.class);
+    assertThat(database.getSchema().getType("likes")).isInstanceOf(VertexType.class);
+    assertThat(database.getSchema().existsType(hidden)).isTrue();
   }
 
   @Test

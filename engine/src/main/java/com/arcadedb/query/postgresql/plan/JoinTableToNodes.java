@@ -133,7 +133,9 @@ public final class JoinTableToNodes {
       return;
     // no commit comes between the look and the drop: a table that another session has written by now stays
     final boolean written = ((DatabaseInternal) database).executeInWriteLock(() -> {
-      if (schema.existsType(converted.name())) {
+      // only the table made here: one that another session gave the name stays, and putting the link table back fails
+      if (schema.existsType(converted.name())
+          && converted.hidden().equals(schema.getType(converted.name()).getCustomValue(TablesSetAside.MADE_FROM_KEY))) {
         if (database.countType(converted.name(), true) > 0)
           return true;
         schema.dropType(converted.name());

@@ -49,7 +49,7 @@ CREATE EDGE TYPE knows CUSTOM source_table = 'person', source_column = 'id', tar
 
 | area | PostgreSQL | `postgresql` |
 | --- | --- | --- |
-| Who holds `ON DELETE` and `ON UPDATE` | every writer | the writes of this language only. `sql` and openCypher do not read the declaration: they delete a linked record together with its links, and a key that they change shows its new value on every link, as `ON UPDATE CASCADE` would |
+| Who holds `ON DELETE` and `ON UPDATE` | every writer | the writes of this language only. `sql` and openCypher do not read the declaration: they delete a linked record together with its links, and a key that they change shows its new value on every link, as `ON UPDATE CASCADE` would. One exception: a delete that a foreign key cascades to a record is refused, from any language, where an end of a link table that holds the record says `NO ACTION` or `RESTRICT` |
 | `ON DELETE RESTRICT` | cannot wait for the end of the statement | checked as `NO ACTION`, after what the statement cascades, with PostgreSQL's `23001` |
 | `CREATE TABLE` | | makes a [join table](postgresql-graph-tables.md#join-tables-are-relationships) that an edge cannot hold, such as one with a nullable end, an ordinary table with two foreign keys, not a link table, and says so in a `NOTICE`. Where an end refers to a record id, which only a link table can, it refuses with `0A000` instead |
 | The type of an end | any type that compares with the key's | the type of the key (`text` and `varchar` count as one). With another type that PostgreSQL accepts, such as `int` for a `bigint` key, the table is an ordinary table, with a `NOTICE` |
